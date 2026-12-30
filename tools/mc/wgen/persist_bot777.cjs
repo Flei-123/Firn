@@ -12,7 +12,11 @@ const MIN_Y = PERSIST_DIM === 'overworld' ? -64 : 0
 const GLOBAL_BITS = 16
 const BIOME_BITS = 7
 const STONE = 1
-const C2S = { teleportConfirm: 0, tickEnd: 13, keepAlive: 28, positionLook: 31, blockDig: 41, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
+const C2S = { teleportConfirm: 0, chatCommand: 7, tickEnd: 13, keepAlive: 28, positionLook: 31, blockDig: 41, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
+const { ServerClock } = require('../botlib/server_clock.cjs')
+const { runEdit, runCheck } = require('./persist_script.cjs')
+const GIVE_UP_MS = 900000
+const clock = new ServerClock()
 const S2C = { blockChange: 8, windowItems: 18, setSlot: 20, keepAlive: 45, mapChunk: 46, login: 50, position: 73, updateTime: 115, disconnect: 0x1d }
 
 const out = { mode, pos: null, time: null, gameMode: null, window: {}, changes: [], errors: [] }
@@ -188,7 +192,7 @@ function onPosition(body) {
   if (!joined) {
     joined = true
     tickTimer = setInterval(() => send(C2S.tickEnd, Buffer.alloc(0)), 50)
-    setTimeout(mode === 'edit' ? edit : check, 4000)
+    run()
   }
 }
 
@@ -198,6 +202,7 @@ function onPlay(id, body) {
   else if (id === S2C.position) onPosition(body)
   else if (id === S2C.mapChunk) indexChunk(body)
   else if (id === S2C.updateTime) {
+    clock.beat()
     const c = new Cur(body)
     c.i64()
     const n = c.varint()
@@ -252,42 +257,25 @@ function place(x, y, z, face) {
   send(C2S.blockPlace, Buffer.concat([varint(0), packPos(x, y, z), varint(face), f32(0.5), f32(0.5), f32(0.5), Buffer.from([0, 0]), varint(++seq)]))
 }
 
-function edit() {
-  const px = Math.floor(out.pos.x), py = Math.floor(out.pos.y), pz = Math.floor(out.pos.z)
-  send(C2S.creativeSlot, Buffer.concat([i16(36), varint(1), varint(STONE), varint(0), varint(0)]))
-  const steps = [
-    () => { out.before = { dig: blockState(px + 2, py - 1, pz), floor: blockState(px + 3, py - 1, pz) } },
-    () => dig(px + 2, py - 1, pz),
-    () => dig(px + 2, py - 2, pz),
-    () => send(C2S.heldItem, i16(0)),
-    () => place(px + 3, py - 1, pz, 1),
-    () => send(C2S.positionLook, Buffer.concat([f64(out.pos.x - 4.25), f64(out.pos.y), f64(out.pos.z + 1.5), f32(33), f32(5), Buffer.from([1])])),
-  ]
-  steps.forEach((f, i) => setTimeout(f, 400 * (i + 1)))
-  setTimeout(() => {
-    out.expect = [
-      { x: px + 2, y: py - 1, z: pz, block: 0 },
-      { x: px + 2, y: py - 2, z: pz, block: 0 },
-      { x: px + 3, y: py, z: pz, block: STONE },
-    ]
-    out.final_pos = { x: out.pos.x - 4.25, y: out.pos.y, z: out.pos.z + 1.5 }
-    out.stone = STONE
-    out.after = out.expect.map((e) => blockState(e.x, e.y, e.z))
-    finish()
-  }, 400 * (steps.length + 1) + 1500)
+const drive = {
+  air: 0,
+  stone: STONE,
+  command: (text) => send(C2S.chatCommand, str(text)),
+  giveStone: () => send(C2S.creativeSlot, Buffer.concat([i16(36), varint(1), varint(STONE), varint(0), varint(0)])),
+  holdFirstSlot: () => send(C2S.heldItem, i16(0)),
+  dig,
+  place,
+  move: (to) => send(C2S.positionLook, Buffer.concat([f64(to.x), f64(to.y), f64(to.z), f32(33), f32(5), Buffer.from([1])])),
+  block: blockState,
 }
 
-function check() {
-  const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
-  out.state = st
-  out.after = st.expect.map((e) => blockState(e.x, e.y, e.z))
-  const px = Math.floor(st.pos.x), py = Math.floor(st.pos.y), pz = Math.floor(st.pos.z)
-  send(C2S.heldItem, i16(0))
-  setTimeout(() => place(px + 2, py - 2, pz, 1), 300)
-  setTimeout(() => {
-    out.placed = blockState(px + 2, py - 1, pz)
-    finish()
-  }, 1500)
+async function run() {
+  try {
+    out.stone = STONE
+    if (mode === 'edit') await runEdit({ out, clock, drive })
+    else await runCheck({ out, state: JSON.parse(fs.readFileSync(stateFile, 'utf8')), clock, drive })
+  } catch (e) { out.errors.push(String(e)) }
+  finish()
 }
 
 function chunkRow(y) {
@@ -347,4 +335,4 @@ sock.on('data', (d) => {
 })
 sock.on('error', (e) => { out.errors.push('socket ' + e.message); finish() })
 sock.on('close', finish)
-setTimeout(finish, 40000)
+setTimeout(() => { out.errors.push('bot gave up'); finish() }, GIVE_UP_MS)

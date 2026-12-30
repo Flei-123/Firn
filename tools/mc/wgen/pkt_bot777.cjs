@@ -14,9 +14,7 @@ const OBSIDIAN = 394
 const FLINT = 1005
 const S2C = { mapChunk: 46, login: 50, position: 73, respawn: 84, keepAlive: 45, disconnect: 0x1d }
 
-const PROTO = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '../../mcgen/data_extra/pc/26.3/protocol.json'), 'utf8'))
-const NAMES = {}
-for (const [k, v] of Object.entries(PROTO.play.toClient.types.packet[1][0].type[1].mappings)) NAMES[parseInt(k, 16)] = v.replace(/^packet_/, '')
+const { NAMES } = require('./play_names777.cjs')
 const out = { marks: [], errors: [] }
 let mark = { cmd: 'join', packets: [] }
 out.marks.push(mark)
@@ -175,20 +173,20 @@ const ACTIONS = {
   async endenter() {
     send(C2S.chatCommand, str('setblock 20 150 20 minecraft:end_portal'))
     await clock.seconds(1)
-    move(20.5, 150, 20.5)
-    await clock.seconds(3)
+    await arrivals.after(() => move(20.5, 150, 20.5))
+    await clock.seconds(SETTLE_S)
   },
   async endwin() {
-    send(C2S.chatCommand, str('setblock 100 50 0 minecraft:end_portal'))
+    // two blocks beside the player: a portal placed on the player would act before the bot has moved into it
+    send(C2S.chatCommand, str('setblock 100 50 2 minecraft:end_portal'))
     await clock.seconds(1)
-    move(100.5, 50, 0.5)
+    move(100.5, 50, 2.5)
     await clock.seconds(1)
-    move(100.6, 50, 0.5)
+    move(100.6, 50, 2.5)
     await clock.seconds(3)
   },
   async endrespawn() {
-    send(C2S.clientCommand, varint(0))
-    await clock.seconds(3)
+    await arrivals.after(() => send(C2S.clientCommand, varint(0)))
   },
 }
 

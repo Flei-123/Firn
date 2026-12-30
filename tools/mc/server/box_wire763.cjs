@@ -19,11 +19,13 @@ function plainNbt(tag) {
 
 const label = (it) => (it && it.present ? `${data.items[it.itemId].name}*${it.itemCount}${plainNbt(it.nbtData)}` : null)
 
-async function startBot(name) {
+// listen(client) runs before the first packet: what arrives during login is gone once startBot has resolved.
+async function startBot(name, listen) {
   const [host, port] = process.argv.slice(2)
   const c = mc.createClient({ host, port: parseInt(port, 10), username: name, auth: 'offline', version: '1.20.1', hideErrors: true })
   const w = newWindowState()
   const bot = { c, w, pos: null, base: null, seq: 0, spawned: false, stateName, wire: wireOf(c) }
+  if (listen) listen(c)
   c.on('error', (e) => w.errors.push(String(e.message)))
   c.on('kick_disconnect', (p) => w.errors.push('kick ' + p.reason))
   c.on('packet', (d, meta) => { if (meta.state === 'play') onPacket(bot, d, meta.name) })

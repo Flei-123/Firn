@@ -48,7 +48,8 @@ PORTAL_RC=0
 PCMDS='["tp @s 10.5 150 3.5","raw:frame","raw:ignite","raw:enter","raw:leave"]'
 DIM_CMDS=$PCMDS node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla_p.json" 2>"$W/vbot_p.err"
 DIM_CMDS=$PCMDS node "$BOT" 127.0.0.1 "$FPORT" > "$W/firn_p.json" 2>"$W/fbot_p.err"
-END_CMDS='["tp @s 20.5 150 20.5","raw:endenter","raw:endwin","raw:endrespawn"]'
+# the player starts beside the portal block that raw:endenter places (see pkt_bot*.cjs)
+END_CMDS='["tp @s 20.5 150 22.5","raw:endenter","raw:endwin","raw:endrespawn"]'
 DIM_CMDS=$END_CMDS node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla_e.json" 2>"$W/vbot_e.err"
 DIM_CMDS=$END_CMDS node "$BOT" 127.0.0.1 "$FPORT" > "$W/firn_e.json" 2>"$W/fbot_e.err"
 echo stop >&3

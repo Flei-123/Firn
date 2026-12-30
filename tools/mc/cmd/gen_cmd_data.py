@@ -23,19 +23,21 @@ def entity_types(report_dir):
     return sorted(registries["minecraft:entity_type"]["entries"])
 
 
-ASK_SERVER = "minecraft:ask_server"
-
-
-def needs_ask_server(node, name):
-    parser = node.get("parser")
-    if parser == "minecraft:resource_location" and name == "timemarker":
-        return True
-    return parser == "minecraft:resource" and node.get("properties", {}).get("registry") == "minecraft:timeline"
+# The vanilla reports do not say which suggestion provider a node uses, so these rules mirror the
+# command classes of the real server. (parser, registry or argument name) -> provider.
+SUGGESTIONS = {
+    ("minecraft:resource_location", "timemarker"): "minecraft:ask_server",
+    ("minecraft:resource", "minecraft:timeline"): "minecraft:ask_server",
+    ("minecraft:resource", "minecraft:entity_type"): "minecraft:summonable_entities",
+}
 
 
 def mark_suggestions(node, name):
-    if node.get("type") == "argument" and needs_ask_server(node, name):
-        node["suggestions"] = ASK_SERVER
+    if node.get("type") == "argument":
+        qualifier = node.get("properties", {}).get("registry", name)
+        provider = SUGGESTIONS.get((node.get("parser"), qualifier))
+        if provider:
+            node["suggestions"] = provider
     for key, child in node.get("children", {}).items():
         mark_suggestions(child, key)
 

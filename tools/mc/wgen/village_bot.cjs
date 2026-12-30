@@ -63,16 +63,18 @@ async function openChest(bot, at, sequence) {
 }
 
 async function main() {
-  const bot = await startBot('BoxBot')
   const chunks = new Map()
   const seen = []
-  bot.c.on('position', (p) => seen.push(`position ${p.x} ${p.y} ${p.z}`))
-  bot.c.on('system_chat', (p) => seen.push(`chat ${p.content}`))
-  bot.c.on('map_chunk', (p) => {
-    seen.push(`chunk ${p.x},${p.z}`)
-    if (!inTarget(p.x, p.z)) return
-    const entities = p.blockEntities.map((e) => `${p.x * 16 + e.x},${e.y},${p.z * 16 + e.z}:${e.type}`).sort()
-    chunks.set(`${p.x},${p.z}`, { states: decode(p), entities })
+  // A retry joins where the last attempt stood, so the village can already arrive with the login.
+  const bot = await startBot('BoxBot', (client) => {
+    client.on('position', (p) => seen.push(`position ${p.x} ${p.y} ${p.z}`))
+    client.on('system_chat', (p) => seen.push(`chat ${p.content}`))
+    client.on('map_chunk', (p) => {
+      seen.push(`chunk ${p.x},${p.z}`)
+      if (!inTarget(p.x, p.z)) return
+      const entities = p.blockEntities.map((e) => `${p.x * 16 + e.x},${e.y},${p.z * 16 + e.z}:${e.type}`).sort()
+      chunks.set(`${p.x},${p.z}`, { states: decode(p), entities })
+    })
   })
   bot.wire.command('gamerule randomTickSpeed 0')
   bot.wire.command('gamerule doMobSpawning false')

@@ -16,6 +16,14 @@ if [ "$PROTO" = 777 ]; then BOT=tools/mc/wgen/persist_bot777.cjs; STONE=1; else 
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 "$FIRNC" ${WG_OPT:+--opt-level=$WG_OPT} -o "$W/firnmc-server" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -8 "$W/err"; exit 1; }
 mkdir -p "$W/run"
+# the bot builds its test room with /fill, so it has to be an operator
+python3 -I - "$W/run/ops.json" PersistBot <<'PY'
+import hashlib, json, sys, uuid
+b = bytearray(hashlib.md5(("OfflinePlayer:" + sys.argv[2]).encode()).digest())
+b[6] = (b[6] & 0x0f) | 0x30
+b[8] = (b[8] & 0x3f) | 0x80
+json.dump([{"uuid": str(uuid.UUID(bytes=bytes(b))), "name": sys.argv[2], "level": 4, "bypassesPlayerLimit": False}], open(sys.argv[1], "w"))
+PY
 printf 'level-type=%s\nlevel-seed=%s\nlevel-name=gw\ngenerate-structures=false\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=2\nwhite-list=false\nserver-port=%s\n' "$LEVEL" "$SEED" "$ROOT" "$PORT" > "$W/run/server.properties"
 
 start_server() {

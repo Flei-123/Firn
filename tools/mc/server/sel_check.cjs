@@ -1,7 +1,8 @@
 const fs = require('fs')
 const [mode, firnDir, vanDir] = process.argv.slice(2)
 const load = (d, n) => JSON.parse(fs.readFileSync(`${d}/sel_${n}.json`, 'utf8'))
-const SUBSET = new Set(['teleport', 'tp', 'gamemode', 'time', 'say'])
+// Commands the Firn server implements; vanilla offers many more.
+const SUBSET = new Set(fs.readFileSync(`${__dirname}/cmd_subset.txt`, 'utf8').trim().split(','))
 const round = (v) => (typeof v === 'number' ? Math.round(v * 1e4) / 1e4 : v)
 const bots = ['OpBot', 'NoBot']
 

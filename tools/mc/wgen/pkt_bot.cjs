@@ -73,6 +73,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let seq = 0
 const item = (id, n) => ({ present: true, itemId: id, itemCount: n, nbtData: undefined })
 const place = (x, y, z, dir) => client.write('block_place', { hand: 0, location: { x, y, z }, direction: dir, cursorX: 0.5, cursorY: 1, cursorZ: 0.5, insideBlock: false, sequence: ++seq })
+const command = (text) => client.write('chat_command', { command: text, timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) })
 const move = (x, y, z) => client.write('position', { x, y, z, onGround: true })
 const ACTIONS = {
   async frame() {
@@ -97,22 +98,22 @@ const ACTIONS = {
     await arrivals.after(() => move(10.5, 150, 0.5))
   },
   async endenter() {
-    client.write('chat_command', { command: 'setblock 20 150 20 minecraft:end_portal', timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) })
-    await sleep(600)
-    move(20.5, 150, 20.5)
-    await sleep(3500)
+    command('setblock 20 150 20 minecraft:end_portal')
+    await clock.seconds(1)
+    await arrivals.after(() => move(20.5, 150, 20.5))
+    await clock.seconds(SETTLE_S)
   },
   async endwin() {
-    client.write('chat_command', { command: 'setblock 100 50 0 minecraft:end_portal', timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) })
-    await sleep(600)
-    move(100.5, 50, 0.5)
-    await sleep(1500)
-    move(100.6, 50, 0.5)
-    await sleep(2500)
+    // two blocks beside the player: a portal placed on the player would act before the bot has moved into it
+    command('setblock 100 50 2 minecraft:end_portal')
+    await clock.seconds(1)
+    move(100.5, 50, 2.5)
+    await clock.seconds(1)
+    move(100.6, 50, 2.5)
+    await clock.seconds(SETTLE_S)
   },
   async endrespawn() {
-    client.write('client_command', { actionId: 0 })
-    await sleep(3500)
+    await arrivals.after(() => client.write('client_command', { actionId: 0 }))
   },
   async leave() {
     const there = pos
@@ -126,7 +127,7 @@ async function step(c) {
   mark = { cmd: c, packets: [] }
   out.marks.push(mark)
   if (c.startsWith('raw:')) await ACTIONS[c.slice(4)]()
-  else client.write('chat_command', { command: c, timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) })
+  else command(c)
   await clock.seconds(SETTLE_S)
 }
 async function run() {

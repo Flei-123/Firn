@@ -7,6 +7,7 @@ mkdir -p "$W/sel_f" "$W/sel_v"
 [ -f "$W/en_us.json" ] || unzip -p "${MC_VANILLA_JAR:-$JARS/client-1.20.1.jar}" assets/minecraft/lang/en_us.json > "$W/en_us.json"
 export CMD_LANG="$W/en_us.json"
 REPORTS=${MC_REPORTS:-/root/.w5/rep-1.20.1/out/reports}
+CMD_SUBSET=$(cat "$TOOLS/cmd_subset.txt")
 DB=""
 for lvl in DeclNo Op2; do
     node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $VPORT $lvl "$W/sel_decl_v_$lvl.json" &
@@ -17,7 +18,7 @@ done
 wait $DB
 for lvl in DeclNo Op2; do
     EXPECT=full; [ "$lvl" = DeclNo ] && EXPECT=empty
-    if python3 -I "$TOOLS/cmd_tree_cmp.py" "$W/sel_decl_v_$lvl.json" "$W/sel_decl_f_$lvl.json" "$REPORTS/registries.json" gamemode,say,teleport,time,tp $EXPECT > "$W/sel_decl_$lvl.out" 2>&1; then
+    if python3 -I "$TOOLS/cmd_tree_cmp.py" "$W/sel_decl_v_$lvl.json" "$W/sel_decl_f_$lvl.json" "$REPORTS/registries.json" "$CMD_SUBSET" $EXPECT > "$W/sel_decl_$lvl.out" 2>&1; then
         echo "  ok    declare_commands $lvl: $(head -1 "$W/sel_decl_$lvl.out")"
     else
         echo "  FAIL  declare_commands $lvl: $(head -8 "$W/sel_decl_$lvl.out")"; touch "$W/failed"
