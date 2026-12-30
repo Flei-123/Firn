@@ -3,7 +3,7 @@
 # A 5x5 stone platform 5 blocks above the flat ground. Session S: sneaking (MCPLAY_FORCE_SNEAK=1) holds W into the edge: the player must stop with
 #   the box still over the platform (z <= 5.30) and never fall. Session D: sneaking W+D (diagonal into a corner): z <= 5.30 and x >= -2.30, no fall.
 #   Session C (control, no sneak, W): walks off and falls (proves the platform and the walk are real).
-# All sessions: client and server end position agree (<= 150 mm) and server.log has no "moved wrongly" / "moved too quickly".
+# S, D and C: client and server end position agree (<= 150 mm) and server.log has no "moved wrongly" / "moved too quickly".
 # Env: MC_VERSION (1.20.1|1.21.1|1.21.4|1.21.8|1.21.11|26.1), FIRNC, EDGE_RUN_S (30), EDGE_KEEP_DIR. Start it via heavy (java server).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -156,8 +156,11 @@ for pair in "S:$VS" "D:$VD" "C:$VC"; do
         [ $d -le 150 ] || { echo "  FAIL  $N: $ax client=$c mm server=$s mm"; ERR=1; }
     done
 done
-if grep -qE "moved too quickly|moved wrongly" "$W/server.log"; then
-    echo "  FAIL  server complains about movement:"; grep -E "moved too quickly|moved wrongly" "$W/server.log" | head -3; ERR=1
+# N falls while the server generates the nether: one stalled server tick then holds more
+# than five move packets and vanilla warns about any client, so N is not judged here.
+COMPLAINTS=$(grep -E "PEd[SDC] moved (too quickly|wrongly)" "$W/server.log" | head -3)
+if [ -n "$COMPLAINTS" ]; then
+    echo "  FAIL  server complains about movement:"; echo "$COMPLAINTS"; ERR=1
 fi
 [ $ERR -eq 0 ] && echo "RESULT mc-play-edge: ok" || echo "RESULT mc-play-edge: FAIL"
 exit $ERR

@@ -143,8 +143,11 @@ if [ "$WHICH" = all ] || [ "$WHICH" = windows ]; then
     WINE=""
     for c in wine wine64; do have "$c" && { WINE=$c; break; }; done
     if [ -n "$WINE" ] && have x86_64-w64-mingw32-ld; then
-        export WINEPREFIX=${WINEPREFIX:-${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.wine-firn}
+        # A prefix of its own: step 16 stops the wineserver, which in a shared prefix
+        # kills the programs of every other run and the other way round.
+        export WINEPREFIX="$W/wineprefix"
         export WINEDEBUG=${WINEDEBUG:--all}
+        . tools/fui/wineboot.sh && wine_boot || rc=1
         step "10. build the Windows programs (x86_64-windows; window programs through win32.fi)"
         WB="$W/win"; mkdir -p "$WB/wn/window"
         ln -s "$ROOT/lib/window/win32.fi" "$WB/wn/window/backend.fi"
@@ -225,9 +228,9 @@ if [ "$WHICH" = all ] || [ "$WHICH" = windows ]; then
         step "16. WM_DROPFILES with a real HDROP (the program posts it to itself)"
         if have Xvfb; then
             D=$((RANDOM % 40 + 360)); Xvfb ":$D" -screen 0 800x600x24 >/dev/null 2>&1 & XV=$!
-            sleep 1
+            bash tools/mc/wait_display.sh $D
             DISPLAY=":$D" $WINE explorer /desktop=firn,800x600 "$WB/windrop_main.exe" > "$W/windrop.out" 2>&1 &
-            for _ in $(seq 1 60); do grep -q DONE "$W/windrop.out" 2>/dev/null && break; sleep 0.5; done
+            for _ in $(seq 1 240); do grep -q DONE "$W/windrop.out" 2>/dev/null && break; sleep 0.5; done
             kill $XV 2>/dev/null; wineserver -k 2>/dev/null
             if grep -q '^PATH C:\\Users\\me\\a b.txt' "$W/windrop.out" && grep -q "^PATH D:.*gr.*e.*\.txt" "$W/windrop.out" \
                && grep -q '^PATH C:\\only.txt' "$W/windrop.out" && [ "$(grep -c '^PATH' "$W/windrop.out")" = 4 ]; then
