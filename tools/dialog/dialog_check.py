@@ -211,7 +211,14 @@ check("colour: Esc is a cancel", play("dlg-color", ["color"], [("Escape",)]) == 
 check("colour: closing the window is a cancel", play("dlg-color", ["color"], close=True) == {"STATUS": "canceled"})
 
 # ---- font (fontdlg)
-res = play("dlg-font", ["font"], [("Return",)], picture="font.png")
+# OK does nothing until the font scan has found the first family, which takes seconds on a cold disk: repeat Enter.
+r = Run("dlg-font", ["font"])
+if r.win:
+    snap("font.png")
+end = time.time() + 25
+while r.win and r.alive() and time.time() < end:
+    r.key("Return")
+res = r.result(timeout=5)
 check("font: OK answers a family and the size 12 that was asked for", res.get("STATUS") == "ok" and "|12|" in res.get("VALUE", "") and not res["VALUE"].startswith("|"), res)
 check("font: Esc is a cancel", play("dlg-font", ["font"], [("Escape",)]) == {"STATUS": "canceled"})
 
