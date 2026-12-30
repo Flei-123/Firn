@@ -14,6 +14,7 @@ const MAX_CHESTS = 4
 const SECTIONS = 24
 const MIN_Y = -64
 const VIEW_Y = 200
+const CHUNK_WAIT_SECONDS = 900
 
 function decode(packet) {
   const buf = packet.chunkData
@@ -77,7 +78,7 @@ async function main() {
   bot.wire.command('gamerule doMobSpawning false')
   await teleport(bot, CX * 16 + 8, VIEW_Y, CZ * 16 + 8)
   const wanted = (2 * RADIUS + 1) ** 2
-  for (let i = 0; i < 1800 && chunks.size < wanted; i++) await sleep(100)
+  for (let i = 0; i < CHUNK_WAIT_SECONDS * 10 && chunks.size < wanted; i++) await sleep(100)
   if (chunks.size < wanted) throw new Error(`only ${chunks.size} of ${wanted} chunks arrived; ${bot.w.errors.join('; ')}\n${seen.slice(-12).join('\n')}`)
   const chests = {}
   let sequence = 0
