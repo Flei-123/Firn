@@ -9,11 +9,11 @@
 
 mod origin;
 pub(crate) mod parse;
-mod primitives;
 mod report;
 mod require;
 pub(crate) mod set;
 mod solve;
+mod syscall_table;
 
 use std::cell::RefCell;
 

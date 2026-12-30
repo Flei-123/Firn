@@ -7,7 +7,7 @@ use crate::fir::{Func, Loc, Module, Op, Val};
 use crate::fx::HashMap;
 
 use super::origin::{Origin, Origins};
-use super::primitives::{self, Syscall};
+use super::syscall_table::{self, Syscall};
 use super::set::Set;
 use super::State;
 
@@ -226,12 +226,12 @@ fn own_syscall(sum: &mut Summary, node: &mut Node, args: &[Val], at: Loc) {
         return;
     };
     let cause = Cause::Own(format!("system call {nr}"));
-    match primitives::syscall(nr) {
+    match syscall_table::syscall(nr) {
         Syscall::Reaches(set) => {
             sum.add(set, cause, at);
         }
         Syscall::Mapping => match arg(4) {
-            Origin::Const(flags) if flags & primitives::MAP_ANONYMOUS != 0 => {}
+            Origin::Const(flags) if flags & syscall_table::MAP_ANONYMOUS != 0 => {}
             Origin::Const(_) => {
                 sum.add(Set::FS, cause, at);
             }
