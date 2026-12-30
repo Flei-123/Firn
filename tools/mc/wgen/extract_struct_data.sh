@@ -11,15 +11,18 @@ trap 'rm -rf "$W"' EXIT
 if unzip -qo "$JAR" 'META-INF/versions/*.jar' -d "$W/bundle" 2>/dev/null; then
     JAR=$(find "$W/bundle" -name '*.jar' | head -1)
 fi
-unzip -qo "$JAR" 'data/minecraft/worldgen/*' 'data/minecraft/structures/*' 'data/minecraft/tags/*' -d "$W/data"
+unzip -qo "$JAR" 'data/minecraft/worldgen/*' 'data/minecraft/structures/*' 'data/minecraft/tags/*' \
+    'data/minecraft/loot_tables/chests/*' -d "$W/data"
 SRC="$W/data/data/minecraft"
 mkdir -p "$OUT/tags/worldgen" "$OUT/tags/blocks"
 for dir in structure_set structure template_pool processor_list; do
     rm -rf "${OUT:?}/$dir"
     cp -r "$SRC/worldgen/$dir" "$OUT/$dir"
 done
-rm -rf "$OUT/structures" "$OUT/tags/worldgen/biome"
+rm -rf "$OUT/structures" "$OUT/tags/worldgen/biome" "$OUT/loot_tables/chests"
 cp -r "$SRC/structures" "$OUT/structures"
+mkdir -p "$OUT/loot_tables"
+cp -r "$SRC/loot_tables/chests" "$OUT/loot_tables/chests"
 cp -r "$SRC/tags/worldgen/biome" "$OUT/tags/worldgen/biome"
 # The generator data already holds picked features and block tags; only the missing ones are added.
 cp -rn "$SRC/tags/blocks/." "$OUT/tags/blocks/"

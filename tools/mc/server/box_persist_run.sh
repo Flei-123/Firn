@@ -18,7 +18,7 @@ mkfifo "$W/in"; exec 3<>"$W/in"
 life() {
   local phase=$1 port
   port=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-  printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\nview-distance=3\nlevel-seed=5\nlevel-type=normal\nworldgen-data=%s\n' \
+  printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\nview-distance=3\nlevel-seed=5\nlevel-type=normal\ngenerate-structures=false\nworldgen-data=%s\n' \
     "$port" "$REPO/tools/mcgen/worldgen/1.20.1" > "$W/server.properties"
   ( cd "$W" && exec ./fmc nogui --protocol 763 --port "$port" < in > "$phase.log" 2>&1 ) &
   FPID=$!

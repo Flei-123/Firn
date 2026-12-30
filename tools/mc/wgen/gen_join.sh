@@ -19,7 +19,7 @@ EXPECT=$(( (2 * VIEW + 1) * (2 * VIEW + 1) ))
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 "$FIRNC" ${WG_OPT:+--opt-level=$WG_OPT} -o "$W/firnmc-server" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -8 "$W/err"; exit 1; }
 mkdir -p "$W/run"
-printf 'level-type=%s\nlevel-seed=%s\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nworldgen-surface=%s\nworldgen-carvers=%s\nworldgen-features=%s\nview-distance=%s\nwhite-list=false\nserver-port=%s\n' "$LEVEL" "$SEED" "$ROOT" "$SURF" "$SURF" "$SURF" "$VIEW" "$PORT" > "$W/run/server.properties"
+printf 'level-type=%s\nlevel-seed=%s\ngenerate-structures=false\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nworldgen-surface=%s\nworldgen-carvers=%s\nworldgen-features=%s\nview-distance=%s\nwhite-list=false\nserver-port=%s\n' "$LEVEL" "$SEED" "$ROOT" "$SURF" "$SURF" "$SURF" "$VIEW" "$PORT" > "$W/run/server.properties"
 mkfifo "$W/run/in.fifo"
 (sleep 600 > "$W/run/in.fifo" &)
 (cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui < in.fifo > out.log 2>&1 & echo $! > "$W/pid")

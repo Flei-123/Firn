@@ -16,7 +16,7 @@ if [ "$PROTO" = 777 ]; then BOT=tools/mc/wgen/persist_bot777.cjs; STONE=1; else 
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 "$FIRNC" ${WG_OPT:+--opt-level=$WG_OPT} -o "$W/firnmc-server" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -8 "$W/err"; exit 1; }
 mkdir -p "$W/run"
-printf 'level-type=%s\nlevel-seed=%s\nlevel-name=gw\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=2\nwhite-list=false\nserver-port=%s\n' "$LEVEL" "$SEED" "$ROOT" "$PORT" > "$W/run/server.properties"
+printf 'level-type=%s\nlevel-seed=%s\nlevel-name=gw\ngenerate-structures=false\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=2\nwhite-list=false\nserver-port=%s\n' "$LEVEL" "$SEED" "$ROOT" "$PORT" > "$W/run/server.properties"
 
 start_server() {
     rm -f "$W/run/in.fifo" "$W/run/out.log"
@@ -33,7 +33,7 @@ chunk_row() {
 }
 
 props() {
-    printf 'level-type=%s\nlevel-seed=%s\nlevel-name=gw\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=3\nwhite-list=false\nserver-port=%s\ngamemode=%s\n' "$LEVEL" "$1" "$ROOT" "$PORT" "$2" > "$W/run/server.properties"
+    printf 'level-type=%s\nlevel-seed=%s\nlevel-name=gw\ngenerate-structures=false\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=3\nwhite-list=false\nserver-port=%s\ngamemode=%s\n' "$LEVEL" "$1" "$ROOT" "$PORT" "$2" > "$W/run/server.properties"
 }
 stop_server() {
     echo "save-all" > "$W/run/in.fifo"

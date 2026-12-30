@@ -29,7 +29,7 @@ mkdir -p "$W/vanilla" "$W/firn"
 printf 'online-mode=false\nserver-port=%s\nlevel-seed=11\nview-distance=3\nsimulation-distance=3\nspawn-protection=0\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=false\ngenerate-structures=false\ngamemode=creative\nforce-gamemode=true\nenforce-secure-profile=false\nwhite-list=false\n' "$VPORT" > "$W/vanilla/server.properties"
 echo "eula=true" > "$W/vanilla/eula.txt"
 echo "$OPS" > "$W/vanilla/ops.json"
-printf 'level-type=minecraft:normal\nlevel-seed=11\nlevel-name=gw\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=3\nwhite-list=false\ngamemode=creative\nserver-port=%s\n' "$ROOT" "$FPORT" > "$W/firn/server.properties"
+printf 'level-type=minecraft:normal\nlevel-seed=11\nlevel-name=gw\ngenerate-structures=false\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=3\nwhite-list=false\ngamemode=creative\nserver-port=%s\n' "$ROOT" "$FPORT" > "$W/firn/server.properties"
 echo "$OPS" > "$W/firn/ops.json"
 mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
 ( cd "$W/vanilla" && exec "$JAVA" -Xmx1G -jar "$JAR" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
