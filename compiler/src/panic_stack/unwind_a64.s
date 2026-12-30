@@ -41,21 +41,21 @@
 .Lstk_a64_chain:
     cbz x9, .Lstk_a64_physical
     sub x9, x9, #1
-    mov x10, #10
+    mov x10, #16
     mul x9, x9, x10
     adrp x10, .Lstk_ctx
     add x10, x10, :lo12:.Lstk_ctx
     add x9, x10, x9
     str x9, [sp, #120]
-    ldrh w0, [x9, #4]
+    ldr w0, [x9, #4]
     bl .Lstk_a64_string
     bl .Lstk_a64_emit
     ldr x9, [sp, #120]
     ldr w10, [x9]
     str x10, [sp, #104]
-    ldrh w10, [x9, #6]
+    ldr w10, [x9, #8]
     str x10, [sp, #112]
-    ldrh w9, [x9, #8]
+    ldr w9, [x9, #12]
     b .Lstk_a64_chain
 .Lstk_a64_physical:
     ldr x0, [sp, #64]

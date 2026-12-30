@@ -30,8 +30,8 @@ frame 0: the return address is at `[fp+8]`, the caller's frame pointer at `[fp]`
 x86-64 has the return address at `[sp + 8*(n-1)]`, the caller's `sp` is `sp + 8*n`; AArch64 has it in the link
 register (only the innermost function can be frameless there).
 
-`.Lstk_ctx` holds 10 octets per inlined level: `u32` line of the call, `u16` name id, `u16` file id of the call,
-`u16` parent context (0 = the function itself). String ids index `.Lpanicstr`/`.Lpanictext` (the pool of the panic
+`.Lstk_ctx` holds 16 octets per inlined level, four `u32`: line of the call, name id, file id of the call,
+parent context (0 = the function itself); large programs pass 65,535 contexts. String ids index `.Lpanicstr`/`.Lpanictext` (the pool of the panic
 messages); ids 4..7 are the fixed words of the printer.
 
 ## Output

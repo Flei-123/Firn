@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # tools/fui/toastlive.py -- toasts in windows of their own on a real X server
 # (roadmap r172): tools/fui/toastlive/main.fi has a 300 x 170 window, its stack of
-# toasts is wider and taller. Windows build (.exe) under wine, see livewin.py.
+# toasts is wider and taller; openbox joins at the end to minimise it. Windows build (.exe) under wine, see livewin.py.
 #
 #     python3 tools/fui/toastlive.py <toastlive program> <proof folder>
 import os
@@ -119,6 +119,33 @@ chk("... and goes by itself", live.diff(A, I, left) < 50)
 
 xdo("key", "s")
 await_screen("toast-9-again", lambda i: live.diff(A, i, left) > 2000)
+
+# a modal dialog: the stack goes back into the page, under it (WIDTH is 300 points)
+x, y = live.origin
+scale = WIDTH / 300.0
+xdo("key", "m")
+K = await_screen("toast-9m-dialog", lambda i: live.diff(A, i, left) < 50)
+chk("an open dialog takes the toasts back into the window", live.diff(A, K, left) < 50, "%d px" % live.diff(A, K, left))
+# the dialog's close button, where a floating toast lay
+click_screen(x + WIDTH - int(60 * scale), y + int(60 * scale))
+L = await_screen("toast-9n-dialog-closed", lambda i: live.diff(A, i, left) > 2000)
+chk("its close button is reachable, then the toasts float again", live.diff(A, L, left) > 2000,
+    "%d px" % live.diff(A, L, left))
+
+if live.start_wm():
+    win = tool("search", "--onlyvisible", "--name", "Toasts")[0]
+    tool("windowminimize", "--sync", win)
+    M = await_screen("toast-9a-minimised", lambda i: live.diff(A, i, left) < 50)
+    chk("a minimised window takes its toasts along", live.diff(A, M, left) < 50, "%d px" % live.diff(A, M, left))
+    tool("windowmap", "--sync", win)
+    tool("windowactivate", "--sync", win)
+    # the window manager put a frame around the window: ask where it is now
+    move_window(home)
+    left3 = around(live.origin)[0]
+    R = await_screen("toast-9b-restored", lambda i: live.diff(A, i, left3) > 2000)
+    chk("... and they come back with it", live.diff(A, R, left3) > 2000, "%d px" % live.diff(A, R, left3))
+else:
+    print("  SKIP: no window manager (openbox) -- minimising not checked")
 xdo("key", "q")
 try:
     live.app.wait(10)
