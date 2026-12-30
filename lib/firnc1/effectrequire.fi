@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// `--require-needs` for one file that was just parsed: every exported function
+// has a clause (compiler/src/effects/require.rs). Runs before the clauses are
+// taken off.
+
+import rt
+import vec
+import intern
+import ast
+import report
+import effectset
+import effectclauses
+import mono
+
+export { Mark, File, mark, exported }
+
+// How far tree and templates were filled before the file was parsed.
+struct Mark { fns: usize, templates: usize, exports: usize }
+
+struct File {
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    g: *mut mono.Gen,
+    pend: *mut report.Pend,
+    from: Mark,
+    // the module prefix of the file's names (`ast.NOTHING`: root file)
+    alias: u32,
+}
+
+fn mark(b: *mut ast.Tree, g: *mut mono.Gen) -> Mark {
+    return Mark { fns: ast.fn_count(b), templates: mono.gen_fn_count(g), exports: ast.exp_count(b) }
+}
+
+fn exported(file: *mut File) {
+    unsafe {
+        var i: usize = (*file).from.exports
+        while i < ast.exp_count((*file).b) {
+            let name: u32 = ast.exp_name((*file).b, i)
+            let long: u32 = prefixed(file, name)
+            check_function(file, name, long)
+            check_template(file, name, long)
+            i = i + 1
+        }
+    }
+}
+
+// The name the parser gave a declaration of this file.
+fn prefixed(file: *mut File, name: u32) -> u32 {
+    unsafe {
+        if (*file).alias == ast.NOTHING { return name }
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        push_name(&text, (*file).it, (*file).alias)
+        effectset.push(&text, "__")
+        push_name(&text, (*file).it, name)
+        return intern.intern_number((*file).it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+    }
+}
+
+fn check_function(file: *mut File, name: u32, long: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*file).b
+        var i: usize = (*file).from.fns
+        while i < ast.fn_count(b) {
+            let n: u32 = ast.fn_name(b, i)
+            if n == long || n == name {
+                expect_clause(file, name, ast.fn_body(b, i), ast.fn_pos(b, i))
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Generic functions are not in the tree yet; templates may keep the bare name.
+fn check_template(file: *mut File, name: u32, long: u32) {
+    unsafe {
+        let g: *mut mono.Gen = (*file).g
+        var i: usize = (*file).from.templates
+        while i < mono.gen_fn_count(g) {
+            let n: u32 = mono.gen_fn_name(g, i)
+            if n == long || n == name {
+                expect_clause(file, name, mono.gen_fn_body(g, i), mono.gen_fn_at(g, i))
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn push_name(out: *mut rt.Buf, it: *mut intern.Interner, name: u32) {
+    rt.buf_push_bytes(out, intern.intern_ptr(it, name), intern.intern_length(it, name))
+}
+
+fn expect_clause(file: *mut File, name: u32, body: u32, at: u64) {
+    unsafe {
+        if effectclauses.block_has_clause((*file).b, (*file).it, body) { return }
+        var msg: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&msg)
+        var help: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&help)
+        effectset.push(&msg, "exported function '")
+        push_name(&msg, (*file).it, name)
+        effectset.push(&msg, "' has no 'needs' or 'assumes' clause")
+        effectset.push(&help, "start with 'needs nothing'; the compiler then names what is missing")
+        report.pend_add_help((*file).pend, at, 2, &msg, &help)
+    }
+}

@@ -49,6 +49,7 @@ fn stop_on_errors(dg: &Diags) -> Step<()> {
 pub(crate) fn run(input: &Input, dg: &mut Diags, tm: &mut Timings) -> Step<Lowered> {
     let user_files = crate::userfiles::ids(input.files, input.world);
     crate::race::set_user_files(user_files.clone());
+    crate::effects::set_own_files(user_files.iter().copied());
     crate::unsafety::set_user_files(user_files);
     let mut prog = crate::modules::build_program(input.files, dg).ok_or(Stop::Errors)?;
     tm.mark("lex+parse");
@@ -74,6 +75,8 @@ pub(crate) fn run(input: &Input, dg: &mut Diags, tm: &mut Timings) -> Step<Lower
         return Err(Stop::Exit(crate::spirv::emit(&prog, &info, &target, dg)));
     }
     let module = lower(input.opts, &prog, &info, dg)?;
+    crate::effects::check(&module, dg);
+    stop_on_errors(dg)?;
     Ok(Lowered { prog, info, module })
 }
 
@@ -205,6 +208,8 @@ fn expand(prog: &mut Program, dg: &mut Diags) -> Step<()> {
         crate::mono::check_bare_values(prog, dg);
     }
     if !dg.has_errors() {
+        // Before the contracts split a function: the clause belongs to its name.
+        crate::effects::prepare(prog, dg);
         crate::contracts::prepare(prog, dg);
     }
     Ok(())

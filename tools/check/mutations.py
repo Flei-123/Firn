@@ -178,6 +178,13 @@ def change_constant(lines, rng):
     return edit_match(lines, rng, r"^((?:const|static) .*?)\b\d+\b", lambda m: m.group(1) + "9")
 
 
+def change_effects(lines, rng):
+    """Adds, swaps or drops an effect clause: callers must be judged again."""
+    clause = rng.choice([" needs nothing", " needs fs, net", " assumes clock", ""])
+    return edit_match(lines, rng, r"^(fn .*?)(?: (?:needs|assumes) [a-z, ]+)? \{$",
+                      lambda m: m.group(1) + clause + " {")
+
+
 def drop_import(lines, rng):
     hits = [i for i, line in enumerate(lines) if line.startswith("import ")]
     if hits:
@@ -194,6 +201,7 @@ IN_BODIES = [change_number, change_type, rename_use, change_operator, change_tex
              swap_lines, use_other_function, drop_brace, stray_character, add_comment]
 DECLARATIONS = [rename_declaration, rename_everywhere, drop_function, repeat_function, move_function,
                 add_function, change_signature, change_return_type, change_generics, change_constant,
+                change_effects,
                 drop_import, add_import]
 # Most edits happen inside of a function.
 ALL = IN_BODIES * 2 + DECLARATIONS

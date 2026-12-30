@@ -847,6 +847,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     };
 
     for (idx, mut p) in progs.into_iter().enumerate() {
+        crate::effects::exported(&p, files[idx].id, dg);
         let mut r = Renamer {
             me: idx,
             infos: &infos,

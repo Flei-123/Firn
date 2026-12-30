@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MPL-2.0
+// The messages of the effect check: the same words as
+// compiler/src/effects/report.rs.
+
+import rt
+import vec
+import intern
+import fir
+import ast
+import report
+import effectset
+import effectsums
+import effectclauses
+
+export { check_declared, Report }
+
+struct Report {
+    f: *mut fir.Fir,
+    it: *mut intern.Interner,
+    tree: *mut ast.Tree,
+    clauses: *mut effectclauses.Clauses,
+    sums: *mut effectsums.Sums,
+    pend: *mut report.Pend,
+}
+
+fn push_number(out: *mut rt.Buf, n: u64) {
+    rt.buf_push_dec_u64(out, n)
+}
+
+// The source spelling of a symbol: `io__read_file` is `io.read_file`.
+fn push_name(r: *mut Report, out: *mut rt.Buf, name: u32) {
+    unsafe {
+        let p: u64 = intern.intern_ptr((*r).it, name)
+        let n: usize = intern.intern_length((*r).it, name)
+        var i: usize = 0
+        while i < n && rt.ld8(p, i) == 95 as u8 {
+            rt.buf_push(out, 95 as u8)
+            i = i + 1
+        }
+        while i < n {
+            if i + 1 < n && rt.ld8(p, i) == 95 as u8 && rt.ld8(p, i + 1) == 95 as u8 {
+                rt.buf_push(out, 46 as u8)
+                i = i + 2
+            } else {
+                rt.buf_push(out, rt.ld8(p, i))
+                i = i + 1
+            }
+        }
+    }
+}
+
+fn function_name(r: *mut Report, out: *mut rt.Buf, fi: usize) {
+    unsafe { push_name(r, out, fir.f_name_of((*r).f, fi as u32)) }
+}
+
+// Where the part of a path below `lib/` starts, else the file name.
+fn short_start(p: u64, n: usize) -> usize {
+    var at: usize = n
+    while at >= 4 {
+        let i: usize = at - 4
+        if rt.ld8(p, i) == 108 as u8 && rt.ld8(p, i + 1) == 105 as u8 && rt.ld8(p, i + 2) == 98 as u8
+        && rt.ld8(p, i + 3) == 47 as u8 {
+            if i == 0 || rt.ld8(p, i - 1) == 47 as u8 { return i + 4 }
+            break
+        }
+        at = at - 1
+    }
+    var base: usize = n
+    while base > 0 && rt.ld8(p, base - 1) != 47 as u8 { base = base - 1 }
+    return base
+}
+
+// ` (std/fs.fi:40)`
+fn push_place(r: *mut Report, out: *mut rt.Buf, pos: u64) {
+    if ast.pos_line(pos) == 0 { return }
+    unsafe {
+        let p: u64 = ast.file_ptr((*r).tree, ast.pos_file(pos))
+        let n: usize = ast.file_length((*r).tree, ast.pos_file(pos))
+        let from: usize = short_start(p, n)
+        effectset.push(out, " (")
+        rt.buf_push_bytes(out, p + from as u64, n - from)
+        rt.buf_push(out, 58 as u8)
+        push_number(out, ast.pos_line(pos) as u64)
+        rt.buf_push(out, 41 as u8)
+    }
+}
+
+fn push_own(r: *mut Report, out: *mut rt.Buf, kind: u32, a: u64) {
+    if kind == effectsums.W_DYN { effectset.push(out, "a `dyn` call") }
+    if kind == effectsums.W_FNVAL { effectset.push(out, "a call through a function value") }
+    if kind == effectsums.W_ASM { effectset.push(out, "inline `asm`") }
+    if kind == effectsums.W_MMIO { effectset.push(out, "volatile memory access") }
+    if kind == effectsums.W_COMPUTED { effectset.push(out, "a system call with a computed number") }
+    if kind == effectsums.W_FOREIGN {
+        unsafe {
+            effectset.push(out, "foreign function `")
+            rt.buf_push_bytes(out, intern.intern_ptr((*r).it, a as u32), intern.intern_length((*r).it, a as u32))
+            rt.buf_push(out, 96 as u8)
+        }
+    }
+    if kind == effectsums.W_SYSCALL || kind == effectsums.W_SYSCALL_FD || kind == effectsums.W_UNLISTED {
+        effectset.push(out, "system call ")
+        push_number(out, a)
+        if kind == effectsums.W_SYSCALL_FD { effectset.push(out, " on a descriptor") }
+        if kind == effectsums.W_UNLISTED { effectset.push(out, ", which no resource covers") }
+    }
+}
+
+// `a -> b (file:line) -> system call 257 (file:line)`
+fn push_chain(r: *mut Report, out: *mut rt.Buf, start: usize, bit: usize) {
+    function_name(r, out, start)
+    var at: usize = start
+    unsafe {
+        while true {
+            let kind: u32 = effectsums.why_kind((*r).sums, at, bit)
+            if kind == effectsums.W_NONE { return }
+            let a: u64 = effectsums.why_a((*r).sums, at, bit)
+            let pos: u64 = effectsums.why_pos((*r).sums, at, bit)
+            if kind == effectsums.W_ASSUMED {
+                effectset.push(out, " (assumed")
+                push_place(r, out, pos)
+                rt.buf_push(out, 41 as u8)
+                return
+            }
+            effectset.push(out, " -> ")
+            if kind == effectsums.W_CALL || kind == effectsums.W_DESCRIPTOR {
+                function_name(r, out, a as usize)
+            } else {
+                push_own(r, out, kind, a)
+            }
+            push_place(r, out, pos)
+            if kind == effectsums.W_DESCRIPTOR { push_descriptor(out, effectsums.why_b((*r).sums, at, bit)) }
+            if kind != effectsums.W_CALL { return }
+            at = a as usize
+        }
+    }
+}
+
+fn push_descriptor(out: *mut rt.Buf, fd: u64) {
+    if fd == effectsums.NO_FD {
+        effectset.push(out, " with a descriptor of unknown origin")
+    } else {
+        effectset.push(out, " with descriptor ")
+        push_number(out, fd)
+    }
+}
+
+// The three texts of one message.
+struct Message {
+    text: rt.Buf,
+    note: rt.Buf,
+    help: rt.Buf,
+}
+
+fn message_new() -> Message {
+    return Message { text: rt.buf_new(), note: rt.buf_new(), help: rt.buf_new() }
+}
+
+fn emit(r: *mut Report, clause: u32, m: *mut Message) {
+    unsafe {
+        let c: *mut effectclauses.Clauses = (*r).clauses
+        report.pend_add_note_help((*r).pend, vec_at[u64](&(*c).pos, clause as usize),
+            vec_at[u32](&(*c).len, clause as usize), &(*m).text, &(*m).note, &(*m).help)
+        rt.buf_free(&(*m).text)
+        rt.buf_free(&(*m).note)
+        rt.buf_free(&(*m).help)
+    }
+}
+
+// "`f` declares `needs X`"
+fn push_head(r: *mut Report, out: *mut rt.Buf, fi: usize, declared: u32) {
+    rt.buf_push(out, 96 as u8)
+    function_name(r, out, fi)
+    effectset.push(out, "` declares `needs ")
+    effectset.text(declared, out)
+    rt.buf_push(out, 96 as u8)
+}
+
+fn missing_message(r: *mut Report, fi: usize, clause: u32, missing: u32) {
+    unsafe {
+        let declared: u32 = effectclauses.set_of((*r).clauses, clause)
+        var m: Message = message_new()
+        push_head(r, &m.text, fi, declared)
+        effectset.push(&m.text, " but also touches ")
+        var first: bool = true
+        var bit: usize = 0
+        while bit < effectset.RESOURCES {
+            if (missing & (1 << (bit as u32))) != 0 {
+                if !first {
+                    effectset.push(&m.text, ", ")
+                    effectset.push(&m.note, "; ")
+                }
+                first = false
+                rt.buf_push(&m.text, 96 as u8)
+                effectset.push(&m.text, effectset.name_of(bit))
+                rt.buf_push(&m.text, 96 as u8)
+                rt.buf_push(&m.note, 96 as u8)
+                effectset.push(&m.note, effectset.name_of(bit))
+                effectset.push(&m.note, "`: ")
+                push_chain(r, &m.note, fi, bit)
+            }
+            bit = bit + 1
+        }
+        effectset.push(&m.help, "needs ")
+        effectset.text(declared | missing, &m.help)
+        emit(r, clause, &m)
+    }
+}
+
+fn unresolved_message(r: *mut Report, fi: usize, clause: u32) {
+    unsafe {
+        let unknown: bool = (effectsums.set_of((*r).sums, fi) & effectset.UNKNOWN) != 0
+        if !unknown && effectsums.fds_of((*r).sums, fi) == 0 { return }
+        var m: Message = message_new()
+        push_head(r, &m.text, fi, effectclauses.set_of((*r).clauses, clause))
+        effectset.push(&m.text, ", but the compiler cannot tell what all of it reaches")
+        if unknown {
+            push_chain(r, &m.note, fi, effectset.RESOURCES)
+        } else {
+            function_name(r, &m.note, fi)
+            effectset.push(&m.note, " uses a file descriptor its caller passes in")
+        }
+        effectset.push(&m.help,
+            "put `assumes ...` on the function that makes the unresolved call, after checking what it can reach")
+        emit(r, clause, &m)
+    }
+}
+
+// Every function with a `needs` clause, in the order of the FIR.
+fn check_declared(r: *mut Report) {
+    unsafe {
+        var i: usize = 0
+        while i < fir.fn_count((*r).f) {
+            let clause: u32 = effectclauses.entry((*r).clauses, fir.f_name_of((*r).f, i as u32))
+            if clause != effectclauses.NONE && !effectclauses.trusted((*r).clauses, clause) {
+                let used: u32 = effectsums.set_of((*r).sums, i)
+                let declared: u32 = effectclauses.set_of((*r).clauses, clause)
+                let missing: u32 = used & (declared ^ effectset.ALL) & (effectset.UNKNOWN - 1)
+                if missing != 0 { missing_message(r, i, clause, missing) }
+                unresolved_message(r, i, clause)
+            }
+            i = i + 1
+        }
+    }
+}
