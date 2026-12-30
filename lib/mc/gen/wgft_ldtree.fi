@@ -8,10 +8,11 @@ import mc.gen.wgft_ldctx
 import mc.gen.wgft_ldcherry
 import mc.gen.wgft_ldprov
 import mc.gen.wgft_ldmangrove
+import mc.gen.wgft_surv
 
 export { load_tree, register_vines }
 
-fn put_text(buf: *mut [u8; 40], at: usize, text: str) -> usize {
+fn put_text(buf: *mut [u8; 48], at: usize, text: str) -> usize {
     var k: usize = 0
     while k < text.n {
         unsafe { (*buf)[at + k] = rt.ld8(text.p as u64, k) }
@@ -21,20 +22,70 @@ fn put_text(buf: *mut [u8; 40], at: usize, text: str) -> usize {
 }
 
 #[allow_escape]
-fn leaf_code(l: *mut wgft_ldctx.Ld, base: str, dist: i32, wet: bool) -> u16 {
-    var tail: [u8; 40] = [0 as u8; 40]
+fn leaf_code(l: *mut wgft_ldctx.Ld, base: str, dist: i32, wet: bool, persistent: bool) -> u16 {
+    var tail: [u8; 48] = [0 as u8; 48]
     var n: usize = put_text(&tail, 0, "[distance=")
     tail[n] = (48 + dist) as u8
     n = n + 1
+    if persistent { n = put_text(&tail, n, ",persistent=true") }
     if wet { n = put_text(&tail, n, ",waterlogged=true") }
     n = put_text(&tail, n, "]")
     return wgft_ldprov.reg_joined(l, base, str { p: &tail[0], n: n })
 }
 
+// The seven distances of one kind (dry or wet, persistent or not) of a leaf family.
+fn add_variant(l: *mut wgft_ldctx.Ld, base: str, fam: usize, wet: bool, persistent: bool) {
+    unsafe {
+        let def: *mut wgft_def.FtDef = (*l).def
+        var d: i32 = 1
+        while d <= 7 {
+            let c: u16 = leaf_code(l, base, d, wet, persistent)
+            (*def).fam_code[fam][d as usize] = c
+            (*def).leaf_dist[c as usize] = d as u8
+            (*def).leaf_fam[c as usize] = fam as u8
+            d = d + 1
+        }
+    }
+}
+
+fn has_at(s: str, at: usize, part: str) -> bool {
+    return s.n >= at + part.n && rt.mem_eq((s.p as u64) + (at as u64), part.p as u64, part.n)
+}
+
+// Whether `name` is "base[distance=N,persistent=true...".
+fn is_persistent_leaf(name: str, base: str) -> bool {
+    if !has_at(name, base.n + 11, ",persistent=true") || !wgft_surv.starts_with(name, base) { return false }
+    return rt.ld8(name.p as u64, base.n) == 91 as u8
+}
+
+// Structures (loaded first) leave persistent leaves behind, whose distance trees nearby still update. Block codes
+// are scarce, so only the kinds a structure can place get the persistent distances.
+fn add_placed_persistent(l: *mut wgft_ldctx.Ld, base: str, fi: usize) {
+    unsafe {
+        let def: *mut wgft_def.FtDef = (*l).def
+        var found: bool = false
+        var code: usize = 0
+        while code < wgsr_def.CODE_SPACE {
+            let name: str = wgsr_def.code_name_of((*l).sdef, code as i32)
+            if is_persistent_leaf(name, base) {
+                found = true
+                (*def).leaf_dist[code] = rt.ld8(name.p as u64, base.n + 10) - (48 as u8)
+                var fam: usize = fi + 2 * wgft_def.MAX_FAMS
+                if has_at(name, base.n + 27, ",waterlogged=true") { fam = fi + 3 * wgft_def.MAX_FAMS }
+                (*def).leaf_fam[code] = fam as u8
+            }
+            code = code + 1
+        }
+        if !found { return }
+        add_variant(l, base, fi + 2 * wgft_def.MAX_FAMS, false, true)
+        add_variant(l, base, fi + 3 * wgft_def.MAX_FAMS, true, true)
+    }
+}
+
 fn family_of(l: *mut wgft_ldctx.Ld, base: str) -> i32 {
     unsafe {
         let def: *mut wgft_def.FtDef = (*l).def
-        let first: u16 = leaf_code(l, base, 1, false)
+        let first: u16 = leaf_code(l, base, 1, false, false)
         var f: usize = 0
         while f < (*def).nfams {
             if (*def).fam_code[f][1] == first { return f as i32 }
@@ -46,18 +97,9 @@ fn family_of(l: *mut wgft_ldctx.Ld, base: str) -> i32 {
         }
         let fi: usize = (*def).nfams
         (*def).nfams = (*def).nfams + 1
-        var d: i32 = 1
-        while d <= 7 {
-            let c: u16 = leaf_code(l, base, d, false)
-            (*def).fam_code[fi][d as usize] = c
-            (*def).leaf_dist[c as usize] = d as u8
-            (*def).leaf_fam[c as usize] = fi as u8
-            let w: u16 = leaf_code(l, base, d, true)
-            (*def).fam_code[fi + wgft_def.MAX_FAMS][d as usize] = w
-            (*def).leaf_dist[w as usize] = d as u8
-            (*def).leaf_fam[w as usize] = (fi + wgft_def.MAX_FAMS) as u8
-            d = d + 1
-        }
+        add_variant(l, base, fi, false, false)
+        add_variant(l, base, fi + wgft_def.MAX_FAMS, true, false)
+        add_placed_persistent(l, base, fi)
         return fi as i32
     }
 }

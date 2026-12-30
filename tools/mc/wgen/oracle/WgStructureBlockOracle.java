@@ -38,7 +38,8 @@ public class WgStructureBlockOracle {
     static final Set<String> SUPPORTED = Set.of(
             "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
             "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
-            "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm");
+            "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
+            "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}

@@ -75,8 +75,9 @@ public class WgFeatures {
         void set(BlockPos p, BlockState st) {
             if (placingStructure) structureCells.add(p.immutable());
             else structureCells.remove(p);
-            if (blockEntities != null) blockEntities.remove(p);
             ChunkAccess c = chunk(p.getX() >> 4, p.getZ() >> 4);
+            // As in a vanilla chunk, the block entity stays while the block does (water running into a chest).
+            if (blockEntities != null && !c.getBlockState(p).is(st.getBlock())) blockEntities.remove(p);
             c.setBlockState(p, st, false);
             for (java.util.Map.Entry<Heightmap.Types, Heightmap> en : c.getHeightmaps()) {
                 // Vanilla leaves the worldgen heightmaps as the carvers left them; ores and paths read them.
@@ -170,6 +171,8 @@ public class WgFeatures {
                 case "scheduleTick": return null;
                 case "blockUpdated": return null;
                 case "isClientSide": return false;
+                case "dimensionType": return registries.registryOrThrow(Registries.DIMENSION_TYPE)
+                        .getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD);
                 case "levelEvent": return null;
                 case "gameEvent": return null;
                 case "setCurrentlyGenerating": return null;
