@@ -4,6 +4,7 @@ import rt
 import types
 import cvalue
 import construn
+import constfloat
 
 export { encode_value }
 
@@ -12,7 +13,7 @@ const BYTE_MASK: i64 = 255
 
 fn fail_unsupported(z: *mut construn.Run, pos: u64, width: u32) -> bool {
     if construn.fail_begin(z, pos, width, false) {
-        construn.put_text(z, "a 'static' computed by a call must be an integer, a bool or an array of those")
+        construn.put_text(z, "a 'static' computed by a call must be made of numbers, bools, arrays and structs")
     }
     return false
 }
@@ -44,22 +45,73 @@ fn encode_array(z: *mut construn.Run, node: u32, t: u32, out: *mut rt.Buf, pos: 
     return true
 }
 
+fn encode_int(v: i64, size: u64, out: *mut rt.Buf) {
+    var i: i64 = 0
+    while i < size as i64 {
+        rt.buf_push(out, ((v >> (i * BITS_PER_BYTE)) & BYTE_MASK) as u8)
+        i = i + 1
+    }
+}
+
+fn encode_float(z: *mut construn.Run, node: u32, t: u32, out: *mut rt.Buf) -> bool {
+    let tt: *mut types.Types = construn.run_tree_types(z)
+    var bits: u64 = 0
+    if !construn.run_float(z, node, &bits) { return false }
+    if types.ty_kind(tt, t) == types.K_F32 {
+        bits = constfloat.bits_of_f32(constfloat.f64_of_bits(bits) as f32) as u64
+    }
+    encode_int(bits as i64, types.size_of(tt, t), out)
+    return true
+}
+
+// The place of the field called `name` among the kids, or the number of kids.
+fn field_kid(pool: *mut cvalue.Pool, node: u32, name: u32) -> u32 {
+    var i: u32 = 0
+    while i < cvalue.pool_len(pool, node) && cvalue.pool_kid_name(pool, node, i) != name {
+        i = i + 1
+    }
+    return i
+}
+
+// Padding is zero; every field goes to its offset.
+fn encode_struct(z: *mut construn.Run, node: u32, t: u32, out: *mut rt.Buf, pos: u64, width: u32) -> bool {
+    let tt: *mut types.Types = construn.run_tree_types(z)
+    let pool: *mut cvalue.Pool = construn.run_pool(z)
+    if cvalue.pool_kind(pool, node) != cvalue.KIND_STRUCT { return fail_unsupported(z, pos, width) }
+    let start: usize = rt.buf_len(out)
+    let want: usize = types.size_of(tt, t) as usize
+    while rt.buf_len(out) - start < want {
+        rt.buf_push(out, 0 as u8)
+    }
+    let si: u32 = types.ty_a(tt, t)
+    let foff: u32 = types.st_foff(tt, si as usize)
+    var bytes: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&bytes)
+    for f in 0..types.st_flen(tt, si as usize) {
+        let kid: u32 = field_kid(pool, node, types.sf_name(tt, foff + f))
+        if kid >= cvalue.pool_len(pool, node) { return fail_unsupported(z, pos, width) }
+        rt.buf_clear(&bytes)
+        if !encode_value(z, cvalue.pool_kid(pool, node, kid), types.sf_ty(tt, foff + f), &bytes, pos, width) {
+            return false
+        }
+        let at: usize = start + types.sf_offset(tt, foff + f) as usize
+        for n in 0..rt.buf_len(&bytes) {
+            rt.st8(rt.buf_ptr(out), at + n, rt.ld8(rt.buf_ptr(&bytes), n))
+        }
+    }
+    return true
+}
+
 fn encode_value(z: *mut construn.Run, node: u32, t: u32, out: *mut rt.Buf, pos: u64, width: u32) -> bool {
     let tt: *mut types.Types = construn.run_tree_types(z)
     let pool: *mut cvalue.Pool = construn.run_pool(z)
     let k: u32 = types.ty_kind(tt, t)
-    if k == types.K_ARR {
-        return encode_array(z, node, t, out, pos, width)
-    }
-    if k > types.K_BOOL || cvalue.pool_is_arr(pool, node) {
+    if k == types.K_ARR { return encode_array(z, node, t, out, pos, width) }
+    if k == types.K_STRUCT { return encode_struct(z, node, t, out, pos, width) }
+    if k == types.K_F64 || k == types.K_F32 { return encode_float(z, node, t, out) }
+    if k > types.K_BOOL || cvalue.pool_kind(pool, node) != cvalue.KIND_INT {
         return fail_unsupported(z, pos, width)
     }
-    let v: i64 = cvalue.cut(cvalue.pool_val(pool, node), k)
-    let size: i64 = types.size_of(tt, t) as i64
-    var i: i64 = 0
-    while i < size {
-        rt.buf_push(out, ((v >> (i * BITS_PER_BYTE)) & BYTE_MASK) as u8)
-        i = i + 1
-    }
+    encode_int(cvalue.cut(cvalue.pool_val(pool, node), k), types.size_of(tt, t), out)
     return true
 }

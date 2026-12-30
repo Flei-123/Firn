@@ -912,7 +912,8 @@ pub fn lex_file(user_src: &str, file: u32, dg: &mut Diags) -> Vec<Token> {
     let src = with_std_imports.as_deref().unwrap_or(src);
     let mut tokens = tokenize(src, file, dg);
     crate::generated_span::remap(&mut tokens, user_src);
-    tokens
+    let tokens = crate::macros::expand(tokens, dg);
+    crate::reflect::unroll(tokens, dg)
 }
 
 pub fn lex_fragment(src: &str, file: u32, dg: &mut Diags) -> Vec<Token> {

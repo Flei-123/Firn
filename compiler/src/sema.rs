@@ -130,6 +130,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) tcx: TypeCtx,
     pub(crate) fns: crate::fntable::FnTable,
     pub(crate) consts: HashMap<String, (Type, i128)>,
+    /// Waiting for `check_statics`, which gives them their storage.
+    struct_consts: Vec<crate::ast::StaticDecl>,
     /// **ROUND FIRN-ENV** — see `TypeInfo::const_texts`.
     pub(crate) const_texts: HashMap<String, Vec<u8>>,
     /// **ROUND 89** — see `TypeInfo::statics`.
@@ -182,6 +184,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         tcx: TypeCtx::new(),
         fns: crate::fntable::FnTable::default(),
         consts: HashMap::default(),
+        struct_consts: Vec::new(),
         const_texts: HashMap::default(),
         statics: HashMap::default(),
         prog: None,
@@ -761,7 +764,7 @@ impl<'a> Checker<'a> {
                 // and nobody who would take an exit code — only an object
                 // file that a boot loader or a linker script pulls into
                 // place.
-                if crate::prof::is_kernel() || crate::target::shared() {
+                if crate::prof::is_kernel() || crate::target::shared() || crate::spirv::requested() {
                     return;
                 }
                 self.dg.error_note(
@@ -853,6 +856,11 @@ impl<'a> Checker<'a> {
             // number may be one: the value is FINISHED at compile time --
             // octets, not an address, not an allocation.
             let is_text = crate::strtype::is_str(&ty);
+            // A struct constant has an address: it is an immutable 'static'.
+            if matches!(ty, Type::Struct(_)) && !is_text {
+                self.struct_consts.push(constant_as_static(c));
+                continue;
+            }
             if !ty.is_error()
                 && !(ty.is_concrete_int() || ty == Type::Bool || ty.is_float() || is_text)
             {
@@ -949,7 +957,8 @@ stage 0",
     ///    subexpression -- that is what makes an initialisation order
     ///    unnecessary instead of merely undocumented.
     fn check_statics(&mut self, prog: &Program) {
-        for d in &prog.statics {
+        let constants = std::mem::take(&mut self.struct_consts);
+        for d in constants.iter().chain(&prog.statics) {
             let ty = self.resolve_ty(&d.ty);
             if ty.is_error() {
                 self.type_out_expr(&d.value);
@@ -1135,8 +1144,8 @@ so it has to be known while compiling -- there is no code that runs before \
                             out.append(&one);
                         }
                     }
-                    ExprKind::Call(name, args, _) => {
-                        self.static_from_call(name, args, e.span, ty, &mut out.bytes)?;
+                    ExprKind::Call(..) => {
+                        self.static_from_call(e, ty, &mut out.bytes)?;
                     }
                     _ => {
                         return Err((
@@ -1148,6 +1157,9 @@ so it has to be known while compiling -- there is no code that runs before \
                     }
                 }
                 let _ = esz;
+            }
+            Type::Struct(_) if matches!(e.kind, ExprKind::Call(..)) => {
+                self.static_from_call(e, ty, &mut out.bytes)?;
             }
             Type::Struct(i) => {
                 let def = match self.tcx.structs.get(*i) {
@@ -1227,23 +1239,21 @@ compile time)"
 
     fn static_from_call(
         &self,
-        name: &str,
-        args: &[Expr],
-        span: Span,
+        e: &Expr,
         ty: &Type,
         out: &mut Vec<u8>,
     ) -> Result<(), (Span, String)> {
-        let mut values = Vec::with_capacity(args.len());
-        for a in args {
-            values.push(crate::comptime_value::Value::Int(self.eval_const(a)?));
-        }
+        let value = self.run_constant(e)?;
+        crate::comptime_value::encode(&value, ty, &self.tcx, e.span, out)
+    }
+
+    /// Runs a constant initialiser that calls a function.
+    pub(crate) fn run_constant(&self, e: &Expr) -> Result<crate::comptime_value::Value, (Span, String)> {
         let prog = match self.prog {
             Some(p) => unsafe { &*p },
-            None => return Err((span, "comptime: the program is not available here".to_string())),
+            None => return Err((e.span, "comptime: the program is not available here".to_string())),
         };
-        let mut run = crate::comptime::Execution::new(prog, &self.consts, &self.expr_types);
-        let value = run.call_value(name, &values, span, 0)?;
-        crate::comptime_value::encode(&value, ty, span, out)
+        crate::comptime::Execution::new(prog, &self.consts, &self.expr_types).evaluate(e)
     }
 
     /// The bit pattern of a floating point initial value of a `static`. The
@@ -1408,10 +1418,15 @@ become a float here -- write '1.0', not '1')",
                         .to_string(),
                 ))
             }
+            ExprKind::Call(..) => match self.run_constant(e)? {
+                crate::comptime_value::Value::Float(x, _) if single => Ok((x as f32).to_bits() as u64),
+                crate::comptime_value::Value::Float(x, _) => Ok(x.to_bits()),
+                _ => Err((e.span, "comptime: the call does not give a floating point value".to_string())),
+            },
             _ => Err((
                 e.span,
                 "a floating point constant is built from literals ('1.5', '-0.25'), \
-constants declared before it, and '+ - * /'"
+constants declared before it, calls of a 'const fn' and '+ - * /'"
                     .to_string(),
             )),
         }
@@ -3656,6 +3671,9 @@ constants declared before it, and '+ - * /'"
                 if crate::sizeof::value(name).is_some() || name.starts_with("size_of$") {
                     return Some(Type::Usize);
                 }
+                if let Some(t) = crate::sizeof::zero_type(name) {
+                    return Some(t);
+                }
                 // r169: `has_gc[T]()` is a `bool`, `gc_track`/`gc_untrack` are `void`
                 if name.starts_with("has_gc$") {
                     return Some(Type::Bool);
@@ -4003,21 +4021,9 @@ constants declared before it, and '+ - * /'"
             {
                 self.eval_const_d(&args[0], d + 1)
             }
-            ExprKind::Call(name, args, _) => {
-                let mut values = Vec::with_capacity(args.len());
-                for a in args {
-                    values.push(self.eval_const_d(a, d + 1)?);
-                }
-                let prog = match self.prog {
-                    // SAFE: set in `run`/`add_items_inner`, valid for the
-                    // duration of this pass.
-                    Some(p) => unsafe { &*p },
-                    None => return nope("comptime: the program is not available here"),
-                };
-                let mut run =
-                    crate::comptime::Execution::new(prog, &self.consts, &self.expr_types);
-                run.call_on(name, &values, e.span, 0)
-            }
+            // The arguments may be of any constant type, only the result has to
+            // be a whole number here.
+            ExprKind::Call(..) => crate::comptime_value::to_int(self.run_constant(e)?, e.span),
             _ => nope("a constant expression must be evaluable at compile time (only literals, constants, operators and calls)"),
         }
     }
@@ -4165,6 +4171,17 @@ fn lit_fits(v: i128, t: &Type) -> bool {
 }
 
 /// May this type take part in an `as` conversion?
+fn constant_as_static(c: &crate::ast::ConstDecl) -> crate::ast::StaticDecl {
+    crate::ast::StaticDecl {
+        name: c.name.clone(),
+        ty: c.ty.clone(),
+        value: c.value.clone(),
+        value_passed: false,
+        mutable: false,
+        span: c.span,
+    }
+}
+
 /// Round GAPS: the order in which `check_consts` visits the constants --
 /// every constant after the constants its value names (stable otherwise).
 fn const_order(consts: &[crate::ast::ConstDecl]) -> Vec<usize> {
@@ -4421,6 +4438,7 @@ mod tests {
             tcx: TypeCtx::new(),
             fns: crate::fntable::FnTable::default(),
             consts: HashMap::default(),
+            struct_consts: Vec::new(),
             const_texts: HashMap::default(),
             statics: HashMap::default(),
             expr_types: vec![Type::Error; first.expr_count as usize],

@@ -5,19 +5,26 @@ import vec
 import ast
 import intern
 import types
+import constfloat
 
 export { Pool, pool_new, pool_free, pool_int, pool_arr, pool_is_arr, pool_val, pool_set_val,
     pool_len, pool_kid, pool_set_kid, pool_clone, pool_mark, pool_reset, pool_save, pool_load,
     Shapes, shapes_new, shapes_free, shape_of, shape_kind, shape_inner, shape_len, shape_type,
-    shape_elem, coerce, cut, SH_ANY, SH_BOOL, SH_INT, SH_ARR }
+    coerce, cut, SH_ANY, SH_BOOL, SH_INT, SH_ARR, SH_FLOAT,
+    pool_float, pool_struct, pool_kind, pool_kid_name, pool_set_field, KIND_INT, KIND_ARR, KIND_FLOAT, KIND_STRUCT }
 
 const NOTHING: u32 = 4294967295
 const SH_ANY: u32 = 0
 const SH_BOOL: u32 = 1
 const SH_INT: u32 = 2
 const SH_ARR: u32 = 3
+const SH_FLOAT: u32 = 4
 const KIND_INT: u32 = 0
 const KIND_ARR: u32 = 1
+// `val` holds the bits of an f64, `len` the constfloat kind.
+const KIND_FLOAT: u32 = 2
+// Like an array, plus one field name per kid; `val` is the struct's name.
+const KIND_STRUCT: u32 = 3
 
 struct Pool {
     kind: Vec[u32],
@@ -25,6 +32,7 @@ struct Pool {
     off: Vec[u32],
     len: Vec[u32],
     kids: Vec[u32],
+    knames: Vec[u32],
 }
 
 struct Shapes {
@@ -36,7 +44,7 @@ struct Shapes {
 
 fn pool_new() -> Pool {
     return Pool { kind: vec_new[u32](), val: vec_new[i64](), off: vec_new[u32](),
-        len: vec_new[u32](), kids: vec_new[u32]() }
+        len: vec_new[u32](), kids: vec_new[u32](), knames: vec_new[u32]() }
 }
 
 fn pool_free(p: *mut Pool) {
@@ -46,6 +54,7 @@ fn pool_free(p: *mut Pool) {
         vec_free[u32](&(*p).off)
         vec_free[u32](&(*p).len)
         vec_free[u32](&(*p).kids)
+        vec_free[u32](&(*p).knames)
     }
 }
 
@@ -64,16 +73,36 @@ fn pool_int(p: *mut Pool, v: i64) -> u32 {
     return pool_push_node(p, KIND_INT, v, 0, 0)
 }
 
-fn pool_arr(p: *mut Pool, n: u32) -> u32 {
+fn pool_float(p: *mut Pool, bits: u64, kind: u32) -> u32 {
+    return pool_push_node(p, KIND_FLOAT, bits as i64, 0, kind)
+}
+
+// An array or a struct with `n` empty places.
+fn pool_group(p: *mut Pool, kind: u32, v: i64, n: u32) -> u32 {
     unsafe {
         let off: u32 = vec_len[u32](&(*p).kids) as u32
         var i: u32 = 0
         while i < n {
             vec_push[u32](&(*p).kids, NOTHING)
+            vec_push[u32](&(*p).knames, NOTHING)
             i = i + 1
         }
-        return pool_push_node(p, KIND_ARR, 0, off, n)
+        return pool_push_node(p, kind, v, off, n)
     }
+}
+
+fn pool_arr(p: *mut Pool, n: u32) -> u32 { return pool_group(p, KIND_ARR, 0, n) }
+
+fn pool_struct(p: *mut Pool, name: u32, n: u32) -> u32 { return pool_group(p, KIND_STRUCT, name as i64, n) }
+
+fn pool_kind(p: *mut Pool, node: u32) -> u32 { unsafe { return vec_at[u32](&(*p).kind, node as usize) } }
+
+fn pool_kid_name(p: *mut Pool, node: u32, i: u32) -> u32 {
+    unsafe { return vec_at[u32](&(*p).knames, (vec_at[u32](&(*p).off, node as usize) + i) as usize) }
+}
+
+fn pool_set_field(p: *mut Pool, node: u32, i: u32, name: u32) {
+    unsafe { vec_set[u32](&(*p).knames, (vec_at[u32](&(*p).off, node as usize) + i) as usize, name) }
 }
 
 fn pool_is_arr(p: *mut Pool, node: u32) -> bool {
@@ -93,15 +122,16 @@ fn pool_set_kid(p: *mut Pool, node: u32, i: u32, kid: u32) {
 }
 
 fn pool_clone(p: *mut Pool, node: u32) -> u32 {
-    if !pool_is_arr(p, node) {
-        return pool_int(p, pool_val(p, node))
-    }
+    let kind: u32 = pool_kind(p, node)
+    if kind == KIND_INT { return pool_int(p, pool_val(p, node)) }
+    if kind == KIND_FLOAT { return pool_float(p, pool_val(p, node) as u64, pool_len(p, node)) }
     let n: u32 = pool_len(p, node)
-    let out: u32 = pool_arr(p, n)
+    let out: u32 = pool_group(p, kind, pool_val(p, node), n)
     var i: u32 = 0
     while i < n {
         let k: u32 = pool_clone(p, pool_kid(p, node, i))
         pool_set_kid(p, out, i, k)
+        pool_set_field(p, out, i, pool_kid_name(p, node, i))
         i = i + 1
     }
     return out
@@ -123,21 +153,22 @@ fn pool_reset(p: *mut Pool, mark: u64) {
         }
         while vec_len[u32](&(*p).kids) > kids {
             vec_pop[u32](&(*p).kids)
+            vec_pop[u32](&(*p).knames)
         }
     }
 }
 
+// Per node: kind, value, length; per kid of a group its field name first.
 fn pool_save(p: *mut Pool, node: u32, out: *mut Vec[i64]) {
-    if !pool_is_arr(p, node) {
-        vec_push[i64](out, 0)
-        vec_push[i64](out, pool_val(p, node))
-        return
-    }
+    let kind: u32 = pool_kind(p, node)
     let n: u32 = pool_len(p, node)
-    vec_push[i64](out, 1)
+    vec_push[i64](out, kind as i64)
+    vec_push[i64](out, pool_val(p, node))
     vec_push[i64](out, n as i64)
+    if kind != KIND_ARR && kind != KIND_STRUCT { return }
     var i: u32 = 0
     while i < n {
+        vec_push[i64](out, pool_kid_name(p, node, i) as i64)
         pool_save(p, pool_kid(p, node, i), out)
         i = i + 1
     }
@@ -145,17 +176,20 @@ fn pool_save(p: *mut Pool, node: u32, out: *mut Vec[i64]) {
 
 fn pool_load(p: *mut Pool, saved: *mut Vec[i64], at: *mut usize) -> u32 {
     unsafe {
-        let kind: i64 = vec_at[i64](saved, *at)
+        let kind: u32 = vec_at[i64](saved, *at) as u32
         let v: i64 = vec_at[i64](saved, *at + 1)
-        *at = *at + 2
-        if kind == 0 {
-            return pool_int(p, v)
-        }
-        let out: u32 = pool_arr(p, v as u32)
+        let n: u32 = vec_at[i64](saved, *at + 2) as u32
+        *at = *at + 3
+        if kind == KIND_INT { return pool_int(p, v) }
+        if kind == KIND_FLOAT { return pool_float(p, v as u64, n) }
+        let out: u32 = pool_group(p, kind, v, n)
         var i: u32 = 0
-        while i < v as u32 {
+        while i < n {
+            let name: u32 = vec_at[i64](saved, *at) as u32
+            *at = *at + 1
             let k: u32 = pool_load(p, saved, at)
             pool_set_kid(p, out, i, k)
+            pool_set_field(p, out, i, name)
             i = i + 1
         }
         return out
@@ -209,6 +243,8 @@ fn shape_build(s: *mut Shapes, b: *mut ast.Tree, it: *mut intern.Interner, t: u3
     if base as u32 <= types.K_ISIZE {
         return shape_add(s, SH_INT, base as u32, 0)
     }
+    if base as u32 == types.K_F64 { return shape_add(s, SH_FLOAT, constfloat.F_64, 0) }
+    if base as u32 == types.K_F32 { return shape_add(s, SH_FLOAT, constfloat.F_32, 0) }
     return shape_add(s, SH_ANY, 0, 0)
 }
 
@@ -228,19 +264,6 @@ fn shape_of(s: *mut Shapes, b: *mut ast.Tree, it: *mut intern.Interner, t: u32) 
         vec_set[u32](&(*s).cache, t as usize, made)
         return made
     }
-}
-
-fn shape_elem(s: *mut Shapes, shape: u32, depth: usize) -> u32 {
-    var cur: u32 = shape
-    var i: usize = 0
-    while i < depth {
-        if shape_kind(s, cur) != SH_ARR {
-            return 0
-        }
-        cur = shape_inner(s, cur)
-        i = i + 1
-    }
-    return cur
 }
 
 fn cut_bits(k: u32) -> i64 {
@@ -268,6 +291,7 @@ fn cut(v: i64, k: u32) -> i64 {
 
 fn coerce(p: *mut Pool, s: *mut Shapes, node: u32, shape: u32) {
     let sk: u32 = shape_kind(s, shape)
+    if pool_kind(p, node) == KIND_STRUCT { return }
     if pool_is_arr(p, node) {
         if sk != SH_ARR {
             return
@@ -279,6 +303,11 @@ fn coerce(p: *mut Pool, s: *mut Shapes, node: u32, shape: u32) {
             i = i + 1
         }
         return
+    }
+    if sk == SH_FLOAT {
+        let kind: u32 = shape_type(s, shape)
+        pool_set_val(p, node, constfloat.round_to(pool_val(p, node) as u64, kind) as i64)
+        unsafe { vec_set[u32](&(*p).len, node as usize, kind) }
     }
     if sk == SH_INT {
         pool_set_val(p, node, cut(pool_val(p, node), shape_type(s, shape)))

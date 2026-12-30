@@ -25,6 +25,7 @@ import db.btree as bx
 import db.sqlast as ax
 import db.expr as ex
 import db.rowset as rs
+import db.revscan
 
 export {
     Source, source_new, src_reset, src_free, src_open, src_advance, src_load_row, src_clear_row,
@@ -85,6 +86,7 @@ struct Source {
     rowid_col: i32,
     ncols_table: usize,
     cover: bool,
+    reverse: bool, // walk the table or index backwards (ordscan.fi)
 }
 
 fn val_blank() -> rc.Val {
@@ -99,7 +101,7 @@ fn source_new() -> Source {
         kv_lo: [val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank()],
         kv_hi: [val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank(), val_blank()],
         lok: rc.ukey_new(0, 0, 0), hik: rc.ukey_new(0, 0, 0), seek_gt: false, sub: 0, sub_pos: 0, state: 0,
-        matched: false, rowid_col: -1, ncols_table: 0, cover: false }
+        matched: false, rowid_col: -1, ncols_table: 0, cover: false, reverse: false }
 }
 
 fn src_reset(s: *mut Source) {
@@ -337,6 +339,7 @@ fn plan_level(cx: *mut ex.Ctx, s: *mut Source, level: usize, conj: *mut i32, nco
     unsafe {
         (*s).mode = SCAN_FULL
         (*s).index = -1
+        (*s).reverse = false
         (*s).n_eq = 0
         (*s).has_lo = false
         (*s).has_hi = false
@@ -949,7 +952,10 @@ fn src_advance(cx: *mut ex.Ctx, s: *mut Source) -> DbError!bool {
         var pl: bx.Payload = bx.Payload { p: 0, n: 0 }
         if m == SCAN_FULL {
             var ok: bool = false
-            if (*s).fresh {
+            if (*s).reverse {
+                ok = try revscan.rowid_step_back(bt, &(*s).cur, (*s).fresh, vl.int_min(), 9223372036854775807)
+                (*s).fresh = false
+            } else if (*s).fresh {
                 (*s).fresh = false
                 ok = try bx.bt_first(bt, &(*s).cur)
             } else {
@@ -981,7 +987,19 @@ fn src_advance(cx: *mut ex.Ctx, s: *mut Source) -> DbError!bool {
         }
         if m == SCAN_ROWID_RANGE {
             var ok2: bool = false
-            if (*s).fresh {
+            if (*s).reverse {
+                var lo: i64 = (*s).kv_lo[0].i
+                if (*s).seek_gt {
+                    // an exclusive lower bound at the largest rowid matches nothing
+                    if lo == 9223372036854775807 {
+                        (*s).done = true
+                        return false
+                    }
+                    lo = lo + 1
+                }
+                ok2 = try revscan.rowid_step_back(bt, &(*s).cur, (*s).fresh, lo, (*s).kv_hi[0].i)
+                (*s).fresh = false
+            } else if (*s).fresh {
                 (*s).fresh = false
                 var mode: i64 = bx.SEEK_GE
                 if (*s).seek_gt {
@@ -1007,7 +1025,11 @@ fn src_advance(cx: *mut ex.Ctx, s: *mut Source) -> DbError!bool {
         }
         // SCAN_INDEX
         var ok3: bool = false
-        if (*s).fresh {
+        if (*s).reverse {
+            ok3 = try revscan.index_step_back(bt, &(*s).icur, (*s).fresh, &(*s).lok, (*s).seek_gt, &(*s).hik,
+                (*s).has_hi && !(*s).hi_incl)
+            (*s).fresh = false
+        } else if (*s).fresh {
             (*s).fresh = false
             var mode2: i64 = bx.SEEK_GE
             if (*s).seek_gt {
@@ -1023,7 +1045,7 @@ fn src_advance(cx: *mut ex.Ctx, s: *mut Source) -> DbError!bool {
         }
         let ip: bx.Payload = try bx.bt_payload(bt, &(*s).icur)
         // past the upper bound?
-        if (*s).hik.n > 0 {
+        if (*s).hik.n > 0 && !(*s).reverse {
             let c: i64 = try rc.rec_compare_key(ip.p, ip.n, &(*s).hik)
             if c > 0 || (c == 0 && (*s).has_hi && !(*s).hi_incl) {
                 (*s).done = true

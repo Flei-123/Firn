@@ -4,6 +4,8 @@ const { createVitals } = require('./bot777_vitals.cjs')
 
 const [host, portArg, name, scriptPath, outPath, langPath] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
+const { FIRST_FENCE_ID } = require('../botlib/fence.cjs')
+let awaitedTxn = -1
 const ID = {
   keepAliveIn: 45, keepAliveOut: 28, positionIn: 73, teleportConfirm: 0, commands: 16, systemChat: 124, suggestions: 15,
   blockEntity: 6, chunk: 46, tickEnd: 13, chatCommand: 7, chatCommandSigned: 8, suggestOut: 15, disconnect: 0x1d,
@@ -55,20 +57,24 @@ function sendCommand(text) {
 const vitals = createVitals({ send, varint, readVarint, result })
 
 function nextLine(i) {
-  if (i >= lines.length) return setTimeout(finish, 600)
+  if (i >= lines.length) return finish()
   const line = lines[i]
   const pause = vitals.directive(line)
   if (pause !== null) return setTimeout(() => nextLine(i + 1), pause)
   if (line.startsWith('?')) {
     const text = line.slice(1)
     current = { tab: text, txn: i + 1 }
-    send(ID.suggestOut, Buffer.concat([varint(i + 1), str(text)]))
+    // vanilla drops a pending completion request when a newer one arrives: wait for this answer itself
+    awaitedTxn = i + 1
+    send(ID.suggestOut, Buffer.concat([varint(awaitedTxn), str(text)]))
   } else {
     current = { line, out: [] }
     result.cmds.push(current)
     sendCommand(line)
+    // same rule as botlib/fence.cjs: the answer to this request closes the output of the command
+    awaitedTxn = FIRST_FENCE_ID + i
+    send(ID.suggestOut, Buffer.concat([varint(awaitedTxn), str('/')]))
   }
-  setTimeout(() => nextLine(i + 1), 450)
 }
 
 function onPlay(id, body) {
@@ -108,7 +114,8 @@ function onPlay(id, body) {
       matches.push(c.string())
       if (c.u8()) readAnonNbt(c)
     }
-    result.tabs.push({ txn, start, length, matches })
+    if (txn < FIRST_FENCE_ID) result.tabs.push({ txn, start, length, matches })
+    if (txn === awaitedTxn) nextLine(txn < FIRST_FENCE_ID ? txn : txn - FIRST_FENCE_ID + 1)
   } else if (id === ID.blockEntity) {
     const c = new Cur(body)
     const v = c.i64()

@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MPL-2.0
+// firnc1.macrosplice: replaces each macro call with the body of the macro
+// (compiler/src/macros/splice.rs).
+import rt
+import vec
+import intern
+import macrotok
+import macrodecl
+
+export { mc_walk, byte_at, hole_word, brace_step }
+
+// Bounds for macros that call themselves.
+const MAX_DEPTH: usize = 32
+const MAX_CALLS: u32 = 10000
+
+// One call: the stream it stands in, its name, the arguments as (start, end) pairs.
+struct Call {
+    t: *mut macrotok.Toks,
+    at: usize,
+    m: usize,
+    args: Vec[u32],
+}
+
+fn is_call(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, at: usize) -> bool {
+    unsafe {
+        if macrotok.tk_kind(t, at) != macrotok.K_IDENT || at + 1 >= macrotok.tk_len(t) { return false }
+        if macrodecl.mc_find(c, macrotok.tk_nr(t, at)) >= vec_len[u32](&(*c).name) { return false }
+        if macrotok.tk_kind(t, at + 1) != macrotok.K_LPAREN { return false }
+        if at == 0 { return true }
+        if macrotok.tk_kind(t, at - 1) == macrotok.K_DOT { return false }
+        if macrotok.tk_kind(t, at - 1) == macrotok.K_KWFN {
+            macrodecl.mc_put(c, "macro '")
+            macrodecl.mc_name_put(c, macrotok.tk_nr(t, at))
+            macrodecl.mc_put(c, "' has the same name as a function")
+            macrodecl.mc_say(c, t, at)
+            return false
+        }
+        return true
+    }
+}
+
+fn mc_walk(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, out: *mut macrotok.Toks, depth: usize) {
+    var at: usize = 0
+    while at < macrotok.tk_len(t) {
+        if !is_call(c, t, at) {
+            macrotok.tk_push(out, t, at)
+            at = at + 1
+            continue
+        }
+        let close: usize = macrotok.tk_closing(t, at + 1)
+        if close >= macrotok.tk_len(t) {
+            macrotok.tk_push(out, t, at)
+            at = at + 1
+            continue
+        }
+        one_call(c, t, at, out, depth)
+        at = close + 1
+    }
+}
+
+fn split_arguments(call: *mut Call) {
+    unsafe {
+        let t: *mut macrotok.Toks = (*call).t
+        let close: usize = macrotok.tk_closing(t, (*call).at + 1)
+        var start: usize = (*call).at + 2
+        var i: usize = start
+        while i <= close {
+            var cut: bool = i == close
+            if !cut {
+                let k: u32 = macrotok.tk_kind(t, i)
+                if k == macrotok.K_LPAREN || k == macrotok.K_LBRACKET || k == macrotok.K_LBRACE {
+                    i = macrotok.tk_closing(t, i) + 1
+                    continue
+                }
+                cut = k == macrotok.K_COMMA
+            }
+            // A trailing comma leaves no argument behind.
+            if cut && (i > start || i < close) {
+                vec_push[u32](&(*call).args, start as u32)
+                vec_push[u32](&(*call).args, i as u32)
+            }
+            if cut { start = i + 1 }
+            i = i + 1
+        }
+    }
+}
+
+fn params_end(c: *mut macrodecl.Mc, m: usize) -> usize {
+    unsafe {
+        if m + 1 < vec_len[u32](&(*c).par_s) { return vec_at[u32](&(*c).par_s, m + 1) as usize }
+        return vec_len[u32](&(*c).par_name)
+    }
+}
+
+fn check_arguments(c: *mut macrodecl.Mc, call: *mut Call) -> bool {
+    unsafe {
+        let m: usize = (*call).m
+        let t: *mut macrotok.Toks = (*call).t
+        let first: usize = vec_at[u32](&(*c).par_s, m) as usize
+        let want: usize = params_end(c, m) - first
+        let found: usize = vec_len[u32](&(*call).args) / 2
+        if found != want {
+            macrodecl.mc_put(c, "macro '")
+            macrodecl.mc_name_put(c, vec_at[u32](&(*c).name, m))
+            macrodecl.mc_put(c, "' expects ")
+            rt.buf_push_dec_u64(&(*c).msg, want as u64)
+            macrodecl.mc_put(c, " arguments, found ")
+            rt.buf_push_dec_u64(&(*c).msg, found as u64)
+            macrodecl.mc_say(c, t, (*call).at)
+            return false
+        }
+        for k in 0..want {
+            if vec_at[u32](&(*c).par_block, first + k) == 1 && !is_block(call, k) {
+                macrodecl.mc_put(c, "macro '")
+                macrodecl.mc_name_put(c, vec_at[u32](&(*c).name, m))
+                macrodecl.mc_put(c, "': the argument for '")
+                macrodecl.mc_name_put(c, vec_at[u32](&(*c).par_name, first + k))
+                macrodecl.mc_put(c, "' must be a block")
+                macrodecl.mc_say(c, t, (*call).at)
+                return false
+            }
+        }
+        return true
+    }
+}
+
+fn is_block(call: *mut Call, k: usize) -> bool {
+    unsafe {
+        let s: usize = vec_at[u32](&(*call).args, k * 2) as usize
+        let e: usize = vec_at[u32](&(*call).args, k * 2 + 1) as usize
+        if s >= e || macrotok.tk_kind((*call).t, s) != macrotok.K_LBRACE { return false }
+        return macrotok.tk_closing((*call).t, s) == e - 1
+    }
+}
+
+fn one_call(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, at: usize, out: *mut macrotok.Toks, depth: usize) {
+    unsafe {
+        let m: usize = macrodecl.mc_find(c, macrotok.tk_nr(t, at))
+        (*c).calls = (*c).calls +% 1
+        if depth >= MAX_DEPTH || (*c).calls > MAX_CALLS {
+            if (*c).calls <= MAX_CALLS + 1 {
+                macrodecl.mc_put(c, "macro '")
+                macrodecl.mc_name_put(c, vec_at[u32](&(*c).name, m))
+                macrodecl.mc_put(c, "' expands without end")
+                macrodecl.mc_say(c, t, at)
+            }
+            (*c).calls = MAX_CALLS + 1
+            return
+        }
+        var call: Call = Call { t: t, at: at, m: m, args: vec_new[u32]() }
+        split_arguments(&call)
+        if check_arguments(c, &call) {
+            var body: macrotok.Toks = macrotok.tk_new()
+            instantiate(c, &call, &body)
+            mc_walk(c, &body, out, depth + 1)
+            macrotok.tk_free(&body)
+        }
+        vec_free[u32](&call.args)
+    }
+}
+
+// The parameter of macro `m` named `nr`, or its parameter count.
+fn param_of(c: *mut macrodecl.Mc, m: usize, nr: u32) -> usize {
+    unsafe {
+        let first: usize = vec_at[u32](&(*c).par_s, m) as usize
+        let n: usize = params_end(c, m) - first
+        var k: usize = 0
+        while k < n && vec_at[u32](&(*c).par_name, first + k) != nr {
+            k = k + 1
+        }
+        return k
+    }
+}
+
+// Names the body binds itself (`let`, `var`, `for`). They are renamed per call
+// so that they never capture a name of the caller.
+fn bound_names(c: *mut macrodecl.Mc, m: usize, out: *mut Vec[u32]) {
+    unsafe {
+        let t: *mut macrotok.Toks = (*c).src
+        let count: usize = params_end(c, m) - vec_at[u32](&(*c).par_s, m) as usize
+        var i: usize = vec_at[u32](&(*c).body_s, m) as usize + 1
+        while i < vec_at[u32](&(*c).body_e, m) as usize {
+            let before: u32 = macrotok.tk_kind(t, i - 1)
+            let binds: bool = before == macrotok.K_KWLET || before == macrotok.K_KWVAR || before == macrotok.K_KWFOR
+            if binds && macrotok.tk_kind(t, i) == macrotok.K_IDENT && param_of(c, m, macrotok.tk_nr(t, i)) >= count
+            && !holds(out, macrotok.tk_nr(t, i)) {
+                vec_push[u32](out, macrotok.tk_nr(t, i))
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn holds(list: *mut Vec[u32], v: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](list) {
+            if vec_at[u32](list, i) == v { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// False for `.name` and for a field label `{ name: .. }`.
+fn is_name_use(t: *mut macrotok.Toks, i: usize, s: usize, e: usize) -> bool {
+    if i == s { return true }
+    let prev: u32 = macrotok.tk_kind(t, i - 1)
+    if prev == macrotok.K_DOT { return false }
+    if i + 1 >= e || macrotok.tk_kind(t, i + 1) != macrotok.K_COLON { return true }
+    return prev != macrotok.K_LBRACE && prev != macrotok.K_COMMA
+}
+
+fn instantiate(c: *mut macrodecl.Mc, call: *mut Call, out: *mut macrotok.Toks) {
+    unsafe {
+        let m: usize = (*call).m
+        let src: *mut macrotok.Toks = (*c).src
+        let s: usize = vec_at[u32](&(*c).body_s, m) as usize
+        let e: usize = vec_at[u32](&(*c).body_e, m) as usize
+        var breaks: Vec[u32] = vec_new[u32]()
+        var locals: Vec[u32] = vec_new[u32]()
+        macrotok.tk_breaks(src, s, e, &breaks)
+        bound_names(c, m, &locals)
+        let count: usize = params_end(c, m) - vec_at[u32](&(*c).par_s, m) as usize
+        var i: usize = s
+        while i < e {
+            if vec_at[u32](&breaks, i - s) == 1 { macrotok.tk_synth(out, macrotok.K_SEMI, (*call).t, (*call).at) }
+            let kind: u32 = macrotok.tk_kind(src, i)
+            var p: usize = count
+            if kind == macrotok.K_IDENT && is_name_use(src, i, s, e) { p = param_of(c, m, macrotok.tk_nr(src, i)) }
+            if p < count {
+                argument(c, call, p, out)
+            } else {
+                macrotok.tk_copy(out, src, i, (*call).t, (*call).at)
+                if kind == macrotok.K_FSTR { hygienic_fstr(c, call, &locals, out) }
+                if kind == macrotok.K_IDENT && is_name_use(src, i, s, e) && holds(&locals, macrotok.tk_nr(src, i)) {
+                    vec_set[u32](&(*out).nr, macrotok.tk_len(out) - 1, renamed(c, macrotok.tk_nr(src, i)))
+                }
+            }
+            i = i + 1
+        }
+        vec_free[u32](&breaks)
+        vec_free[u32](&locals)
+    }
+}
+
+fn put_suffix(c: *mut macrodecl.Mc, out: *mut rt.Buf) {
+    unsafe {
+        let tail: str = "__m"
+        rt.buf_push_bytes(out, tail.p as u64, tail.n)
+        rt.buf_push_dec_u64(out, (*c).calls as u64)
+    }
+}
+
+fn renamed(c: *mut macrodecl.Mc, nr: u32) -> u32 {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&b, intern.intern_ptr((*c).names, nr), intern.intern_length((*c).names, nr))
+        put_suffix(c, &b)
+        let out: i64 = intern.intern_number((*c).names, rt.buf_ptr(&b), rt.buf_len(&b))
+        rt.buf_free(&b)
+        return out as u32
+    }
+}
+
+// A block keeps its own positions, so errors inside it point into it. An
+// expression is one operand: more than one token gets parentheses.
+fn argument(c: *mut macrodecl.Mc, call: *mut Call, p: usize, out: *mut macrotok.Toks) {
+    unsafe {
+        let t: *mut macrotok.Toks = (*call).t
+        let s: usize = vec_at[u32](&(*call).args, p * 2) as usize
+        let e: usize = vec_at[u32](&(*call).args, p * 2 + 1) as usize
+        let block: bool = vec_at[u32](&(*c).par_block, vec_at[u32](&(*c).par_s, (*call).m) as usize + p) == 1
+        var moved: bool = false
+        var i: usize = s
+        while i < e {
+            if macrotok.tk_line(t, i) != macrotok.tk_line(t, (*call).at) { moved = !block }
+            i = i + 1
+        }
+        let parens: bool = !block && e - s > 1
+        if parens { macrotok.tk_synth(out, macrotok.K_LPAREN, t, (*call).at) }
+        var breaks: Vec[u32] = vec_new[u32]()
+        if moved { macrotok.tk_breaks(t, s, e, &breaks) }
+        i = s
+        while i < e {
+            if moved && vec_at[u32](&breaks, i - s) == 1 { macrotok.tk_synth(out, macrotok.K_SEMI, t, (*call).at) }
+            if moved {
+                macrotok.tk_copy(out, t, i, t, (*call).at)
+            } else {
+                macrotok.tk_push(out, t, i)
+            }
+            i = i + 1
+        }
+        if parens { macrotok.tk_synth(out, macrotok.K_RPAREN, t, (*call).at) }
+        vec_free[u32](&breaks)
+    }
+}
+
+fn is_name_byte(b: u8) -> bool {
+    return b == 95 as u8 || (b >= 48 as u8 && b <= 57 as u8) || (b >= 65 as u8 && b <= 90 as u8)
+    || (b >= 97 as u8 && b <= 122 as u8) || b >= 128 as u8
+}
+
+fn byte_at(p: u64, n: usize, i: usize) -> u8 {
+    if i >= n { return 0 as u8 }
+    unsafe { return *((p +% i as u64) as *mut u8) }
+}
+
+// End of the whole word that starts at `i` inside an f-string hole, or `i`.
+fn hole_word(p: u64, n: usize, i: usize) -> usize {
+    if !is_name_byte(byte_at(p, n, i)) { return i }
+    if i > 0 && (is_name_byte(byte_at(p, n, i - 1)) || byte_at(p, n, i - 1) == 46 as u8) { return i }
+    var e: usize = i
+    while is_name_byte(byte_at(p, n, e)) {
+        e = e + 1
+    }
+    return e
+}
+
+// One step over the braces of an f-string: updates the hole depth and returns
+// where the next step starts (`{{` outside a hole is one literal brace).
+fn brace_step(p: u64, n: usize, i: usize, depth: *mut usize) -> usize {
+    unsafe {
+        let b: u8 = byte_at(p, n, i)
+        if b == 123 as u8 && *depth == 0 && byte_at(p, n, i + 1) == 123 as u8 { return i + 2 }
+        if b == 123 as u8 { *depth = *depth + 1 }
+        if b == 125 as u8 && *depth > 0 { *depth = *depth - 1 }
+        return i + 1
+    }
+}
+
+// Copies the f-string text and applies the renaming inside its `{..}` holes.
+// A parameter cannot be substituted there, so using one is an error.
+fn hole_scan(c: *mut macrodecl.Mc, call: *mut Call, locals: *mut Vec[u32], text: *mut rt.Buf, out: *mut rt.Buf) -> bool {
+    unsafe {
+        let p: u64 = rt.buf_ptr(text)
+        let n: usize = rt.buf_len(text)
+        var depth: usize = 0
+        var changed: bool = false
+        var i: usize = 0
+        while i < n {
+            var e: usize = brace_step(p, n, i, &depth)
+            var word: i64 = -1
+            if depth > 0 && hole_word(p, n, i) > i {
+                e = hole_word(p, n, i)
+                word = intern.intern_find((*c).names, p +% i as u64, e - i)
+            }
+            rt.buf_push_bytes(out, p +% i as u64, e - i)
+            if word >= 0 {
+                reject_param(c, call, word as u32)
+                if holds(locals, word as u32) {
+                    put_suffix(c, out)
+                    changed = true
+                }
+            }
+            i = e
+        }
+        return changed
+    }
+}
+
+fn reject_param(c: *mut macrodecl.Mc, call: *mut Call, nr: u32) {
+    unsafe {
+        let m: usize = (*call).m
+        if param_of(c, m, nr) >= params_end(c, m) - vec_at[u32](&(*c).par_s, m) as usize { return }
+        macrodecl.mc_put(c, "macro '")
+        macrodecl.mc_name_put(c, vec_at[u32](&(*c).name, m))
+        macrodecl.mc_put(c, "': parameter '")
+        macrodecl.mc_name_put(c, nr)
+        macrodecl.mc_put(c, "' cannot be used inside an f-string")
+        macrodecl.mc_say(c, (*call).t, (*call).at)
+    }
+}
+
+// The last token of `out` is an f-string of the body: give it its own literal
+// when a name in a hole had to be renamed.
+fn hygienic_fstr(c: *mut macrodecl.Mc, call: *mut Call, locals: *mut Vec[u32], out: *mut macrotok.Toks) {
+    unsafe {
+        let last: usize = macrotok.tk_len(out) - 1
+        let k: usize = macrotok.tk_nr(out, last) as usize
+        var text: rt.Buf = rt.buf_new()
+        var made: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&text, rt.buf_ptr((*c).lit) +% vec_at[u32]((*c).lit_off, k) as u64, vec_at[u32]((*c).lit_len, k) as usize)
+        if hole_scan(c, call, locals, &text, &made) {
+            let offset: usize = rt.buf_len((*c).lit)
+            rt.buf_push_bytes((*c).lit, rt.buf_ptr(&made), rt.buf_len(&made))
+            vec_set[u32](&(*out).nr, last, vec_len[u32]((*c).lit_off) as u32)
+            vec_push[u32]((*c).lit_off, offset as u32)
+            vec_push[u32]((*c).lit_len, rt.buf_len(&made) as u32)
+            vec_push[u32]((*c).lit_kind, vec_at[u32]((*c).lit_kind, k))
+        }
+        rt.buf_free(&text)
+        rt.buf_free(&made)
+    }
+}

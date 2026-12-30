@@ -61,11 +61,18 @@ pub(crate) fn run(input: &Input, dg: &mut Diags, tm: &mut Timings) -> Step<Lower
         return Err(print_ast(&prog));
     }
     stop_on_errors(dg)?;
+    if input.opts.emit == Emit::Spirv {
+        crate::spirv::request();
+    }
     let info = check_types(&mut prog, dg)?;
     tm.mark("sema");
     crate::contracts::prove(&mut prog, &info, dg);
     tm.mark("contracts");
     stop_on_errors(dg)?;
+    if input.opts.emit == Emit::Spirv {
+        let target = input.opts.output.clone().unwrap_or_else(|| input.files[0].path.with_extension("spv"));
+        return Err(Stop::Exit(crate::spirv::emit(&prog, &info, &target, dg)));
+    }
     let module = lower(input.opts, &prog, &info, dg)?;
     Ok(Lowered { prog, info, module })
 }

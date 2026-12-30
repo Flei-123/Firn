@@ -14,6 +14,11 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 `parser` (and `async*` for `async fn`) -> `mono` -> `sema` -> `lower` -> `fir` ->
 `opt*` -> `codegen` -> `outstage` (`as`, `ld`).
 
+Token passes behind the lexer: `macro{tok,decl,splice}` (`macro`), `reflect` (`comptime for` over fields).
+`derive_readgen` writes `from_json`. Compile time: `construn` (statements, expressions), `construnplace` (arrays,
+structs, assignment), `constfloat`, `cvalue` (values), `cencode` (bytes of a `static`).
+Tests: `tests/790*.fi`, `tools/langprobe/compile_time.probe`.
+
 Interfaces: `iface` (registry, checks, `dyn I`), `ifacegen` (contract of generic interface
 methods), `genmethod` (solves them per call), `assoc` (associated types), `genimpl` (`impl I for Box[T]`).
 

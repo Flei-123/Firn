@@ -131,7 +131,7 @@ fn starts_stmt(k: &TokKind) -> bool {
 /// **ROUND 68** — the tokens that carry an expression over a line break.
 /// Every one of them is INFIX ONLY: no statement of the language may begin
 /// with it, so the reading is unambiguous. See `Parser::cont`.
-fn continues_line(k: &TokKind) -> bool {
+pub(crate) fn continues_line(k: &TokKind) -> bool {
     matches!(
         k,
         TokKind::Plus

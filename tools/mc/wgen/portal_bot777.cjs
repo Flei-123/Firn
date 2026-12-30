@@ -3,7 +3,9 @@ const net = require('net')
 const zlib = require('zlib')
 
 const { ServerClock } = require('../botlib/server_clock.cjs')
+const { Arrivals } = require('../botlib/arrivals.cjs')
 const clock = new ServerClock()
+const arrivals = new Arrivals(clock)
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
@@ -102,6 +104,7 @@ function onRespawn(body) {
   c.varint()
   current = c.string()
   out.events.push('respawn ' + current)
+  arrivals.respawn()
 }
 
 function onPosition(body) {
@@ -111,6 +114,7 @@ function onPosition(body) {
   c.at += 24
   const yaw = body.readFloatBE(c.at), pitch = body.readFloatBE(c.at + 4)
   pos = { x, y, z }
+  arrivals.position()
   out.events.push(`position ${current} ${x.toFixed(2)} ${y.toFixed(2)} ${z.toFixed(2)}`)
   send(C2S.teleportConfirm, Buffer.concat([varint(id), f64(x), f64(y), f64(z), f32(yaw), f32(pitch)]))
   send(C2S.positionLook, Buffer.concat([f64(x), f64(y), f64(z), f32(yaw), f32(pitch), Buffer.from([1])]))
@@ -126,16 +130,6 @@ function packPos(x, y, z) {
 }
 function i16(n) { const b = Buffer.alloc(2); b.writeInt16BE(n); return b }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const respawns = () => out.events.filter((e) => /^respawn/.test(e)).length
-// A portal builds and loads the other dimension inside one tick: wait for the respawn itself, then let it settle.
-const ARRIVE_S = 60
-async function arrive(n) {
-  for (let s = 0; respawns() < n; s++) {
-    if (s === ARRIVE_S) throw new Error(`no respawn ${n} within ${ARRIVE_S} server seconds`)
-    await clock.seconds(1)
-  }
-  await clock.seconds(1)
-}
 const place = (x, y, z) => send(C2S.blockPlace, Buffer.concat([varint(0), packPos(x, y - 1, z), varint(1), f32(0.5), f32(1), f32(0.5), Buffer.from([0, 0]), varint(++seq)]))
 const give = (slot, id, n) => send(C2S.creativeSlot, Buffer.concat([i16(slot), varint(n), varint(id), varint(0), varint(0)]))
 const move = (x, y, z) => send(C2S.positionLook, Buffer.concat([f64(x), f64(y), f64(z), f32(0), f32(0), Buffer.from([1])]))
@@ -159,14 +153,12 @@ async function run() {
   place(FX, 150, 0)
   await clock.seconds(1)
   out.afterIgnite = out.portalBlocks
-  move(FX + 0.5, 150, 0.5)
-  await arrive(1)
+  await arrivals.after(() => move(FX + 0.5, 150, 0.5))
   out.nether = pos
   const there = pos
   move(there.x, there.y, there.z + 3)
   await clock.seconds(1)
-  move(there.x, there.y, there.z)
-  await arrive(2)
+  await arrivals.after(() => move(there.x, there.y, there.z))
   out.back = pos
   finish()
 }

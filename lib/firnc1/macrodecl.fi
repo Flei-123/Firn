@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+// firnc1.macrodecl: reads the top level `macro` declarations and removes them
+// from the stream (compiler/src/macros/decl.rs).
+import rt
+import vec
+import diag
+import intern
+import macrotok
+
+export { Mc, mc_new, mc_free, mc_take, mc_find, mc_name_put, mc_say, mc_put }
+
+// Everything the pass needs; the pointers lead into the lexer.
+struct Mc {
+    src: *mut macrotok.Toks,
+    names: *mut intern.Interner,
+    lit: *mut rt.Buf,
+    lit_off: *mut Vec[u32],
+    lit_len: *mut Vec[u32],
+    lit_kind: *mut Vec[u32],
+    dg: *mut diag.Diags,
+    file: u32,
+    msg: rt.Buf,
+    // one entry per macro: name, body range in `src`, first parameter
+    name: Vec[u32],
+    body_s: Vec[u32],
+    body_e: Vec[u32],
+    par_s: Vec[u32],
+    // one entry per parameter: name, 1 = block
+    par_name: Vec[u32],
+    par_block: Vec[u32],
+    calls: u32,
+}
+
+fn mc_new(src: *mut macrotok.Toks, names: *mut intern.Interner, dg: *mut diag.Diags, file: u32) -> Mc {
+    unsafe {
+        return Mc { src: src, names: names, lit: 0 as *mut rt.Buf, lit_off: 0 as *mut Vec[u32], lit_len: 0 as *mut Vec[u32],
+            lit_kind: 0 as *mut Vec[u32], dg: dg, file: file, msg: rt.buf_new(), name: vec_new[u32](), body_s: vec_new[u32](),
+            body_e: vec_new[u32](), par_s: vec_new[u32](), par_name: vec_new[u32](), par_block: vec_new[u32](), calls: 0 }
+    }
+}
+
+fn mc_free(c: *mut Mc) {
+    unsafe {
+        rt.buf_free(&(*c).msg)
+        vec_free[u32](&(*c).name)
+        vec_free[u32](&(*c).body_s)
+        vec_free[u32](&(*c).body_e)
+        vec_free[u32](&(*c).par_s)
+        vec_free[u32](&(*c).par_name)
+        vec_free[u32](&(*c).par_block)
+    }
+}
+
+fn mc_put(c: *mut Mc, s: str) {
+    unsafe { rt.buf_push_bytes(&(*c).msg, s.p as u64, s.n) }
+}
+
+fn mc_name_put(c: *mut Mc, nr: u32) {
+    unsafe { rt.buf_push_bytes(&(*c).msg, intern.intern_ptr((*c).names, nr), intern.intern_length((*c).names, nr)) }
+}
+
+// Reports the collected message at token `at` of `t` and empties it.
+fn mc_say(c: *mut Mc, t: *mut macrotok.Toks, at: usize) {
+    unsafe {
+        diag.diag_error((*c).dg, (*c).file, vec_at[u32](&(*t).zl, at), vec_at[u32](&(*t).spl, at), vec_at[u32](&(*t).ln, at),
+            rt.buf_ptr(&(*c).msg), rt.buf_len(&(*c).msg))
+        rt.buf_clear(&(*c).msg)
+    }
+}
+
+// The macro with this name, or the number of macros.
+fn mc_find(c: *mut Mc, nr: u32) -> usize {
+    unsafe {
+        var m: usize = 0
+        while m < vec_len[u32](&(*c).name) && vec_at[u32](&(*c).name, m) != nr {
+            m = m + 1
+        }
+        return m
+    }
+}
+
+fn is_word(c: *mut Mc, t: *mut macrotok.Toks, at: usize, word: str) -> bool {
+    unsafe {
+        if macrotok.tk_kind(t, at) != macrotok.K_IDENT { return false }
+        return intern.intern_equal((*c).names, macrotok.tk_nr(t, at), word.p as u64, word.n)
+    }
+}
+
+fn starts_declaration(c: *mut Mc, at: usize) -> bool {
+    unsafe {
+        let t: *mut macrotok.Toks = (*c).src
+        // No line start required: the prelude puts its imports on line 1.
+        if at + 2 >= macrotok.tk_len(t) || !is_word(c, t, at, "macro") { return false }
+        return macrotok.tk_kind(t, at + 1) == macrotok.K_IDENT && macrotok.tk_kind(t, at + 2) == macrotok.K_LPAREN
+    }
+}
+
+// One `name: kind` group of the parameter list.
+fn parameter(c: *mut Mc, s: usize, e: usize) -> bool {
+    unsafe {
+        let t: *mut macrotok.Toks = (*c).src
+        if e != s + 3 || macrotok.tk_kind(t, s) != macrotok.K_IDENT || macrotok.tk_kind(t, s + 1) != macrotok.K_COLON {
+            return false
+        }
+        let block: bool = is_word(c, t, s + 2, "block")
+        if !block && !is_word(c, t, s + 2, "expr") { return false }
+        vec_push[u32](&(*c).par_name, macrotok.tk_nr(t, s))
+        var flag: u32 = 0
+        if block { flag = 1 }
+        vec_push[u32](&(*c).par_block, flag)
+        return true
+    }
+}
+
+fn parameters(c: *mut Mc, from: usize, to: usize) -> bool {
+    unsafe {
+        var start: usize = from
+        var i: usize = from
+        while i <= to {
+            if i == to || macrotok.tk_kind((*c).src, i) == macrotok.K_COMMA {
+                if i > start && !parameter(c, start, i) { return false }
+                start = i + 1
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// Registers the declaration at `at`; the index behind it, or 0 if malformed.
+fn declaration(c: *mut Mc, at: usize) -> usize {
+    unsafe {
+        let t: *mut macrotok.Toks = (*c).src
+        let n: usize = macrotok.tk_len(t)
+        let close: usize = macrotok.tk_closing(t, at + 2)
+        if close + 1 >= n || macrotok.tk_kind(t, close + 1) != macrotok.K_LBRACE { return 0 }
+        let end: usize = macrotok.tk_closing(t, close + 1)
+        let first: usize = vec_len[u32](&(*c).par_name)
+        if end >= n || !parameters(c, at + 3, close) { return 0 }
+        let name: u32 = macrotok.tk_nr(t, at + 1)
+        if mc_find(c, name) < vec_len[u32](&(*c).name) {
+            mc_put(c, "macro '")
+            mc_name_put(c, name)
+            mc_put(c, "' is already declared")
+            mc_say(c, t, at + 1)
+            return end + 1
+        }
+        vec_push[u32](&(*c).name, name)
+        vec_push[u32](&(*c).body_s, (close + 2) as u32)
+        vec_push[u32](&(*c).body_e, end as u32)
+        vec_push[u32](&(*c).par_s, first as u32)
+        return end + 1
+    }
+}
+
+// Copies every token that belongs to no declaration into `rest`.
+fn mc_take(c: *mut Mc, rest: *mut macrotok.Toks) {
+    unsafe {
+        let t: *mut macrotok.Toks = (*c).src
+        var at: usize = 0
+        var depth: i64 = 0
+        while at < macrotok.tk_len(t) {
+            let k: u32 = macrotok.tk_kind(t, at)
+            if k == macrotok.K_LBRACE { depth = depth + 1 }
+            if k == macrotok.K_RBRACE { depth = depth - 1 }
+            if depth == 0 && starts_declaration(c, at) {
+                let next: usize = declaration(c, at)
+                if next > 0 {
+                    at = next
+                    continue
+                }
+                mc_put(c, "malformed macro, expected 'macro name(param: expr, param: block) { .. }'")
+                mc_say(c, t, at)
+            }
+            macrotok.tk_push(rest, t, at)
+            at = at + 1
+        }
+    }
+}

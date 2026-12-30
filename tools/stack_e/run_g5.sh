@@ -13,7 +13,8 @@ rc=0
 export WINEPREFIX=${WINEPREFIX:-${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.wine-firn}
 # G5: Windows DLL (x86_64-windows, Wine) and aarch64 .so (qemu-aarch64): integer, pointer, f32/f64 exports, more arguments than registers.
 # The Wine tiers share ~/.wine-firn: never run two Wine stages at once.
-# wine_run <seconds> <exe> <args...>: output of the program, run in $D. On a loaded machine Wine sometimes gives up before the
+# wine_run <seconds> <exe> <args...>: output and exit status of the program, run in $D. Nothing is added to the output,
+# the callers judge its last line. On a loaded machine Wine sometimes gives up before the
 # program starts and exits 1 without a word (seen twice, never in 240 runs in a row); every host program here prints a verdict,
 # so only silence is run again and a real failure is not.
 wine_run() {
@@ -23,7 +24,9 @@ wine_run() {
         out=$(cd "$D" && WINEDEBUG=-all timeout "$limit" wine "$@" 2>&1); rc_wine=$?
         [ -n "$out" ] || [ "$rc_wine" = 124 ] && break
     done
-    printf '%s\nexit %s\n' "$out" "$rc_wine"
+    printf '%s\n' "$out"
+    [ "$rc_wine" = 0 ] || echo "wine exit $rc_wine: $*" >&2
+    return "$rc_wine"
 }
 if command -v wine >/dev/null && command -v x86_64-w64-mingw32-gcc >/dev/null; then
     x86_64-w64-mingw32-gcc -O1 -o "$D/host_win.exe" tools/stack_e/host_win.c || { echo "FAIL mingw host_win"; rc=1; }

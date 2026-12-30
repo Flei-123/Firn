@@ -3,7 +3,9 @@ const net = require('net')
 const zlib = require('zlib')
 
 const { ServerClock } = require('../botlib/server_clock.cjs')
+const { Arrivals } = require('../botlib/arrivals.cjs')
 const clock = new ServerClock()
+const arrivals = new Arrivals(clock)
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
@@ -162,15 +164,13 @@ const ACTIONS = {
     await clock.seconds(1)
   },
   async enter() {
-    move(10.5, 150, 0.5)
-    await clock.seconds(3)
+    await arrivals.after(() => move(10.5, 150, 0.5))
   },
   async leave() {
     const there = pos
     move(there.x, there.y, there.z + 3)
     await clock.seconds(1)
-    move(there.x, there.y, there.z)
-    await clock.seconds(3)
+    await arrivals.after(() => move(there.x, there.y, there.z))
   },
   async endenter() {
     send(C2S.chatCommand, str('setblock 20 150 20 minecraft:end_portal'))
@@ -224,6 +224,8 @@ function describe(id, body) {
 function onPlay(id, body) {
   if (id === S2C.login) onLogin(body)
   else if (id === S2C.respawn) onRespawn(body)
+  if (id === S2C.respawn) arrivals.respawn()
+  else if (id === S2C.position) arrivals.position()
   let d = describe(id, body)
   if (d && (id === S2C.login || id === S2C.respawn)) d += ' ' + JSON.stringify({ hashedSeed: lastSeed })
   if (d) mark.packets.push(d)

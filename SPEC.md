@@ -527,7 +527,7 @@ never sees a vtable.
 | Operator overloading | `a + b` is supposed to be an addition |
 | Implicit conversions (even lossless ones) | `u8 -> u32` is written `as u32` |
 | Exceptions as the *normal* error route | `L7`: parsers produce expected errors all the time; exceptions for that are poison for speed. 5.3 is the narrowly drawn exception for JS |
-| Macros with a syntax of their own | `comptime` and build scripts are enough (`FIRN-ANFORDERUNGEN.md` 11: "no Turing-complete macro system") |
+| A macro language of its own | `comptime` and build scripts carry the weight; `macro` is plain token replacement (14.1.macro), no Turing-complete macro system |
 | `async`/`await` **as a language colour** | 7 -- replaced by `Io` as a parameter (`DESIGN_GOALS.md` 1) |
 | Overloading function names | it makes error messages and self-hosting harder |
 | Automatic dereferencing of anything but a struct pointer | `*p` stays explicit for scalars and for whole values. The exception: a field access `p.field` through `*T` / `*mut T` / `Gc[T]` (`self.n += 1`) dereferences once, because `(*self).n` is noise in every method -- `(*p).field` stays valid and means the same |
@@ -2459,6 +2459,12 @@ type 'T'* as soon as the template is instantiated.
 be computed, and so there is no growing `Vec[T]`
 (`docs/SELF_HOSTING.md` 4, item 2).
 
+`zero_of[T]()` (built the same way) is the value of `T` whose bytes are all zero:
+0, `false`, 0.0, the empty `str`, a struct of those. It is written with plain
+stores (no allocation) and needs `unsafe`, because a zeroed `&T` or `fn` value
+would be a null that safe code may follow. `Option` uses it for the unused
+payload of `None`.
+
 #### 14.1.comptime -- evaluation at compile time (round 12)
 
 `compiler/src/comptime.rs` **runs your own functions at compile time** -- with
@@ -2472,19 +2478,50 @@ const FAK10: i64 = fakultaet(10)      // 3628800, at compile time
 var feld: [u8; 120] = ...             // results serve as an array length
 ```
 
-**The scope:** integers and `bool`; `let`/`var`, assignment to local variables,
+**The scope:** integers, `bool`, floating point, arrays and structs as values;
+`let`/`var`, assignment to local variables and to their elements and fields,
 `if`/`else`, `while`, `for`, `break`, `continue`, `return`, blocks; all
 operators with short-circuiting for `&&`/`||`, conversions with correct
-truncation, calls (recursive ones included).
+truncation, calls (recursive ones included). An `f32` is rounded after every
+operation, like at run time. A `const` of a struct type has an address, so it
+is stored as an immutable `static`.
 
 **Limits that are enforced:** at most 2,000,000 executed statements and 64
 nested calls. Both end with a message including the source position -- a
 `comptime` must not hang the compiler (`tests/neg/comptime_endless.fi`).
 
-**Not possible:** pointers, arrays, structs, `syscall`, floating point, GC
-allocation. All of those need memory at compile time; that comes with `emit`. An
-attempt is reported, not compiled wrongly in silence
-(`tests/neg/comptime_ptr.fi`).
+**Not possible:** pointers, `syscall`, GC allocation. All of those need memory
+at compile time; that comes with `emit`. An attempt is reported, not compiled
+wrongly in silence (`tests/neg/comptime_ptr.fi`). Proof for floats and structs:
+`tests/7900_const_fn_float_struct.fi`.
+
+#### 14.1.macro -- `macro` declarations
+
+`macro name(p: expr, b: block) { body }` at the top level. It is a token pass
+right after lexing, in both compilers: a call `name(..)` is replaced by the body
+with the arguments in place of the parameters. An `expr` argument stays one
+operand, a `block` argument must be a `{ .. }`. Names the body binds with `let`,
+`var` or `for` are renamed per call. A macro is local to its file; a parameter
+cannot be used inside an f-string of the body. Self-expansion stops with an
+error. Proof: `tests/7902_macro_decl.fi`, `tests/neg/macro_arguments.fi`.
+
+#### 14.1.fields_of -- a loop over the fields of a struct
+
+`comptime for f in fields_of[T]() { .. }` is unrolled into one block per field
+of `T`, in declaration order, by a token pass after the macros. Inside the body
+`f.name` is the field name (a `str`, also as `{f.name}` in an f-string) and
+`value.(f)` is the field of `value`; any other use of `f` is an error. `T` is a
+`struct` declared in the same file, not a type parameter. Proof:
+`tests/7901_fields_of.fi`, `tests/neg/fields_of_*.fi`.
+
+#### 14.1.from_json -- `derive(Json)` reads, too
+
+Besides `to_json`, `#[derive(Json)]` gives a non-generic struct
+`T.from_json(str) -> derive_read.JsonReadError!T` when every field is an
+integer, a float, `bool`, `str` or another such struct of the same file.
+Errors: `BadSyntax`, `MissingField`, `WrongType`, `OutOfRange`; unknown members
+are ignored; integers beyond `i64` are refused. Proof:
+`tests/7903_derive_from_json.fi`, `tests/neg/derive_from_json_field.fi`.
 
 **`emit` has existed since round 13.** A `comptime { ... }` block at the top
 level builds **Firn source text** with `emit_roh("...")` and `emit_zahl(x)`,
@@ -3137,6 +3174,11 @@ reaches need not type-check (`Option[Vec[i32]]` is a valid type although some me
 Moving the only owning field out of a local without a `drop` (`return o.val`) ends the local; `unwrap`, `unwrap_or` and `or` of
 an `Option` with a move-only payload end their receiver the same way.
 
+
+## Compute kernels (`#[compute(N)]`, `--emit=spirv`) — firnc0 only
+
+`firnc --emit=spirv` translates the one `#[compute(N)]` function of a program to a SPIR-V compute shader. The attribute changes
+nothing in a native build. Signature, subset and the differences to the CPU: `compiler/src/spirv/README.md`.
 
 ## Contracts (`requires`, `ensures`, `#[no_panic]`) — firnc0 only
 

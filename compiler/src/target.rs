@@ -255,6 +255,16 @@ pub fn rodata() -> &'static str {
     }
 }
 
+/// The zero-filled writable section. PE has its own flag letters: the ELF form does not assemble
+/// for a Windows build.
+pub fn bss() -> &'static str {
+    if windows() {
+        ".section .bss,\"bw\""
+    } else {
+        ".section .bss,\"aw\",@nobits"
+    }
+}
+
 /// The section for a table that holds addresses. Without `--pic`
 /// exactly what stood there before.
 pub fn reloc_rodata() -> &'static str {

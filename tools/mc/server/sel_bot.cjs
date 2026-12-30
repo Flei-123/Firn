@@ -5,9 +5,9 @@
 const fs = require('fs')
 const path = require('path')
 const mc = require('/root/firn/tools/mcserver/node_modules/minecraft-protocol')
+const { createFence } = require('../botlib/fence.cjs')
 const [host, port, listPath, outDir] = process.argv.slice(2)
 const flat = require('./lang_text.cjs').chatFlattener(process.env.CMD_LANG)
-const FENCE_ID = 1000000
 const GIVE_UP_MS = 900000
 const PRESENCE = /^\S+ (joined|left) the game$/
 
@@ -22,9 +22,8 @@ class Bot {
     this.name = name
     this.events = slots.map((s) => ({ who: s.who, kind: s.kind, text: s.text, chat: [], pos: [], modes: [], tab: null }))
     this.presence = []
-    this.fences = 0
-    this.fenceDone = new Map()
     this.client = mc.createClient({ host, port: parseInt(port, 10), username: name, auth: 'offline', version: '1.20.1', hideErrors: true })
+    this.fence = createFence(this.client)
     this.spawned = new Promise((resolve) => this.client.once('position', resolve))
     this.listen()
   }
@@ -50,18 +49,8 @@ class Bot {
   }
 
   onTab(p) {
-    const fence = this.fenceDone.get(p.transactionId)
-    if (fence) { this.fenceDone.delete(p.transactionId); fence(); return }
     const e = this.events[p.transactionId - 1]
     if (e) e.tab = { start: p.start, length: p.length, matches: p.matches.map((m) => m.match) }
-  }
-
-  fence() {
-    const id = FENCE_ID + this.fences++
-    return new Promise((resolve) => {
-      this.fenceDone.set(id, resolve)
-      this.client.write('tab_complete', { transactionId: id, text: '/' })
-    })
   }
 
   act(i) {

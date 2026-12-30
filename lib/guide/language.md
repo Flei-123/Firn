@@ -179,6 +179,54 @@ fn main() {
 }
 ```
 
+A `const fn` also computes floats and whole structs. A struct `const` is an immutable `static`:
+
+```firn
+struct Point { x: i32, y: i32 }
+const fn corner(n: i32) -> Point { return Point { x: n, y: n * 2 } }
+const fn half(a: f64) -> f64 { return a / 2.0 }
+const P: Point = corner(3)
+const H: f64 = half(5.0)
+
+fn main() {
+    println(f"{P.x + P.y} {H}")
+}
+```
+
+```output
+9 2.5
+```
+
+`comptime for f in fields_of[T]()` copies its body once per field of `T`. Inside, only `f.name` (the field name as text) and `value.(f)` (the field) exist. `T` is a struct declared in the same file, not a type parameter.
+
+```firn
+struct Point { x: i32, y: i32 }
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    comptime for f in fields_of[Point]() { println(f"{f.name}={p.(f)}") }
+}
+```
+
+```output
+x=1
+y=2
+```
+
+`macro name(p: expr, b: block) { .. }` works on tokens: each call is replaced by the body. A macro is local to its file, names the body binds (`let`, `var`, `for`) never capture the caller's, and a parameter cannot be used inside an f-string of the body. Prefer a function wherever a function can do it.
+
+```firn
+macro unless(cond: expr, body: block) { if !(cond) body }
+
+fn main() {
+    unless(false, { println("3") })
+}
+```
+
+```output
+3
+```
+
 `const` and `static` exist only at the top level:
 
 ```firn-error
@@ -1375,6 +1423,23 @@ fn main() {
 firn
 3 2
 safe
+```
+
+For a struct of your own, `#[derive(Json)]` writes both directions. `T.from_json(text)` returns an error union (bad text, missing field, wrong type, number out of range); unknown members are ignored. It exists for a non-generic struct whose fields are integers, floats, `bool`, `str` or such structs declared in the same file.
+
+```firn
+#[derive(Json)]
+struct Point { x: i32, y: i32 }
+
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    let q = Point.from_json(p.to_json()) catch Point { x: 0, y: 0 }
+    println(f"{p.to_json()} {q.y}")
+}
+```
+
+```output
+{"x":1,"y":2} 2
 ```
 
 ### 12.6 HTTP
