@@ -91,6 +91,8 @@ Accounted for in a way that is not exact:
   and environment) through raw pointers is not seen. `std.env` is covered.
 * A generic function is checked for each instantiation; one that is never
   instantiated is not checked.
+* Tests cannot replace a resource yet (substitutes for clock, random and files
+  are the next step of r1866).
 * `assumes` is believed. `grep -rn 'assumes '` lists every place.
-* On Windows targets the parts of `std` that call Win32 through `extern fn`
-  report `ffi` instead of their resource.
+* On Windows targets the dialogs, the secret store and dynamic libraries of
+  `std` report `ffi`; environment, processes and time carry their resource.
