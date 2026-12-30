@@ -12,16 +12,16 @@ case "$STAGE" in stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_r
 fluid) BOT=bot_fluid.cjs; CHECK=check_fluid.cjs ;; place|support) BOT=bot_place.cjs; CHECK=check_place.cjs ;;
 *) echo "usage: rs_run.sh [stage1|stage2|fluid|place|support]"; exit 2 ;; esac
 # The long stage walks far and must not be disturbed by random ticks.
-VIEW=8; SIM=4; TICKS=3000; BOT_ARGS=""; RULES=""
+VIEW=8; SIM=4; TICKS=3000; BOT_ARGS=""; RULES=""; FIRN_ARGS=""; RULES_BOT=RuleBot
 case "$STAGE" in place|support)
-  VIEW=10; SIM=10; BOT_ARGS=${PLACE_FILTER:-}
+  VIEW=10; SIM=10; TICKS=48000; BOT_ARGS=${PLACE_FILTER:-}; FIRN_ARGS="--ops $RULES_BOT:4"
   # Console commands for BOTH servers. The daylight detector reads the sun, so it stands still at noon.
   RULES="gamerule randomTickSpeed 0|gamerule doTileDrops false|gamerule doWeatherCycle false|gamerule doDaylightCycle false|time set noon" ;;
 esac
 if [ "$STAGE" = support ]; then export PLACE_CASES="$TOOLS/support_cases.cjs"; RULES=${RULES/gamerule doTileDrops false|/}; fi
 W=$(mktemp -d)
 VPID=""; FPID=""
-cleanup() { exec 3>&- 4>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
+cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
 trap cleanup EXIT
 ERR=0
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
@@ -56,20 +56,13 @@ apply_rules() { local IFS='|' rule; for rule in $RULES; do echo "$rule" >&"$1"; 
 apply_rules 3
 node "$TOOLS/$BOT" 127.0.0.1 "$VPORT" $BOT_ARGS > "$W/vanilla.json" 2>"$W/vbot.err"
 # Started only now: its tick budget must not run out while the vanilla bot works.
+"$W/mcsrv" --port "$FPORT" --mode 1 --ticks "$TICKS" ${FIRN_ARGS} > "$W/f.out" 2>&1 &
+FPID=$!
+sleep 2
+# The Firn server takes the same rules from an operator that only sets them and leaves again.
 if [ -n "$RULES" ]; then
-  # Rules need a server console, which the dedicated server has; it reads the same properties as vanilla.
-  $FIRNC -o "$W/firnmc" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -5 "$W/err"; exit 1; }
-  mkdir -p "$W/firn"
-  sed "s/^server-port=.*/server-port=$FPORT/" "$W/vanilla/server.properties" > "$W/firn/server.properties"
-  mkfifo "$W/firn/in"; exec 4<>"$W/firn/in"
-  ( cd "$W/firn" && exec "$W/firnmc" nogui < "$W/firn/in" > "$W/f.out" 2>&1 ) &
-  FPID=$!
-  sleep 2
-  apply_rules 4
-else
-  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks "$TICKS" > "$W/f.out" 2>&1 &
-  FPID=$!
-  sleep 2
+  echo "$RULES" | tr '|' '\n' > "$W/rules.txt"
+  node "$TOOLS/cmd_bot.cjs" 127.0.0.1 "$FPORT" "$RULES_BOT" "$W/rules.txt" "$W/rules.json" 2>"$W/rbot.err" || { echo "  FAIL  set the rules on Firn"; head -5 "$W/rbot.err"; exit 1; }
 fi
 node "$TOOLS/$BOT" 127.0.0.1 "$FPORT" $BOT_ARGS > "$W/firn.json" 2>"$W/fbot.err"
 echo "vanilla:"; node "$TOOLS/$CHECK" "$W/vanilla.json" || ERR=1
