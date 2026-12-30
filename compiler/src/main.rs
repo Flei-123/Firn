@@ -185,6 +185,7 @@ mod bitrange;
 mod const_param;
 mod constbound;
 mod loadsink;
+mod cmpclone;
 mod loopentry;
 mod loopver;
 mod loopcarry;

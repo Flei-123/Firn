@@ -99,6 +99,8 @@ const PASSES: &[Late] = &[
         run: |f| crate::switchform::run(f),
         tidy: Tidy::BlocksAndInsts,
     },
+    // Behind `switchform`, which reads compare chains with their shared booleans.
+    Late { name: "cmpclone", applies: x86, skips_secret: true, run: |f| crate::cmpclone::run(f), tidy: Tidy::DeadInsts },
     // r806: the very last step, once per function. Earlier it would hide the checks from `bce`
     // and the range analysis, and from the inliner's size heuristic.
     Late {

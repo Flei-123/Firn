@@ -161,7 +161,9 @@ pub(super) fn immediate_consts(f: &Func) -> HashMap<Val, i64> {
                 Op::Bin(BinOp::Div, a, _) | Op::Bin(BinOp::Rem, a, _) => {
                     kill(*a, &mut bad);
                 }
-                Op::Bin(BinOp::Shl, a, _) | Op::Bin(BinOp::Shr, a, _) | Op::Bin(BinOp::Rotr32, a, _) | Op::Bin(BinOp::Rotl, a, _) => kill(*a, &mut bad),
+                // `shl`/`shr` load their value with `load_ext` too (`shift.rs`), which takes an
+                // immediate, so `1 << x` needs no register for the `1`.
+                Op::Bin(BinOp::Rotr32, a, _) | Op::Bin(BinOp::Rotl, a, _) => kill(*a, &mut bad),
                 Op::Cast { src, .. } => kill(*src, &mut bad),
                 // untouchable (SPEC §9.2): unchanged as at the base path
                 Op::Select { cond, a, b: b2 } => {
