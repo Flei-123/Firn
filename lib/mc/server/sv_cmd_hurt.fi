@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_hurt.fi -- /damage and /kill.
+
+import std.rt
+import std.text
+import brigadier.bmem as m
+import brigadier.text as tx
+import brigadier.exc as ex
+import brigadier.argtype as at
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_select
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.server.vitals.damage
+import mc.server.vitals.damage_kind
+import mc.server.vitals.viewers
+import mc.server.ent.ent_table
+
+export { hurt_register }
+
+const KILL_AMOUNT: f32 = 1000000000.0f
+const MSG_IMMUNE: str = "Target is invulnerable to the given damage type"
+
+fn kind_arg(c: *mut sv_cmd_state.Cmds, ctx: u64) -> i32 {
+    unsafe {
+        let v: *mut at.Value = cu.arg_of(c, ctx, "damageType")
+        if v as u64 == 0 as u64 { return damage_kind.GENERIC }
+        return damage_kind.find(text.field(tx.u16_to_str(&(*c).work, (*v).s), ":", 1))
+    }
+}
+
+fn entity_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str, err: *mut ex.Exc, out: *mut *mut ent_table.Entity) -> bool {
+    unsafe {
+        *out = 0 as *mut ent_table.Entity
+        if cu.arg_of(c, ctx, name) as u64 == 0 as u64 { return true }
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, name, sv_select.MSG_NO_PLAYER, &list, err) { return false }
+        let t: *mut sv_state.Session = cu.session_of(&list, 0)
+        *out = viewers.entity_of(sv_state.srv_dim((*c).srv, t), t)
+        return true
+    }
+}
+
+fn push_amount(b: *mut rt.Buf, v: f32) {
+    cu.push_fixed6(b, v as f64)
+    if v == (v as i64) as f32 { sv_send.push_str(b, ".0") }
+}
+
+fn h_damage(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "target", sv_select.MSG_NO_PLAYER, &list, err) { return 0 }
+        var by: *mut ent_table.Entity = 0 as *mut ent_table.Entity
+        if !entity_arg(c, ctx, "entity", err, &by) { return 0 }
+        let kind: i32 = kind_arg(c, ctx)
+        if kind < 0 { return cu.fail(c, err, "Unknown damage type") }
+        let amount: f32 = (*cu.arg_of(c, ctx, "amount")).f as f32
+        let t: *mut sv_state.Session = cu.session_of(&list, 0)
+        if !damage.hurt_player((*c).srv, t, kind, amount, by) { return cu.fail(c, err, MSG_IMMUNE) }
+        var b: rt.Buf = rt.buf_new()
+        sv_send.push_str(&b, "Applied ")
+        push_amount(&b, amount)
+        sv_send.push_str(&b, " damage to ")
+        cu.push_name(&b, t)
+        cu.reply_buf(c, &b)
+        rt.buf_free(&b)
+        return 1
+    }
+}
+
+fn kill_all(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64]) -> i32 {
+    let n: usize = m.arr_len[u64](list)
+    var i: usize = 0
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, "Killed ")
+    while i < n {
+        unsafe {
+            let t: *mut sv_state.Session = cu.session_of(list, i)
+            damage.hurt_player((*c).srv, t, damage_kind.GENERIC_KILL, KILL_AMOUNT, 0 as *mut ent_table.Entity)
+            if n == 1 { cu.push_name(&b, t) }
+        }
+        i = i + 1
+    }
+    if n != 1 {
+        rt.buf_push_dec_u64(&b, n as u64)
+        sv_send.push_str(&b, " entities")
+    }
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+    return n as i32
+}
+
+fn h_kill_self(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        m.arr_push[u64](&(*c).work, &list, (*c).cur as u64)
+        return kill_all(c, &list)
+    }
+}
+
+fn h_kill_targets(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", "No entity was found", &list, err) { return 0 }
+        return kill_all(c, &list)
+    }
+}
+
+fn hurt_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "damage target amount", h_damage)
+    cu.add(c, "damage target amount damageType", h_damage)
+    cu.add(c, "damage target amount damageType by entity", h_damage)
+    cu.add(c, "kill", h_kill_self)
+    cu.add(c, "kill targets", h_kill_targets)
+}
