@@ -20,10 +20,18 @@ const SPAWN_WAIT_MS = 4000
 const JOIN_TIMEOUT_MS = 120000
 
 const [host, portArg, filterArg] = process.argv.slice(2)
-const cases = buildCases(data, filterArg ? new RegExp(filterArg) : null)
+const cases = partOf(buildCases(data, filterArg ? new RegExp(filterArg) : null), process.env.PLACE_PART)
 const columns = Math.ceil(Math.sqrt(cases.length))
 const errors = []
 let base = null
+
+// "2/3" keeps the second third. Runs that litter items have to be split: the Firn server holds 2048 entities.
+function partOf(all, part) {
+  if (!part) return all
+  const [index, count] = part.split('/').map(Number)
+  const share = Math.ceil(all.length / count)
+  return all.slice((index - 1) * share, index * share)
+}
 
 // Serpentine walk, so every step is one cell and the server never calls it too fast.
 function cellOf(i) {
