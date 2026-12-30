@@ -15,5 +15,8 @@ Living entities. A mob is an `ent_table.Entity` whose `data` points to a `mob_re
   sun, zombie bite), `mob_run777.sh` (26.3 type ids and health), `tools/mc/server/path_oracle/run.sh` (path finding against the
   vanilla classes), `tests/6663_mc_mobdata.fi`. Load: `tools/mc/server/mob_perf.sh [mobs]` (tick time).
 
-Not simulated yet: swing animation, attribute packets, projectiles, leads, riding, taming. Mobs are saved in
-worlds the server generates itself, not in worlds read from a vanilla save.
+- Projectiles live next door in `server/proj/`; `tools/mc/server/mob_arms_run.sh` covers them and the armed species.
+
+Not simulated yet: enderman, slime, witch, wolf, horse; swimming and flying path finding (fish, squid, bat); villager trading,
+professions and beds; equipment packets (a skeleton's bow is not drawn by clients); mob sounds; swing animation, attribute packets,
+leads, riding, taming. Mobs are saved in worlds the server generates itself, not in worlds read from a vanilla save.

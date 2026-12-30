@@ -31,6 +31,9 @@ async function births(bot, species, ticks) {
 async function clear(bot) {
   await bot.cmd('gamerule doMobSpawning false')
   await bot.cmd('kill @e[type=!player]', 600)
+  // Firn's /kill does not reach mobs yet; peaceful removes the monsters on both, so the cap starts empty.
+  await bot.cmd('difficulty peaceful', 300)
+  await bot.cmd('difficulty easy')
 }
 
 async function measure(bot, ticks) {
@@ -48,6 +51,8 @@ async function lights(bot, block, filter) {
 async function darkness(bot, facts) {
   await bot.cmd('time set noon')
   facts.noon = await measure(bot, 200)
+  // Night falls with spawning already off, so that nothing is born before the measurement.
+  await clear(bot)
   await bot.cmd('time set midnight')
   facts.night = await measure(bot, 300)
   await clear(bot)

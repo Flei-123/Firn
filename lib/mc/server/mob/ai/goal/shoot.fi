@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/shoot.fi -- attacking with a bow (vanilla 1.20.1 RangedBowAttackGoal without the strafing): close
+// in until the target is within 15 blocks and seen, then draw and shoot.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+
+export { bow_goal }
+
+const RANGE_SQ: f64 = 225.0
+const DRAW_TICKS: i32 = 20
+const PAUSE: i32 = 40
+const PAUSE_HARD: i32 = 20
+const HARD: i32 = 3
+const REPATH: i32 = 10
+const ARROW_SPEED: f64 = 1.6
+// Vanilla AbstractArrow base damage of a mob's shot: 2 plus a little per difficulty level and noise.
+const BASE_DAMAGE: f64 = 2.0
+const DIFFICULTY_DAMAGE: f64 = 0.11
+const DAMAGE_NOISE: f64 = 0.57425
+// The arrow leaves this far below the eyes and aims at the lower third of the victim.
+const EYE_SHARE: f64 = 0.85
+// Added height per block of distance, against gravity.
+const LIFT: f64 = 0.2
+
+fn has_target(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) as u64 != 0 as u64 }
+}
+
+fn draw(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = DRAW_TICKS
+        (*mob_rec.mob_of(e)).flags = (*mob_rec.mob_of(e)).flags | mob_rec.FLAG_AGGRESSIVE
+        (*e).meta_dirty = true
+    }
+}
+
+fn lower(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*mob_rec.mob_of(e)).flags = (*mob_rec.mob_of(e)).flags & (0 - 1 - mob_rec.FLAG_AGGRESSIVE)
+        (*e).meta_dirty = true
+        nav.nav_stop(st.ai_of(e))
+    }
+}
+
+fn shoot(srv: *mut sv_state.Server, e: *mut ent_table.Entity, target: *mut ent_table.Entity) {
+    unsafe {
+        let level: i32 = (*sv_state.srv_root(srv)).cfg.difficulty
+        let from: [f64; 3] = [(*e).x, (*e).y + (*e).height * EYE_SHARE - 0.1, (*e).z]
+        let dx: f64 = (*target).x - from[0]
+        let dz: f64 = (*target).z - from[2]
+        let dy: f64 = (*target).y + (*target).height / 3.0 - from[1]
+        let noise: f64 = DAMAGE_NOISE * (ent_table.rng_unit(&(*srv).ents) - ent_table.rng_unit(&(*srv).ents))
+        let damage: f64 = BASE_DAMAGE + level as f64 * DIFFICULTY_DAMAGE + noise
+        let shot: proj_rec.Shot = proj_rec.Shot { owner_eid: (*e).eid, damage: damage, critical: false, pickup: false, stuck: false, stuck_ticks: 0 }
+        proj_launch.launch(srv, proj_rec.KIND_ARROW, from, [dx, dy + math.sqrt(dx * dx + dz * dz) * LIFT, dz], ARROW_SPEED,
+            (14 - level * 4) as f64, shot)
+    }
+}
+
+fn aim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid)
+        if p as u64 == 0 as u64 { return }
+        controls.look_at(st.ai_of(e), (*p).x, sense.eye_of(srv, p), (*p).z)
+        let dx: f64 = (*p).x - (*e).x
+        let dy: f64 = (*p).y - (*e).y
+        let dz: f64 = (*p).z - (*e).z
+        let seen: bool = sense.sees(srv, e, p)
+        if dx * dx + dy * dy + dz * dz > RANGE_SQ || !seen {
+            if ((*srv).game_time + (*e).eid as i64) % (REPATH as i64) == 0 { nav.nav_to(srv, e, (*p).x, (*p).y, (*p).z, 1, (*g).speed) }
+        } else {
+            nav.nav_stop(st.ai_of(e))
+        }
+        if (*g).timer > 0 { (*g).timer = (*g).timer - 1 }
+        if (*g).timer > 0 || !seen || dx * dx + dy * dy + dz * dz > RANGE_SQ { return }
+        shoot(srv, e, p)
+        var pause: i32 = PAUSE
+        if (*sv_state.srv_root(srv)).cfg.difficulty == HARD { pause = PAUSE_HARD }
+        (*g).timer = pause + DRAW_TICKS
+    }
+}
+
+fn bow_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, has_target)
+    g.start = draw
+    g.stop = lower
+    g.tick = aim
+    g.speed = speed
+    g.every_tick = true
+    return g
+}

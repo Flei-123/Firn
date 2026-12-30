@@ -17,7 +17,10 @@ const LOOT = {
   sheep: { mutton: [1, 2], wool: [1, 1] },
   zombie: { rotten_flesh: [0, 2] },
 }
-const RARE = ['iron_ingot', 'carrot', 'potato']
+// Rare zombie drops, and the weapon a vanilla zombie now and then carries (Firn mobs carry no equipment yet).
+// A vanilla zombie that carries equipment is worth up to 3 more per slot.
+const EQUIPPED_XP = 15
+const RARE = ['iron_ingot', 'carrot', 'potato', 'iron_sword', 'iron_shovel']
 // Highest experience of a kill. Orbs that merge on the spot are not announced, so single kills may read lower.
 const XP = { pig: 3, cow: 3, chicken: 3, sheep: 3, zombie: 5 }
 const MEAN_TOLERANCE = 0.75
@@ -59,7 +62,7 @@ function loot() {
     both(`loot ${species}: no other items`, (f) => [...new Set(f.loot[species].flatMap((k) => Object.keys(k.drops)))]
       .filter((n) => !Object.keys(items).some((i) => n === i || n.endsWith('_' + i)) && !(species === 'zombie' && RARE.includes(n))), (v) => v.length === 0)
     both(`loot ${species}: experience`, (f) => [...new Set(f.loot[species].filter((k) => !k.baby).map((k) => k.xp))].sort(),
-      (v) => v.every((xp) => within(xp, [0, XP[species]])) && v.includes(XP[species]))
+      (v) => v.every((xp) => within(xp, [0, XP[species] + (species === 'zombie' ? EQUIPPED_XP : 0)])) && v.includes(XP[species]))
   }
 }
 

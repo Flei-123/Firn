@@ -48,6 +48,8 @@ function tracker(client, data, state) {
       for (const m of d.metadata) meta(e, m)
     },
     entity_status: (d) => push('status', d.entityId, d.entityStatus),
+    explosion: (d) => push('explosion', 0, { blocks: d.affectedBlockOffsets.length }),
+    collect: (d) => push('collect', d.collectedEntityId, d.collectorEntityId),
     entity_velocity: (d) => push('velocity', d.entityId, d.velocity || { x: d.velocityX, y: d.velocityY, z: d.velocityZ }),
     entity_destroy: (d) => { for (const id of d.entityIds) { const e = entities.get(id); if (e) e.gone = true } },
     rel_entity_move: (d) => { const e = entities.get(d.entityId); if (e) move(e, d) },
@@ -61,6 +63,7 @@ function tracker(client, data, state) {
 function api(client, data, state, seen) {
   const bot = {
     sleep,
+    client,
     data,
     state,
     ...seen,
