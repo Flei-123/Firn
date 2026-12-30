@@ -38,6 +38,9 @@ final class MobApi {
         }
     }
 
+    // Item components are only bound with the data packs loaded; gen.sh takes the weapons from the data generator's report instead.
+    static void printWeapons() {}
+
     static void printAccessor(String name, String field, Object value) {
         EntityDataAccessor<?> a = (EntityDataAccessor<?>) value;
         MobDump.OUT.println("M " + name + " " + field + " " + a.id() + " " + EntityDataSerializers.getSerializedId(a.serializer()));

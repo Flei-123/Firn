@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mob_loot.fi -- what a mob drops, from the loot table records of its type (tools/mcgen/mobdata/gen_loot.py).
+
+import mc.mc_mobdata as md
+import mc.mc_registry
+import mc.server.ent.ent_item
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+
+export { drop_loot, drop_stack }
+
+const FLAG_PLAYER_KILL: i64 = 1
+
+fn drop_stack(srv: *mut sv_state.Server, e: *mut ent_table.Entity, name: str, count: i32) {
+    unsafe {
+        let item: i32 = mc_registry.reg_item_by_name(&(*srv).rs.reg, name.p as u64, name.n)
+        if item <= 0 || count <= 0 { return }
+        ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, item, count)
+    }
+}
+
+fn below(srv: *mut sv_state.Server, n: i64) -> i64 {
+    unsafe {
+        if n <= 1 { return 0 }
+        return (ent_table.rng_next(&(*srv).ents) % (n as u64)) as i64
+    }
+}
+
+fn give(srv: *mut sv_state.Server, e: *mut ent_table.Entity, data: *mut md.MobData, at: usize) {
+    unsafe {
+        let low: i64 = md.md_number(data, at, 2)
+        let high: i64 = md.md_number(data, at, 3)
+        let count: i64 = low + below(srv, high - low + 1)
+        var name: str = md.md_text(data, at, 1)
+        let cooked: str = md.md_text(data, at, 5)
+        // "-" marks a drop that does not change in the fire.
+        if (*mob_rec.mob_of(e)).fire_ticks > 0 && cooked.n > 1 { name = cooked }
+        drop_stack(srv, e, name, count as i32)
+    }
+}
+
+// One drop of the pool starting at record `at`; returns the record after the pool.
+fn pool(srv: *mut sv_state.Server, e: *mut ent_table.Entity, data: *mut md.MobData, at: usize) -> usize {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let allowed: bool = (md.md_number(data, at, 1) & FLAG_PLAYER_KILL) == 0 || (*m).player_credit > 0
+        let chance: f64 = md.md_number(data, at, 2) as f64 / md.FIXED_ONE
+        let lucky: bool = chance >= 1.0 || ent_table.rng_unit(&(*srv).ents) < chance
+        var picks: i64 = 0
+        var chosen: usize = 0
+        var next: usize = md.md_record(data, (*m).type_index, at)
+        while next != 0 && md.md_tag(data, next) == md.TAG_DROP {
+            picks = picks + 1
+            // Reservoir choice: every drop of the pool is equally likely.
+            if below(srv, picks) == 0 { chosen = next }
+            next = md.md_record(data, (*m).type_index, next)
+        }
+        if allowed && lucky && chosen != 0 { give(srv, e, data, chosen) }
+        return next
+    }
+}
+
+fn drop_loot(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        // Baby animals leave nothing behind, baby monsters do.
+        if (*m).grow_age < 0 && ((*mob_world.species_of(e)).flags & mob_species.SP_HOSTILE) == 0 as u32 { return }
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        var at: usize = md.md_record(&(*w).data, (*m).type_index, 0)
+        while at != 0 {
+            if md.md_tag(&(*w).data, at) == md.TAG_POOL {
+                at = pool(srv, e, &(*w).data, at)
+            } else {
+                at = md.md_record(&(*w).data, (*m).type_index, at)
+            }
+        }
+    }
+}

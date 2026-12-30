@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/combat/player_attack.fi -- a player hitting a mob (vanilla 1.20.1 Player.attack): cooldown, weapon, critical, sweep, knockback.
+
+import std.math
+import mc.mc_mobdata
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.inv.sv_inv
+import mc.server.mob.mob_damage
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_world
+import mc.server.sv_state
+import mc.server.use.use_hand
+import mc.server.vitals.damage_kind
+import mc.server.vitals.viewers
+
+export { attack, watch_hands }
+
+const BASE_DAMAGE: f64 = 1.0
+const BASE_SPEED: f64 = 4.0
+const TICKS_PER_SECOND: f64 = 20.0
+const STRONG: f64 = 0.9
+const CRIT_FACTOR: f64 = 1.5
+const SPRINT_KNOCKBACK: f64 = 0.5
+const SWEEP_DAMAGE: f32 = 1.0f
+const SWEEP_KNOCKBACK: f64 = 0.4
+const SWEEP_SIDE: f64 = 1.0
+const SWEEP_REACH_SQ: f64 = 9.0
+
+struct Blow {
+    damage: f64,
+    strength: f64,
+    sword: bool,
+}
+
+// Vanilla Player.tick: taking another item into the main hand starts the cooldown over.
+fn watch_hands(srv: *mut sv_state.Server) {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        var i: usize = 0
+        while i < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if sv_state.session_in(srv, s) {
+                let item: i32 = sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_MAIN))
+                if item != (*w).held_item[i] {
+                    (*w).held_item[i] = item
+                    (*w).swung_at[i] = (*srv).game_time
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// How far the swing has recharged, 0..1, and the clock restarts.
+fn recharge(srv: *mut sv_state.Server, s: *mut sv_state.Session, speed: f64) -> f64 {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        let slot: usize = viewers.slot_of(srv, s)
+        let waited: f64 = ((*srv).game_time - (*w).swung_at[slot]) as f64
+        (*w).swung_at[slot] = (*srv).game_time
+        return math.fmax(0.0, math.fmin(1.0, (waited + 0.5) / (TICKS_PER_SECOND / speed)))
+    }
+}
+
+fn weigh(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> Blow {
+    unsafe {
+        var blow: Blow = Blow { damage: BASE_DAMAGE, strength: 1.0, sword: false }
+        var speed: f64 = BASE_SPEED
+        let item: i32 = sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_MAIN))
+        if item > 0 {
+            let name: str = mob_items.item_name(srv, item)
+            var add: f64 = 0.0
+            var slow: f64 = 0.0
+            let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+            if mc_mobdata.md_weapon(&(*w).data, name, &add, &slow) {
+                blow.damage = blow.damage + add
+                speed = speed + slow
+            }
+            blow.sword = mob_items.ends_with(name, "_sword")
+        }
+        blow.strength = recharge(srv, s, speed)
+        blow.damage = blow.damage * (0.2 + blow.strength * blow.strength * 0.8)
+        return blow
+    }
+}
+
+// Everything next to the victim gets a little of a full sword swing.
+fn sweep(srv: *mut sv_state.Server, s: *mut sv_state.Session, me: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        let reach: f64 = SWEEP_SIDE + (*victim).width
+        var q: ent_index.Query = ent_index.query_box(&(*w).index, &(*srv).ents, (*victim).x - reach, (*victim).z - reach, (*victim).x + reach,
+            (*victim).z + reach)
+        while true {
+            let o: *mut ent_table.Entity = ent_index.query_next(&q)
+            if o as u64 == 0 as u64 { break }
+            if o as u64 == victim as u64 || !mob_rec.is_mob(o) { continue }
+            let dx: f64 = (*o).x - (*s).x
+            let dz: f64 = (*o).z - (*s).z
+            if math.fabs((*o).x - (*victim).x) > reach || math.fabs((*o).z - (*victim).z) > reach || dx * dx + dz * dz > SWEEP_REACH_SQ { continue }
+            mob_damage.knockback(o, SWEEP_KNOCKBACK, (*s).x, (*s).z)
+            mob_damage.hurt_mob(srv, o, damage_kind.PLAYER_ATTACK, SWEEP_DAMAGE, me)
+        }
+    }
+}
+
+fn attack(srv: *mut sv_state.Server, s: *mut sv_state.Session, victim: *mut ent_table.Entity) {
+    unsafe {
+        let me: *mut ent_table.Entity = viewers.entity_of(srv, s)
+        if me as u64 == 0 as u64 { return }
+        var blow: Blow = weigh(srv, s)
+        let strong: bool = blow.strength > STRONG
+        let sprinting: bool = (*s).vit.sprinting
+        let crit: bool = strong && !sprinting && !(*s).on_ground && (*s).vit.fall_distance > 0.0
+        if crit { blow.damage = blow.damage * CRIT_FACTOR }
+        if !mob_damage.hurt_mob(srv, victim, damage_kind.PLAYER_ATTACK, blow.damage as f32, me) { return }
+        if sprinting && strong {
+            // Pushed along the look direction of the attacker.
+            let yaw: f64 = (*s).yaw as f64 * math.PI() / 180.0
+            mob_damage.knockback(victim, SPRINT_KNOCKBACK, (*victim).x + math.sin(yaw), (*victim).z - math.cos(yaw))
+        }
+        if blow.sword && strong && !crit && !sprinting && (*s).on_ground { sweep(srv, s, me, victim) }
+    }
+}

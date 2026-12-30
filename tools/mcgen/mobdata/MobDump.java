@@ -57,5 +57,6 @@ public class MobDump {
             MobApi.printAttributes(name, type);
             accessors(name, cls);
         }
+        MobApi.printWeapons();
     }
 }

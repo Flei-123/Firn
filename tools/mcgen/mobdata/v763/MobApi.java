@@ -10,6 +10,9 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.Attribute;
@@ -42,7 +45,7 @@ final class MobApi {
             method(concrete, "defineSynchedData").invoke(entity);
             eye = (Float) method(concrete, "getEyeHeight", Pose.class, EntityDimensions.class).invoke(entity, Pose.STANDING, d);
         } catch (Exception e) {
-            MobDump.OUT.println("W eye height of " + nameOf(type) + " is the default: " + e + " " + e.getCause());
+            MobDump.OUT.println("X eye height of " + nameOf(type) + " is the default: " + e + " " + e.getCause());
         }
         return new float[] {d.width, d.height, eye};
     }
@@ -80,6 +83,18 @@ final class MobApi {
             if (!s.hasAttribute(a)) continue;
             String key = BuiltInRegistries.ATTRIBUTE.getKey(a).getPath();
             MobDump.OUT.println("A " + name + " " + key + " " + MobDump.fixed(s.getValue(a)));
+        }
+    }
+
+    // Main hand attack modifiers: damage adds to the player's 1, speed to 4.
+    static void printWeapons() {
+        for (Item item : BuiltInRegistries.ITEM) {
+            var mods = item.getDefaultAttributeModifiers(EquipmentSlot.MAINHAND);
+            double damage = 0, speed = 0;
+            for (var m : mods.get(Attributes.ATTACK_DAMAGE)) damage += m.getAmount();
+            for (var m : mods.get(Attributes.ATTACK_SPEED)) speed += m.getAmount();
+            if (damage == 0 && speed == 0) continue;
+            MobDump.OUT.println("W " + BuiltInRegistries.ITEM.getKey(item).getPath() + " " + MobDump.fixed(damage) + " " + MobDump.fixed(speed));
         }
     }
 

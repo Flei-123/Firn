@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/sheep.fi -- the sheep: coloured wool, shearing, and grazing to grow it back.
+
+import std.math
+import std.rt
+import mc.mc_registry
+import mc.server.ent.ent_item
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.inv.sv_inv
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_fx
+import mc.server.mob.mob_items
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.species.animal
+import mc.server.sv_block_sync
+import mc.server.sv_blocks
+import mc.server.sv_state
+import mc.server.use.use_hand
+
+export { sheep }
+
+const SHEARED: i32 = 16
+const COLOR_MASK: i32 = 15
+const WHITE: i32 = 0
+const PINK: i32 = 6
+const GRAZE_TICKS: i32 = 40
+// The bite happens this many ticks before the animation ends.
+const BITE_AT: i32 = 4
+const GRAZE_CHANCE_ADULT: i32 = 500
+const GRAZE_CHANCE_BABY: i32 = 25
+const GROWTH_PER_BITE: i32 = 1200
+
+fn wool_of(color: i32) -> str {
+    let names: [str; 16] = ["white_wool", "orange_wool", "magenta_wool", "light_blue_wool", "yellow_wool", "lime_wool", "pink_wool", "gray_wool",
+        "light_gray_wool", "cyan_wool", "purple_wool", "blue_wool", "brown_wool", "green_wool", "red_wool", "black_wool"]
+    return names[color as usize]
+}
+
+// Vanilla Sheep.getRandomSheepColor.
+fn random_color(srv: *mut sv_state.Server) -> i32 {
+    let r: i32 = sense.roll(srv, 100)
+    if r < 5 { return 15 }
+    if r < 10 { return 7 }
+    if r < 15 { return 8 }
+    if r < 18 { return 12 }
+    if sense.chance(srv, 500) { return PINK }
+    return WHITE
+}
+
+fn init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { (*mob_rec.mob_of(e)).variant = random_color(srv) }
+}
+
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe { mob_meta.put_byte(e, list, "DATA_WOOL_ID", (*mob_rec.mob_of(e)).variant, WHITE) }
+}
+
+fn block_id(srv: *mut sv_state.Server, name: str) -> i32 {
+    unsafe { return mc_registry.reg_block_by_name(&(*srv).rs.reg, name.p as u64, name.n) }
+}
+
+fn block_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    unsafe { return mc_registry.reg_block_of_state(&(*srv).rs.reg, sv_blocks.block_get(srv, x, y, z)) }
+}
+
+// Short grass was called "grass" before 1.20.3.
+fn is_tuft(srv: *mut sv_state.Server, block: i32) -> bool {
+    return block >= 0 && (block == block_id(srv, "grass") || block == block_id(srv, "short_grass"))
+}
+
+fn over_food(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    return is_tuft(srv, block_at(srv, x, y, z)) || block_at(srv, x, y - 1, z) == block_id(srv, "grass_block")
+}
+
+fn can_graze(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        var odds: i32 = GRAZE_CHANCE_ADULT
+        if (*mob_rec.mob_of(e)).grow_age < 0 { odds = GRAZE_CHANCE_BABY }
+        if !sense.chance(srv, odds) { return false }
+        return over_food(srv, math.floor((*e).x) as i32, math.floor((*e).y) as i32, math.floor((*e).z) as i32)
+    }
+}
+
+fn start_grazing(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { (*g).timer = GRAZE_TICKS }
+    mob_fx.status(srv, e, mob_fx.STATUS_EAT_GRASS)
+}
+
+fn grazing(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { unsafe { return (*g).timer > 0 } }
+
+fn regrow(e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*m).variant = (*m).variant & COLOR_MASK
+        // Grass speeds a lamb up, but the last step to adulthood stays with the clock.
+        if (*m).grow_age < 0 {
+            (*m).grow_age = (*m).grow_age + GROWTH_PER_BITE
+            if (*m).grow_age >= 0 { (*m).grow_age = 0 - 1 }
+        }
+        (*e).meta_dirty = true
+    }
+}
+
+fn graze(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = (*g).timer - 1
+        if (*g).timer != BITE_AT { return }
+        let x: i32 = math.floor((*e).x) as i32
+        let y: i32 = math.floor((*e).y) as i32
+        let z: i32 = math.floor((*e).z) as i32
+        if is_tuft(srv, block_at(srv, x, y, z)) {
+            sv_block_sync.sync_apply(srv, x, y, z, 0)
+        } else if block_at(srv, x, y - 1, z) == block_id(srv, "grass_block") {
+            sv_block_sync.sync_apply(srv, x, y - 1, z, mc_registry.reg_block_default_state(&(*srv).rs.reg, block_id(srv, "dirt")))
+        } else {
+            return
+        }
+        regrow(e)
+    }
+}
+
+fn graze_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK | st.FLAG_JUMP, can_graze)
+    g.can_continue = grazing
+    g.start = start_grazing
+    g.tick = graze
+    g.every_tick = true
+    return g
+}
+
+fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    animal.animal_goals(e, 1.25, 1.1, 1.1)
+    selector.add_goal(st.ai_of(e), 5, graze_goal())
+}
+
+fn interact(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, slot: i32) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let shears: i32 = mob_items.item_named(srv, "shears")
+        if shears <= 0 || sv_inv.slot_item(s, slot) != shears { return animal.feed(srv, s, e, slot) }
+        if ((*m).variant & SHEARED) != 0 || (*m).grow_age < 0 { return false }
+        (*m).variant = (*m).variant | SHEARED
+        (*e).meta_dirty = true
+        let wool: i32 = mob_items.item_named(srv, wool_of((*m).variant & COLOR_MASK))
+        ent_item.item_spawn(srv, (*e).x, (*e).y + 1.0, (*e).z, wool, 1 + sense.roll(srv, 3))
+        use_hand.hand_wear(srv, s, slot, 1)
+        return true
+    }
+}
+
+// A sheared or freshly dead sheep: the loot table has the mutton, the wool depends on colour and fleece.
+fn died(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if ((*m).variant & SHEARED) != 0 || (*m).grow_age < 0 { return }
+        ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, mob_items.item_named(srv, wool_of((*m).variant & COLOR_MASK)), 1)
+    }
+}
+
+fn sheep() -> mob_species.Species {
+    var sp: mob_species.Species = mob_species.species_default("sheep")
+    sp.food = "wheat"
+    sp.init = init
+    sp.goals = goals
+    sp.meta = meta
+    sp.interact = interact
+    sp.died = died
+    return sp
+}
