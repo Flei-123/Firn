@@ -19,19 +19,10 @@ struct_oracle WgStructureBlockOracle WgTemplateEntities WgSurfaceOracle WgCarve 
 run_probe() {
     "$W/village_probe" "$1" "$2" $CHUNKS >"$3" || { echo "  FAIL  village_probe"; head -5 "$3"; exit 1; }
 }
-# compare <dump> <terrain|full>; runs in the work dir, where vanilla may write its logs.
-compare() {(
-    cd "$W"
-    "$JDK25/bin/java" -XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic \
-        -Dwg.ftdir="$W/data/placed_feature" -Dwg.tags="$W/data/tags/blocks" -Dwg.features=dir \
-        -cp "$CP" net.minecraft.world.level.levelgen.WgStructureBlockOracle "$1" "$2" 2>"$W/jerr" | grep -v WARN
-    exit ${PIPESTATUS[0]}
-)}
-
 # check <stage> <label>
 check() {
     run_probe "$W/data" "$1" "$W/got_$1.txt"
-    if compare "$W/got_$1.txt" "$1" >"$W/report_$1.txt"; then
+    if oracle_blocks "$W/got_$1.txt" "$1" >"$W/report_$1.txt"; then
         grep ']: chunks \|^chunks ' "$W/report_$1.txt" | sed "s/.*chunks /  ok    $2: chunks /"
     else
         echo "  FAIL  $2"; grep -E "Exception|Caused|KIND |chunks " "$W/report_$1.txt" | head -20 | cut -c1-200; ERR=1
@@ -48,7 +39,7 @@ cp -r "$W/data" "$W/bad"
 for f in "$W"/bad/processor_list/*.json; do echo '{"processors":[]}' >"$f"; done
 run_probe "$W/bad" full "$W/bad.txt"
 # Red only counts with reported differences: a crashing oracle is not a detected change.
-if ! compare "$W/bad.txt" full >"$W/bad_report.txt" && grep -q 'WRONG ' "$W/bad_report.txt"; then
+if ! oracle_blocks "$W/bad.txt" full >"$W/bad_report.txt" && grep -q 'WRONG ' "$W/bad_report.txt"; then
     echo "  ok    negative control goes red ($(grep -c 'WRONG ' "$W/bad_report.txt") reported differences)"
 else
     echo "  FAIL  negative control shows no difference"; ERR=1

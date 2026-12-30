@@ -114,4 +114,4 @@ function wireOf(c) {
   }
 }
 
-module.exports = { startBot }
+module.exports = { startBot, stateName }

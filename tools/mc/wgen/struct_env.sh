@@ -33,3 +33,13 @@ struct_oracle() {
         || { echo "  FAIL  compile oracle"; head -20 "$W/err"; exit 1; }
     CP="$W/c:$CP"
 }
+
+# oracle_blocks <dump> <terrain|full>: WgStructureBlockOracle against a dump; needs struct_data and struct_oracle. It runs in the
+# work dir, where vanilla may write its logs.
+oracle_blocks() {(
+    cd "$W"
+    "$JDK25/bin/java" -XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic \
+        -Dwg.ftdir="$W/data/placed_feature" -Dwg.tags="$W/data/tags/blocks" -Dwg.features=dir \
+        -cp "$CP" net.minecraft.world.level.levelgen.WgStructureBlockOracle "$1" "$2" 2>"$W/jerr" | grep -v WARN
+    exit ${PIPESTATUS[0]}
+)}

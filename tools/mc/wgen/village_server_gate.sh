@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# tools/mc/wgen/village_server_gate.sh -- a village as the Firn server delivers it against the real 1.20.1 server with the same seed:
-# block states, block entities and chest content of 5x5 chunks. Env: VILLAGE_SEED, VILLAGE_AT="cx cz", KEEP=<dir>
+# tools/mc/wgen/village_server_gate.sh -- a village as the Firn server delivers it, 5x5 chunks: block entities and chest content
+# against the real 1.20.1 server with the same seed, every block state against the vanilla generator (WgStructureBlockOracle).
+# Env: VILLAGE_SEED, VILLAGE_AT="cx cz", KEEP=<dir>
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-ROOT=$(pwd)
 FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
-export FIRNLIB="$ROOT/lib"
-JARS=${MC_JARS:-/root/.w5/jars}
+. tools/mc/wgen/struct_env.sh
 SEED=${VILLAGE_SEED:-5}
 export VILLAGE_AT=${VILLAGE_AT:-"-13 -29"}
-W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
 trap cleanup EXIT
@@ -18,8 +16,20 @@ free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1"
 VPORT=$(free_port)
 
 $FIRNC -o "$W/firnmc-server" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -5 "$W/err"; exit 1; }
-cp -r tools/mcgen/worldgen/1.20.1 "$W/data"
-bash tools/mc/wgen/extract_struct_data.sh "$JARS/server-1.20.1.jar" "$W/data" || { echo "  FAIL  extract structure data"; exit 1; }
+struct_probe village_probe
+struct_data
+struct_oracle WgStructureBlockOracle WgTemplateEntities WgSurfaceOracle WgCarve WgFeatures WgVanilla
+# The same 5x5 chunks village_bot.cjs compares.
+read -r CX CZ <<<"$VILLAGE_AT"
+TARGETS=""
+for x in $(seq $((CX - 2)) $((CX + 2))); do for z in $(seq $((CZ - 2)) $((CZ + 2))); do TARGETS="$TARGETS $SEED:$x:$z"; done; done
+"$W/village_probe" "$W/data" full $TARGETS >"$W/probe.txt" || { echo "  FAIL  village_probe"; head -5 "$W/probe.txt"; exit 1; }
+
+# blocks_match <client json> <report>: the delivered block states against the vanilla generator.
+blocks_match() {
+    node tools/mc/wgen/village_dump.cjs "$1" "$W/probe.txt" >"$1.dump" || { echo "  FAIL  dump of $1"; exit 1; }
+    oracle_blocks "$1.dump" full >"$2"
+}
 
 # properties <dir> <port> <level-type>. The watchdog is off: a loaded machine takes over a minute to generate the village.
 properties() {
@@ -56,7 +66,7 @@ firn() {
     echo "worldgen-data=$2" >>"$W/$1/server.properties"
     ( cd "$W/$1" && exec "$W/firnmc-server" nogui </dev/null >server.out 2>&1 ) &
     FPID=$!
-    for _ in $(seq 1 100); do grep -aq 'Done (' "$W/$1/server.out" 2>/dev/null && break; sleep 0.2; done
+    for _ in $(seq 1 600); do grep -aq 'Done (' "$W/$1/server.out" 2>/dev/null && break; sleep 0.5; done
     grep -aq 'Done (' "$W/$1/server.out" || { echo "  FAIL  firn server start"; tail -5 "$W/$1/server.out"; exit 1; }
     node tools/mc/wgen/village_bot.cjs 127.0.0.1 "$port" >"$W/$1.json" 2>"$W/$1.bot.err" || { echo "  FAIL  bot on firn"; head -5 "$W/$1.bot.err"; tail -5 "$W/$1/server.out"; exit 1; }
     kill "$FPID" 2>/dev/null; wait "$FPID" 2>/dev/null; FPID=""
@@ -65,6 +75,11 @@ firn() {
 firn firn "$W/data"
 echo "firn vs vanilla:"
 node tools/mc/wgen/check_village.cjs "$W/firn.json" "$W/vanilla.json" || ERR=1
+if blocks_match "$W/firn.json" "$W/oracle.txt"; then
+    grep '^chunks \|]: chunks ' "$W/oracle.txt" | sed 's/.*chunks /  ok    delivered blocks = vanilla generator: chunks /'
+else
+    echo "  FAIL  delivered blocks differ from the vanilla generator"; grep -E 'Exception|KIND |chunks ' "$W/oracle.txt" | head -12 | cut -c1-200; ERR=1
+fi
 grep -a 'worldgen:' "$W/firn/server.out" | sort | uniq -c | head -5
 
 # Negative control: without the village processors and with a single roll per chest the comparison must fail.
@@ -74,7 +89,13 @@ sed -i 's/"rolls": {/"bonus_rolls": 0.0, "rolls": 1, "unused": {/' "$W"/bad/loot
 firn skewed "$W/bad"
 echo "negative control (skewed data must fail):"
 node tools/mc/wgen/check_village.cjs "$W/skewed.json" "$W/vanilla.json" >"$W/bad.report"
-if [ $? -eq 1 ]; then echo "  ok    skew detected:"; grep 'differences:' "$W/bad.report"; else echo "  FAIL  skew not detected"; ERR=1; fi
-[ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$W"/*.json "$W"/*.err "$W"/firn/server.out "$KEEP"/ 2>/dev/null
+if [ $? -eq 1 ]; then echo "  ok    chest skew detected:"; grep 'differences:' "$W/bad.report"; else echo "  FAIL  chest skew not detected"; ERR=1; fi
+# Red only counts with reported differences: a crashing oracle is not a detected change.
+if ! blocks_match "$W/skewed.json" "$W/bad_oracle.txt" && grep -q 'WRONG ' "$W/bad_oracle.txt"; then
+    echo "  ok    block skew detected ($(grep -c 'WRONG ' "$W/bad_oracle.txt") reported differences)"
+else
+    echo "  FAIL  block skew not detected"; ERR=1
+fi
+[ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$W"/*.json "$W"/*.err "$W"/*.txt "$W"/firn/server.out "$KEEP"/ 2>/dev/null
 [ $ERR = 0 ] && echo "RESULT mc-village-server: ok" || echo "RESULT mc-village-server: FAIL"
 exit $ERR

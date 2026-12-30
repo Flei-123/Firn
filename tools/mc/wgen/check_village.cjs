@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// usage: check_village.cjs <got.json> <vanilla.json> -- exit 1 on any difference in blocks, block entities or chest content.
+// usage: check_village.cjs <got.json> <vanilla.json> -- exit 1 on any difference in block entities or chest content. Blocks are only
+// counted here: two runs of the real server already differ from each other (features depend on the order chunks are generated in),
+// so the gate judges them with the vanilla generator (oracle).
 'use strict'
 const fs = require('fs')
 const path = require('path')
@@ -32,7 +34,7 @@ for (const [at, want] of Object.entries(ref.chests)) {
 }
 const filled = Object.values(ref.chests).filter((s) => s && s.some(Boolean)).length
 console.log(`  compared ${Object.keys(ref.chunks).length} chunks (${built} non-air blocks), ${Object.keys(ref.chests).length} chests (${filled} filled)`)
-console.log(`  differences: ${blocks} blocks, ${entities} block entities, ${chests} chests`)
+console.log(`  differences: ${entities} block entities, ${chests} chests (${blocks} blocks differ from this vanilla run, see the oracle)`)
 for (const [pair, n] of [...pairs].sort((x, y) => y[1] - x[1]).slice(0, 12)) console.log(`    ${n}x ${pair}`)
 if (!filled) { console.log('  FAIL  no filled chest to compare'); process.exit(2) }
-process.exit(blocks + entities + chests ? 1 : 0)
+process.exit(entities + chests ? 1 : 0)
