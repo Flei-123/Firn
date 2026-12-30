@@ -90,6 +90,7 @@ gate_structures() {
     [ $ERR = 0 ] && echo "  ok    structures covered: $(grep -o ']: start [-0-9]* [a-z_]*' "$W/report_full.txt" \
         | awk '{print $NF}' | sort | uniq -c | tr -s ' \n' ' ')"
     cp -r "$W/data" "$W/bad"
-    for f in "$@"; do sed -i -E 's/("salt": *)([0-9]+)/\11\2/' "$W/bad/structure_set/$f.json"; done
+    # Ring placements ignore the salt, so their gate moves another number (NUDGE=distance).
+    for f in "$@"; do sed -i -E "s/(\"${NUDGE:-salt}\": *)([0-9]+)/\11\2/" "$W/bad/structure_set/$f.json"; done
     expect_red "$W/bad" $chunks
 }

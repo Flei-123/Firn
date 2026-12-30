@@ -28,6 +28,10 @@ final class WgCodePieces {
     }
 
     static void settle(StructurePiece piece, WgFeatures.Region region, long seed, int index, int step) throws Exception {
+        // A chest or spawner lies in one chunk; the flag only matters because the oracle decorates a chunk again
+        // for the next target.
+        forget(piece, "StrongholdPieces$ChestCorridor", "hasPlacedChest");
+        forget(piece, "StrongholdPieces$PortalRoom", "hasPlacedSpawner");
         if (piece instanceof SwampHutPiece) {
             // Mobs do not change blocks; entities() lists them.
             set(SwampHutPiece.class, piece, "spawnedWitch", true);
@@ -83,6 +87,11 @@ final class WgCodePieces {
         String place = (x * 1000L + 500) + " " + pos.getY() * 1000L + " " + (z * 1000L + 500) + " 0 ";
         out.add(place + "witch");
         out.add(place + "cat");
+    }
+
+    // The stronghold piece classes are not visible from here.
+    private static void forget(StructurePiece piece, String type, String flag) throws Exception {
+        if (piece.getClass().getName().endsWith("." + type)) set(piece.getClass(), piece, flag, false);
     }
 
     private static int get(StructurePiece piece) throws Exception {

@@ -10,6 +10,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Predicate;
+import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -39,7 +40,7 @@ public class WgStructureBlockOracle {
             "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
             "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
-            "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean");
+            "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -196,6 +197,8 @@ public class WgStructureBlockOracle {
                 dumps.add(current);
             } else if (p[0].equals("loot")) {
                 current.loot.add(line.substring(5));
+            } else if (p[0].equals("spawner")) {
+                current.loot.add(line.substring(8));
             } else if (p[0].equals("entity")) {
                 current.entities.add(line.substring(7));
             } else if (current != null) {
@@ -276,7 +279,15 @@ public class WgStructureBlockOracle {
                     + new ResourceLocation(tag.getString("LootTable")).getPath());
         }
         Set<String> got = new TreeSet<>();
-        for (String line : dump.loot) if (line.split(" ").length == 5) got.add(line);
+        // Spawners travel along as "x y z type", containers as "x y z seed table".
+        for (var entry : region.blockEntities.entrySet()) {
+            BlockPos pos = entry.getKey();
+            if (pos.getX() >> 4 != dump.cx || pos.getZ() >> 4 != dump.cz) continue;
+            if (!(entry.getValue() instanceof SpawnerBlockEntity spawner)) continue;
+            var next = spawner.saveWithoutMetadata().getCompound("SpawnData").getCompound("entity").getString("id");
+            want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + new ResourceLocation(next).getPath());
+        }
+        for (String line : dump.loot) got.add(line);
         totals.containers += want.size();
         if (want.equals(got)) return;
         totals.wrongContainers++;

@@ -20,7 +20,7 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
 ## Limits
 
 - Ported: villages, pillager outpost (jigsaw), buried treasure, desert pyramid, jungle temple, swamp hut
-  (`code/`), igloo, shipwreck, ocean ruin, ruined portal (`tmpl/`). The other structure types do not start and end the weighted draw.
+  (`code/`), stronghold (`code/stronghold/`), igloo, shipwreck, ocean ruin, ruined portal (`tmpl/`). The other structure types do not start and end the weighted draw.
 - Archaeology loot of suspicious sand and gravel is not recorded, so brushing finds nothing.
 - Stair, fence and wall connection rules exist twice: here (`tmpl/tp_connect`, `tp_wall`) and in the server (`block/bk_stairs`,
   `block/bk_connect`), which works on its own state table.
@@ -35,6 +35,6 @@ The data is extracted from the user's own jar (`tools/mc/wgen/extract_struct_dat
 - `tools/mc/wgen/structure_gate.sh`: which chunks may start a structure.
 - `tools/mc/wgen/start_gate.sh`: starts, pieces, junctions and ring positions.
 - `tools/mc/wgen/village_gate.sh`: generated village chunks block by block.
-- `tools/mc/wgen/landmark_gate.sh`, `template_gate.sh`, `ruined_portal_gate.sh`: the code-built and the template
+- `tools/mc/wgen/landmark_gate.sh`, `stronghold_gate.sh`, `template_gate.sh`, `ruined_portal_gate.sh`: the code-built and the template
   structures block by block.
 - `tools/mc/wgen/village_server_gate.sh`: the same village as the server delivers it, with its chests, against the real server.

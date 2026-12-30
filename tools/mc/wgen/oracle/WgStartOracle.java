@@ -21,7 +21,7 @@ public class WgStartOracle {
     static final List<String> NAMES = List.of(
             "buried_treasure", "desert_pyramid", "igloo", "jungle_pyramid", "ocean_ruin_cold", "ocean_ruin_warm",
             "pillager_outpost", "ruined_portal", "ruined_portal_desert", "ruined_portal_jungle", "ruined_portal_mountain",
-            "ruined_portal_ocean", "ruined_portal_swamp", "shipwreck", "shipwreck_beached", "swamp_hut",
+            "ruined_portal_ocean", "ruined_portal_swamp", "shipwreck", "shipwreck_beached", "stronghold", "swamp_hut",
             "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
 
     public static void main(String[] args) throws Exception {
