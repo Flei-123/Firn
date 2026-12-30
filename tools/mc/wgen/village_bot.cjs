@@ -64,7 +64,11 @@ async function openChest(bot, at, sequence) {
 async function main() {
   const bot = await startBot('BoxBot')
   const chunks = new Map()
+  const seen = []
+  bot.c.on('position', (p) => seen.push(`position ${p.x} ${p.y} ${p.z}`))
+  bot.c.on('system_chat', (p) => seen.push(`chat ${p.content}`))
   bot.c.on('map_chunk', (p) => {
+    seen.push(`chunk ${p.x},${p.z}`)
     if (!inTarget(p.x, p.z)) return
     const entities = p.blockEntities.map((e) => `${p.x * 16 + e.x},${e.y},${p.z * 16 + e.z}:${e.type}`).sort()
     chunks.set(`${p.x},${p.z}`, { states: decode(p), entities })
@@ -74,7 +78,7 @@ async function main() {
   await teleport(bot, CX * 16 + 8, VIEW_Y, CZ * 16 + 8)
   const wanted = (2 * RADIUS + 1) ** 2
   for (let i = 0; i < 1800 && chunks.size < wanted; i++) await sleep(100)
-  if (chunks.size < wanted) throw new Error(`only ${chunks.size} of ${wanted} chunks arrived`)
+  if (chunks.size < wanted) throw new Error(`only ${chunks.size} of ${wanted} chunks arrived; ${bot.w.errors.join('; ')}\n${seen.slice(-12).join('\n')}`)
   const chests = {}
   let sequence = 0
   for (const at of chestPositions(chunks).slice(0, MAX_CHESTS)) chests[`${at.x},${at.y},${at.z}`] = await openChest(bot, at, ++sequence)
