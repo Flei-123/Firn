@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MPL-2.0
+// The least fixed point of the sets over the call graph, in layers, visiting in
+// the order of compiler/src/effects/solve.rs so that both name the same chains.
+
+import vec
+import effectset
+import effectorigin
+import effectsums
+import effectgraph
+
+export { solve }
+
+// What one layer found; applied after the whole layer.
+struct Updates {
+    // function; `set` != 0: an effect, else the descriptor parameter `param`
+    who: Vec[u32],
+    set: Vec[u32],
+    param: Vec[u32],
+    kind: Vec[u32],
+    a: Vec[u64],
+    b: Vec[u64],
+    pos: Vec[u64],
+}
+
+fn updates_new() -> Updates {
+    return Updates { who: vec_new[u32](), set: vec_new[u32](), param: vec_new[u32](), kind: vec_new[u32](),
+        a: vec_new[u64](), b: vec_new[u64](), pos: vec_new[u64]() }
+}
+
+fn updates_free(u: *mut Updates) {
+    unsafe {
+        vec_free[u32](&(*u).who)
+        vec_free[u32](&(*u).set)
+        vec_free[u32](&(*u).param)
+        vec_free[u32](&(*u).kind)
+        vec_free[u64](&(*u).a)
+        vec_free[u64](&(*u).b)
+        vec_free[u64](&(*u).pos)
+    }
+}
+
+fn push(u: *mut Updates, who: u32, set: u32, why: effectsums.Why) {
+    unsafe {
+        vec_push[u32](&(*u).who, who)
+        vec_push[u32](&(*u).set, set)
+        vec_push[u32](&(*u).param, 0)
+        vec_push[u32](&(*u).kind, why.kind)
+        vec_push[u64](&(*u).a, why.a)
+        vec_push[u64](&(*u).b, why.b)
+        vec_push[u64](&(*u).pos, why.pos)
+    }
+}
+
+fn apply(u: *mut Updates, s: *mut effectsums.Sums) -> bool {
+    var changed: bool = false
+    unsafe {
+        var k: usize = 0
+        while k < vec_len[u32](&(*u).who) {
+            let who: usize = vec_at[u32](&(*u).who, k) as usize
+            let set: u32 = vec_at[u32](&(*u).set, k)
+            if set == 0 {
+                if effectsums.add_fd(s, who, vec_at[u32](&(*u).param, k)) { changed = true }
+            } else {
+                let why: effectsums.Why = effectsums.Why { kind: vec_at[u32](&(*u).kind, k),
+                    a: vec_at[u64](&(*u).a, k), b: vec_at[u64](&(*u).b, k), pos: vec_at[u64](&(*u).pos, k) }
+                if effectsums.add(s, who, set, why) { changed = true }
+            }
+            k = k + 1
+        }
+    }
+    return changed
+}
+
+fn solve(g: *mut effectgraph.Graph, s: *mut effectsums.Sums) {
+    effectgraph.scan(g, s)
+    while true {
+        while step(g, s) {}
+        if !settle(g, s) { return }
+    }
+}
+
+// The origin of argument `k` of call site `at`.
+fn argument(g: *mut effectgraph.Graph, at: usize, k: u32) -> effectorigin.Origin {
+    unsafe {
+        if k >= vec_at[u32](&(*g).site_args, at) {
+            return effectorigin.Origin { kind: effectorigin.OTHER, value: 0 }
+        }
+        let i: usize = (vec_at[u32](&(*g).site_arg, at) + k) as usize
+        return effectorigin.Origin { kind: vec_at[u32](&(*g).arg_kind, i), value: vec_at[u64](&(*g).arg_value, i) }
+    }
+}
+
+fn step(g: *mut effectgraph.Graph, s: *mut effectsums.Sums) -> bool {
+    var u: Updates = updates_new()
+    defer updates_free(&u)
+    unsafe {
+        var at: usize = 0
+        while at < vec_len[u32](&(*g).site_fn) {
+            follow(g, s, &u, at)
+            at = at + 1
+        }
+    }
+    return apply(&u, s)
+}
+
+// Everything call site `at` passes on to its function.
+fn follow(g: *mut effectgraph.Graph, s: *mut effectsums.Sums, u: *mut Updates, at: usize) {
+    unsafe {
+        let i: u32 = vec_at[u32](&(*g).site_fn, at)
+        let callee: u32 = vec_at[u32](&(*g).site_callee, at)
+        let pos: u64 = vec_at[u64](&(*g).site_pos, at)
+        let own: u32 = effectsums.set_of(s, i as usize)
+        let new: u32 = effectsums.set_of(s, callee as usize) & (own ^ effectset.ALL)
+        if new != 0 {
+            push(u, i, new, effectsums.Why { kind: effectsums.W_CALL, a: callee as u64, b: 0, pos: pos })
+        }
+        let fds: u32 = effectsums.fds_of(s, callee as usize)
+        var k: u32 = 0
+        while k < effectgraph.MAX_FD_PARAM {
+            if (fds & (1 << k)) != 0 { pass(u, i, argument(g, at, k), descriptor_why(callee, argument(g, at, k), pos)) }
+            k = k + 1
+        }
+    }
+}
+
+fn descriptor_why(callee: u32, origin: effectorigin.Origin, pos: u64) -> effectsums.Why {
+    var fd: u64 = effectsums.NO_FD
+    if origin.kind == effectorigin.CONST { fd = origin.value }
+    return effectsums.Why { kind: effectsums.W_DESCRIPTOR, a: callee as u64, b: fd, pos: pos }
+}
+
+// What handing a descriptor of this origin on means for function `i`.
+fn pass(u: *mut Updates, i: u32, origin: effectorigin.Origin, why: effectsums.Why) {
+    if origin.kind == effectorigin.CONST {
+        if (origin.value as i64) < 0 { return }
+        if origin.value <= 2 {
+            push(u, i, effectset.CONSOLE, why)
+        } else {
+            push(u, i, effectset.UNKNOWN, why)
+        }
+    } else if origin.kind == effectorigin.PARAM && origin.value < effectgraph.MAX_FD_PARAM as u64 {
+        push(u, i, 0, why)
+        unsafe { vec_set[u32](&(*u).param, vec_len[u32](&(*u).param) - 1, origin.value as u32) }
+    } else if origin.kind == effectorigin.OTHER || origin.kind == effectorigin.PARAM {
+        push(u, i, effectset.UNKNOWN, why)
+    }
+}
+
+// A descriptor that a call returned is accounted for if that function reaches
+// something that hands out descriptors. Decided when the sets are complete.
+fn settle(g: *mut effectgraph.Graph, s: *mut effectsums.Sums) -> bool {
+    var u: Updates = updates_new()
+    defer updates_free(&u)
+    unsafe {
+        var f: u32 = 0
+        var own: usize = 0
+        var at: usize = 0
+        while own < vec_len[u32](&(*g).ret_fn) || at < vec_len[u32](&(*g).site_fn) {
+            // per function: its own descriptor calls first, then what it passes on
+            var next_own: u32 = effectgraph.NONE
+            var next_site: u32 = effectgraph.NONE
+            if own < vec_len[u32](&(*g).ret_fn) { next_own = vec_at[u32](&(*g).ret_fn, own) }
+            if at < vec_len[u32](&(*g).site_fn) { next_site = vec_at[u32](&(*g).site_fn, at) }
+            if next_own <= next_site {
+                settle_own(g, s, &u, own)
+                own = own + 1
+            } else {
+                settle_site(g, s, &u, at)
+                at = at + 1
+            }
+        }
+    }
+    return apply(&u, s)
+}
+
+// Has the function with this interned name handed out descriptors?
+fn creates(g: *mut effectgraph.Graph, s: *mut effectsums.Sums, name: u32) -> bool {
+    let callee: u32 = effectgraph.function_of(g, name)
+    if callee == effectgraph.NONE { return false }
+    return (effectsums.set_of(s, callee as usize) & (effectset.FS | effectset.NET | effectset.PROCESS)) != 0
+}
+
+fn settle_own(g: *mut effectgraph.Graph, s: *mut effectsums.Sums, u: *mut Updates, at: usize) {
+    unsafe {
+        if creates(g, s, vec_at[u32](&(*g).ret_callee, at)) { return }
+        push(u, vec_at[u32](&(*g).ret_fn, at), effectset.UNKNOWN, effectsums.Why { kind: effectsums.W_SYSCALL_FD,
+            a: vec_at[u64](&(*g).ret_nr, at), b: 0, pos: vec_at[u64](&(*g).ret_pos, at) })
+    }
+}
+
+fn settle_site(g: *mut effectgraph.Graph, s: *mut effectsums.Sums, u: *mut Updates, at: usize) {
+    unsafe {
+        let callee: u32 = vec_at[u32](&(*g).site_callee, at)
+        let fds: u32 = effectsums.fds_of(s, callee as usize)
+        var k: u32 = 0
+        while k < effectgraph.MAX_FD_PARAM {
+            if (fds & (1 << k)) != 0 {
+                let origin: effectorigin.Origin = argument(g, at, k)
+                if origin.kind == effectorigin.RETURNED && !creates(g, s, origin.value as u32) {
+                    push(u, vec_at[u32](&(*g).site_fn, at), effectset.UNKNOWN,
+                        descriptor_why(callee, origin, vec_at[u64](&(*g).site_pos, at)))
+                }
+            }
+            k = k + 1
+        }
+    }
+}

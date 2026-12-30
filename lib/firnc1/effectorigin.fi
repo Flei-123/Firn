@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MPL-2.0
+// Where the value of a system call argument comes from, inside one function of
+// the raw FIR (compiler/src/effects/origin.rs).
+
+import rt
+import vec
+import fir
+import firedit
+
+export { Origins, Origin, origins_new, origins_free, of, callee, CONST, OPENED, RETURNED, PARAM, OTHER }
+
+const CONST: u32 = 0
+const OPENED: u32 = 1
+const RETURNED: u32 = 2
+const PARAM: u32 = 3
+const OTHER: u32 = 4
+
+// Depth limit of the walk; loops through stack slots would not end otherwise.
+const MAX_DEPTH: u32 = 8
+
+struct Origin {
+    kind: u32,
+    // CONST: the value; RETURNED: the value id; PARAM: the index
+    value: u64,
+}
+
+struct Origins {
+    f: *mut fir.Fir,
+    params: u32,
+    // value -> instruction + 1
+    defs: Vec[u32],
+    // stores into stack slots: slot, byte offset, stored value
+    slots: Vec[u32],
+    offsets: Vec[u64],
+    stored: Vec[u32],
+    // value of a slot -> result of the call that got it, + 1
+    filled: Vec[u32],
+    // 1 = the slot's address is used for anything else
+    escaped: Vec[u8],
+}
+
+// A place in a stack slot: the `alloca` value and the constant byte offset.
+struct Place {
+    slot: u32,
+    offset: u64,
+}
+
+fn origins_new(f: *mut fir.Fir, fi: u32) -> Origins {
+    var o: Origins = Origins { f: f, params: fir.f_plen_of(f, fi), defs: vec_new[u32](), slots: vec_new[u32](),
+        offsets: vec_new[u64](), stored: vec_new[u32](), filled: vec_new[u32](), escaped: vec_new[u8]() }
+    var v: u32 = 0
+    while v < fir.value_count(f, fi) {
+        vec_push[u32](&o.defs, 0)
+        vec_push[u32](&o.filled, 0)
+        vec_push[u8](&o.escaped, 0 as u8)
+        v = v + 1
+    }
+    var places: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&places)
+    // all definitions first: an address can be used in an earlier block than it prints
+    each_instruction(&o, fi, &places, true)
+    each_instruction(&o, fi, &places, false)
+    return o
+}
+
+fn each_instruction(o: *mut Origins, fi: u32, places: *mut Vec[u32], define: bool) {
+    unsafe {
+        let f: *mut fir.Fir = (*o).f
+        var bb: u32 = 0
+        while bb < fir.block_count(f, fi) {
+            var k: u32 = 0
+            while k < fir.inst_count(f, fi, bb) {
+                let inst: u32 = fir.inst_at(f, fi, bb, k)
+                if define {
+                    let dst: u32 = fir.i_dst_of(f, inst)
+                    if (dst as usize) < vec_len[u32](&(*o).defs) { vec_set[u32](&(*o).defs, dst as usize, inst + 1) }
+                } else {
+                    note(o, inst, places)
+                }
+                k = k + 1
+            }
+            bb = bb + 1
+        }
+    }
+}
+
+fn origins_free(o: *mut Origins) {
+    unsafe {
+        vec_free[u32](&(*o).defs)
+        vec_free[u32](&(*o).slots)
+        vec_free[u64](&(*o).offsets)
+        vec_free[u32](&(*o).stored)
+        vec_free[u32](&(*o).filled)
+        vec_free[u8](&(*o).escaped)
+    }
+}
+
+fn def_of(o: *mut Origins, value: u32) -> u32 {
+    unsafe {
+        if (value as usize) >= vec_len[u32](&(*o).defs) { return fir.NONE }
+        let at: u32 = vec_at[u32](&(*o).defs, value as usize)
+        if at == 0 { return fir.NONE }
+        return at - 1
+    }
+}
+
+fn is_constant(o: *mut Origins, value: u32) -> bool {
+    let inst: u32 = def_of(o, value)
+    if inst == fir.NONE { return false }
+    unsafe { return fir.i_kind_of((*o).f, inst) == fir.O_CONST }
+}
+
+// The slot and offset `addr` points to; slot == NONE if it is none.
+fn place(o: *mut Origins, addr: u32) -> Place {
+    var offset: u64 = 0
+    var at: u32 = addr
+    unsafe {
+        while true {
+            let inst: u32 = def_of(o, at)
+            if inst == fir.NONE { break }
+            let kind: u32 = fir.i_kind_of((*o).f, inst)
+            if kind == fir.O_ALLOCA { return Place { slot: at, offset: offset } }
+            if kind != fir.O_PTRADD || !is_constant(o, fir.i_b_of((*o).f, inst)) { break }
+            offset = offset +% fir.i_number_of((*o).f, def_of(o, fir.i_b_of((*o).f, inst)))
+            at = fir.i_a_of((*o).f, inst)
+        }
+    }
+    return Place { slot: fir.NONE, offset: 0 }
+}
+
+fn escape(o: *mut Origins, value: u32) {
+    let p: Place = place(o, value)
+    if p.slot == fir.NONE { return }
+    unsafe { vec_set[u8](&(*o).escaped, p.slot as usize, 1 as u8) }
+}
+
+// A call that gets a slot fills it; a second one makes it unclear whose.
+fn fill(o: *mut Origins, argument: u32, result: u32) {
+    let p: Place = place(o, argument)
+    if p.slot == fir.NONE { return }
+    unsafe {
+        if result != fir.NONE && vec_at[u32](&(*o).filled, p.slot as usize) == 0 {
+            vec_set[u32](&(*o).filled, p.slot as usize, result + 1)
+        } else {
+            vec_set[u8](&(*o).escaped, p.slot as usize, 1 as u8)
+        }
+    }
+}
+
+fn note_store(o: *mut Origins, inst: u32) {
+    unsafe {
+        let p: Place = place(o, fir.i_a_of((*o).f, inst))
+        if p.slot != fir.NONE {
+            vec_push[u32](&(*o).slots, p.slot)
+            vec_push[u64](&(*o).offsets, p.offset)
+            vec_push[u32](&(*o).stored, fir.i_b_of((*o).f, inst))
+        }
+        escape(o, fir.i_b_of((*o).f, inst))
+    }
+}
+
+fn note(o: *mut Origins, inst: u32, places: *mut Vec[u32]) {
+    unsafe {
+        let f: *mut fir.Fir = (*o).f
+        let kind: u32 = fir.i_kind_of(f, inst)
+        if kind == fir.O_LOAD { return }
+        if kind == fir.O_STORE {
+            note_store(o, inst)
+            return
+        }
+        // A constant offset stays inside the slot (`place`).
+        if kind == fir.O_PTRADD && is_constant(o, fir.i_b_of(f, inst)) { return }
+        if kind == fir.O_CALL {
+            var k: u32 = 0
+            while k < fir.i_alen_of(f, inst) {
+                fill(o, fir.arg_at(f, fir.i_aoff_of(f, inst) + k), fir.i_dst_of(f, inst))
+                k = k + 1
+            }
+            return
+        }
+        vec_clear[u32](places)
+        firedit.operand_places(f, inst, places)
+        var i: usize = 0
+        while i < vec_len[u32](places) {
+            escape(o, firedit.operand_at(f, inst, vec_at[u32](places, i)))
+            i = i + 1
+        }
+    }
+}
+
+fn of(o: *mut Origins, value: u32) -> Origin {
+    return walk(o, value, 0)
+}
+
+// The function whose result the value of RETURNED is (interned), or NONE.
+fn callee(o: *mut Origins, value: u32) -> u32 {
+    let inst: u32 = def_of(o, value)
+    if inst == fir.NONE { return fir.NONE }
+    unsafe {
+        if fir.i_kind_of((*o).f, inst) != fir.O_CALL { return fir.NONE }
+        return fir.i_a_of((*o).f, inst)
+    }
+}
+
+fn walk(o: *mut Origins, value: u32, depth: u32) -> Origin {
+    let other: Origin = Origin { kind: OTHER, value: 0 }
+    if depth > MAX_DEPTH { return other }
+    let inst: u32 = def_of(o, value)
+    unsafe {
+        if inst == fir.NONE {
+            if value < (*o).params { return Origin { kind: PARAM, value: value as u64 } }
+            return other
+        }
+        let f: *mut fir.Fir = (*o).f
+        let kind: u32 = fir.i_kind_of(f, inst)
+        if kind == fir.O_CONST { return Origin { kind: CONST, value: fir.i_number_of(f, inst) } }
+        if kind == fir.O_CAST { return walk(o, fir.i_a_of(f, inst), depth + 1) }
+        if kind == fir.O_SYSCALL { return Origin { kind: OPENED, value: 0 } }
+        if kind == fir.O_CALL { return Origin { kind: RETURNED, value: value as u64 } }
+        if kind == fir.O_LOAD {
+            let p: Place = place(o, fir.i_a_of(f, inst))
+            if p.slot != fir.NONE { return slot(o, p, depth + 1) }
+        }
+    }
+    return other
+}
+
+// The common origin of everything ever stored into a place. A negative
+// constant beside an opened descriptor is its "none yet" value. A place nothing
+// is stored to was filled by the call that got the slot.
+fn slot(o: *mut Origins, p: Place, depth: u32) -> Origin {
+    let other: Origin = Origin { kind: OTHER, value: 0 }
+    var all: Origin = other
+    var none_yet: Origin = other
+    var stores: u32 = 0
+    unsafe {
+        if vec_at[u8](&(*o).escaped, p.slot as usize) != 0 as u8 { return other }
+        let filled: u32 = vec_at[u32](&(*o).filled, p.slot as usize)
+        var i: usize = 0
+        while i < vec_len[u32](&(*o).slots) {
+            if vec_at[u32](&(*o).slots, i) == p.slot && vec_at[u64](&(*o).offsets, i) == p.offset {
+                stores = stores + 1
+                let one: Origin = walk(o, vec_at[u32](&(*o).stored, i), depth)
+                if one.kind == CONST && (one.value as i64) < 0 {
+                    none_yet = one
+                } else if one.kind != OTHER && (all.kind == OTHER || (all.kind == one.kind && all.value == one.value)) {
+                    all = one
+                } else {
+                    return other
+                }
+            }
+            i = i + 1
+        }
+        if stores == 0 {
+            if filled == 0 { return other }
+            return Origin { kind: RETURNED, value: (filled - 1) as u64 }
+        }
+        if filled != 0 { return other }
+    }
+    if all.kind == OTHER { return none_yet }
+    return all
+}

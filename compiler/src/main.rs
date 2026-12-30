@@ -118,6 +118,7 @@ mod optresolve;
 mod struct_lit;
 mod temp_ref;
 mod struct_infer;
+mod effects;
 mod errors;
 mod extfn;
 mod threading;
@@ -472,6 +473,7 @@ fn usage() -> String {
          --no-gc            ownership-only mode: no collector runtime; gc class, Gc[T], GcWeak[T], gc fn, GcVec/GcMap are errors; requires --ownership=strict\n  \
          --moves=<m>        off | vec (Vec and structs holding a Vec are move-only: use after move is an error; default vec)\n  \
          --borrow=<m>       off | on | strict (on: exclusivity of inout across statements, no raw pointer into a reference target, no view after its owner was freed, grown or moved; strict adds: no local address to opaque callees; default strict)\n  \
+         --require-needs    every exported function of the project needs a `needs` or `assumes` clause (docs/EFFECTS.md)\n  \
          --send-check=<m>   off | on (values holding Gc[T] or RefCount[T] cannot be handed to threads, jobs, pools or channels; default on)\n  \
          --race=<m>         off | warn | error: a 'static mut' shared between threads without a lock (default warn, own files only)\n  \
          --gc-runtime=<p>   default | certus (Certus collector rounds: perm realm, step hook, chunk arena, parallel mark)\n  \
@@ -623,6 +625,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     None => return Err(format!("unknown borrow mode '{}' (allowed: {})", v, borrowmode::ALLOWED)),
                 }
             }
+            "--require-needs" => effects::require(),
             _ if a.starts_with("--race=") => {
                 let v = &a["--race=".len()..];
                 match race::parse(v) {

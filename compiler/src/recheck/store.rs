@@ -59,7 +59,7 @@ pub(crate) fn remember(slot: Slot, opts: &Options, world: &World, root: &Path, f
     let mut extras = Extras::of_this_build();
     // The module resolver warns before the front end listens.
     let is_early = extras.warnings.len() != found.warnings.len();
-    if crate::contracts::are_used() || is_early {
+    if crate::contracts::are_used() || crate::effects::are_used() || is_early {
         return None;
     }
     extras.warnings.clear();
