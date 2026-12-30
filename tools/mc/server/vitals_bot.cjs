@@ -50,10 +50,11 @@ function recorder(client, data, res) {
     game_state_change: (d) => rec('state', { reason: d.reason, value: d.gameMode }),
     entity_metadata: (d) => {
       if (d.entityId !== me) return
-      for (const m of d.metadata) if (m.key === 1) rec('air', { air: m.value })
+      // A reset is about the respawn; how far the breath had recovered by then is timing.
+      for (const m of d.metadata) if (m.key === 1 && res.current && res.current.name !== 'reset') rec('air', { air: m.value })
     },
     // Relative to the bot, which the two servers spawn in different spots.
-    block_change: (d) => rec('block', { x: d.location.x - Math.floor(res.pos.x), y: d.location.y - Math.floor(res.pos.y), z: d.location.z - Math.floor(res.pos.z), state: d.type }),
+    block_change: (d) => res.watchBlocks && rec('block', { x: d.location.x - Math.floor(res.pos.x), y: d.location.y - Math.floor(res.pos.y), z: d.location.z - Math.floor(res.pos.z), state: d.type }),
     block_break_animation: (d) => rec('crack', { stage: d.destroyStage }),
     sound_effect: (d) => {
       const name = d.sound.data ? d.sound.data.soundName : (soundNames[d.sound.soundId - 1] || {}).name

@@ -11,9 +11,9 @@ const load = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
 function byKind(section) {
   const out = {}
   for (const { k, t, ...v } of section.events) {
-    const list = (out[k] = out[k] || [])
-    // A repeated experience bar carries no news; vanilla resends it on some ticks.
-    if (k !== 'xp' || JSON.stringify(list[list.length - 1]) !== JSON.stringify(v)) list.push(v)
+    // An empty experience bar carries no news; vanilla resends it on some ticks.
+    if (k === 'xp' && v.level === 0 && v.total === 0) continue
+    ;(out[k] = out[k] || []).push(v)
   }
   if (out.air) out.air = [{ air: Math.min(...out.air.map((a) => a.air)) }, out.air[out.air.length - 1]]
   return out

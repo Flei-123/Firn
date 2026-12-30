@@ -60,7 +60,8 @@ run(async (b) => {
   await stand(b, 'campfire', [['~ ~ ~', 'campfire']], 1300)
   await clear(b)
   await berries(b)
-  await stand(b, 'powder snow', [['~ ~ ~', 'powder_snow']], 10500)
+  // 140 ticks to freeze through plus one 40 tick interval: exactly one hit.
+  await stand(b, 'powder snow', [['~ ~ ~', 'powder_snow']], 8800)
   await clear(b)
   await b.mark('void')
   await b.cmd(`tp ${NAME} ~ -200 ~`, 1300)
