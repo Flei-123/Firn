@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/world/daylight_block.fi -- the daylight detector: a signal that follows the sun and the sky above it, or the
+// opposite when clicked (vanilla DaylightDetectorBlock).
+
+import std.math
+import mc.server.block.bk_support
+import mc.server.rs.rs_core
+import mc.server.rs.rs_state
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.vitals.world.daylight
+
+export { daylight_block_bind }
+
+// Vanilla updates every detector when the game time is a multiple of this.
+const PERIOD: i64 = 20
+const MAX_SIGNAL: i32 = 15
+// How far the sun angle is pulled towards noon before its cosine dims the signal.
+const NOON_PULL: f64 = 0.2
+const NEIGHBOURS_AND_CLIENTS: i32 = 3
+
+fn server_of(rs: *mut rs_core.Rs) -> *mut sv_state.Server {
+    unsafe { return (*rs).ctx as *mut sv_state.Server }
+}
+
+fn power_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, inverted: bool) -> i32 {
+    let srv: *mut sv_state.Server = server_of(rs)
+    var light: i32 = bk_support.sky_at(rs, x, y, z) - daylight.sky_darkening(srv)
+    if inverted {
+        light = MAX_SIGNAL - light
+    } else if light > 0 {
+        unsafe {
+            var angle: f64 = daylight.sun_angle((*sv_state.srv_root(srv)).day_time) * math.PI() * 2.0
+            var noon: f64 = 0.0
+            if angle >= math.PI() { noon = math.PI() * 2.0 }
+            angle = angle + (noon - angle) * NOON_PULL
+            light = math.floor(light as f64 * math.cos(angle) + 0.5) as i32
+        }
+    }
+    if light < 0 { return 0 }
+    if light > MAX_SIGNAL { return MAX_SIGNAL }
+    return light
+}
+
+fn update(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    unsafe {
+        let power: i32 = power_at(rs, x, y, z, rs_state.sbool(&(*rs).reg, state, "inverted"))
+        if rs_state.sint(&(*rs).reg, state, "power") != power {
+            rs_core.rs_set(rs, x, y, z, rs_state.sset_int(&(*rs).reg, state, "power", power), NEIGHBOURS_AND_CLIENTS)
+        }
+    }
+}
+
+fn schedule(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    unsafe {
+        let srv: *mut sv_state.Server = server_of(rs)
+        // Only dimensions with a sky tick the detector.
+        if (*srv).dim_kind != sv_dim.DIM_OVERWORLD { return }
+        let delay: i32 = (PERIOD - (*srv).game_time % PERIOD) as i32
+        rs_core.rs_schedule(rs, x, y, z, rs_core.rs_kind_of_state(rs, state), delay, rs_core.PRIO_NORMAL)
+    }
+}
+
+fn tick(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    update(rs, x, y, z, state)
+    schedule(rs, x, y, z, state)
+}
+
+fn signal(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, dir: i32) -> i32 {
+    unsafe { return rs_state.sint(&(*rs).reg, state, "power") }
+}
+
+fn use_block(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    unsafe {
+        let flipped: i32 = rs_state.sset_bool(&(*rs).reg, state, "inverted", !rs_state.sbool(&(*rs).reg, state, "inverted"))
+        rs_core.rs_set(rs, x, y, z, flipped, NEIGHBOURS_AND_CLIENTS)
+        update(rs, x, y, z, flipped)
+    }
+    return true
+}
+
+fn daylight_block_bind(rs: *mut rs_core.Rs) {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.source = true
+    c.signal = signal
+    c.use_block = use_block
+    c.placed = schedule
+    c.tick = tick
+    rs_core.rs_register(rs, "daylight_detector", c)
+}
