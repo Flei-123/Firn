@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mob_environment.fi -- what the world does to a mob: falls, fire and lava, drowning, the sun, the void.
+
+import std.math
+import mc.mc_bdata
+import mc.server.ent.ent_table
+import mc.server.mob.mob_blocks
+import mc.server.mob.mob_damage
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_travel
+import mc.server.sv_blocks
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+
+export { hazards, land, sky_above, is_daytime }
+
+const SAFE_FALL: f32 = 3.0f
+const FIRE_FROM_LAVA: i32 = 300
+const FIRE_FROM_FLAMES: i32 = 160
+const FIRE_FROM_SUN: i32 = 160
+const FIRE_DAMAGE_EVERY: i32 = 20
+const AIR_MAX: i32 = 300
+const AIR_DEBT: i32 = 0 - 20
+const DROWN_DAMAGE: f32 = 2.0f
+const LAVA_DAMAGE: f32 = 4.0f
+const VOID_DAMAGE: f32 = 4.0f
+const VOID_DEPTH: f64 = 64.0
+const DAY_TICKS: i64 = 24000
+// Sun strong enough to burn: from after sunrise to before sunset.
+const DUSK: i64 = 12000
+
+fn land(srv: *mut sv_state.Server, e: *mut ent_table.Entity, sp: *mut mob_species.Species, distance: f32) {
+    unsafe {
+        if ((*sp).flags & mob_species.SP_NO_FALL_DAMAGE) != 0 as u32 { return }
+        let damage: f32 = math.ceil((distance - SAFE_FALL) as f64) as f32
+        if damage > 0.0f { mob_damage.hurt_mob(srv, e, damage_kind.FALL, damage, 0 as *mut ent_table.Entity) }
+    }
+}
+
+fn is_daytime(srv: *mut sv_state.Server) -> bool {
+    unsafe { return (*srv).dim_kind == sv_dim.DIM_OVERWORLD && (*srv).day_time % DAY_TICKS < DUSK && (*srv).rain_level < 0.2f }
+}
+
+// Nothing but air and glass-like blocks straight up.
+fn sky_above(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        var at: i32 = y
+        let top: i32 = (*srv).world.min_y + (*srv).world.height
+        while at < top {
+            let state: i32 = sv_blocks.block_get(srv, x, at, z)
+            if state > 0 && mc_bdata.bd_has(&(*srv).rs.facts, state, mc_bdata.BF_OCCLUDES) { return false }
+            at = at + 1
+        }
+        return true
+    }
+}
+
+fn hurt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, amount: f32) {
+    unsafe { mob_damage.hurt_mob(srv, e, kind, amount, 0 as *mut ent_table.Entity) }
+}
+
+fn ignite(m: *mut mob_rec.Mob, ticks: i32) {
+    unsafe { if (*m).fire_ticks < ticks { (*m).fire_ticks = ticks } }
+}
+
+fn burn(srv: *mut sv_state.Server, e: *mut ent_table.Entity, m: *mut mob_rec.Mob) {
+    unsafe {
+        if mob_travel.in_lava(e) {
+            ignite(m, FIRE_FROM_LAVA)
+            hurt(srv, e, damage_kind.LAVA, LAVA_DAMAGE)
+        }
+        let class: u32 = mob_travel.block_feet_class(srv, e)
+        if (class & mob_blocks.CL_FIRE) != 0 as u32 {
+            ignite(m, FIRE_FROM_FLAMES)
+            hurt(srv, e, damage_kind.IN_FIRE, 1.0f)
+        }
+        if mob_travel.in_water(e) { (*m).fire_ticks = 0 }
+        if (*m).fire_ticks <= 0 { return }
+        if (*m).fire_ticks % FIRE_DAMAGE_EVERY == 0 { hurt(srv, e, damage_kind.ON_FIRE, 1.0f) }
+        (*m).fire_ticks = (*m).fire_ticks - 1
+    }
+}
+
+fn sunburn(srv: *mut sv_state.Server, e: *mut ent_table.Entity, m: *mut mob_rec.Mob) {
+    unsafe {
+        if !is_daytime(srv) || mob_travel.in_water(e) { return }
+        let eye: i32 = math.floor((*e).y + (*e).height * 0.85) as i32
+        if sky_above(srv, math.floor((*e).x) as i32, eye, math.floor((*e).z) as i32) { ignite(m, FIRE_FROM_SUN) }
+    }
+}
+
+fn breathe(srv: *mut sv_state.Server, e: *mut ent_table.Entity, m: *mut mob_rec.Mob) {
+    unsafe {
+        if (*e).water_depth < (*e).height * 0.85 {
+            if (*m).air < AIR_MAX { (*m).air = AIR_MAX }
+            return
+        }
+        (*m).air = (*m).air - 1
+        if (*m).air == AIR_DEBT {
+            (*m).air = 0
+            hurt(srv, e, damage_kind.DROWN, DROWN_DAMAGE)
+        }
+    }
+}
+
+fn hazards(srv: *mut sv_state.Server, e: *mut ent_table.Entity, sp: *mut mob_species.Species) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let was_burning: bool = (*m).fire_ticks > 0
+        burn(srv, e, m)
+        if ((*sp).flags & mob_species.SP_BURNS_IN_SUN) != 0 as u32 { sunburn(srv, e, m) }
+        // The undead do not breathe.
+        if ((*sp).flags & (mob_species.SP_WATER_BREATHING | mob_species.SP_UNDEAD)) == 0 as u32 { breathe(srv, e, m) }
+        if (*e).y < (*srv).world.min_y as f64 - VOID_DEPTH { hurt(srv, e, damage_kind.OUT_OF_WORLD, VOID_DAMAGE) }
+        if was_burning != ((*m).fire_ticks > 0) { (*e).meta_dirty = true }
+    }
+}

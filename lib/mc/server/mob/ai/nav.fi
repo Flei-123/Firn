@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/nav.fi -- searching a path for a mob and walking along it (vanilla 1.20.1 GroundPathNavigation).
+
+import std.math
+import mc.mc_bdata
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_travel
+import mc.server.mob.mob_world
+import mc.server.mob.path.path_eval as pe
+import mc.server.mob.path.path_find as pf
+import mc.server.mob.path.path_types as pt
+import mc.server.mob.path.path_world as pw
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { nav_to, nav_stop, nav_done, nav_tick }
+
+// Ticks between two checks that the mob still gets ahead.
+const STUCK_TICKS: i32 = 100
+const SAFE_FALL: i32 = 3
+
+fn state_at(ctx: u64, x: i32, y: i32, z: i32) -> i32 {
+    unsafe { return sv_blocks.block_get(ctx as *mut sv_state.Server, x, y, z) }
+}
+
+fn path_world(srv: *mut sv_state.Server) -> pw.PathWorld {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        return pw.PathWorld { ctx: srv as u64, state: state_at, reg: &(*srv).rs.reg, facts: &(*srv).rs.facts, classes: &(*w).classes,
+            min_y: (*srv).world.min_y }
+    }
+}
+
+// How far a mob dares to drop: further when it chases and has health to spare (vanilla Mob.getMaxFallDistance).
+fn max_fall(srv: *mut sv_state.Server, m: *mut mob_rec.Mob) -> i32 {
+    unsafe {
+        if (*m).target_eid == 0 { return SAFE_FALL }
+        var spare: i32 = ((*m).health - (*m).attrs.max_health * 0.33f) as i32
+        spare = spare - (3 - (*srv).cfg.difficulty) * 4
+        if spare < 0 { spare = 0 }
+        return spare + SAFE_FALL
+    }
+}
+
+fn walker_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> pe.Walker {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let a: *mut st.Ai = st.ai_of(e)
+        let sp: *mut mob_species.Species = mob_world.species_of(e)
+        return pe.Walker { x: (*e).x, y: (*e).y, z: (*e).z, width: (*e).width, height: (*e).height, step: (*sp).step,
+            max_fall: max_fall(srv, m), on_ground: (*e).on_ground, in_water: mob_travel.in_water(e), can_float: (*a).can_float,
+            can_open_doors: (*a).can_open_doors, can_pass_doors: true, over_fences: false, malus: (*a).malus }
+    }
+}
+
+// Ground walkers aim at the floor of an air cell and at the top of a solid column (GroundPathNavigation.createPath).
+fn grounded(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let w: *mut mc_bdata.BlockData = &(*srv).rs.facts
+        let top: i32 = (*srv).world.min_y + (*srv).world.height
+        var at: i32 = y
+        if mc_bdata.bd_has(w, sv_blocks.block_get(srv, x, at, z), mc_bdata.BF_AIR) {
+            while at > (*srv).world.min_y && mc_bdata.bd_has(w, sv_blocks.block_get(srv, x, at, z), mc_bdata.BF_AIR) { at = at - 1 }
+            if at > (*srv).world.min_y { return at + 1 }
+            while at < top && mc_bdata.bd_has(w, sv_blocks.block_get(srv, x, at, z), mc_bdata.BF_AIR) { at = at + 1 }
+            return at
+        }
+        while at < top && mc_bdata.bd_has(w, sv_blocks.block_get(srv, x, at, z), mc_bdata.BF_SOLID) { at = at + 1 }
+        return at
+    }
+}
+
+fn nav_stop(a: *mut st.Ai) {
+    unsafe {
+        (*a).path.n = 0
+        (*a).path_at = 0
+    }
+}
+
+fn nav_done(a: *mut st.Ai) -> bool { unsafe { return (*a).path_at >= (*a).path.n } }
+
+fn may_search(e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*e).on_ground || mob_travel.in_water(e) || mob_travel.in_lava(e) }
+}
+
+// Searches a path to the point and starts walking it; false when there is none.
+fn nav_to(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: f64, y: f64, z: f64, reach: i32, speed: f64) -> bool {
+    unsafe {
+        let a: *mut st.Ai = st.ai_of(e)
+        if !may_search(e) || (*e).y < (*srv).world.min_y as f64 { return false }
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        var world: pw.PathWorld = path_world(srv)
+        var body: pe.Walker = walker_of(srv, e)
+        var ev: pe.Eval = pe.Eval { world: &world, walker: &body, pool: &(*w).pool }
+        let tx: i32 = math.floor(x) as i32
+        let tz: i32 = math.floor(z) as i32
+        let ty: i32 = grounded(srv, tx, math.floor(y) as i32, tz)
+        pf.find_path(&ev, tx, ty, tz, (*mob_rec.mob_of(e)).attrs.follow_range, reach, &(*a).path)
+        (*a).path_at = 0
+        (*a).path_speed = speed
+        (*a).path_ticks = 0
+        (*a).stuck_ticks = 0
+        (*a).stuck_x = (*e).x
+        (*a).stuck_y = (*e).y
+        (*a).stuck_z = (*e).z
+        return (*a).path.n > 0
+    }
+}
+
+// The point of the current node the mob's centre should reach.
+fn node_point(e: *mut ent_table.Entity, a: *mut st.Ai, i: usize) -> [f64; 3] {
+    unsafe {
+        let half: f64 = (math.floor((*e).width + 1.0) as f64) * 0.5
+        return [(*a).path.x[i] as f64 + half, (*a).path.y[i] as f64, (*a).path.z[i] as f64 + half]
+    }
+}
+
+fn surface_y(e: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        if mob_travel.in_water(e) { return (*e).y + (*e).water_depth }
+        return math.floor((*e).y + 0.5) as f64
+    }
+}
+
+fn may_cut(kind: i32) -> bool { return kind != pt.PT_DANGER_FIRE && kind != pt.PT_DANGER_OTHER && kind != pt.PT_WALKABLE_DOOR }
+
+// The next node lies behind the mob as seen from the current one: skip the corner.
+fn passed_corner(e: *mut ent_table.Entity, a: *mut st.Ai, y: f64) -> bool {
+    unsafe {
+        let i: usize = (*a).path_at
+        if i + 1 >= (*a).path.n { return false }
+        let here: [f64; 3] = [(*a).path.x[i] as f64 + 0.5 - (*e).x, (*a).path.y[i] as f64 - y, (*a).path.z[i] as f64 + 0.5 - (*e).z]
+        let near: f64 = here[0] * here[0] + here[1] * here[1] + here[2] * here[2]
+        if near >= 4.0 { return false }
+        let next: [f64; 3] = [(*a).path.x[i + 1] as f64 + 0.5 - (*e).x, (*a).path.y[i + 1] as f64 - y, (*a).path.z[i + 1] as f64 + 0.5 - (*e).z]
+        let far: f64 = next[0] * next[0] + next[1] * next[1] + next[2] * next[2]
+        if far >= near && near >= 0.5 { return false }
+        return here[0] * next[0] + here[1] * next[1] + here[2] * next[2] < 0.0
+    }
+}
+
+fn follow(e: *mut ent_table.Entity, a: *mut st.Ai) {
+    unsafe {
+        let width: f64 = (*e).width
+        var near: f64 = 0.75 - width / 2.0
+        if width > 0.75 { near = width / 2.0 }
+        let y: f64 = surface_y(e)
+        let i: usize = (*a).path_at
+        let close: bool = math.fabs((*e).x - ((*a).path.x[i] as f64 + 0.5)) < near && math.fabs((*e).z - ((*a).path.z[i] as f64 + 0.5)) < near
+        && math.fabs((*e).y - (*a).path.y[i] as f64) < 1.0
+        if close || (may_cut((*a).path.kind[i]) && passed_corner(e, a, y)) { (*a).path_at = i + 1 }
+    }
+}
+
+fn check_stuck(e: *mut ent_table.Entity, m: *mut mob_rec.Mob, a: *mut st.Ai) {
+    unsafe {
+        (*a).stuck_ticks = (*a).stuck_ticks + 1
+        if (*a).stuck_ticks <= STUCK_TICKS { return }
+        var speed: f64 = (*m).speed as f64
+        if speed < 1.0 { speed = speed * speed }
+        let want: f64 = speed * STUCK_TICKS as f64 * 0.25
+        let dx: f64 = (*e).x - (*a).stuck_x
+        let dy: f64 = (*e).y - (*a).stuck_y
+        let dz: f64 = (*e).z - (*a).stuck_z
+        if dx * dx + dy * dy + dz * dz < want * want { nav_stop(a) }
+        (*a).stuck_ticks = 0
+        (*a).stuck_x = (*e).x
+        (*a).stuck_y = (*e).y
+        (*a).stuck_z = (*e).z
+    }
+}
+
+// Advances along the path and hands the next point to the move control.
+fn nav_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let a: *mut st.Ai = st.ai_of(e)
+        if nav_done(a) { return }
+        if may_search(e) {
+            follow(e, a)
+            check_stuck(e, mob_rec.mob_of(e), a)
+        }
+        if nav_done(a) { return }
+        let p: [f64; 3] = node_point(e, a, (*a).path_at)
+        var y: f64 = p[1]
+        var world: pw.PathWorld = path_world(srv)
+        let cx: i32 = math.floor(p[0]) as i32
+        let cy: i32 = math.floor(p[1]) as i32
+        let cz: i32 = math.floor(p[2]) as i32
+        if !pw.pw_is_air(&world, pw.pw_state(&world, cx, cy - 1, cz)) { y = pw.pw_floor(&world, cx, cy, cz) }
+        controls.move_to_point(a, p[0], y, p[2], (*a).path_speed)
+    }
+}

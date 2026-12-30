@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/selector.fi -- which goals run (vanilla 1.20.1 GoalSelector).
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.sv_state
+
+export { add_goal, add_target, selector_tick }
+
+fn add_goal(a: *mut st.Ai, priority: i32, goal: st.Goal) {
+    unsafe {
+        if (*a).ngoals >= st.GOAL_CAP { return }
+        var g: st.Goal = goal
+        g.priority = priority
+        (*a).goals[(*a).ngoals] = g
+        (*a).ngoals = (*a).ngoals + 1
+    }
+}
+
+fn add_target(a: *mut st.Ai, priority: i32, goal: st.Goal) {
+    unsafe {
+        if (*a).ntargets >= st.TARGET_CAP { return }
+        var g: st.Goal = goal
+        g.priority = priority
+        (*a).targets[(*a).ntargets] = g
+        (*a).ntargets = (*a).ntargets + 1
+    }
+}
+
+fn never(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return false }
+
+// Goal lies in an array inside Ai; its size includes padding.
+fn stride() -> usize {
+    var two: [st.Goal; 2] = [st.goal_new(0 as u32, never); 2]
+    return ((&two[1]) as u64 - (&two[0]) as u64) as usize
+}
+
+fn at(list: *mut st.Goal, i: usize) -> *mut st.Goal {
+    unsafe { return (list as u64 + (i * stride()) as u64) as *mut st.Goal }
+}
+
+fn halt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let stop: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) = (*g).stop
+        stop(srv, e, g)
+        (*g).running = false
+    }
+}
+
+// The running goals that hold one of these flags must all give way to `priority`.
+fn blocked(list: *mut st.Goal, n: usize, flags: u32, priority: i32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            let g: *mut st.Goal = at(list, i)
+            if (*g).running && ((*g).flags & flags) != 0 as u32 && !((*g).interruptible && priority < (*g).priority) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn run_new(srv: *mut sv_state.Server, e: *mut ent_table.Entity, list: *mut st.Goal, n: usize, g: *mut st.Goal) {
+    unsafe {
+        if blocked(list, n, (*g).flags, (*g).priority) { return }
+        let can: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) -> bool = (*g).can_use
+        if !can(srv, e, g) { return }
+        var i: usize = 0
+        while i < n {
+            let other: *mut st.Goal = at(list, i)
+            if (*other).running && ((*other).flags & (*g).flags) != 0 as u32 { halt(srv, e, other) }
+            i = i + 1
+        }
+        (*g).running = true
+        let start: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) = (*g).start
+        start(srv, e, g)
+    }
+}
+
+// `full` also stops and starts goals; other ticks only drive the goals that want every tick.
+fn selector_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, list: *mut st.Goal, n: usize, full: bool) {
+    unsafe {
+        var i: usize = 0
+        while full && i < n {
+            let g: *mut st.Goal = at(list, i)
+            if (*g).running {
+                let keep: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) -> bool = (*g).can_continue
+                if !keep(srv, e, g) { halt(srv, e, g) }
+            }
+            i = i + 1
+        }
+        i = 0
+        while full && i < n {
+            let g: *mut st.Goal = at(list, i)
+            if !(*g).running { run_new(srv, e, list, n, g) }
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            let g: *mut st.Goal = at(list, i)
+            if (*g).running && (full || (*g).every_tick) {
+                let tick: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) = (*g).tick
+                tick(srv, e, g)
+            }
+            i = i + 1
+        }
+    }
+}

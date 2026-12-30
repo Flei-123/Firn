@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/path/path_nodes.fi -- the nodes of one search: found by position, ordered by a binary heap that breaks ties exactly as
+// vanilla's does (equal costs must pick the same node, or paths differ).
+
+import std.rt
+
+export { Node, Pool, pool_new, pool_free, pool_reset, pool_get, pool_at, heap_insert, heap_pop, heap_change, heap_empty, NONE }
+
+const NODE_CAP: usize = 4096
+const SLOTS: usize = 8192
+const NONE: i32 = 0 - 1
+
+struct Node {
+    x: i32,
+    y: i32,
+    z: i32,
+    g: f32,
+    h: f32,
+    f: f32,
+    walked: f32,
+    cost: f32,
+    kind: i32,
+    came: i32,
+    heap_at: i32,
+    closed: bool,
+}
+
+struct Pool {
+    nodes: u64,
+    stride: usize,
+    n: usize,
+    // Open addressing from position to node index + 1.
+    slots: u64,
+    heap: u64,
+    heap_n: usize,
+}
+
+fn stride_of() -> usize { return size_of[Node]() }
+
+fn pool_new() -> Pool {
+    return Pool { nodes: rt.heap_alloc(stride_of() * NODE_CAP), stride: stride_of(), n: 0, slots: rt.heap_alloc(SLOTS * 2),
+        heap: rt.heap_alloc(NODE_CAP * 2), heap_n: 0 }
+}
+
+fn pool_free(p: *mut Pool) {
+    unsafe {
+        rt.heap_free((*p).nodes, (*p).stride * NODE_CAP)
+        rt.heap_free((*p).slots, SLOTS * 2)
+        rt.heap_free((*p).heap, NODE_CAP * 2)
+    }
+}
+
+fn pool_reset(p: *mut Pool) {
+    unsafe {
+        (*p).n = 0
+        (*p).heap_n = 0
+        rt.mem_set((*p).slots, 0 as u8, SLOTS * 2)
+    }
+}
+
+fn pool_at(p: *mut Pool, i: i32) -> *mut Node {
+    unsafe { return ((*p).nodes + (i as usize * (*p).stride) as u64) as *mut Node }
+}
+
+fn slot_of(x: i32, y: i32, z: i32) -> usize {
+    let h: i64 = (x as i64) * 73856093 ^ (y as i64) * 83492791 ^ (z as i64) * 19349663
+    return (h & (SLOTS as i64 - 1)) as usize
+}
+
+// The node of a position, made on first use; NONE when the pool is full.
+fn pool_get(p: *mut Pool, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        var s: usize = slot_of(x, y, z)
+        while rt.ld16((*p).slots, s) != 0 as u16 {
+            let i: i32 = rt.ld16((*p).slots, s) as i32 - 1
+            let n: *mut Node = pool_at(p, i)
+            if (*n).x == x && (*n).y == y && (*n).z == z { return i }
+            s = (s + 1) % SLOTS
+        }
+        if (*p).n >= NODE_CAP { return NONE }
+        let i: usize = (*p).n
+        (*p).n = i + 1
+        rt.st16((*p).slots, s, (i + 1) as u16)
+        *pool_at(p, i as i32) = Node { x: x, y: y, z: z, g: 0.0f, h: 0.0f, f: 0.0f, walked: 0.0f, cost: 0.0f, kind: 0, came: NONE,
+            heap_at: NONE, closed: false }
+        return i as i32
+    }
+}
+
+fn entry(p: *mut Pool, at: usize) -> i32 {
+    unsafe { return rt.ld16((*p).heap, at) as i32 }
+}
+
+fn place(p: *mut Pool, at: usize, i: i32) {
+    unsafe {
+        rt.st16((*p).heap, at, i as u16)
+        (*pool_at(p, i)).heap_at = at as i32
+    }
+}
+
+fn cost_at(p: *mut Pool, at: usize) -> f32 {
+    unsafe { return (*pool_at(p, entry(p, at))).f }
+}
+
+fn up(p: *mut Pool, from: usize) {
+    unsafe {
+        let i: i32 = entry(p, from)
+        let f: f32 = (*pool_at(p, i)).f
+        var at: usize = from
+        while at > 0 {
+            let parent: usize = (at - 1) >> 1 as usize
+            if !(f < cost_at(p, parent)) { break }
+            place(p, at, entry(p, parent))
+            at = parent
+        }
+        place(p, at, i)
+    }
+}
+
+fn down(p: *mut Pool, from: usize) {
+    unsafe {
+        let i: i32 = entry(p, from)
+        let f: f32 = (*pool_at(p, i)).f
+        var at: usize = from
+        while 1 + 2 * at < (*p).heap_n {
+            let left: usize = 1 + 2 * at
+            var pick: usize = left
+            if left + 1 < (*p).heap_n && !(cost_at(p, left) < cost_at(p, left + 1)) { pick = left + 1 }
+            if !(cost_at(p, pick) < f) { break }
+            place(p, at, entry(p, pick))
+            at = pick
+        }
+        place(p, at, i)
+    }
+}
+
+fn heap_insert(p: *mut Pool, i: i32) {
+    unsafe {
+        let at: usize = (*p).heap_n
+        if at >= NODE_CAP { return }
+        (*p).heap_n = at + 1
+        place(p, at, i)
+        up(p, at)
+    }
+}
+
+fn heap_empty(p: *mut Pool) -> bool { unsafe { return (*p).heap_n == 0 } }
+
+fn heap_pop(p: *mut Pool) -> i32 {
+    unsafe {
+        let top: i32 = entry(p, 0)
+        (*p).heap_n = (*p).heap_n - 1
+        if (*p).heap_n > 0 {
+            place(p, 0, entry(p, (*p).heap_n))
+            down(p, 0)
+        }
+        (*pool_at(p, top)).heap_at = NONE
+        return top
+    }
+}
+
+fn heap_change(p: *mut Pool, i: i32, f: f32) {
+    unsafe {
+        let n: *mut Node = pool_at(p, i)
+        let was: f32 = (*n).f
+        (*n).f = f
+        if f < was {
+            up(p, (*n).heap_at as usize)
+        } else {
+            down(p, (*n).heap_at as usize)
+        }
+    }
+}
