@@ -8,7 +8,8 @@ const data = require(path.join(root, 'minecraft-data'))('1.20.1')
 const { buildCases } = require(process.env.PLACE_CASES || './place_cases.cjs')
 const { PlaceBot } = require('./place_bot.cjs')
 
-const SPACING = 4
+// A case builds from -1 to 2 around its cell; the block left between cells keeps a neighbour's sliding item out of its window.
+const SPACING = 5
 // Players work side by side in the same server ticks, which makes a loaded server bearable.
 const PLAYERS = Number(process.env.PLACE_PLAYERS || 12)
 // Low enough for the bucket to reach into a hole, high enough above the ceiling block.
