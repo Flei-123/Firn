@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/play/run_cont.sh [mc_version=1.20.1] -- container windows against an official server: title from Open Window, hopper (5) / dispenser (3x3) / shulker box (27) / double chest (54) / crafting table (10) / furnace, blast furnace, smoker (3) layout, sneak + right click on a chest places the held block
+# tools/mc/play/run_cont.sh [mc_version=1.20.1] -- container windows against an official server: title from Open Window, hopper (5) / dispenser (3x3) / shulker box (27) / double chest (54) / crafting table (10) / furnace, blast furnace, smoker (3) layout, sneak + right click on a chest places the held block (the client waits for Block Change Ack: 1.19+)
 
 # Prints `RESULT mc-play-cont: ok|FAIL`. Env as run_inv.sh (FIRNC, JAVA, MC_VIEW, MCPLAY_KEEP_DIR).
 set -uo pipefail
