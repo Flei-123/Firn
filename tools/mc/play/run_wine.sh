@@ -56,7 +56,7 @@ grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 200 90)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN WINEPREFIX="$W/wp" WINEDEBUG=-all WINEARCH=win64
 wine wineboot -i >/dev/null 2>&1   # create the prefix once (first start is slow)
 ERR=0

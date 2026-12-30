@@ -45,7 +45,7 @@ fn trip_count(em: &mut Em, plan: &Plan) -> Option<Trip> {
     let lm1 = em.op(FTy::U64, Op::Bin(BinOp::Sub, lim, one));
     let sh = em.make_const(FTy::U64, shift);
     let chunks = em.op(FTy::U64, Op::Bin(BinOp::Shr, lm1, sh));
-    if em.shape == Shape::SSE2 {
+    if !em.shape.is_wide() {
         let zero = em.make_const(FTy::U64, 0);
         let nz = em.op(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::U64, a: chunks, b: zero });
         em.require(nz);
@@ -368,7 +368,7 @@ fn vector_loop(em: &mut Em, plan: &Plan, s: &Setup, trip: &Trip) -> Option<Exit>
 }
 
 fn behind(em: &mut Em, plan: &Plan, accs: Vec<Vec<Val>>) -> Option<Vec<Vec<Val>>> {
-    if em.shape == Shape::SSE2 {
+    if !em.shape.is_wide() {
         return Some(accs);
     }
     wide::leave(em, plan, accs)
@@ -385,7 +385,7 @@ fn build(em: &mut Em, plan: &Plan) -> Option<()> {
 
 /// The loop on 128-bit vectors, and in front of it one on 256-bit vectors where that pays off.
 pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
-    let Some(narrow) = build_loop(f, plan, Shape::SSE2, plan.h as BlockId) else { return false };
+    let Some(narrow) = build_loop(f, plan, wide::narrow_shape(plan), plan.h as BlockId) else { return false };
     let wide = wide::shape(plan).and_then(|shape| build_loop(f, plan, shape, narrow));
     f.blocks[plan.p].term = Term::Br(wide.unwrap_or(narrow));
     true

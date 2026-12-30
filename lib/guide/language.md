@@ -1719,6 +1719,20 @@ fn compares_text() {
 }
 ```
 
+A test with parameters is a **property test** (Linux): `firnc --test` runs it on 100 made up inputs (integers with
+edge values, `bool`, floats, `char`, `str`, arrays, tuples, `Vec`, structs, enums), shrinks a failing one to the
+smallest input and prints the command that replays it. `firnc --test-contracts x.fi` does the same with no test
+written, for every pure function with `requires` / `ensures`. Details: docs/PROPERTY-TESTS.md.
+
+```firn-test
+import std.testkit
+
+#[test]
+fn adding_commutes(a: i32, b: i32) {
+    testkit.assert_true((a +% b) == (b +% a), "commutes")
+}
+```
+
 | Command | Meaning |
 |---|---|
 | `firn run x.fi [args]` | compile (cached) and run; `firn run DIR` runs a package |

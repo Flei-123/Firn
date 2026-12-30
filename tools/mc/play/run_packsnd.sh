@@ -64,7 +64,7 @@ grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 300 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 

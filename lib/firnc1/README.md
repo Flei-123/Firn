@@ -44,6 +44,11 @@ handle the check call. The prover runs between them: `contractprove` (entry) -> 
 `contracteffect` / `contractcond` -> `contractterm` -> `contractenv` -> `contractlinear` over `int128`;
 `contractctx` holds the walk state. Gate: `tools/contracts/run.sh`.
 
+Effects (`needs` / `assumes`, twin of `compiler/src/effects/`): `parser.fi` reads
+the clause, `effectclauses` takes it off, `effectrequire` is `--require-needs`,
+`effectgraph` / `effectorigin` / `effectsums` / `effectsolve` compute the sets,
+`effectreport` writes the messages. Gate: `tools/effects/run.sh`.
+
 Error unions: `err.fi` (registry and layout), `errview.fi` (a set or union as an enum for `match`
 and `drop`), `errpat.fi` (`Ok`/`Err`), `errshape.fi` (`{e}`), `errentry.fi` (`main` returning an
 error). Twin of `compiler/src/errors/`; gate: `tools/langprobe` area `errors`.

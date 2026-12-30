@@ -24,7 +24,12 @@ OUT = os.environ.get("OUT", os.path.join(WORK, "rust_suite.json"))
 TIMEOUT = int(os.environ.get("BENCH_TIMEOUT", "900"))
 NO_SAFE = os.environ.get("NO_SAFE") == "1"
 LIMIT = float(os.environ.get("FACTOR_LIMIT", "1.2"))
-RUSTFLAGS = os.environ.get("RUST_SUITE_FLAGS", "-O").split()
+# Both sides get the same vector width: rustc -O builds SSE2 only, while Firn adds AVX2 loops by
+# default. SIMD=avx2 measures the wide loops of both and is reported separately.
+SIMD = os.environ.get("SIMD", "sse2")
+SIMD_RUSTFLAGS = {"sse2": [], "avx2": ["-C", "target-feature=+avx2"]}
+SIMD_FIRN_ENV = {"sse2": {"FIRN_NO_AVX2": "1"}, "avx2": {}}
+RUSTFLAGS = os.environ.get("RUST_SUITE_FLAGS", "-O").split() + SIMD_RUSTFLAGS[SIMD]
 CACHE = os.path.join(WORK, "rust_cache.json")
 
 LOCAL = ["bitmap", "branchy", "bubblesort", "bytecount", "fib", "jsonscan", "matmul", "memstride",
@@ -54,12 +59,12 @@ def file_hash(*paths):
     return h.hexdigest()[:16]
 
 
-def run(cmd, timeout=None):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def run(cmd, timeout=None, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def build_firn(src, out, level):
-    r = run([FIRNC, "--opt-level=" + level, src, "-o", out])
+    r = run([FIRNC, "--opt-level=" + level, src, "-o", out], env={**os.environ, **SIMD_FIRN_ENV[SIMD]})
     return r.returncode == 0, (r.stderr or r.stdout)[-300:]
 
 
@@ -233,6 +238,7 @@ def main():
         "rustc": run(["rustc", "--version"]).stdout.strip(),
         "rustflags": RUSTFLAGS,
         "mode": MODE,
+        "simd": SIMD,
         "runs": RUNS,
         "load": open("/proc/loadavg").read().split()[:3],
         "pairs": {},

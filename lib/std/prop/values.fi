@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/prop/values.fi -- generators for property tests (docs/PROPERTY-TESTS.md).
+//
+// The compiler writes one generator per parameter type out of these. Two rules
+// keep shrinking exact: a smaller choice always means a simpler value, and a
+// generator writes the description of its value while it draws it.
+import std.io
+import std.rt
+import std.str
+import std.chars
+import std.prop.source
+
+export { prop_int, prop_uint, prop_bool, prop_f64, prop_f32, prop_char, prop_str,
+    prop_list_begin, prop_list_more, prop_variant, prop_text }
+
+const U64_TOP: u64 = 18446744073709551615
+const MAX_DEPTH: u64 = 4 // recursive types stop growing below this
+const F64_EXACT: u64 = 9007199254740992 // 2^53, every integer up to it is exact
+const F64_INFINITY_BITS: u64 = 0x7FF0000000000000
+const F64_NAN_BITS: u64 = 0x7FF8000000000000
+const F64_SIGN_BIT: u64 = 0x8000000000000000
+
+// Index ranges of `code_of`, simplest first.
+const LOWER_END: u64 = 26
+const UPPER_END: u64 = 52
+const DIGIT_END: u64 = 62
+const PUNCT_END: u64 = 95
+const ASCII_END: u64 = 128
+const CODE_TOP: u64 = 0x10FFFF
+
+static mut depth: u64 = 0
+
+fn prop_text(s: str) {
+    unsafe { source.prop_show_bytes(s.p as u64, s.n) }
+}
+
+// ------------------------------------------------------------------ numbers
+// Random suggestions lean to the values that break code: ends and small numbers.
+fn biased(max: u64) -> u64 {
+    if max <= 1 {
+        return source.prop_random_upto(max)
+    }
+    let shape: u64 = source.prop_random_below(16)
+    if shape == 0 {
+        return 0
+    }
+    if shape == 1 {
+        return max
+    }
+    if shape == 2 {
+        return max - 1
+    }
+    if shape < 9 {
+        return small(max, 16)
+    }
+    if shape < 12 {
+        return small(max, 1000)
+    }
+    // every bit width equally likely, else nearly all numbers are huge
+    let shift: u32 = source.prop_random_below(64) as u32
+    let wide: u64 = source.prop_random_upto(U64_TOP) >> shift
+    if wide <= max {
+        return wide
+    }
+    return source.prop_random_upto(max)
+}
+
+fn small(max: u64, limit: u64) -> u64 {
+    if max < limit {
+        return source.prop_random_upto(max)
+    }
+    return source.prop_random_upto(limit)
+}
+
+fn drawn_uint(max: u64) -> u64 {
+    return source.prop_draw(max, biased(max))
+}
+
+fn coin() -> u64 {
+    return source.prop_draw(1, source.prop_random_below(2))
+}
+
+fn show_u64(v: u64) {
+    if source.prop_showing() {
+        prop_text(io.fmt_string(io.fmt_u64(io.fmt_new(), v)))
+    }
+}
+
+fn show_i64(v: i64) {
+    if source.prop_showing() {
+        prop_text(io.fmt_string(io.fmt_number(io.fmt_new(), v)))
+    }
+}
+
+fn prop_uint(max: u64) -> u64 {
+    let v: u64 = drawn_uint(max)
+    show_u64(v)
+    return v
+}
+
+// Sign and distance are separate choices, so shrinking walks toward zero from
+// both sides. `min` must be negative, `max` positive.
+fn prop_int(min: i64, max: i64) -> i64 {
+    var v: i64 = 0
+    if coin() == 1 {
+        let past_one: u64 = (0 - (min + 1)) as u64
+        v = 0 - (drawn_uint(past_one) as i64) - 1
+    } else {
+        v = drawn_uint(max as u64) as i64
+    }
+    show_i64(v)
+    return v
+}
+
+fn prop_bool() -> bool {
+    let v: bool = coin() == 1
+    if v {
+        prop_text("true")
+    } else {
+        prop_text("false")
+    }
+    return v
+}
+
+// ------------------------------------------------------------------- floats
+// Shape 0 whole numbers, 1 fractions, 2 any bit pattern, 3 infinities and NaN.
+// Every shape carries a sign and a magnitude, so that lowering the shape of a
+// huge value leaves a huge whole number the shrinker can then walk down.
+fn float_shape() -> u64 {
+    let roll: u64 = source.prop_random_below(16)
+    var shape: u64 = 0
+    if roll >= 14 {
+        shape = 3
+    } else if roll >= 12 {
+        shape = 2
+    } else if roll >= 6 {
+        shape = 1
+    }
+    return source.prop_draw(3, shape)
+}
+
+fn float_magnitude(shape: u64) -> u64 {
+    var suggestion: u64 = F64_EXACT
+    if shape < 2 {
+        suggestion = biased(F64_EXACT)
+    }
+    return source.prop_draw(F64_EXACT, suggestion)
+}
+
+fn special_f64(negative: bool) -> f64 {
+    if source.prop_draw(1, source.prop_random_below(2)) == 1 {
+        return __f64_from_bits(F64_NAN_BITS)
+    }
+    if negative {
+        return __f64_from_bits(F64_INFINITY_BITS | F64_SIGN_BIT)
+    }
+    return __f64_from_bits(F64_INFINITY_BITS)
+}
+
+fn drawn_f64() -> f64 {
+    let shape: u64 = float_shape()
+    let negative: bool = coin() == 1
+    var v: f64 = float_magnitude(shape) as f64
+    if shape == 3 {
+        return special_f64(negative)
+    }
+    if shape == 2 {
+        return __f64_from_bits(source.prop_draw(U64_TOP, source.prop_random_upto(U64_TOP)))
+    }
+    if shape == 1 {
+        let halvings: u64 = source.prop_draw(20, source.prop_random_below(21))
+        v = v / ((1 as u64 << halvings as u32) as f64)
+    }
+    if negative {
+        v = 0.0 - v
+    }
+    return v
+}
+
+fn show_f64(v: f64) {
+    if source.prop_showing() {
+        prop_text(io.fmt_string(io.fmt_f64(io.fmt_new(), v)))
+    }
+}
+
+fn prop_f64() -> f64 {
+    let v: f64 = drawn_f64()
+    show_f64(v)
+    return v
+}
+
+fn prop_f32() -> f32 {
+    let v: f32 = drawn_f64() as f32
+    show_f64(v as f64)
+    return v
+}
+
+// --------------------------------------------------------------------- text
+fn punctuation(at: u64) -> u64 {
+    if at < 16 {
+        return 32 + at // space ..= '/'
+    }
+    if at < 23 {
+        return 58 + at - 16 // ':' ..= '@'
+    }
+    if at < 29 {
+        return 91 + at - 23 // '[' ..= '`'
+    }
+    return 123 + at - 29 // '{' ..= '~'
+}
+
+// The order of the indices is the order of shrinking: 'a' is the simplest.
+fn code_of(index: u64) -> u32 {
+    var code: u64 = index
+    if index < LOWER_END {
+        code = 97 + index
+    } else if index < UPPER_END {
+        code = 65 + index - LOWER_END
+    } else if index < DIGIT_END {
+        code = 48 + index - UPPER_END
+    } else if index < PUNCT_END {
+        code = punctuation(index - DIGIT_END)
+    } else if index < ASCII_END {
+        code = index - PUNCT_END
+        if code == 32 {
+            code = 127 // the one control character behind the printables
+        }
+    } else if index >= 0xD800 && index <= 0xDFFF {
+        code = 0xFFFD // surrogates are no characters
+    }
+    return code as u32
+}
+
+fn char_index() -> u64 {
+    let roll: u64 = source.prop_random_below(32)
+    if roll < 27 {
+        return source.prop_random_below(PUNCT_END)
+    }
+    if roll < 29 {
+        return PUNCT_END + source.prop_random_below(ASCII_END - PUNCT_END)
+    }
+    if roll == 29 {
+        return ASCII_END + source.prop_random_below(0x800 - ASCII_END)
+    }
+    if roll == 30 {
+        return 0x800 + source.prop_random_below(0x10000 - 0x800)
+    }
+    return 0x10000 + source.prop_random_below(CODE_TOP - 0xFFFF)
+}
+
+fn drawn_code() -> u32 {
+    return code_of(source.prop_draw(CODE_TOP, char_index()))
+}
+
+fn push_hex(b: *mut str.Bytes, code: u32) {
+    let digits: str = "0123456789abcdef"
+    str.utf8_push_cp(b, 92) // backslash
+    str.utf8_push_cp(b, 120) // x
+    unsafe { str.utf8_push_cp(b, rt.ld8(digits.p as u64, (code >> 4) as usize) as u32) }
+    unsafe { str.utf8_push_cp(b, rt.ld8(digits.p as u64, (code & 15) as usize) as u32) }
+}
+
+fn push_escaped(b: *mut str.Bytes, code: u32, quote: u32) {
+    var letter: u32 = 0
+    if code == 10 {
+        letter = 110 // \n
+    } else if code == 13 {
+        letter = 114 // \r
+    } else if code == 9 {
+        letter = 116 // \t
+    } else if code == 0 {
+        letter = 48 // \0
+    } else if code == quote || code == 92 {
+        letter = code
+    }
+    if letter != 0 {
+        str.utf8_push_cp(b, 92)
+        str.utf8_push_cp(b, letter)
+    } else if code < 32 || code == 127 {
+        push_hex(b, code)
+    } else {
+        str.utf8_push_cp(b, code)
+    }
+}
+
+fn bytes_text(b: *mut str.Bytes) -> str {
+    unsafe {
+        return io.fmt_string(io.fmt_text(io.fmt_new(), (*b).ptr as u64, (*b).len))
+    }
+}
+
+// Both forms of the same characters: the value and its quoted description.
+fn drawn_text(shown: *mut str.Bytes, value: *mut str.Bytes, count: u64, quote: u32) {
+    var i: u64 = 0
+    while list_more(i, count) {
+        let code: u32 = drawn_code()
+        str.utf8_push_cp(value, code)
+        push_escaped(shown, code, quote)
+        i = i + 1
+    }
+}
+
+fn prop_char() -> char {
+    let code: u32 = drawn_code()
+    if source.prop_showing() {
+        var shown: str.Bytes = str.bytes_new()
+        str.utf8_push_cp(&shown, 39)
+        push_escaped(&shown, code, 39)
+        str.utf8_push_cp(&shown, 39)
+        prop_text(bytes_text(&shown))
+        str.bytes_free(&shown)
+    }
+    return char.from_u32(code).unwrap_or('a')
+}
+
+fn prop_str() -> str {
+    var shown: str.Bytes = str.bytes_new()
+    var value: str.Bytes = str.bytes_new()
+    str.utf8_push_cp(&shown, 34)
+    drawn_text(&shown, &value, list_length(), 34)
+    str.utf8_push_cp(&shown, 34)
+    prop_text(bytes_text(&shown))
+    let out: str = bytes_text(&value)
+    str.bytes_free(&shown)
+    str.bytes_free(&value)
+    return out
+}
+
+// -------------------------------------------------------------------- lists
+// A list is a run of "one more?" choices, each followed by its element, so that
+// deleting such a block deletes exactly one element.
+fn list_length() -> u64 {
+    let roll: u64 = source.prop_random_below(16)
+    if roll < 3 {
+        return 0
+    }
+    if roll < 9 {
+        return source.prop_random_below(4)
+    }
+    if roll < 14 {
+        return source.prop_random_below(10)
+    }
+    return source.prop_random_below(40)
+}
+
+fn list_more(index: u64, planned: u64) -> bool {
+    var wanted: u64 = 0
+    if index < planned {
+        wanted = 1
+    }
+    return source.prop_draw(1, wanted) == 1
+}
+
+// Opens a `[..]` value: the returned length goes into `prop_list_more`.
+fn prop_list_begin() -> u64 {
+    var planned: u64 = list_length()
+    if depth >= MAX_DEPTH {
+        planned = 0
+    }
+    depth = depth + 1
+    prop_text("[")
+    return planned
+}
+
+fn prop_list_more(index: u64, planned: u64) -> bool {
+    let more: bool = list_more(index, planned)
+    if !more {
+        depth = depth - 1
+        prop_text("]")
+    } else if index > 0 {
+        prop_text(", ")
+    }
+    return more
+}
+
+fn prop_variant(count: u64) -> u64 {
+    var suggestion: u64 = 0
+    if depth < MAX_DEPTH {
+        suggestion = source.prop_random_below(count)
+    }
+    return source.prop_draw(count - 1, suggestion)
+}

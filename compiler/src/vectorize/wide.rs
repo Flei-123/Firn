@@ -18,8 +18,25 @@ pub(crate) fn shape(plan: &Plan) -> Option<Shape> {
         return None;
     }
     let bytes = plan.ebits == 8;
-    let unroll = if !bytes && registers(plan, 4) <= REGISTERS { 4 } else { 2 };
+    let unroll = if !bytes && fits_four(plan) { 4 } else { 2 };
     Some(Shape { bits: 256, unroll })
+}
+
+/// A longer pass leaves a longer rest for the scalar loop: four vectors only up to this many
+/// elements on SSE2, which is 64-bit lanes.
+const NARROW_ELEMENTS: u32 = 8;
+
+/// The loop on 128-bit vectors. Four per pass halve its counter, test and check overhead.
+pub(crate) fn narrow_shape(plan: &Plan) -> Shape {
+    let four = Shape { bits: 128, unroll: 4 };
+    if four.elements(plan.ebits) <= NARROW_ELEMENTS && fits_four(plan) {
+        return four;
+    }
+    Shape { bits: 128, unroll: 2 }
+}
+
+fn fits_four(plan: &Plan) -> bool {
+    registers(plan, 4) <= REGISTERS
 }
 
 fn registers(plan: &Plan, unroll: usize) -> usize {
@@ -52,6 +69,6 @@ pub(crate) fn leave(em: &mut Em, plan: &Plan, accs: Vec<Vec<Val>>) -> Option<Vec
         narrow.push((kind, halves));
     }
     em.zero_upper();
-    em.shape = Shape::SSE2;
+    em.shape = narrow_shape(plan);
     Some(narrow.into_iter().map(|(kind, [low, high])| vec![em.vector(kind, low, high)]).collect())
 }

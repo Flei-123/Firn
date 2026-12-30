@@ -49,7 +49,7 @@ for i in $(seq 1 180); do [ "$(grep -c 'Changed the block' "$W/server.log")" -ge
 sleep 5
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1280x720x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 export FIRN_AUDIO=null MCPLAY_AUDIO=0 MCPLAY_FPS=30 MCPLAY_W=1280 MCPLAY_H=720 MCPLAY_CREATIVE=0
 printf 'name=Gal\nprotocol=%s\nview=%s\n' "$PROTO" "${GALLERY_VIEW:-4}" > "$W/p.cfg"

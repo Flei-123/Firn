@@ -77,19 +77,41 @@ fn next_real(lines: &[&str], from: usize) -> Option<usize> {
     (from..lines.len()).find(|&j| is_real(lines[j]))
 }
 
+/// The `sub rsp, N` behind the pushes. It is dropped with the frame pointer when nothing in the
+/// function addresses the reserved bytes; `N` only kept the stack 16-byte aligned for calls.
 fn unused_frame_reserve(lines: &[&str], second: usize, pushes: usize) -> Option<usize> {
-    if pushes != 0 {
-        return None;
+    let mut idx = next_real(lines, second + 1)?;
+    for _ in 0..pushes {
+        idx = next_real(lines, idx + 1)?;
     }
-    let idx = next_real(lines, second + 1)?;
     let amount = lines[idx].trim().strip_prefix("sub rsp, ")?;
     let bytes: u64 = amount.parse().ok()?;
-    (bytes % 16 == 0).then_some(idx)
+    (bytes % 16 == (pushes as u64 % 2) * 8).then_some(idx)
+}
+
+/// Is line `at` the step back over the reserve: `restore`, the pops of the pushes, `pop rbp`?
+fn releases_reserve(lines: &[&str], at: usize, restore: &str, pushes: usize) -> bool {
+    if lines[at].trim() != restore {
+        return false;
+    }
+    let mut idx = at;
+    for _ in 0..pushes {
+        match next_real(lines, idx + 1) {
+            Some(j) if lines[j].trim().starts_with("pop ") => idx = j,
+            _ => return false,
+        }
+    }
+    next_real(lines, idx + 1).is_some_and(|j| lines[j].trim() == "pop rbp")
 }
 
 fn rewrite_function(lines: &[&str]) -> Option<Vec<String>> {
     let (first, second, pushes) = prologue(lines)?;
     let reserve = unused_frame_reserve(lines, second, pushes);
+    let restore = match pushes {
+        0 => "mov rsp, rbp".to_string(),
+        n => format!("lea rsp, [rbp-{}]", n * 8),
+    };
+    let releases = |i: usize| reserve.is_some() && releases_reserve(lines, i, &restore, pushes);
     let own = own_label(lines);
     let no_pad_ok = std::env::var_os("FIRN_NO_SELFPAD").is_none();
     let mut has_call = false;
@@ -104,10 +126,7 @@ fn rewrite_function(lines: &[&str]) -> Option<Vec<String>> {
             pop_rbp.push(i);
             continue;
         }
-        if reserve == Some(i) {
-            continue;
-        }
-        if reserve.is_some() && t == "mov rsp, rbp" && next_real(lines, i + 1).is_some_and(|j| lines[j].trim() == "pop rbp") {
+        if reserve == Some(i) || releases(i) {
             continue;
         }
         if mentions_frame(t) {
@@ -131,9 +150,7 @@ fn rewrite_function(lines: &[&str]) -> Option<Vec<String>> {
             if pad {
                 out.push(line.replace("push rbp", "push rax"));
             }
-        } else if i == second || reserve == Some(i) {
-            continue;
-        } else if reserve.is_some() && line.trim() == "mov rsp, rbp" {
+        } else if i == second || reserve == Some(i) || releases(i) {
             continue;
         } else if pop_rbp.binary_search(&i).is_ok() {
             if pad {

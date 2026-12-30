@@ -84,6 +84,7 @@ mod platform_ops;
 mod regs;
 mod result;
 mod shift;
+mod test_fuse;
 #[cfg(test)]
 mod tests;
 
@@ -111,6 +112,7 @@ use moves::*;
 pub(crate) use op_class::*;
 use peephole::*;
 use shift::*;
+use test_fuse::*;
 pub(crate) use platform_ops::*;
 pub(crate) use regs::*;
 pub(crate) use result::*;

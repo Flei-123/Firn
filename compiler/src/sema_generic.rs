@@ -189,6 +189,16 @@ pub(crate) fn fn_template(name: &str) -> Option<FnTemplate> {
     REG.with(|r| r.borrow().fns.get(name).cloned())
 }
 
+/// Every generic function under the names that calls written before
+/// `mono::expand` use: the template itself and each of its instantiations.
+pub(crate) fn fn_decls_before_expansion() -> Vec<FnDecl> {
+    REG.with(|r| {
+        let reg = r.borrow();
+        let instances = reg.insts.iter().filter(|(_, i)| i.is_fn).filter_map(|(m, i)| Some((m, reg.fns.get(&i.base)?)));
+        reg.fns.iter().chain(instances).map(|(name, t)| FnDecl { name: name.clone(), ..t.decl.clone() }).collect()
+    })
+}
+
 /// Names of all generic templates declared in file `file`.
 ///
 /// Needed by `modules.rs`: the templates do NOT sit in `Program::funcs`

@@ -206,17 +206,16 @@ pub(super) fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<Bloc
             CmpOp::Lt | CmpOp::Gt => "ja",
             CmpOp::Le | CmpOp::Ge => "jae",
         };
-        if next == Some(else_bb) {
-            e.line(&format!("{} {}", jcc, block_label(&f.name, then_bb)));
-        } else if next == Some(then_bb) {
-            e.line(&format!("{} {}", jcc_inverse(jcc), block_label(&f.name, else_bb)));
-        } else {
-            e.line(&format!("{} {}", jcc, block_label(&f.name, then_bb)));
-            e.line(&format!("jmp {}", block_label(&f.name, else_bb)));
-        }
+        emit_branch(e, f, jcc, then_bb, else_bb, next);
         return Ok(());
     }
     let bits = oty.bits().max(8);
+    if let Some(t) = and_test(ra, b) {
+        emit_and_test(e, ra, &t, bits);
+        let jcc = if op == CmpOp::Eq { "je" } else { "jne" };
+        emit_branch(e, f, jcc, then_bb, else_bb, next);
+        return Ok(());
+    }
     let folded = cmp_load_fold(ra, b).map(|fold| {
         e.loc_at(fold.loc);
         (fold.value, format!("{} {}", size_word(bits), ra.addr_mem(e, fold.addr)))
@@ -253,6 +252,11 @@ pub(super) fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<Bloc
         (CmpOp::Ge, true) => "jge",
         (CmpOp::Ge, false) => "jae",
     };
+    emit_branch(e, f, jcc, then_bb, else_bb, next);
+    Ok(())
+}
+
+fn emit_branch(e: &mut Emitter, f: &Func, jcc: &str, then_bb: BlockId, else_bb: BlockId, next: Option<BlockId>) {
     if next == Some(else_bb) {
         e.line(&format!("{} {}", jcc, block_label(&f.name, then_bb)));
     } else if next == Some(then_bb) {
@@ -261,7 +265,6 @@ pub(super) fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<Bloc
         e.line(&format!("{} {}", jcc, block_label(&f.name, then_bb)));
         e.line(&format!("jmp {}", block_label(&f.name, else_bb)));
     }
-    Ok(())
 }
 
 pub(super) fn imm_left_swappable(ra: &Ra, a: Val, b: Val, ob: &str) -> bool {

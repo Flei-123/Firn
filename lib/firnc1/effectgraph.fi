@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MPL-2.0
+// The call graph of the raw FIR with what every function does itself
+// (`direct` of compiler/src/effects/solve.rs).
+
+import rt
+import vec
+import intern
+import fir
+import effectset
+import effectcalls
+import effectorigin
+import effectsums
+import effectclauses
+
+export { Graph, graph_new, graph_free, scan, function_of, descriptor, MAX_FD_PARAM, NONE }
+
+const NONE: u32 = 4294967295
+// Descriptor parameters are a bit mask; later parameters are unresolved.
+const MAX_FD_PARAM: u32 = 32
+
+struct Graph {
+    f: *mut fir.Fir,
+    it: *mut intern.Interner,
+    clauses: *mut effectclauses.Clauses,
+    // interned name -> function + 1
+    by_name: Vec[u32],
+    // call sites, in function order
+    site_fn: Vec[u32],
+    site_callee: Vec[u32],
+    site_pos: Vec[u64],
+    site_arg: Vec[u32],
+    site_args: Vec[u32],
+    // the origins of all call arguments
+    arg_kind: Vec[u32],
+    arg_value: Vec[u64],
+    // descriptor operations on what a call returned
+    ret_fn: Vec[u32],
+    ret_callee: Vec[u32],
+    ret_nr: Vec[u64],
+    ret_pos: Vec[u64],
+}
+
+fn graph_new(f: *mut fir.Fir, it: *mut intern.Interner, clauses: *mut effectclauses.Clauses) -> Graph {
+    var g: Graph = Graph { f: f, it: it, clauses: clauses, by_name: vec_new[u32](), site_fn: vec_new[u32](),
+        site_callee: vec_new[u32](), site_pos: vec_new[u64](), site_arg: vec_new[u32](), site_args: vec_new[u32](),
+        arg_kind: vec_new[u32](), arg_value: vec_new[u64](), ret_fn: vec_new[u32](), ret_callee: vec_new[u32](),
+        ret_nr: vec_new[u64](), ret_pos: vec_new[u64]() }
+    var i: usize = 0
+    while i < fir.fn_count(f) {
+        let name: usize = fir.f_name_of(f, i as u32) as usize
+        while vec_len[u32](&g.by_name) <= name { vec_push[u32](&g.by_name, 0) }
+        vec_set[u32](&g.by_name, name, (i + 1) as u32)
+        i = i + 1
+    }
+    return g
+}
+
+fn graph_free(g: *mut Graph) {
+    unsafe {
+        vec_free[u32](&(*g).by_name)
+        vec_free[u32](&(*g).site_fn)
+        vec_free[u32](&(*g).site_callee)
+        vec_free[u64](&(*g).site_pos)
+        vec_free[u32](&(*g).site_arg)
+        vec_free[u32](&(*g).site_args)
+        vec_free[u32](&(*g).arg_kind)
+        vec_free[u64](&(*g).arg_value)
+        vec_free[u32](&(*g).ret_fn)
+        vec_free[u32](&(*g).ret_callee)
+        vec_free[u64](&(*g).ret_nr)
+        vec_free[u64](&(*g).ret_pos)
+    }
+}
+
+// The function with this interned name, or NONE.
+fn function_of(g: *mut Graph, name: u32) -> u32 {
+    unsafe {
+        if (name as usize) >= vec_len[u32](&(*g).by_name) { return NONE }
+        let at: u32 = vec_at[u32](&(*g).by_name, name as usize)
+        if at == 0 { return NONE }
+        return at - 1
+    }
+}
+
+// What using a descriptor of this origin means for function `i`. Results of
+// system calls and of calls add nothing here (`settle` decides about calls).
+fn descriptor(s: *mut effectsums.Sums, i: usize, origin: effectorigin.Origin, why: effectsums.Why) -> bool {
+    if origin.kind == effectorigin.CONST {
+        if (origin.value as i64) < 0 { return false }
+        if origin.value <= 2 { return effectsums.add(s, i, effectset.CONSOLE, why) }
+        return effectsums.add(s, i, effectset.UNKNOWN, why)
+    }
+    if origin.kind == effectorigin.OPENED || origin.kind == effectorigin.RETURNED { return false }
+    if origin.kind == effectorigin.PARAM && origin.value < MAX_FD_PARAM as u64 {
+        return effectsums.add_fd(s, i, origin.value as u32)
+    }
+    return effectsums.add(s, i, effectset.UNKNOWN, why)
+}
+
+// The part of the graph that is one function.
+struct Body {
+    g: *mut Graph,
+    s: *mut effectsums.Sums,
+    o: *mut effectorigin.Origins,
+    fi: u32,
+}
+
+fn scan(g: *mut Graph, s: *mut effectsums.Sums) {
+    var i: usize = 0
+    unsafe {
+        while i < fir.fn_count((*g).f) {
+            function(g, s, i as u32)
+            i = i + 1
+        }
+    }
+}
+
+// The collector is part of the language: what it does for an allocation
+// (timers, /proc, finalizer calls) is not the program's access.
+fn is_runtime(it: *mut intern.Interner, name: u32) -> bool {
+    var prefix: str = "__gc_"
+    let n: usize = intern.intern_length(it, name)
+    unsafe { return n > prefix.n && rt.mem_eq(intern.intern_ptr(it, name), prefix.p as u64, prefix.n) }
+}
+
+fn function(g: *mut Graph, s: *mut effectsums.Sums, fi: u32) {
+    unsafe {
+        let name: u32 = fir.f_name_of((*g).f, fi)
+        if is_runtime((*g).it, name) { return }
+        let c: u32 = effectclauses.find((*g).clauses, (*g).it, name)
+        if c != effectclauses.NONE && effectclauses.trusted((*g).clauses, c) {
+            let at: u64 = vec_at[u64](&(*(*g).clauses).pos, c as usize)
+            effectsums.add(s, fi as usize, effectclauses.set_of((*g).clauses, c),
+                effectsums.Why { kind: effectsums.W_ASSUMED, a: 0, b: 0, pos: at })
+            return
+        }
+        var o: effectorigin.Origins = effectorigin.origins_new((*g).f, fi)
+        defer effectorigin.origins_free(&o)
+        var body: Body = Body { g: g, s: s, o: &o, fi: fi }
+        var bb: u32 = 0
+        while bb < fir.block_count((*g).f, fi) {
+            var k: u32 = 0
+            while k < fir.inst_count((*g).f, fi, bb) {
+                instruction(&body, fir.inst_at((*g).f, fi, bb, k))
+                k = k + 1
+            }
+            bb = bb + 1
+        }
+    }
+}
+
+// Adds a resource the function reaches by itself.
+fn own(body: *mut Body, set: u32, kind: u32, a: u64, pos: u64) {
+    unsafe {
+        effectsums.add((*body).s, (*body).fi as usize, set, effectsums.Why { kind: kind, a: a, b: 0, pos: pos })
+    }
+}
+
+fn instruction(body: *mut Body, inst: u32) {
+    unsafe {
+        let f: *mut fir.Fir = (*(*body).g).f
+        let kind: u32 = fir.i_kind_of(f, inst)
+        let pos: u64 = fir.i_pos_of(f, inst)
+        if kind == fir.O_CALL {
+            call(body, inst, pos)
+        } else if kind == fir.O_SYSCALL {
+            system_call(body, inst, pos)
+        } else if kind == fir.O_CALLI {
+            var how: u32 = effectsums.W_FNVAL
+            if fir.dyn_has(f, pos) { how = effectsums.W_DYN }
+            own(body, effectset.UNKNOWN, how, 0, pos)
+        } else if kind == fir.O_ASM {
+            own(body, effectset.UNKNOWN, effectsums.W_ASM, 0, pos)
+        } else if kind == fir.O_MMIOLD || kind == fir.O_MMIOST {
+            own(body, effectset.UNKNOWN, effectsums.W_MMIO, 0, pos)
+        }
+    }
+}
+
+// The origin of an argument; for RETURNED the value becomes the callee's name.
+fn argument(body: *mut Body, value: u32) -> effectorigin.Origin {
+    unsafe {
+        var origin: effectorigin.Origin = effectorigin.of((*body).o, value)
+        if origin.kind == effectorigin.RETURNED {
+            origin.value = effectorigin.callee((*body).o, origin.value as u32) as u64
+        }
+        return origin
+    }
+}
+
+fn call(body: *mut Body, inst: u32, pos: u64) {
+    unsafe {
+        let g: *mut Graph = (*body).g
+        let f: *mut fir.Fir = (*g).f
+        let name: u32 = fir.i_a_of(f, inst)
+        let callee: u32 = function_of(g, name)
+        if callee == NONE {
+            // A function without a body.
+            let c: u32 = effectclauses.find((*g).clauses, (*g).it, name)
+            var set: u32 = effectset.FFI
+            if c != effectclauses.NONE { set = effectclauses.set_of((*g).clauses, c) }
+            own(body, set, effectsums.W_FOREIGN, name as u64, pos)
+            return
+        }
+        vec_push[u32](&(*g).site_fn, (*body).fi)
+        vec_push[u32](&(*g).site_callee, callee)
+        vec_push[u64](&(*g).site_pos, pos)
+        vec_push[u32](&(*g).site_arg, vec_len[u32](&(*g).arg_kind) as u32)
+        let count: u32 = fir.i_alen_of(f, inst)
+        vec_push[u32](&(*g).site_args, count)
+        var k: u32 = 0
+        while k < count {
+            let origin: effectorigin.Origin = argument(body, fir.arg_at(f, fir.i_aoff_of(f, inst) + k))
+            vec_push[u32](&(*g).arg_kind, origin.kind)
+            vec_push[u64](&(*g).arg_value, origin.value)
+            k = k + 1
+        }
+    }
+}
+
+// The origin of argument `k` of a system call (0 = its number).
+fn syscall_argument(body: *mut Body, inst: u32, k: u32) -> effectorigin.Origin {
+    unsafe {
+        let f: *mut fir.Fir = (*(*body).g).f
+        if k >= fir.i_alen_of(f, inst) { return effectorigin.Origin { kind: effectorigin.OTHER, value: 0 } }
+        return argument(body, fir.arg_at(f, fir.i_aoff_of(f, inst) + k))
+    }
+}
+
+fn system_call(body: *mut Body, inst: u32, pos: u64) {
+    let number: effectorigin.Origin = syscall_argument(body, inst, 0)
+    if number.kind != effectorigin.CONST {
+        own(body, effectset.UNKNOWN, effectsums.W_COMPUTED, 0, pos)
+        return
+    }
+    let nr: u64 = number.value
+    let what: u32 = effectcalls.classify(nr)
+    if what == effectcalls.MAPPING {
+        let flags: effectorigin.Origin = syscall_argument(body, inst, 4)
+        if flags.kind != effectorigin.CONST {
+            own(body, effectset.UNKNOWN, effectsums.W_SYSCALL, nr, pos)
+        } else if (flags.value & effectcalls.MAP_ANONYMOUS) == 0 {
+            own(body, effectset.FS, effectsums.W_SYSCALL, nr, pos)
+        }
+    } else if what == effectcalls.DESCRIPTOR {
+        descriptor_call(body, syscall_argument(body, inst, 1), nr, pos)
+    } else if what == effectcalls.UNLISTED {
+        own(body, effectset.UNKNOWN, effectsums.W_UNLISTED, nr, pos)
+    } else {
+        own(body, what, effectsums.W_SYSCALL, nr, pos)
+    }
+}
+
+fn descriptor_call(body: *mut Body, fd: effectorigin.Origin, nr: u64, pos: u64) {
+    unsafe {
+        let g: *mut Graph = (*body).g
+        if fd.kind == effectorigin.RETURNED {
+            vec_push[u32](&(*g).ret_fn, (*body).fi)
+            vec_push[u32](&(*g).ret_callee, fd.value as u32)
+            vec_push[u64](&(*g).ret_nr, nr)
+            vec_push[u64](&(*g).ret_pos, pos)
+            return
+        }
+        descriptor((*body).s, (*body).fi as usize, fd,
+            effectsums.Why { kind: effectsums.W_SYSCALL_FD, a: nr, b: 0, pos: pos })
+    }
+}

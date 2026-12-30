@@ -516,10 +516,12 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             }
                             set_bits(i.ty, &mut ebits)?;
                             cls.insert(d, Cls::AccNext);
+                            steps.push(Step::AccUpd { acc: ai, x: xv });
+                            // After the sum: the value dies here, so SSE2 biases it in place
+                            // instead of copying it first.
                             if checked {
                                 steps.push(Step::Bounded { acc: ai, x: xv });
                             }
-                            steps.push(Step::AccUpd { acc: ai, x: xv });
                         }
                         (_, Cls::Vec | Cls::Inv, Cls::Vec | Cls::Inv) => {
                             let lane = lane_op(op, i.ty, known)?;

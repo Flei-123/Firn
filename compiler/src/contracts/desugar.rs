@@ -144,6 +144,35 @@ fn marker_of(s: &Stmt) -> Option<(&str, &Expr)> {
     }
 }
 
+pub(crate) fn is_clause(s: &Stmt) -> bool {
+    marker_of(s).is_some()
+}
+
+/// The `requires` and `ensures` conditions of a function `apply` has not split yet.
+pub(crate) fn clauses_of(f: &FnDecl) -> (Vec<&Expr>, Vec<&Expr>) {
+    let (mut requires, mut ensures) = (Vec::new(), Vec::new());
+    for (marker, cond) in f.body.stmts.iter().filter_map(marker_of) {
+        if marker == parse::REQUIRES {
+            requires.push(cond);
+        } else {
+            ensures.push(cond);
+        }
+    }
+    (requires, ensures)
+}
+
+/// The effect free functions of a program before `apply`: the clause markers
+/// are calls and would otherwise count against every function that has one.
+pub(crate) fn pure_without_clauses(prog: &Program) -> HashSet<String> {
+    let mut copy = prog.clone();
+    // generics are not expanded yet: without them every caller would look impure
+    copy.funcs.extend(crate::sema_generic::fn_decls_before_expansion());
+    for f in copy.funcs.iter_mut() {
+        take_markers(f);
+    }
+    purity::pure_functions(&copy)
+}
+
 /// The ref-parameter rewrite may put its own statements first, so the
 /// markers are searched for, not assumed at index 0.
 fn first_marker(f: &FnDecl) -> bool {

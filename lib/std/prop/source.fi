@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/prop/source.fi -- the choice sequence behind one generated input.
+//
+// Every generator reduces to `prop_draw`, so shrinking the recorded list of
+// numbers shrinks every type without a shrinker per type.
+import std.rt
+import std.rng
+
+export { prop_source_bytes, prop_source_reset, prop_source_begin, prop_draw,
+    prop_random_below, prop_random_upto, prop_mark, prop_rewind, prop_show_on,
+    prop_show_off, prop_showing, prop_show_bytes, prop_reject, prop_rejected,
+    prop_drawn, prop_choice, prop_shown_ptr, prop_shown_len }
+
+// Layout of the region the parent maps shared, in 8 byte words: a header, the
+// choices, then the text that describes the input.
+const WORD_DRAWN: usize = 0
+const WORD_REJECTED: usize = 1
+const WORD_SHOWN: usize = 2
+const WORD_CHOICES: usize = 8
+const MAX_CHOICES: u64 = 4096
+// (WORD_CHOICES + MAX_CHOICES) * 8
+const TEXT_AT: u64 = 32832
+const SHOW_CAP: u64 = 2048
+const SOURCE_BYTES: u64 = 36864
+const SYS_EXIT_GROUP: i64 = 231
+
+static mut region: u64 = 0
+static mut generator: u64 = 0 // *mut rng.Rng of the running child
+static mut cursor: u64 = 0
+static mut forced: u64 = 0 // choices to replay, `forced_len` of them
+static mut forced_len: u64 = 0
+static mut replaying: bool = false
+static mut showing: bool = false
+static mut show_wanted: bool = false
+
+fn prop_source_bytes() -> u64 {
+    return SOURCE_BYTES
+}
+
+// Parent side, before every child.
+fn prop_source_reset(shared: u64) {
+    region = shared
+    rt.st64(region, WORD_DRAWN, 0)
+    rt.st64(region, WORD_REJECTED, 0)
+    rt.st64(region, WORD_SHOWN, 0)
+}
+
+// Child side. With `replay` the choices come from `words` and end in zeros;
+// with `show` the input is described while it is generated.
+fn prop_source_begin(rng_address: u64, words: u64, count: u64, replay: bool, show: bool) {
+    generator = rng_address
+    cursor = 0
+    forced = words
+    forced_len = count
+    replaying = replay
+    show_wanted = show
+    showing = show
+}
+
+fn prop_random_below(bound: u64) -> u64 {
+    unsafe {
+        return rng.randbelow(generator as *mut rng.Rng, bound)
+    }
+}
+
+// 0 ..= max; the full range of u64 has no representable exclusive bound.
+fn prop_random_upto(max: u64) -> u64 {
+    if max == 18446744073709551615 {
+        unsafe {
+            return rng.getrandbits(generator as *mut rng.Rng, 64)
+        }
+    }
+    return prop_random_below(max + 1)
+}
+
+fn fresh_choice(suggestion: u64) -> u64 {
+    if !replaying {
+        return suggestion
+    }
+    if cursor < forced_len {
+        return rt.ld64(forced, cursor as usize)
+    }
+    return 0
+}
+
+// The next choice in 0 ..= max. After `prop_rewind` the recorded choices are
+// handed out again, so a second pass builds the same values.
+fn prop_draw(max: u64, suggestion: u64) -> u64 {
+    if cursor >= MAX_CHOICES {
+        return 0
+    }
+    let slot: usize = WORD_CHOICES + cursor as usize
+    let drawn: u64 = rt.ld64(region, WORD_DRAWN)
+    var value: u64 = 0
+    if cursor < drawn {
+        value = rt.ld64(region, slot)
+    } else {
+        value = fresh_choice(suggestion)
+    }
+    if value > max {
+        value = max
+    }
+    rt.st64(region, slot, value)
+    cursor = cursor + 1
+    if cursor > drawn {
+        rt.st64(region, WORD_DRAWN, cursor)
+    }
+    return value
+}
+
+fn prop_mark() -> u64 {
+    return cursor
+}
+
+fn prop_rewind(mark: u64) {
+    cursor = mark
+}
+
+fn prop_show_on() {
+    showing = show_wanted
+}
+
+// The precondition pass builds the same values and must not describe them twice.
+fn prop_show_off() {
+    showing = false
+}
+
+fn prop_showing() -> bool {
+    return showing
+}
+
+// Text beyond the cap is dropped; the report stays readable.
+fn prop_show_bytes(p: u64, n: usize) {
+    if !showing {
+        return
+    }
+    var at: u64 = rt.ld64(region, WORD_SHOWN)
+    var i: usize = 0
+    while i < n && at < SHOW_CAP {
+        rt.st8(region, (TEXT_AT + at) as usize, rt.ld8(p, i))
+        at = at + 1
+        i = i + 1
+    }
+    rt.st64(region, WORD_SHOWN, at)
+}
+
+// The input does not satisfy the precondition: not a test case at all.
+fn prop_reject() {
+    rt.st64(region, WORD_REJECTED, 1)
+    syscall(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+}
+
+fn prop_rejected() -> bool {
+    return rt.ld64(region, WORD_REJECTED) != 0
+}
+
+fn prop_drawn() -> u64 {
+    return rt.ld64(region, WORD_DRAWN)
+}
+
+fn prop_choice(index: u64) -> u64 {
+    return rt.ld64(region, WORD_CHOICES + index as usize)
+}
+
+fn prop_shown_ptr() -> u64 {
+    return region + TEXT_AT
+}
+
+fn prop_shown_len() -> usize {
+    return rt.ld64(region, WORD_SHOWN) as usize
+}

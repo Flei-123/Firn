@@ -80,16 +80,16 @@ pub enum Lookup {
     Unknown,
 }
 
-/// `None` if the file list can be another one now, else whether the text is the same.
-fn bring_up_to_date(s: &mut Seen) -> Option<bool> {
+/// `None` if the file list can be another one now, else the input as it is today and whether
+/// its text is the same.
+fn as_of_now(s: &Seen) -> Option<(Seen, bool)> {
     match s {
         Seen::File { path, sha } => {
             let now = digest_hex(&std::fs::read(path).ok()?);
             let is_same = now == *sha;
-            *sha = now;
-            Some(is_same)
+            Some((Seen::File { path: path.clone(), sha: now }, is_same))
         }
-        Seen::Probe { path, exists } => (disk::look(path) == *exists).then_some(true),
+        Seen::Probe { path, exists } => (disk::look(path) == *exists).then(|| (s.clone(), true)),
     }
 }
 
@@ -99,19 +99,15 @@ fn manifest_path(dir: &Path, mkey: &str) -> PathBuf {
 
 pub fn lookup(dir: &Path, mkey: &str) -> Lookup {
     let p = manifest_path(dir, mkey);
-    let Some((key, mut seen)) = std::fs::read(&p).ok().and_then(|b| decode(&b)) else { return Lookup::Unknown };
-    let mut is_same = true;
-    for s in &mut seen {
-        match bring_up_to_date(s) {
-            Some(same) => is_same &= same,
-            None => return Lookup::Unknown,
-        }
-    }
+    let Some((key, before)) = std::fs::read(&p).ok().and_then(|b| decode(&b)) else { return Lookup::Unknown };
+    // Thousands of files are read and hashed here on every run, so on several threads.
+    let now: Option<Vec<(Seen, bool)>> = crate::parfn::map_slice(&before, as_of_now).into_iter().collect();
+    let Some(now) = now else { return Lookup::Unknown };
     buildcache::touch(&p);
-    if is_same {
+    if now.iter().all(|(_, is_same)| *is_same) {
         Lookup::Same(key)
     } else {
-        Lookup::Edited(seen)
+        Lookup::Edited(now.into_iter().map(|(seen, _)| seen).collect())
     }
 }
 

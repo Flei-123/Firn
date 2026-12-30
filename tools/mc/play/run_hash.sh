@@ -50,7 +50,7 @@ for gr in "doDaylightCycle false" "doMobSpawning false"; do echo "gamerule $gr" 
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 120 70)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 # ---- a pickaxe with six data components (damage, name, unbreakable, enchantments, rarity, glint) and a plain stack; mcplay picks each up and puts it

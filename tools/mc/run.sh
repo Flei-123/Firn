@@ -46,6 +46,14 @@ check_format() {
     rm -rf "$FT"
 }
 
+# a fixed sleep after starting Xvfb fails on a loaded machine: wait with tools/mc/wait_display.sh
+check_display_waits() {
+    local bad
+    bad=$(grep -rn -A1 --include='*.sh' '^ *Xvfb ' tools/mc | grep -E -- '-[0-9]+- *sleep ')
+    if [ -z "$bad" ]; then echo "  ok    every Xvfb start waits for the display"
+    else echo "  FAIL  fixed sleep after Xvfb (use tools/mc/wait_display.sh):"; echo "$bad" | head -10 | sed 's/^/        /'; ERR=$((ERR+1)); fi
+}
+
 run_libs() {
     local index=-1 script lib
     if [ -z "$ONLY" ] && [ "$SHARD_K" -eq 0 ]; then
@@ -53,6 +61,7 @@ run_libs() {
         node tools/mc/botlib/server_clock_test.cjs || { echo "  FAIL  botlib/server_clock_test"; ERR=$((ERR+1)); }
         node tools/mc/botlib/fence_test.cjs || { echo "  FAIL  botlib/fence_test"; ERR=$((ERR+1)); }
         node tools/mc/botlib/arrivals_test.cjs || { echo "  FAIL  botlib/arrivals_test"; ERR=$((ERR+1)); }
+        check_display_waits
         bash tools/mc/testmc.sh || ERR=$((ERR+1))
     fi
     for script in tools/mc/*/run.sh; do

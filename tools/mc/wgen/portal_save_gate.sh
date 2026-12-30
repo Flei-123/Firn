@@ -21,7 +21,9 @@ print(json.dumps([{"uuid": str(uuid.UUID(bytes=bytes(b))), "name": "PortalBot", 
 PY
 )
 mkdir -p "$W/vanilla" "$W/firn"
-printf 'online-mode=false\nserver-port=%s\nlevel-seed=11\nview-distance=3\nsimulation-distance=3\nspawn-protection=0\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=false\ngenerate-structures=false\ngamemode=creative\nforce-gamemode=true\nenforce-secure-profile=false\nwhite-list=false\n' "$VPORT" > "$W/vanilla/server.properties"
+# sync-chunk-writes=false: with a synchronous write per chunk, saving the nether takes minutes on a busy disk.
+# max-tick-time=-1: vanilla's watchdog kills the server mid-save once one save tick takes 60 s.
+printf 'online-mode=false\nserver-port=%s\nlevel-seed=11\nview-distance=3\nsimulation-distance=3\nspawn-protection=0\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=false\ngenerate-structures=false\ngamemode=creative\nforce-gamemode=true\nenforce-secure-profile=false\nwhite-list=false\nmax-tick-time=-1\nsync-chunk-writes=false\n' "$VPORT" > "$W/vanilla/server.properties"
 echo "eula=true" > "$W/vanilla/eula.txt"
 echo "$OPS" > "$W/vanilla/ops.json"
 echo "$OPS" > "$W/firn/ops.json"
@@ -29,7 +31,7 @@ echo "$OPS" > "$W/firn/ops.json"
 mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
 ( cd "$W/vanilla" && exec java -Xmx1G -jar "$JARS/server-1.20.1.jar" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
 VPID=$!
-for _ in $(seq 1 240); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
+for _ in $(seq 1 600); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server start"; tail -n 5 "$W/vanilla/server.out"; exit 1; }
 FRAME_X=10 node tools/mc/wgen/portal_bot.cjs 127.0.0.1 "$VPORT" > "$W/bot1.json" 2>"$W/bot1.err"
 echo "save-all flush" >&3
@@ -38,6 +40,7 @@ echo stop >&3
 for _ in $(seq 1 300); do kill -0 "$VPID" 2>/dev/null || break; sleep 1; done
 kill -0 "$VPID" 2>/dev/null && { echo "  FAIL  vanilla server did not stop"; tail -n 5 "$W/vanilla/server.out"; exit 1; }
 VPID=""
+grep -q 'Saved the game' "$W/vanilla/server.out" || { echo "  FAIL  vanilla did not finish saving its world"; tail -n 5 "$W/vanilla/server.out"; exit 1; }
 ls "$W/vanilla/world/DIM-1/region" > "$W/regions.txt" 2>&1
 cp -r "$W/vanilla/world" "$W/firn/world"
 rm -f "$W/firn/world/session.lock"

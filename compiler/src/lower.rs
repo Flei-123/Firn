@@ -1841,6 +1841,9 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if dispatch.is_some() {
+            crate::effects::note_dyn_call(self.f.loc_stamp);
+        }
         let op = match (dispatch, indirect) {
             (Some((target, _)), _) => Op::CallIndirect { target: target, args: vals },
             (None, Some((code, rec))) => {
@@ -3098,7 +3101,10 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
     };
     for (i, d) in prog.funcs.iter().enumerate() {
         if d.has_body()
-            && (crate::core::has_interrupt(d) || crate::prune::is_entry(&d.name) || recheck::was_lowered(&d.name))
+            && (crate::core::has_interrupt(d)
+                || crate::prune::is_entry(&d.name)
+                || crate::effects::is_root(&d.name)
+                || recheck::was_lowered(&d.name))
         {
             push(i, &mut queued, &mut stack);
         }

@@ -51,7 +51,7 @@ for gr in "doDaylightCycle false" "doMobSpawning false"; do echo "gamerule $gr" 
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 120 70)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_COMBAT_TEST=1 MCPLAY_COMBAT_LOG=1 MCPLAY_RUN_S=${COMBAT_RUN_S:-90} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \

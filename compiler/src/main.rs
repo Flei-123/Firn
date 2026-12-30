@@ -118,6 +118,7 @@ mod optresolve;
 mod struct_lit;
 mod temp_ref;
 mod struct_infer;
+mod effects;
 mod errors;
 mod extfn;
 mod threading;
@@ -185,6 +186,7 @@ mod bitrange;
 mod const_param;
 mod constbound;
 mod loadsink;
+mod cmpclone;
 mod loopentry;
 mod loopver;
 mod loopcarry;
@@ -242,6 +244,7 @@ mod gcraw;
 mod nogc;
 mod prelude;
 mod prelude_format;
+mod proptest;
 mod variadic;
 mod prune;
 mod opt;
@@ -397,6 +400,8 @@ struct Options {
     test_format: testrun::Format,
     /// Time limit per case in seconds; 0 = none.
     test_limit: u32,
+    /// seeds, case count, replay and contract testing (`proptest/`)
+    property: proptest::Settings,
     /// `--no-run`: build the test binary, do not start it.
     no_run: bool,
     no_cache: bool,
@@ -472,6 +477,7 @@ fn usage() -> String {
          --no-gc            ownership-only mode: no collector runtime; gc class, Gc[T], GcWeak[T], gc fn, GcVec/GcMap are errors; requires --ownership=strict\n  \
          --moves=<m>        off | vec (Vec and structs holding a Vec are move-only: use after move is an error; default vec)\n  \
          --borrow=<m>       off | on | strict (on: exclusivity of inout across statements, no raw pointer into a reference target, no view after its owner was freed, grown or moved; strict adds: no local address to opaque callees; default strict)\n  \
+         --require-needs    every exported function of the project needs a `needs` or `assumes` clause (docs/EFFECTS.md)\n  \
          --send-check=<m>   off | on (values holding Gc[T] or RefCount[T] cannot be handed to threads, jobs, pools or channels; default on)\n  \
          --race=<m>         off | warn | error: a 'static mut' shared between threads without a lock (default warn, own files only)\n  \
          --gc-runtime=<p>   default | certus (Certus collector rounds: perm realm, step hook, chunk arena, parallel mark)\n  \
@@ -490,6 +496,10 @@ fn usage() -> String {
          --test             build and RUN the test cases (#[test], ROUND 94)\n  \
          --format=json|tap  report of --test (default: json)\n  \
          --test-limit=<s>   time limit per case in seconds (default 30, 0 = none)\n  \
+         --test-contracts   with the tests, run every function with requires/ensures on made up input\n  \
+         --test-seed=<n>    seed of the made up inputs (default 1)\n  \
+         --test-cases=<n>   inputs per property (default 100)\n  \
+         --test-replay=<name>:<choices>  run one failing input again, as printed by the report\n  \
          --no-run           with --test: only build, do not run\n  \
          --keep-asm         keep the generated .s file\n  \
          --asm-intern       assemble with the built-in encoder (default for x86_64-linux)\n  \
@@ -531,6 +541,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut test_mode = false;
     let mut test_format = testrun::Format::Json;
     let mut test_limit: u32 = 30;
+    let mut property = proptest::Settings::default();
     let mut no_run = false;
     let mut no_cache = false;
     let mut env_allow: Vec<String> = Vec::new();
@@ -623,6 +634,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     None => return Err(format!("unknown borrow mode '{}' (allowed: {})", v, borrowmode::ALLOWED)),
                 }
             }
+            "--require-needs" => effects::require(),
             _ if a.starts_with("--race=") => {
                 let v = &a["--race=".len()..];
                 match race::parse(v) {
@@ -736,6 +748,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 deps_out = Some(a["--deps-out=".len()..].to_string());
             }
             "--test" => test_mode = true,
+            _ if property.parse_flag(a)? => test_mode |= a == "--test-contracts",
             "--no-run" => no_run = true,
             "--no-cache" => no_cache = true,
             _ if a.starts_with("--format=") => {
@@ -834,6 +847,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     if input.is_none() && package.is_none() && package_info.is_none() {
         return Err(format!("no input file given (.{})", config::FILE_EXT));
     }
+    if property.contracts && optcfg.level == opt::Level::ReleaseFast {
+        return Err("'--test-contracts' needs run-time checks, 'release-fast' has none".to_string());
+    }
+    proptest::request(test_mode, property.contracts);
+    // The list of functions a contract test skips is printed while compiling,
+    // so such a build must not come out of the cache.
+    let no_cache = no_cache || property.contracts || (test_mode && target::windows());
     Ok(Options {
         env_allow,
         env_log,
@@ -859,6 +879,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         test_mode,
         test_format,
         test_limit,
+        property,
         no_run,
         no_cache,
     })

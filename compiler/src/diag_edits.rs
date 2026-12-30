@@ -40,7 +40,8 @@ impl Site<'_> {
 type Rule = fn(&Site) -> Option<Edit>;
 
 /// One entry per suggestion form.
-const RULES: [Rule; 7] = [rename, add_import, discard_result, plain_punctuation, let_to_var, pass_inout, convert];
+const RULES: [Rule; 8] =
+    [rename, add_import, discard_result, plain_punctuation, let_to_var, pass_inout, convert, widen_needs];
 
 pub fn suggest(diag: &Diag, lines: &[String]) -> Vec<Edit> {
     let mut words = diag.msg.clone();
@@ -123,6 +124,16 @@ fn plain_punctuation(site: &Site) -> Option<Edit> {
 }
 
 /// `let x` above the assignment becomes `var x`.
+/// The span of an effect message covers the clause, the help is the clause
+/// that would be enough. Not `safe`: it changes what the function promises.
+fn widen_needs(site: &Site) -> Option<Edit> {
+    if !site.diag.msg.contains("but also touches") {
+        return None;
+    }
+    let clause = site.diag.help.as_deref()?;
+    Some(site.edit(site.start(), site.diag.span.len as usize, clause, false))
+}
+
 fn let_to_var(site: &Site) -> Option<Edit> {
     let msg = &site.diag.msg;
     let name = if msg.contains("changes its receiver") {

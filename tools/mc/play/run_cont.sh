@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/play/run_cont.sh [mc_version=1.20.1] -- container windows against an official server: title from Open Window, hopper (5) / dispenser (3x3) / shulker box (27) / double chest (54) / crafting table (10) / furnace, blast furnace, smoker (3) layout, sneak + right click on a chest places the held block
+# tools/mc/play/run_cont.sh [mc_version=1.20.1] -- container windows against an official server: title from Open Window, hopper (5) / dispenser (3x3) / shulker box (27) / double chest (54) / crafting table (10) / furnace, blast furnace, smoker (3) layout, sneak + right click on a chest places the held block (the client waits for Block Change Ack: 1.19+)
 
 # Prints `RESULT mc-play-cont: ok|FAIL`. Env as run_inv.sh (FIRNC, JAVA, MC_VIEW, MCPLAY_KEEP_DIR).
 set -uo pipefail
@@ -23,6 +23,7 @@ mkdir -p "$W/srv"
 MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} bash tools/mcclient/fetch_server.sh "$W/srv" "$MCV" || fail "server download"
 echo "eula=true" > "$W/srv/eula.txt"
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+# sync-chunk-writes=false: a synchronous write per chunk stalls the server for tens of seconds on a busy disk
 cat > "$W/srv/server.properties" <<PROPS
 server-ip=127.0.0.1
 server-port=$PORT
@@ -39,31 +40,34 @@ spawn-animals=false
 spawn-npcs=false
 enable-rcon=false
 enable-query=false
+sync-chunk-writes=false
 PROPS
 mkfifo "$W/in"; exec 3<>"$W/in"
 ( cd "$W/srv" && exec "$JAVA" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) &
 SRV_PID=$!
-for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break; kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
+for i in $(seq 1 600); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break; kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
 grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did not start"; }
 sleep "${RUN_INV_WARMUP:-0}" # a cold 1.21.11 / 26.1 server answers the first login late
 for gr in "doDaylightCycle false" "doMobSpawning false"; do echo "gamerule $gr" >&3; done
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 120 70)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 # one mcplay run per scenario (MCPLAY_SNEAK_TEST): $1 = player, $2 = block to set next to the player, $3 = force sneaking (0/1), $4 = output file.
-# The script waits for the given stone, right clicks the top face of the block and prints one `sneaktest` line.
+# The script waits for the given stone, right clicks the top face of the block, prints one `sneaktest` line and quits.
+# The stone is given after the blocks are set: a player who holds it has them. CONT_RUN_S only bounds a stuck run.
 run_case() {
-    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_SNEAK_TEST=1 MCPLAY_FORCE_SNEAK=$3 MCPLAY_RUN_S=${CONT_RUN_S:-30} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
+    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_SNEAK_TEST=1 MCPLAY_FORCE_SNEAK=$3 MCPLAY_RUN_S=${CONT_RUN_S:-150} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
         timeout 170 "$W/mcplay" 127.0.0.1 "$PORT" "$1" > "$4" 2>&1 &
     PP=$!
     for i in $(seq 1 90); do grep -q "$1 joined the game" "$W/server.log" 2>/dev/null && break; sleep 1; done # r217: wait for the join, not a blind sleep
     sleep 3
-    echo "gamemode survival $1" >&3; echo "give $1 stone 32" >&3
+    echo "gamemode survival $1" >&3
     echo "execute at $1 run setblock ~1 ~ ~ minecraft:$2" >&3
     [ -z "${5:-}" ] || echo "execute at $1 run setblock ~2 ~ ~ minecraft:$5" >&3
+    echo "give $1 stone 32" >&3
     sleep 1
     echo "execute at $1 run item replace block ~1 ~ ~ container.0 with minecraft:dirt 3" >&3
     wait $PP

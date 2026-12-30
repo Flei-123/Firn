@@ -15,7 +15,8 @@ use crate::opt::OptStats;
 use std::sync::atomic::Ordering;
 
 struct Entry {
-    func: Func,
+    /// `None`: the step left the body as it was
+    func: Option<Func>,
     stats: OptStats,
     unsettled: bool,
     touched: bool,
@@ -45,9 +46,17 @@ fn facts(f: &Func) -> Vec<u8> {
     out
 }
 
-fn encode(f: &Func, stats: &OptStats, unsettled: bool) -> Vec<u8> {
+/// The body is written only if the step changed it (an `Option<Func>` on the wire): many come
+/// out of a step as they went in, and then a hit has nothing to decode.
+fn encode(f: &Func, before: &[u8], stats: &OptStats, unsettled: bool) -> Vec<u8> {
+    let mut after = Vec::new();
+    f.put(&mut after);
     let mut out = Vec::new();
-    f.put(&mut out);
+    let is_changed = after != before;
+    is_changed.put(&mut out);
+    if is_changed {
+        out.append(&mut after);
+    }
     stats.put(&mut out);
     unsettled.put(&mut out);
     crate::ivsr::touched_contains(&f.name).put(&mut out);
@@ -88,7 +97,7 @@ pub(crate) fn memo(
     let mut delta = OptStats::default();
     step(f, &mut delta, unsettled);
     stats.add(&delta);
-    let result = encode(f, &delta, *unsettled);
+    let result = encode(f, &body, &delta, *unsettled);
     match found {
         Some(old) if s.verify => {
             if old != result {
@@ -109,5 +118,24 @@ fn replay(e: Entry, f: &mut Func, stats: &mut OptStats, unsettled: &mut bool) {
     if e.touched {
         crate::ivsr::touched_insert(&f.name);
     }
-    *f = e.func;
+    if let Some(func) = e.func {
+        *f = func;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fir::{FTy, Term};
+
+    #[test]
+    fn only_a_changed_body_is_stored() {
+        let mut f = Func::new("f", Vec::new(), FTy::Void);
+        f.set_term(0, Term::Ret(None));
+        let mut body = Vec::new();
+        f.put(&mut body);
+        let read = |before: &[u8]| decode(&encode(&f, before, &OptStats::default(), false)).expect("readable");
+        assert!(read(&body).func.is_none());
+        assert!(read(&[]).func.is_some());
+    }
 }

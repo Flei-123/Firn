@@ -49,7 +49,9 @@ for f in tools/mc/vk/lifeprobe.fi tests/3101_mc_vk_life_cache.fi demos/mcplay/ma
 done
 WINE=$(command -v wine64 || command -v wine || true)
 if [ -n "$WINE" ] && "$FIRNC" --target=x86_64-windows -o "$D/p.exe" tests/3100_mc_vk_life_pure.fi 2>/dev/null; then
-    if WINEPREFIX="$D/wp" WINEDEBUG=-all timeout -s KILL 90 "$WINE" "$D/p.exe" 2>/dev/null | tr -d '\r' | grep -q "vk_life pure ok"; then echo "   ok:   pure test 3100 under Wine"; else echo "   FAIL: pure test under Wine"; fail=1; fi
+    export WINEPREFIX="$D/wp"
+    . tools/fui/wineboot.sh && wine_boot
+    if WINEDEBUG=-all timeout -s KILL 90 "$WINE" "$D/p.exe" 2>/dev/null | tr -d '\r' | grep -q "vk_life pure ok"; then echo "   ok:   pure test 3100 under Wine"; else echo "   FAIL: pure test under Wine"; fail=1; fi
 fi
 if [ -e lib/mc/vk_mc.fi ]; then
     bash tools/gpu/vk/vkmc_run.sh "$FIRNC" || fail=1

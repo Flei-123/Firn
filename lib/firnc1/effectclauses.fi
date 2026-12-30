@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MPL-2.0
+// Takes the `needs` / `assumes` markers off the functions before the type
+// check and remembers them (compiler/src/effects/mod.rs `prepare`).
+
+import rt
+import vec
+import intern
+import ast
+import report
+import contractnodes
+import effectset
+
+export { Clauses, clauses_new, clauses_free, run, find, entry, trusted, set_of, block_has_clause, has_checked, checked_names, NONE }
+
+const NONE: u32 = 4294967295
+
+struct Clauses {
+    // one entry per function with a clause
+    name: Vec[u32],
+    set: Vec[u32],
+    trusted: Vec[u8],
+    pos: Vec[u64],
+    len: Vec[u32],
+    // interned name -> entry + 1
+    by_name: Vec[u32],
+}
+
+fn clauses_new() -> Clauses {
+    return Clauses { name: vec_new[u32](), set: vec_new[u32](), trusted: vec_new[u8](), pos: vec_new[u64](),
+        len: vec_new[u32](), by_name: vec_new[u32]() }
+}
+
+fn clauses_free(c: *mut Clauses) {
+    unsafe {
+        vec_free[u32](&(*c).name)
+        vec_free[u32](&(*c).set)
+        vec_free[u8](&(*c).trusted)
+        vec_free[u64](&(*c).pos)
+        vec_free[u32](&(*c).len)
+        vec_free[u32](&(*c).by_name)
+    }
+}
+
+// The entry of an interned function name, or NONE. `requires`/`ensures` split
+// a function into `__impl` / `__post` entries; the clause stays theirs.
+fn find(c: *mut Clauses, it: *mut intern.Interner, name: u32) -> u32 {
+    let direct: u32 = entry(c, name)
+    if direct != NONE { return direct }
+    let p: u64 = intern.intern_ptr(it, name)
+    let n: usize = intern.intern_length(it, name)
+    let cut: usize = suffix_length(p, n)
+    if cut == 0 { return NONE }
+    return entry(c, intern.intern_number(it, p, n - cut) as u32)
+}
+
+fn suffix_length(p: u64, n: usize) -> usize {
+    if ends_with(p, n, "__impl") || ends_with(p, n, "__post") { return 6 }
+    return 0
+}
+
+fn ends_with(p: u64, n: usize, tail: str) -> bool {
+    if n <= tail.n { return false }
+    unsafe { return rt.mem_eq(p + (n - tail.n) as u64, tail.p as u64, tail.n) }
+}
+
+fn entry(c: *mut Clauses, name: u32) -> u32 {
+    unsafe {
+        if (name as usize) >= vec_len[u32](&(*c).by_name) { return NONE }
+        let at: u32 = vec_at[u32](&(*c).by_name, name as usize)
+        if at == 0 { return NONE }
+        return at - 1
+    }
+}
+
+fn trusted(c: *mut Clauses, i: u32) -> bool {
+    unsafe { return vec_at[u8](&(*c).trusted, i as usize) != 0 }
+}
+
+fn set_of(c: *mut Clauses, i: u32) -> u32 {
+    unsafe { return vec_at[u32](&(*c).set, i as usize) }
+}
+
+// `assumes` alone must not start the analysis: std carries it.
+fn has_checked(c: *mut Clauses) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*c).name) {
+            if !trusted(c, i as u32) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The names of the checked functions: they are lowered even if nothing calls them.
+fn checked_names(c: *mut Clauses, out: *mut Vec[u32]) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*c).name) {
+            if !trusted(c, i as u32) { vec_push[u32](out, vec_at[u32](&(*c).name, i)) }
+            i = i + 1
+        }
+    }
+}
+
+// What `run` needs while it walks the functions.
+struct Walk {
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    out: *mut Clauses,
+    pend: *mut report.Pend,
+    needs: u32,
+    assumes: u32,
+}
+
+fn run(b: *mut ast.Tree, it: *mut intern.Interner, out: *mut Clauses, pend: *mut report.Pend) {
+    var w: Walk = Walk { b: b, it: it, out: out, pend: pend,
+        needs: contractnodes.word(it, effectset.MARK_NEEDS),
+        assumes: contractnodes.word(it, effectset.MARK_ASSUMES) }
+    var i: usize = 0
+    while i < ast.fn_count(b) {
+        take(&w, i)
+        i = i + 1
+    }
+}
+
+// Before `run`: does the body block still carry a marker?
+fn block_has_clause(b: *mut ast.Tree, it: *mut intern.Interner, blk: u32) -> bool {
+    unsafe {
+        var w: Walk = Walk { b: b, it: it, out: 0 as *mut Clauses, pend: 0 as *mut report.Pend,
+            needs: contractnodes.word(it, effectset.MARK_NEEDS),
+            assumes: contractnodes.word(it, effectset.MARK_ASSUMES) }
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            if marker_of(&w, ast.slist_at(b, ast.b_off(b, blk) + i)) != ast.NOTHING { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The call expression behind a marker statement, or `ast.NOTHING`.
+fn marker_of(w: *mut Walk, s: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if ast.s_kind(b, s) != ast.S_EXPR { return ast.NOTHING }
+        let e: u32 = ast.s_a(b, s)
+        if ast.e_kind(b, e) != ast.E_CALL || ast.e_c(b, e) != 1 { return ast.NOTHING }
+        if ast.e_a(b, e) != (*w).needs && ast.e_a(b, e) != (*w).assumes { return ast.NOTHING }
+        return e
+    }
+}
+
+fn take(w: *mut Walk, fi: usize) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let blk: u32 = ast.fn_body(b, fi)
+        var rest: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&rest)
+        var found: u32 = ast.NOTHING
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            let st: u32 = ast.slist_at(b, ast.b_off(b, blk) + i)
+            let m: u32 = marker_of(w, st)
+            if m == ast.NOTHING {
+                vec_push[u32](&rest, st)
+            } else {
+                if found != ast.NOTHING { complain(w, m, "a function takes one 'needs' or 'assumes' clause") }
+                found = m
+            }
+            i = i + 1
+        }
+        if found == ast.NOTHING { return }
+        contractnodes.set_block(b, blk, &rest)
+        remember(w, fi, found)
+    }
+}
+
+fn remember(w: *mut Walk, fi: usize, call: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let c: *mut Clauses = (*w).out
+        let is_trusted: bool = ast.e_a(b, call) == (*w).assumes
+        if ast.fn_extern(b, fi) != 0 && !is_trusted {
+            complain(w, call, "'extern fn' has no body to check: write 'assumes' instead of 'needs'")
+        }
+        let name: u32 = ast.fn_name(b, fi)
+        while vec_len[u32](&(*c).by_name) <= name as usize { vec_push[u32](&(*c).by_name, 0) }
+        vec_push[u32](&(*c).name, name)
+        vec_push[u32](&(*c).set, ast.e_number(b, ast.child_at(b, ast.e_b(b, call))) as u32)
+        var flag: u8 = 0 as u8
+        if is_trusted { flag = 1 as u8 }
+        vec_push[u8](&(*c).trusted, flag)
+        vec_push[u64](&(*c).pos, ast.expr_pos(b, call))
+        vec_push[u32](&(*c).len, ast.expr_len(b, call))
+        vec_set[u32](&(*c).by_name, name as usize, vec_len[u32](&(*c).name) as u32)
+    }
+}
+
+fn complain(w: *mut Walk, call: u32, message: str) {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        effectset.push(&text, message)
+        report.pend_add((*w).pend, ast.expr_pos((*w).b, call), ast.expr_len((*w).b, call), &text)
+    }
+}
