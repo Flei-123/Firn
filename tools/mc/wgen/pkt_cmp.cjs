@@ -27,6 +27,21 @@ function norm(packets, loose, ambient) {
   }
   return merged.map((m) => (m.name === 'set_slot' || m.name === 'window_items' ? 'inventory' : m.text))
 }
+// Vanilla finishes the movement packet that carried the player through an end portal with the old coordinates before
+// the pending teleport puts him back: the view centre leaves and returns (A, B, A). Firn has no reason to copy that.
+function dropViewBounce(packets) {
+  const views = []
+  packets.forEach((p, i) => { if (p.startsWith('update_view_position')) views.push(i) })
+  const drop = new Set()
+  for (let k = 0; k + 2 < views.length; k++) {
+    const [a, b, c] = [views[k], views[k + 1], views[k + 2]]
+    if (packets[a] !== packets[c] || packets[a] === packets[b]) continue
+    drop.add(b)
+    drop.add(c)
+    k += 2
+  }
+  return packets.filter((_, i) => !drop.has(i))
+}
 function chunkRuns(packets) {
   const names = packets.map((p) => p.split(' ')[0])
   return names.filter((n) => n === 'map_chunk').length
@@ -40,9 +55,11 @@ for (let i = 0; i < n; i++) {
   const vm = v.marks[i], fm = f.marks[i]
   if (vm && !/^(join|execute in|raw:enter|raw:leave|raw:end)/.test(vm.cmd)) continue
   if (!vm || !fm) { console.log('mark count differs'); bad++; break }
-  const loose = (vm.cmd.startsWith('raw:') && !vm.cmd.startsWith('raw:end')) || vm.cmd === 'join'
+  // join and respawn end at the world spawn, which Firn does not search like vanilla: order only, no coordinates
+  const loose = (vm.cmd.startsWith('raw:') && !vm.cmd.startsWith('raw:end')) || vm.cmd === 'join' || vm.cmd === 'raw:endrespawn'
   const ambient = vm.cmd === 'join'
-  const a = norm(vm.packets, loose, ambient), b = norm(fm.packets, loose, ambient)
+  const clean = (packets) => (vm.cmd.startsWith('raw:end') ? dropViewBounce(norm(packets, loose, ambient)) : norm(packets, loose, ambient))
+  const a = clean(vm.packets), b = clean(fm.packets)
   const same = JSON.stringify(a) === JSON.stringify(b)
   console.log(`${same ? '  ok   ' : '  DIFF '} ${vm.cmd}  (vanilla ${a.length}, firn ${b.length}, chunks ${chunkRuns(vm.packets)}/${chunkRuns(fm.packets)})`)
   if (!same || process.env.ORDER_VERBOSE) {

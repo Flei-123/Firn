@@ -74,4 +74,4 @@ startBot((b) => {
   slopeAndFall(b)
   sourceBetween(b)
   lavaMeetsWater(b)
-}, { limit: 60000 })
+})

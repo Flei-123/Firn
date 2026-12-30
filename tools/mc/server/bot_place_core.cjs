@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Core of block placement and support for BOX_BOT in box_run.sh: unlike bot_place.cjs it uses the box wires, so it also speaks protocol 777.
 'use strict'
-const { api, sleep } = require('./box_api.cjs')
+const { api } = require('./box_api.cjs')
 const { startBot } = require(`./box_wire${process.env.BOX_PROTOCOL || '763'}.cjs`)
 
 const DOWN = -1
@@ -39,7 +39,7 @@ async function main() {
   const out = {}
   for (const c of CASES) {
     for (const s of c.steps) await step(a, s)
-    await sleep(600)
+    await a.ticks(12)
     out[c.name] = c.see.map((cell) => a.block(...cell)).join(' ')
   }
   out.errors = bot.w.errors

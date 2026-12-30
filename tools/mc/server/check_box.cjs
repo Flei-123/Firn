@@ -16,8 +16,8 @@ const ref = refFile && refFile !== '-' ? load(refFile) : null
 // Negative control: a falsified observation must make the comparison fail.
 if (wrong) got[Object.keys(ref).find((k) => k !== 'times' && k !== 'errors')] = 'falsified'
 
-// A smelting recipe takes 200 server ticks (10 s); the client sees them over the network.
-const TIMING = { first: 10000, second: 10000, third: 10000 }
+// A smelting recipe takes 200 server ticks; the client reads the game age every 20 ticks.
+const TIMING = { first: 200, second: 200, third: 200 }
 const TOLERANCE = 0.2
 let bad = 0
 const fail = (name, detail) => { bad++; console.log(`  FAIL  ${name}\n${detail}`) }
@@ -33,7 +33,7 @@ if (!ref) {
   for (const [k, want] of Object.entries(TIMING)) {
     if (!ref.times) break
     const g = got.times ? got.times[k] : NaN
-    console.log(`  note  furnace ${k} ingot: vanilla ${ref.times[k]} ms, firn ${g} ms`)
+    console.log(`  note  furnace ${k} ingot: vanilla ${ref.times[k]} ticks, firn ${g} ticks`)
     if (!(Math.abs(g - ref.times[k]) <= TOLERANCE * want)) fail(`timing ${k}`, `        more than ${TOLERANCE * 100}% apart`)
   }
 }

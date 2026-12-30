@@ -3,6 +3,14 @@ const path = require('path')
 const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_modules'
 const mc = require(path.join(root, 'minecraft-protocol'))
 const data = require(path.join(root, 'minecraft-data'))('1.20.1')
+const { createTickCounter, tickWire } = require('../botlib/server_tick.cjs')
+
+// All times of a run are server ticks written as milliseconds: a wall clock drifts away from a loaded server.
+const TICK_MS = 50
+const START_TICKS = 50
+const GIVE_UP_MS = 900000
+// Out of reach: the servers acknowledge a dig there without echoing the block back into the recorded events.
+const PING_HEIGHT = 40
 
 function describe(id) {
   const b = data.blocksByStateId[id]
@@ -28,7 +36,9 @@ function startBot(scenario, opts) {
   const res = { pos: null, events: [], marks: [], errors: [], kicked: null }
   let seq = 0
   let done = false
+  let clock = null
   let t0 = 0
+  const now = () => clock.count() * TICK_MS - t0
   const client = mc.createClient({ host, port, username: 'RsBot', auth: 'offline', version: '1.20.1', hideErrors: true })
   client.on('error', (e) => res.errors.push(String(e.message)))
   client.on('kick_disconnect', (p) => { res.kicked = p.reason })
@@ -39,16 +49,16 @@ function startBot(scenario, opts) {
       if (!res.pos) res.pos = { x: d.x, y: d.y, z: d.z }
       client.write('teleport_confirm', { teleportId: d.teleportId })
       client.write('position_look', { x: d.x, y: d.y, z: d.z, yaw: 0, pitch: 0, onGround: true })
-      if (!res.started) { res.started = true; setTimeout(run, 2500) }
+      if (!res.started) { res.started = true; run().catch((e) => { res.errors.push(String(e)); finish() }) }
     } else if (meta.name === 'block_change' && res.base) {
-      res.events.push({ t: Date.now() - t0, x: d.location.x - res.base.x, y: d.location.y - res.base.y, z: d.location.z - res.base.z, state: describe(d.type) })
+      res.events.push({ t: now(), x: d.location.x - res.base.x, y: d.location.y - res.base.y, z: d.location.z - res.base.z, state: describe(d.type) })
     } else if (meta.name === 'multi_block_change' && res.base) {
       const c = d.chunkCoordinates
       for (const r of d.records) {
         const v = BigInt(r)
         const pos = Number(v & 0xfffn)
         const state = Number(v >> 12n)
-        res.events.push({ t: Date.now() - t0, x: c.x * 16 + ((pos >> 8) & 15) - res.base.x, y: c.y * 16 + (pos & 15) - res.base.y, z: c.z * 16 + ((pos >> 4) & 15) - res.base.z, state: describe(state) })
+        res.events.push({ t: now(), x: c.x * 16 + ((pos >> 8) & 15) - res.base.x, y: c.y * 16 + (pos & 15) - res.base.y, z: c.z * 16 + ((pos >> 4) & 15) - res.base.z, state: describe(state) })
       }
     }
   })
@@ -61,9 +71,15 @@ function startBot(scenario, opts) {
   const give = (slot, n) => client.write('set_creative_slot', { slot, item: { present: true, itemId: data.itemsByName[n].id, itemCount: 1, nbtData: undefined } })
   const look = (yaw, pitch) => client.write('position_look', { x: res.pos.x, y: res.pos.y, z: res.pos.z, yaw, pitch: pitch || 0, onGround: true })
 
-  function run() {
+  const overhead = () => ({ x: Math.floor(res.pos.x), y: Math.floor(res.pos.y) + PING_HEIGHT, z: Math.floor(res.pos.z) })
+  // At least this long in server time, however far the server lags behind the wall clock.
+  const wait = (ms) => clock.until(clock.count() + Math.ceil(ms / TICK_MS))
+
+  async function run() {
+    clock = createTickCounter(tickWire(client, overhead), { nextSequence: () => ++seq })
+    await wait(START_TICKS * TICK_MS)
     res.base = { x: Math.floor(res.pos.x), y: Math.floor(res.pos.y), z: Math.floor(res.pos.z) }
-    t0 = Date.now()
+    t0 = clock.count() * TICK_MS
     const slots = {}
     const steps = []
     const actions = []
@@ -82,7 +98,7 @@ function startBot(scenario, opts) {
       },
       look(yaw, pitch) { step(() => look(yaw, pitch)) },
       wait(ms) { step(() => {}, ms) },
-      mark(name) { step(() => res.marks.push({ name, t: Date.now() - t0 }), 1) },
+      mark(name) { step(() => res.marks.push({ name, t: now() }), 1) },
       // Vanilla refuses more than ten blocks per movement packet.
       moveTo(x, y, z) {
         const to = { x: res.base.x + x + 0.5, y: res.base.y + y, z: res.base.z + z + 0.5 }
@@ -112,25 +128,27 @@ function startBot(scenario, opts) {
       },
       act(markName, n, x, y, z) {
         const slot = hold(n)
-        actions.push(() => { res.marks.push({ name: markName, t: Date.now() - t0 }); held(slot); place(x, y, z, 1) })
+        actions.push(() => { res.marks.push({ name: markName, t: now() }); held(slot); place(x, y, z, 1) })
       },
     }
     scenario(api)
-    let at = 300
-    steps.forEach(({ f, after }) => { setTimeout(f, at); at += after })
-    at += 1000
-    actions.forEach((f) => { setTimeout(f, at); at += gap })
-    setTimeout(finish, at + 500)
+    await wait(300)
+    for (const { f, after } of steps) { f(); await wait(after) }
+    await wait(1000)
+    for (const f of actions) { f(); await wait(gap) }
+    await wait(500)
+    finish()
   }
 
   function finish() {
     if (done) return
     done = true
+    if (clock) clock.stop()
     console.log(JSON.stringify(res))
     try { client.end('bye') } catch (e) {}
     setTimeout(() => process.exit(0), 300)
   }
-  setTimeout(finish, 90000)
+  setTimeout(() => { res.errors.push('bot gave up'); finish() }, GIVE_UP_MS)
 }
 
 module.exports = { startBot, describe }

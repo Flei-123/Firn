@@ -5,6 +5,11 @@ const fs = require('fs')
 const path = require('path')
 const { connect, varint, str, i16, i64, Cur, readAnonNbt } = require('./wire777.cjs')
 const { newWindowState, posKey, stateString, waitSpawn } = require('./box_api.cjs')
+const { itemSeen, itemGone, itemPicked } = require('./box_drop_count.cjs')
+const { createTick, CANCEL_DIGGING } = require('../botlib/server_tick.cjs')
+
+// Out of reach: vanilla acknowledges a dig there without touching any block of a scenario.
+const PING_HEIGHT = 40
 
 const REPORTS = process.env.MC_REPORTS || '/root/.w5/rep-26.3/out/reports'
 const report = (name) => JSON.parse(fs.readFileSync(path.join(REPORTS, name), 'utf8'))
@@ -21,7 +26,7 @@ for (const [name, block] of Object.entries(report('blocks.json'))) {
 }
 
 const IN = {
-  addEntity: 1, blockUpdate: 8, chunkBatchFinished: 11, closeWindow: 17, windowItems: 18, windowData: 19, windowSlot: 20, disconnect: 32,
+  addEntity: 1, blockAck: 4, removeEntities: 78, setTime: 115, takeItem: 127, blockUpdate: 8, chunkBatchFinished: 11, closeWindow: 17, windowItems: 18, windowData: 19, windowSlot: 20, disconnect: 32,
   keepAlive: 45, openWindow: 60, ping: 62, position: 73, sectionUpdate: 86, cursorItem: 98, entityData: 101,
 }
 const OUT = {
@@ -116,11 +121,19 @@ const handlers = {
   },
   [IN.entityData]: ({ w }, c) => {
     const id = c.varint()
-    if (!w.entities.has(id) || w.drops.has(id) || c.u8() !== ITEM_DATA_INDEX) return
+    if (!w.entities.has(id) || c.u8() !== ITEM_DATA_INDEX) return
     c.varint()
     const stack = readSlot(c)
-    if (stack) w.drops.set(id, { name: stack.name, n: stack.count })
+    if (stack) itemSeen(w, id, stack.name, stack.count)
   },
+  [IN.removeEntities]: ({ w }, c) => { for (let n = c.varint(); n > 0; n--) itemGone(w, c.varint()) },
+  [IN.takeItem]: ({ w }, c) => {
+    const id = c.varint()
+    c.varint()
+    itemPicked(w, id, c.varint())
+  },
+  [IN.setTime]: ({ w }, c) => { w.age = Number(c.i64()) },
+  [IN.blockAck]: (bot, c) => bot.onAck(c.varint()),
 }
 
 function onSectionUpdate({ w }, c) {
@@ -193,6 +206,9 @@ async function startBot(name) {
   const enchantmentIds = {}
   const bot = { w: newWindowState(), pos: null, base: null, seq: 0, spawned: false, stateName: (id) => stateNames.get(id) || `state${id}` }
   bot.wire = wireOf(bot, enchantmentIds)
+  const overhead = () => ({ x: Math.floor(bot.pos.x), y: Math.floor(bot.pos.y) + PING_HEIGHT, z: Math.floor(bot.pos.z) })
+  const tickWire = { dig: (sequence) => bot.wire.dig(overhead(), sequence, CANCEL_DIGGING), onAck: (listener) => { bot.onAck = listener } }
+  bot.tick = createTick(tickWire, { nextSequence: () => ++bot.seq, onTimeout: () => bot.w.errors.push('no acknowledgement from the server') })
   const link = connect({
     host, port: parseInt(port, 10), name, echoPacks: true,
     onConfig: (id, body) => { if (id === CONFIG_REGISTRY_DATA) readRegistry(body, enchantmentIds) },

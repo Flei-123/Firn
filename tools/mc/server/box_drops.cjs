@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // Survival mining for the container gate: which stacks a block gives with which tool. Only cases without chance, so two servers can be compared.
 'use strict'
-const { sleep } = require('./box_api.cjs')
+const { markDrops, dropsSinceMark } = require('./box_drop_count.cjs')
 
 const BLOCK_SLOT = 36
 const TOOL_SLOT = 37
 // A spot no other scenario of the gate builds on.
 const SPOT = [2, 0, 1]
 const ATTEMPTS = 4
+const BLOCK_WAIT_TICKS = 100
 const silk = { enchantments: [['silk_touch', 1]] }
 
 // [block, tool (null = bare hand), tool tag, milliseconds vanilla needs at least]
@@ -27,25 +28,23 @@ async function mine(a, bot, [block, tool, tag, wait]) {
   await a.give(TOOL_SLOT, tool, 1, tag || undefined)
   await a.hold(BLOCK_SLOT)
   await a.use(SPOT[0], SPOT[1] - 1, SPOT[2])
-  // A loaded server reports the block late. Only its name is compared: the state properties are placement's business.
-  for (let i = 0; i < 50 && !a.block(...SPOT).startsWith(block); i++) await sleep(100)
+  // Only the name is compared: the state properties are placement's business.
+  for (let i = 0; i < BLOCK_WAIT_TICKS && !a.block(...SPOT).startsWith(block); i++) await a.ticks(1)
   const placed = a.block(...SPOT).split('[')[0]
   // Both servers missing the same placement would compare equal, so it is an error of its own.
   if (placed !== block) bot.w.errors.push(`${block} was not placed, the spot holds ${placed}`)
   await a.command('gamemode survival')
   await a.hold(TOOL_SLOT)
-  bot.w.drops.clear()
-  // A lagging vanilla server counts fewer ticks than the wall clock and keeps the block: dig again, holding longer.
+  markDrops(bot.w)
+  // Vanilla refuses a break it finds too early: dig again, holding longer.
   for (let attempt = 1; attempt <= ATTEMPTS && a.block(...SPOT) !== 'air'; attempt++) {
     await a.mine(...SPOT, wait * attempt)
-    for (let i = 0; i < 50 && a.block(...SPOT) !== 'air'; i++) await sleep(100)
+    for (let i = 0; i < BLOCK_WAIT_TICKS && a.block(...SPOT) !== 'air'; i++) await a.ticks(1)
   }
-  await sleep(500)
-  const drops = [...bot.w.drops.values()].map((d) => `${d.name}*${d.n}`).sort().join(' ')
+  await a.ticks(10)
+  const drops = Object.entries(dropsSinceMark(bot.w)).map(([name, n]) => `${name}*${n}`).join(' ')
   const seen = { placed, after: a.block(...SPOT), drops }
   await a.command('gamemode creative')
-  // Let the player's surroundings settle so no drop of this case is counted in the next one.
-  await sleep(300)
   return seen
 }
 

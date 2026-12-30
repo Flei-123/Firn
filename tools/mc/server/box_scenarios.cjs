@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // What the container bot does; every `out[name] = ...` is compared between vanilla and Firn.
 'use strict'
-const { sleep } = require('./box_api.cjs')
+const { markDrops, dropsSinceMark } = require('./box_drop_count.cjs')
 
 const tool = { damage: 5, enchantments: [['efficiency', 3]] }
 
@@ -95,12 +95,10 @@ async function chest(a, out) {
 }
 
 async function breaking(a, bot, out) {
-  bot.w.drops.clear()
+  markDrops(bot.w)
   await a.dig(0, 0, 2)
-  await sleep(600)
-  const total = {}
-  for (const d of bot.w.drops.values()) total[d.name] = (total[d.name] || 0) + d.n
-  out.broken_drops = Object.fromEntries(Object.keys(total).sort().map((k) => [k, total[k]]))
+  await a.ticks(12)
+  out.broken_drops = dropsSinceMark(bot.w)
   out.broken_partner = a.block(1, 0, 2)
   await a.use(1, 0, 2)
   await a.sync()
@@ -122,6 +120,7 @@ async function others(a, out) {
 // Which spilled stacks of the broken box the player picks up is down to chance, also later when a placed block pushes one of them
 // closer. So later scenarios move away from the spill and start from a fresh inventory.
 const FRESH_GROUND = 20
+const FURNACE_LIMIT_TICKS = 1200
 
 async function restock(a) {
   await a.move(FRESH_GROUND)
@@ -139,22 +138,22 @@ async function furnace(a, bot, out) {
   await a.sync()
   out.furnace_window = a.window()
   await a.shift(3 + 1)
-  const start = Date.now()
+  const start = bot.w.age
   await a.shift(3 + 2)
   await a.sync()
   out.furnace_loaded = a.contents()
-  await sleep(1500)
+  await a.ticks(30)
   out.furnace_lit = a.block(-2, 0, 0)
   out.furnace_totals = { lit: bot.w.props[1], cook: bot.w.props[3] }
   const done = []
   for (let n = 1; n <= 3; n++) {
-    while (Date.now() - start < 60000 && !(bot.w.slots[2] || '').startsWith(`iron_ingot*${n}`)) await sleep(50)
-    done.push(Date.now() - start)
+    while (bot.w.age - start < FURNACE_LIMIT_TICKS && !(bot.w.slots[2] || '').startsWith(`iron_ingot*${n}`)) await a.ticks(1)
+    done.push(bot.w.age - start)
   }
   out.times = { first: done[0], second: done[1] - done[0], third: done[2] - done[1] }
   await a.sync()
   out.furnace_done = a.contents()
-  await sleep(1000)
+  await a.ticks(20)
   out.furnace_still_lit = a.block(-2, 0, 0)
   await a.shift(2)
   await a.sync()
@@ -172,16 +171,16 @@ async function comparator(a, out) {
   await a.sync()
   // Chest window: 27 slots of the chest, then the main inventory from slot 9 on.
   for (let k = 0; k < 5; k++) await a.shift(27 + k)
-  await sleep(600)
+  await a.ticks(12)
   out.comparator_full = a.block(6, 0, 3)
   for (let k = 0; k < 3; k++) await a.shift(k)
-  await sleep(600)
+  await a.ticks(12)
   out.comparator_less = a.block(6, 0, 3)
   await a.close()
   await a.command('setblock ~5 ~ ~3 stone')
   await a.command('setblock ~6 ~ ~3 comparator[facing=west]')
   await a.command('setblock ~7 ~ ~3 redstone_wire')
-  await sleep(600)
+  await a.ticks(12)
   out.comparator_through_block = a.block(7, 0, 3)
 }
 

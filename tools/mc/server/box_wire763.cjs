@@ -6,6 +6,11 @@ const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_module
 const mc = require(path.join(root, 'minecraft-protocol'))
 const data = require(path.join(root, 'minecraft-data'))('1.20.1')
 const { newWindowState, posKey, stateString, waitSpawn } = require('./box_api.cjs')
+const { itemSeen, itemGone, itemPicked } = require('./box_drop_count.cjs')
+const { createTick, tickWire } = require('../botlib/server_tick.cjs')
+
+// Out of reach: vanilla acknowledges a dig there without touching any block of a scenario.
+const PING_HEIGHT = 40
 
 function plainNbt(tag) {
   if (!tag || !tag.value || !Object.keys(tag.value).length) return ''
@@ -26,6 +31,8 @@ async function startBot(name, listen) {
   const w = newWindowState()
   const bot = { c, w, pos: null, base: null, seq: 0, spawned: false, stateName, wire: wireOf(c) }
   if (listen) listen(c)
+  const overhead = () => ({ x: Math.floor(bot.pos.x), y: Math.floor(bot.pos.y) + PING_HEIGHT, z: Math.floor(bot.pos.z) })
+  bot.tick = createTick(tickWire(c, overhead), { nextSequence: () => ++bot.seq, onTimeout: () => w.errors.push('no acknowledgement from the server') })
   c.on('error', (e) => w.errors.push(String(e.message)))
   c.on('kick_disconnect', (p) => w.errors.push('kick ' + p.reason))
   c.on('packet', (d, meta) => { if (meta.state === 'play') onPacket(bot, d, meta.name) })
@@ -67,9 +74,15 @@ function onPacket(bot, d, name) {
     }
   } else if (name === 'spawn_entity' && d.type === data.entitiesByName.item.id) {
     w.entities.add(d.entityId)
-  } else if (name === 'entity_metadata' && w.entities.has(d.entityId) && !w.drops.has(d.entityId)) {
+  } else if (name === 'entity_metadata' && w.entities.has(d.entityId)) {
     const slot = d.metadata.find((m) => m.key === 8)
-    if (slot && slot.value.present) w.drops.set(d.entityId, { name: data.items[slot.value.itemId].name, n: slot.value.itemCount })
+    if (slot && slot.value.present) itemSeen(w, d.entityId, data.items[slot.value.itemId].name, slot.value.itemCount)
+  } else if (name === 'entity_destroy') {
+    for (const id of d.entityIds) itemGone(w, id)
+  } else if (name === 'collect') {
+    itemPicked(w, d.collectedEntityId, d.pickupItemCount)
+  } else if (name === 'update_time') {
+    w.age = Number(d.age)
   }
 }
 

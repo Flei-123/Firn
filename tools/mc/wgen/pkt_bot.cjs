@@ -48,9 +48,13 @@ function show(name, data) {
   return name + ' ' + JSON.stringify(o)
 }
 let pos = { x: 0, y: 0, z: 0 }
+let ownId = -1
 client.on('update_time', () => clock.beat())
 client.on('packet', (data, meta) => {
   if (meta.state !== 'play' || SKIP.has(meta.name)) return
+  if (meta.name === 'login') ownId = data.entityId
+  // the status of animals nearby is not part of what the server does to this player
+  if (meta.name === 'entity_status' && data.entityId !== ownId) return
   if (meta.name === 'respawn') arrivals.respawn()
   if (meta.name === 'position') {
     arrivals.position()

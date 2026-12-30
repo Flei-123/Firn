@@ -5,9 +5,8 @@ const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_module
 const mc = require(path.join(root, 'minecraft-protocol'))
 const data = require(path.join(root, 'minecraft-data'))('1.20.1')
 const { describe } = require('./rs_bot_common.cjs')
+const { createTick, tickWire } = require('../botlib/server_tick.cjs')
 
-// A loaded server can take seconds per tick.
-const SYNC_TIMEOUT_MS = 120000
 const MAX_HOP = 8
 const ITEM_ENTITY = data.entitiesByName.item.id
 // Metadata index of the stack an item entity carries.
@@ -21,19 +20,23 @@ class PlaceBot {
     this.here = null
     this.seq = 0
     this.eid = 0
-    this.waiting = null
     this.client = mc.createClient({ host, port, username, auth: 'offline', version: '1.20.1', hideErrors: true })
     // Resolves with the spawn position.
     this.joined = new Promise((resolve) => { this.onJoin = resolve })
     this.client.on('error', (e) => errors.push(String(e.message)))
     this.client.on('kick_disconnect', (p) => errors.push('kicked ' + p.reason))
     this.client.on('packet', (d, meta) => this.receive(d, meta.name))
+    // The player ticks (which turns the head towards the last rotation) right after the acknowledgement.
+    const feet = () => ({ x: Math.floor(this.here.x), y: Math.floor(this.here.y), z: Math.floor(this.here.z) })
+    this.tick = createTick(tickWire(this.client, feet), {
+      nextSequence: () => ++this.seq,
+      onTimeout: () => errors.push('no acknowledgement from the server'),
+    })
   }
 
   receive(d, name) {
     if (name === 'login') this.eid = d.entityId
     else if (name === 'position') this.teleported(d)
-    else if (name === 'acknowledge_player_digging') { if (this.waiting && d.sequenceId >= this.waiting.seq) this.waiting.done() }
     // Only the first sighting counts: an item seen again later has slid away from where it dropped.
     else if (name === 'spawn_entity' && d.type === ITEM_ENTITY && !this.drops.has(d.entityId)) this.drops.set(d.entityId, { x: d.x, z: d.z, item: null })
     else if (name === 'entity_metadata') this.stackSeen(d)
@@ -66,17 +69,6 @@ class PlaceBot {
       const pos = Number(v & 0xfffn)
       this.record(c.x * 16 + ((pos >> 8) & 15), c.y * 16 + (pos & 15), c.z * 16 + ((pos >> 4) & 15), Number(v >> 12n))
     }
-  }
-
-  // One server tick, however slow the server is: a harmless "stop digging" is acknowledged by the next tick, and the player
-  // ticks (which turns the head towards the last rotation) right after that acknowledgement.
-  tick() {
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => { this.errors.push('no acknowledgement from the server'); resolve() }, SYNC_TIMEOUT_MS)
-      this.waiting = { seq: ++this.seq, done: () => { clearTimeout(timer); this.waiting = null; resolve() } }
-      const location = { x: Math.floor(this.here.x), y: Math.floor(this.here.y), z: Math.floor(this.here.z) }
-      this.client.write('block_dig', { status: 1, location, face: 1, sequence: this.seq })
-    })
   }
 
   hold(slot, name) {
