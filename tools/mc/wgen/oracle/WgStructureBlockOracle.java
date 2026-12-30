@@ -26,6 +26,7 @@ import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
 import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
 /**
@@ -35,7 +36,8 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  */
 public class WgStructureBlockOracle {
     static final Set<String> SUPPORTED = Set.of(
-            "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
+            "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
+            "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -104,6 +106,14 @@ public class WgStructureBlockOracle {
             return out;
         }
 
+        private void settle(StructurePiece piece, WgFeatures.Region region, int index, int step) {
+            try {
+                WgCodePieces.settle(piece, region, seed, index, step);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
         /** The structure half of ChunkGenerator.applyBiomeDecoration for one step. */
         void place(int step, WorldgenRandom rnd, long decorationSeed, ChunkPos at, WgFeatures.Region region,
                 WorldGenLevel level, NoiseBasedChunkGenerator generator) {
@@ -115,9 +125,13 @@ public class WgStructureBlockOracle {
                 Structure structure = ofStep.get(index);
                 rnd.setFeatureSeed(decorationSeed, index, step);
                 for (StructureStart start : references(at, s -> s == structure)) {
+                    var features = region.rnd;
+                    region.rnd = WgCodePieces.levelRandom(vanilla, seed, at);
+                    for (var piece : start.getPieces()) settle(piece, region, index, step);
                     region.placingStructure = true;
                     start.placeInChunk(level, manager, generator, rnd, area, at);
                     region.placingStructure = false;
+                    region.rnd = features;
                 }
             }
         }
@@ -161,10 +175,11 @@ public class WgStructureBlockOracle {
 
     static String describe(WgVanilla vanilla, long seed, StructureStart start) {
         var registry = vanilla.access.registryOrThrow(Registries.STRUCTURE);
-        var first = (PoolElementStructurePiece) start.getPieces().get(0);
+        var first = start.getPieces().get(0) instanceof PoolElementStructurePiece jigsaw
+                ? jigsaw.getElement().toString() : start.getPieces().get(0).getClass().getSimpleName();
         ResourceLocation name = registry.getKey(start.getStructure());
         return "start " + seed + " " + name.getPath() + " " + start.getChunkPos().x + " " + start.getChunkPos().z
-                + " " + first.getElement();
+                + " " + first;
     }
 
     static List<Dump> read(Path file) throws Exception {
@@ -273,7 +288,10 @@ public class WgStructureBlockOracle {
             for (var piece : start.getPieces()) {
                 var box = piece.getBoundingBox();
                 if (!box.intersects(at.getMinBlockX(), at.getMinBlockZ(), at.getMaxBlockX(), at.getMaxBlockZ())) continue;
-                var jigsaw = (PoolElementStructurePiece) piece;
+                if (!(piece instanceof PoolElementStructurePiece jigsaw)) {
+                    WgCodePieces.entities(piece, at, want);
+                    continue;
+                }
                 WgTemplateEntities.add(world.vanilla, jigsaw.getElement(), jigsaw.getPosition(), jigsaw.getRotation(), at, want);
             }
         }

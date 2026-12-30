@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/code/sc_canvas.fi -- vanilla StructurePiece helpers: local coordinates, boxes, columns, chests.
+// Writes are limited to the decorated chunk, so every chunk of a structure can be generated on its own.
+import mc.gen.mg_random
+import mc.gen.wgft_region
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_state
+import mc.gen.structure.st_stamp
+import mc.gen.structure.code.sc_palette
+
+export {
+    Canvas, Volume, canvas_writable, world_x, world_y, world_z, code_at_world, set_world, code_at, is_air_at, is_air_code,
+    is_liquid_code, put, volume, fill_existing, fill_box, fill_hollow, maybe_put, select_box, fill_column_down, chest, chest_world,
+    dispenser, column_height, CODE_AIR,
+}
+
+const CODE_AIR: u16 = 65
+
+struct Canvas {
+    region: *mut wgft_region.Region,
+    states: *mut st_state.States,
+    pal: *sc_palette.Palette,
+    out: *mut st_stamp.Contents,
+    rng: *mut mg_random.Rng,
+    // Local coordinates are relative to this box, turned by `dir`; DIR_NONE means they are world coordinates.
+    box: st_rot.Box,
+    dir: i32,
+}
+
+// Inclusive local bounds, as vanilla's generateBox takes them.
+struct Volume {
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+}
+
+fn world_x(c: *Canvas, x: i32, z: i32) -> i32 {
+    unsafe {
+        if (*c).dir == sc_palette.DIR_NONE { return x }
+        if (*c).dir == sc_palette.DIR_WEST { return (*c).box.x1 - z }
+        if (*c).dir == sc_palette.DIR_EAST { return (*c).box.x0 + z }
+        return (*c).box.x0 + x
+    }
+}
+
+fn world_y(c: *Canvas, y: i32) -> i32 {
+    unsafe {
+        if (*c).dir == sc_palette.DIR_NONE { return y }
+        return (*c).box.y0 + y
+    }
+}
+
+fn world_z(c: *Canvas, x: i32, z: i32) -> i32 {
+    unsafe {
+        if (*c).dir == sc_palette.DIR_NONE { return z }
+        if (*c).dir == sc_palette.DIR_NORTH { return (*c).box.z1 - z }
+        if (*c).dir == sc_palette.DIR_SOUTH { return (*c).box.z0 + z }
+        return (*c).box.z0 + x
+    }
+}
+
+fn canvas_writable(c: *Canvas, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let r: *wgft_region.Region = (*c).region
+        if (x >> 4) != (*r).nx || (z >> 4) != (*r).nz { return false }
+        return y > (*r).min_y && y < (*r).min_y + (*r).height
+    }
+}
+
+fn code_at_world(c: *Canvas, x: i32, y: i32, z: i32) -> u16 {
+    unsafe { return wgft_region.block_at((*c).region, x, y, z) }
+}
+
+fn set_world(c: *Canvas, state: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        if !canvas_writable(c, x, y, z) { return }
+        wgft_region.set_block((*c).region, x, y, z, sc_palette.palette_code((*c).pal, (*c).states, state, sc_palette.DIR_NONE))
+    }
+}
+
+// Vanilla reads air outside the chunk being decorated.
+fn code_at(c: *Canvas, x: i32, y: i32, z: i32) -> u16 {
+    unsafe {
+        let wx: i32 = world_x(c, x, z)
+        let wy: i32 = world_y(c, y)
+        let wz: i32 = world_z(c, x, z)
+        if !canvas_writable(c, wx, wy, wz) { return CODE_AIR }
+        return wgft_region.block_at((*c).region, wx, wy, wz)
+    }
+}
+
+fn is_air_code(c: *Canvas, code: u16) -> bool {
+    unsafe { return (*(*(*c).region).ft).air[code as usize] }
+}
+
+fn is_air_at(c: *Canvas, x: i32, y: i32, z: i32) -> bool {
+    return is_air_code(c, code_at(c, x, y, z))
+}
+
+fn is_liquid_code(c: *Canvas, code: u16) -> bool {
+    unsafe {
+        let name: str = st_state.block_of_code((*c).states, code)
+        return name == "water" || name == "lava"
+    }
+}
+
+fn put(c: *Canvas, state: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let wx: i32 = world_x(c, x, z)
+        let wy: i32 = world_y(c, y)
+        let wz: i32 = world_z(c, x, z)
+        if !canvas_writable(c, wx, wy, wz) { return }
+        wgft_region.set_block((*c).region, wx, wy, wz, sc_palette.palette_code((*c).pal, (*c).states, state, (*c).dir))
+    }
+}
+
+// Faces get `edge`, the inside gets `fill`.
+fn fill_hollow(c: *Canvas, v: Volume, edge: i32, fill: i32) {
+    var y: i32 = v.y0
+    while y <= v.y1 {
+        var x: i32 = v.x0
+        while x <= v.x1 {
+            var z: i32 = v.z0
+            while z <= v.z1 {
+                var s: i32 = fill
+                if y == v.y0 || y == v.y1 || x == v.x0 || x == v.x1 || z == v.z0 || z == v.z1 { s = edge }
+                put(c, s, x, y, z)
+                z = z + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fn volume(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> Volume {
+    return Volume { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1 }
+}
+
+// generateBox with `skip air`: only cells that already hold a block change.
+fn fill_existing(c: *Canvas, state: i32, v: Volume) {
+    var y: i32 = v.y0
+    while y <= v.y1 {
+        var x: i32 = v.x0
+        while x <= v.x1 {
+            var z: i32 = v.z0
+            while z <= v.z1 {
+                if !is_air_at(c, x, y, z) { put(c, state, x, y, z) }
+                z = z + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fn fill_box(c: *Canvas, state: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    fill_hollow(c, volume(x0, y0, z0, x1, y1, z1), state, state)
+}
+
+fn maybe_put(c: *Canvas, chance: f32, state: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        if mg_random.rng_next_float((*c).rng) < chance { put(c, state, x, y, z) }
+    }
+}
+
+// A box whose blocks are drawn one by one; `pick` returns the palette state.
+fn select_box(c: *Canvas, v: Volume, pick: fn(*mut mg_random.Rng, bool) -> i32) {
+    unsafe {
+        var y: i32 = v.y0
+        while y <= v.y1 {
+            var x: i32 = v.x0
+            while x <= v.x1 {
+                var z: i32 = v.z0
+                while z <= v.z1 {
+                    let edge: bool = y == v.y0 || y == v.y1 || x == v.x0 || x == v.x1 || z == v.z0 || z == v.z1
+                    let s: i32 = pick((*c).rng, edge)
+                    put(c, s, x, y, z)
+                    z = z + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+fn replaceable(c: *Canvas, code: u16) -> bool {
+    unsafe {
+        if is_air_code(c, code) || is_liquid_code(c, code) { return true }
+        let name: str = st_state.block_of_code((*c).states, code)
+        return name == "glow_lichen" || name == "seagrass" || name == "tall_seagrass"
+    }
+}
+
+fn fill_column_down(c: *Canvas, state: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let wx: i32 = world_x(c, x, z)
+        let wz: i32 = world_z(c, x, z)
+        var wy: i32 = world_y(c, y)
+        if !canvas_writable(c, wx, wy, wz) { return }
+        let code: u16 = sc_palette.palette_code((*c).pal, (*c).states, state, sc_palette.DIR_NONE)
+        while replaceable(c, code_at_world(c, wx, wy, wz)) && wy > (*(*c).region).min_y + 1 {
+            wgft_region.set_block((*c).region, wx, wy, wz, code)
+            wy = wy - 1
+        }
+    }
+}
+
+fn solid_at(c: *Canvas, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return (*(*(*c).region).ft).opaque[code_at_world(c, x, y, z) as usize] }
+}
+
+fn chest_at(c: *Canvas, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return st_state.block_of_code((*c).states, code_at_world(c, x, y, z)) == "chest" }
+}
+
+fn step_x(dir: i32) -> i32 {
+    if dir == sc_palette.DIR_EAST { return 1 }
+    if dir == sc_palette.DIR_WEST { return 0 - 1 }
+    return 0
+}
+
+fn step_z(dir: i32) -> i32 {
+    if dir == sc_palette.DIR_NORTH { return 0 - 1 }
+    if dir == sc_palette.DIR_SOUTH { return 1 }
+    return 0
+}
+
+fn solid_towards(c: *Canvas, x: i32, y: i32, z: i32, dir: i32) -> bool {
+    return solid_at(c, x + step_x(dir), y, z + step_z(dir))
+}
+
+// StructurePiece.reorient: a chest turns its back to the only wall beside it, else away from walls.
+fn chest_facing(c: *Canvas, x: i32, y: i32, z: i32) -> i32 {
+    var wall: i32 = sc_palette.DIR_NONE
+    var walls: i32 = 0
+    var d: i32 = sc_palette.DIR_NORTH
+    while d <= sc_palette.DIR_WEST {
+        if chest_at(c, x + step_x(d), y, z + step_z(d)) { return sc_palette.DIR_NORTH }
+        if walls < 2 && solid_towards(c, x, y, z, d) {
+            wall = d
+            walls = walls + 1
+        }
+        d = d + 1
+    }
+    if walls == 1 { return (wall + 2) % 4 }
+    var facing: i32 = sc_palette.DIR_NORTH
+    if solid_towards(c, x, y, z, facing) { facing = (facing + 2) % 4 }
+    if solid_towards(c, x, y, z, facing) { facing = (facing + 1) % 4 }
+    if solid_towards(c, x, y, z, facing) { facing = (facing + 2) % 4 }
+    return facing
+}
+
+fn record_chest(c: *Canvas, table: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let seed: i64 = mg_random.rng_next_long((*c).rng)
+        st_stamp.add_loot((*c).out, st_stamp.Loot { x: x, y: y, z: z, table: table, seed: seed })
+    }
+}
+
+// createChest at a world position; `state` is a chest facing north.
+fn chest_world(c: *Canvas, state: i32, table: i32, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        if !canvas_writable(c, x, y, z) || chest_at(c, x, y, z) { return false }
+        let facing: i32 = chest_facing(c, x, y, z)
+        wgft_region.set_block((*c).region, x, y, z, sc_palette.palette_code((*c).pal, (*c).states, state, facing))
+        record_chest(c, table, x, y, z)
+        return true
+    }
+}
+
+fn chest(c: *Canvas, state: i32, table: i32, x: i32, y: i32, z: i32) -> bool {
+    return chest_world(c, state, table, world_x(c, x, z), world_y(c, y), world_z(c, x, z))
+}
+
+// The dispenser state turns with the piece like any placed block.
+fn dispenser(c: *Canvas, state: i32, table: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let wx: i32 = world_x(c, x, z)
+        let wy: i32 = world_y(c, y)
+        let wz: i32 = world_z(c, x, z)
+        if !canvas_writable(c, wx, wy, wz) { return }
+        if st_state.block_of_code((*c).states, code_at_world(c, wx, wy, wz)) == "dispenser" { return }
+        put(c, state, x, y, z)
+        record_chest(c, table, wx, wy, wz)
+    }
+}
+
+// The terrain before decoration, as the frozen worldgen heightmaps have it: independent of the chunk order.
+fn column_height(c: *Canvas, kind: usize, x: i32, z: i32) -> i32 {
+    unsafe { return wgft_region.height_of((*c).region, kind, x, z) }
+}

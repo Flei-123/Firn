@@ -43,3 +43,34 @@ oracle_blocks() {(
         -cp "$CP" net.minecraft.world.level.levelgen.WgStructureBlockOracle "$1" "$2" 2>"$W/jerr" | grep -v WARN
     exit ${PIPESTATUS[0]}
 )}
+
+# run_probe <data> <terrain|full> <out> <seed:cx:cz>...: needs struct_probe village_probe.
+run_probe() {
+    "$W/village_probe" "${@:1:2}" "${@:4}" >"$3" || { echo "  FAIL  village_probe"; head -5 "$3"; exit 1; }
+}
+
+# check_blocks <label> <terrain|full> <seed:cx:cz>...: the dump against the vanilla oracle; sets ERR on a difference.
+check_blocks() {
+    local label=$1 stage=$2
+    shift 2
+    run_probe "$W/data" "$stage" "$W/got_$stage.txt" "$@"
+    if oracle_blocks "$W/got_$stage.txt" "$stage" >"$W/report_$stage.txt"; then
+        grep '^chunks \|]: chunks ' "$W/report_$stage.txt" | sed "s/.*chunks /  ok    $label: chunks /"
+    else
+        echo "  FAIL  $label"; grep -E "Exception|Caused|KIND |chunks " "$W/report_$stage.txt" | head -20 | cut -c1-200; ERR=1
+    fi
+    [ -z "${KEEP:-}" ] || cp "$W/got_$stage.txt" "$W/report_$stage.txt" "$KEEP"/
+}
+
+# expect_red <data_dir> <seed:cx:cz>...: negative control. Red only counts with reported differences: a crashing
+# oracle is not a detected change.
+expect_red() {
+    local data=$1
+    shift
+    run_probe "$data" full "$W/bad.txt" "$@"
+    if ! oracle_blocks "$W/bad.txt" full >"$W/bad_report.txt" && grep -q 'WRONG ' "$W/bad_report.txt"; then
+        echo "  ok    negative control goes red ($(grep -c 'WRONG ' "$W/bad_report.txt") reported differences)"
+    else
+        echo "  FAIL  negative control shows no difference"; ERR=1
+    fi
+}

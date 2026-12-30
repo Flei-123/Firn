@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_kit.fi -- the loaded states of every code-built structure, and which module draws a piece.
+import std.rt
+import mc.gen.mg_random
+import mc.gen.mg_wgen
+import mc.gen.wgdf_graph
+import mc.gen.wgft_region
+import mc.gen.structure.st_kinds
+import mc.gen.structure.st_names
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_stamp
+import mc.gen.structure.st_state
+import mc.gen.structure.code.sc_canvas
+import mc.gen.structure.code.sc_ground
+import mc.gen.structure.code.sc_hut
+import mc.gen.structure.code.sc_jungle
+import mc.gen.structure.code.sc_palette
+import mc.gen.structure.code.sc_pyramid
+import mc.gen.structure.code.sc_treasure
+
+export { Kit, Job, kit_new, kit_free, kit_place }
+
+struct Kit {
+    states: *mut st_state.States,
+    treasure: sc_treasure.Treasure,
+    pyramid: sc_pyramid.Pyramid,
+    jungle: sc_jungle.JungleTemple,
+    hut: sc_hut.Hut,
+}
+
+// What placing one piece into the decorated chunk needs.
+struct Job {
+    region: *mut wgft_region.Region,
+    // The decoration random of this structure in this chunk.
+    rng: *mut mg_random.Rng,
+    out: *mut st_stamp.Contents,
+    seed: i64,
+    index: i32,
+    step: i32,
+}
+
+fn kit_bytes() -> usize {
+    return wgdf_graph.wg_size_of[Kit]()
+}
+
+fn kit_free(k: *mut Kit) {
+    if k == (0 as *mut Kit) { return }
+    rt.heap_free(k as u64, kit_bytes())
+}
+
+// Registers every state a code piece can place; 0 when the generator does not know one of them.
+fn kit_new(states: *mut st_state.States, names: *mut st_names.Names) -> *mut Kit {
+    unsafe {
+        let k: *mut Kit = rt.heap_alloc(kit_bytes()) as *mut Kit
+        rt.mem_set(k as u64, 0 as u8, kit_bytes())
+        (*k).states = states
+        var ok: bool = sc_treasure.treasure_load(states, names, &(*k).treasure)
+        ok = ok && sc_pyramid.pyramid_load(states, names, &(*k).pyramid)
+        ok = ok && sc_jungle.jungle_load(states, names, &(*k).jungle)
+        ok = ok && sc_hut.hut_load(states, names, &(*k).hut)
+        if !ok {
+            kit_free(k)
+            return 0 as *mut Kit
+        }
+        return k
+    }
+}
+
+fn canvas(k: *Kit, j: *Job, pal: *sc_palette.Palette, p: *st_piece.Piece) -> sc_canvas.Canvas {
+    unsafe {
+        return sc_canvas.Canvas { region: (*j).region, states: (*k).states, pal: pal, out: (*j).out, rng: (*j).rng, box: (*p).box, dir: (*p).dir }
+    }
+}
+
+// The height offset the desert pyramid draws while its first chunk is decorated.
+fn first_chunk_draw(j: *Job, p: *st_piece.Piece, bound: i32) -> i32 {
+    unsafe {
+        var rng: mg_random.Rng = mg_random.rng_wrap(mg_random.rng_xoro(0))
+        let base: i64 = mg_wgen.set_decoration_seed(&rng, (*j).seed, (*p).box.x0 & (0 - 16), (*p).box.z0 & (0 - 16))
+        mg_wgen.set_feature_seed(&rng, base, (*j).index, (*j).step)
+        return mg_random.rng_next_int_bound(&rng, bound)
+    }
+}
+
+// WorldGenRegion.getRandom of the decorated chunk.
+fn region_random(j: *Job) -> mg_random.Rng {
+    unsafe {
+        var world: mg_random.Rng = mg_random.rng_xoro((*j).seed)
+        let worlds: mg_random.PosFactory = mg_random.rng_fork_positional(&world)
+        let name: str = "minecraft:worldgen_region_random"
+        var named: mg_random.Rng = mg_random.pos_from_hash_of(&worlds, name.p as u64, name.n)
+        let chunks: mg_random.PosFactory = mg_random.rng_fork_positional(&named)
+        return mg_random.pos_at(&chunks, (*(*j).region).nx * 16, 0, (*(*j).region).nz * 16)
+    }
+}
+
+fn place_pyramid(k: *mut Kit, j: *Job, p: *st_piece.Piece) {
+    unsafe {
+        var c: sc_canvas.Canvas = canvas(k, j, &(*k).pyramid.pal, p)
+        // Vanilla draws the offset on every call, though only the first one uses it.
+        mg_random.rng_next_int_bound((*j).rng, 3)
+        sc_ground.rest_on_lowest(&c, 0 - first_chunk_draw(j, p, 3))
+        var level: mg_random.Rng = region_random(j)
+        sc_pyramid.pyramid_build(&c, &(*k).pyramid, &level, (*j).seed)
+    }
+}
+
+fn kit_place(k: *mut Kit, j: *Job, p: *st_piece.Piece) {
+    unsafe {
+        let kind: i32 = (*p).kind
+        if kind == st_kinds.BURIED_TREASURE {
+            var c: sc_canvas.Canvas = canvas(k, j, &(*k).treasure.pal, p)
+            sc_treasure.treasure_build(&c, &(*k).treasure)
+        } else if kind == st_kinds.DESERT_PYRAMID {
+            place_pyramid(k, j, p)
+        } else if kind == st_kinds.JUNGLE_TEMPLE {
+            var c: sc_canvas.Canvas = canvas(k, j, &(*k).jungle.pal, p)
+            sc_ground.rest_on_average(&c)
+            sc_jungle.jungle_build(&c, &(*k).jungle)
+        } else if kind == st_kinds.SWAMP_HUT {
+            var c: sc_canvas.Canvas = canvas(k, j, &(*k).hut.pal, p)
+            sc_ground.rest_on_average(&c)
+            sc_hut.hut_build(&c, &(*k).hut)
+        }
+    }
+}
