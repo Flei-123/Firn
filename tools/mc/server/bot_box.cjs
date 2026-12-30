@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Container bot of tools/mc/server/box_run.sh: prints what it saw as JSON.
 'use strict'
-const { startBot, api, sleep } = require('./box_bot_common.cjs')
+const { api, sleep } = require('./box_api.cjs')
+const { startBot } = require(`./box_wire${process.env.BOX_PROTOCOL || '763'}.cjs`)
 const s = require('./box_scenarios.cjs')
 
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : null

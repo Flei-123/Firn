@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // What the container bot does; every `out[name] = ...` is compared between vanilla and Firn.
 'use strict'
-const { sleep } = require('./box_bot_common.cjs')
+const { sleep } = require('./box_api.cjs')
 
-const tool = { type: 'compound', name: '', value: {
-  Damage: { type: 'int', value: 5 },
-  Enchantments: { type: 'list', value: { type: 'compound', value: [{ id: { type: 'string', value: 'minecraft:efficiency' }, lvl: { type: 'short', value: 3 } }] } },
-} }
+const tool = { damage: 5, enchantments: [['efficiency', 3]] }
 
 // Hotbar slots (window 0 numbering) of the blocks to place.
 const BLOCKS = { crafting_table: 36, chest: 37, furnace: 38, barrel: 39, hopper: 40, dispenser: 41, shulker_box: 42, trapped_chest: 43, ender_chest: 44 }
@@ -14,7 +11,7 @@ const MATERIALS = [[9, 'oak_planks', 64], [10, 'iron_ore', 3], [11, 'coal', 4], 
 
 async function prepare(a) {
   for (const [name, slot] of Object.entries(BLOCKS)) await a.give(slot, name, name === 'chest' ? 8 : 1)
-  for (const [slot, name, count, nbt] of MATERIALS) await a.give(slot, name, count, nbt)
+  for (const [slot, name, count, tag] of MATERIALS) await a.give(slot, name, count, tag)
   await a.sync()
 }
 

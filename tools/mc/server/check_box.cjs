@@ -3,11 +3,20 @@
 'use strict'
 const fs = require('fs')
 const [file, refFile, wrong] = process.argv.slice(2)
-const got = JSON.parse(fs.readFileSync(file))
-const ref = refFile && refFile !== '-' ? JSON.parse(fs.readFileSync(refFile)) : null
-if (wrong || refFile === '-') got.craft_take = { slots: '0:stone*99', cursor: null }
+function load(path) {
+  try {
+    return JSON.parse(fs.readFileSync(path))
+  } catch (e) {
+    console.log(`  FAIL  unreadable result ${path}: ${e.message}`)
+    process.exit(2)
+  }
+}
+const got = load(file)
+const ref = refFile && refFile !== '-' ? load(refFile) : null
+// Negative control: a falsified observation must make the comparison fail.
+if (wrong) got.craft_take = { slots: '0:stone*99', cursor: null }
 
-// Server ticks of a 1.20.1 recipe are 10 s; the client sees them over the network.
+// A smelting recipe takes 200 server ticks (10 s); the client sees them over the network.
 const TIMING = { first: 10000, second: 10000, third: 10000 }
 const TOLERANCE = 0.2
 let bad = 0
@@ -16,7 +25,6 @@ const fail = (name, detail) => { bad++; console.log(`  FAIL  ${name}\n${detail}`
 if (!ref) {
   if (got.errors.length) fail('errors', '        ' + got.errors.join('; '))
   if (!got.craft_window || !got.furnace_done) fail('incomplete run', '        keys: ' + Object.keys(got).join(' '))
-  if (wrong || refFile === '-') if (got.craft_take.slots === '0:stone*99') fail('wrong expectation', '        seeded mismatch')
 } else {
   for (const name of Object.keys(ref)) {
     if (name === 'times') continue

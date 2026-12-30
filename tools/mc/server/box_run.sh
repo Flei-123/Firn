@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# tools/mc/server/box_run.sh -- containers of the Firn server (protocol 763) against the REAL vanilla 1.20.1 server with the same node bot: crafting table,
-# chest, double chest, breaking, other boxes, furnace with tick timing. Env: BOX_ONLY=crafting,chest,breaking,others,furnace  BOX_KEEP=<dir>
+# tools/mc/server/box_run.sh -- containers of the Firn server against the REAL vanilla server of the same protocol with the same node bot: crafting table,
+# chest, double chest, breaking, other boxes, furnace with tick timing.
+# Env: BOX_PROTOCOL=763|777  BOX_ONLY=crafting,chest,breaking,others,furnace  BOX_KEEP=<dir>
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -8,23 +9,31 @@ FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
+export BOX_PROTOCOL=${BOX_PROTOCOL:-763}
+case $BOX_PROTOCOL in
+  763) JAR="$JARS/server-1.20.1.jar"; JAVA=${JAVA:-java}; MAIN=demos/mcsrv/main.fi; FLAT=flat ;;
+  777) JAR="$JARS/server-26.3.jar"; JAVA=${JAVA:-/root/tools/jdk25/bin/java}; MAIN=demos/firnmc-server/main.fi; FLAT='minecraft\:flat' ;;
+  *) echo "  FAIL  unknown BOX_PROTOCOL $BOX_PROTOCOL"; exit 1 ;;
+esac
 
 W=$(mktemp -d)
 VPID=""; FPID=""
-cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
+cleanup() { exec 3>&- 4>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
 trap cleanup EXIT
 ERR=0
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 VPORT=$(free_port); FPORT=$(free_port)
-mkdir -p "$W/vanilla"
+mkdir -p "$W/vanilla" "$W/firn"
 cat > "$W/vanilla/server.properties" <<PROPS
 online-mode=false
 server-port=$VPORT
-level-type=flat
+level-type=$FLAT
 view-distance=8
 simulation-distance=4
 spawn-protection=0
 enforce-secure-profile=false
+white-list=false
+enforce-whitelist=false
 spawn-monsters=false
 spawn-animals=false
 spawn-npcs=false
@@ -32,14 +41,19 @@ generate-structures=false
 gamemode=creative
 force-gamemode=true
 PROPS
+cp "$W/vanilla/server.properties" "$W/firn/server.properties"
 echo "eula=true" > "$W/vanilla/eula.txt"
-mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
-( cd "$W/vanilla" && exec java -Xmx1G -jar "$JARS/server-1.20.1.jar" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
+mkfifo "$W/vanilla/in" "$W/firn/in"; exec 3<>"$W/vanilla/in" 4<>"$W/firn/in"
+( cd "$W/vanilla" && exec "$JAVA" -Xmx1G -jar "$JAR" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
 VPID=$!
-$FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
-for i in $(seq 1 120); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
-grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
-"$W/mcsrv" --port "$FPORT" --mode 1 --ticks 6000 > "$W/f.out" 2>&1 &
+$FIRNC -o "$W/mcsrv" $MAIN 2>"$W/err" || { echo "  FAIL  compile $MAIN"; head -5 "$W/err"; exit 1; }
+for i in $(seq 1 120); do grep -aq 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
+grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
+if [ $BOX_PROTOCOL = 763 ]; then
+  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 6000 > "$W/f.out" 2>&1 &
+else
+  ( cd "$W/firn" && exec "$W/mcsrv" nogui --protocol 777 --port "$FPORT" < "$W/firn/in" > "$W/f.out" 2>&1 ) &
+fi
 FPID=$!
 sleep 2
 node "$TOOLS/bot_box.cjs" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
@@ -47,8 +61,10 @@ node "$TOOLS/bot_box.cjs" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
 echo "vanilla:"; node "$TOOLS/check_box.cjs" "$W/vanilla.json" || ERR=1
 echo "firn vs vanilla:"; node "$TOOLS/check_box.cjs" "$W/firn.json" "$W/vanilla.json" || ERR=1
 echo "negative control (wrong expectation must fail):"
-if node "$TOOLS/check_box.cjs" "$W/firn.json" - wrong >/dev/null; then echo "  FAIL  wrong expectation not detected"; ERR=1; else echo "  ok    wrong expectation detected"; fi
-if [ $ERR -eq 0 ]; then echo "RESULT mc-server-box: ok"; else echo "RESULT mc-server-box: FAIL"; fi
+node "$TOOLS/check_box.cjs" "$W/firn.json" "$W/vanilla.json" wrong >/dev/null 2>&1
+# Exit 1 is a detected difference; anything else (0, or a crash on unreadable input) proves nothing.
+if [ $? -eq 1 ]; then echo "  ok    wrong expectation detected"; else echo "  FAIL  wrong expectation not detected"; ERR=1; fi
+if [ $ERR -eq 0 ]; then echo "RESULT mc-server-box $BOX_PROTOCOL: ok"; else echo "RESULT mc-server-box $BOX_PROTOCOL: FAIL"; fi
 echo stop >&3
 wait $VPID 2>/dev/null
 [ -n "${BOX_KEEP:-}" ] && mkdir -p "$BOX_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/f.out "$BOX_KEEP"/ 2>/dev/null
