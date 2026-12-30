@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_skylight.fi -- light of the sky at a block. The server keeps no light engine: `sky_at` looks straight up,
+// which is enough for plants; `sky_spread` also finds light falling in from the side and is meant for the few blocks that read
+// an exact level.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { LIGHT_MAX, sky_at, sky_spread }
+
+const LIGHT_MAX: i32 = 15
+// Cells the side search visits at most; open sky farther away than that reads as dark.
+const MAX_CELLS: usize = 512
+
+struct Cell {
+    x: i32,
+    y: i32,
+    z: i32,
+    steps: i32,
+}
+
+// Detectors and bottom slabs have a full lower face: no light passes through it (vanilla light occlusion by shape).
+fn seals_below(rs: *mut rs_core.Rs, state: i32) -> bool {
+    let f: i32 = bk_query.family(rs, state)
+    return f == mc_bfamily.FAM_DAYLIGHT_DETECTOR || (f == mc_bfamily.FAM_SLAB && bk_query.prop_is(rs, state, "type", "bottom"))
+}
+
+// Sky light straight down.
+fn sky_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        var level: i32 = LIGHT_MAX
+        var h: i32 = y + 1
+        while level > 0 && h < (*rs).max_y {
+            let s: i32 = bk_query.state_at(rs, x, h, z)
+            if s > 0 {
+                if seals_below(rs, s) { return 0 }
+                level -= bk_query.light_block(rs, s)
+            }
+            h += 1
+        }
+        if level < 0 { return 0 }
+        return level
+    }
+}
+
+fn seen(cells: *mut [Cell; 512], n: usize, x: i32, y: i32, z: i32) -> bool {
+    var i: usize = 0
+    while i < n {
+        unsafe {
+            let c: Cell = (*cells)[i]
+            if c.x == x && c.y == y && c.z == z { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Whether light can travel from the neighbour in direction `d` into the cell at (x, y, z).
+fn passes(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, d: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, x + rs_dir.dir_dx(d), y + rs_dir.dir_dy(d), z + rs_dir.dir_dz(d))
+    if n > 0 && bk_query.light_block(rs, n) >= LIGHT_MAX { return false }
+    if d == rs_dir.UP { return !(n > 0 && seals_below(rs, n)) }
+    if d == rs_dir.DOWN { return !seals_below(rs, bk_query.state_at(rs, x, y, z)) }
+    return true
+}
+
+// Breadth first away from the block, one level lost per step, until no farther cell could be brighter than the best found.
+fn sky_spread(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    var best: i32 = sky_at(rs, x, y, z)
+    if best >= LIGHT_MAX - 1 { return best }
+    var cells: [Cell; 512] = [Cell { x: x, y: y, z: z, steps: 0 }; 512]
+    var n: usize = 1
+    var at: usize = 0
+    while at < n {
+        let c: Cell = cells[at]
+        at += 1
+        if LIGHT_MAX - c.steps - 1 <= best { return best }
+        var d: i32 = 0
+        while d < 6 {
+            let nx: i32 = c.x + rs_dir.dir_dx(d)
+            let ny: i32 = c.y + rs_dir.dir_dy(d)
+            let nz: i32 = c.z + rs_dir.dir_dz(d)
+            if n < MAX_CELLS && passes(rs, c.x, c.y, c.z, d) && !seen(&cells, n, nx, ny, nz) {
+                cells[n] = Cell { x: nx, y: ny, z: nz, steps: c.steps + 1 }
+                n += 1
+                let light: i32 = sky_at(rs, nx, ny, nz) - c.steps - 1
+                if light > best { best = light }
+            }
+            d += 1
+        }
+    }
+    return best
+}

@@ -20,6 +20,7 @@ vanilla's scheduled ticks. Put new support rules there instead of into a `shape`
 | `bk_gravity.fi` | falling blocks, concrete powder (entity: `ent/ent_falling.fi`) |
 | `bk_facing.fi` | blocks that only choose a direction |
 | `bk_support.fi` | blocks that only need something to hold them, tilled ground |
+| `bk_skylight.fi` | light of the sky at a block, without a light engine |
 | `bk_wall_mounted.fi`, `bk_standing.fi` | torches, ladders, signs, banners, heads, lanterns, bells |
 | `bk_stack.fi` | slabs, candles, snow layers and other blocks that stack in one cell |
 | `bk_connect.fi`, `bk_wall.fi`, `bk_stairs.fi` | shapes that follow the neighbours |
