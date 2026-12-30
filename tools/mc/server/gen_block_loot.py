@@ -12,7 +12,7 @@ import sys
 
 IGNORED_FUNCTIONS = {"explosion_decay", "copy_name", "copy_nbt", "copy_components", "copy_state", "set_contents"}
 # Conditions that always hold for a block a player or the world breaks (explosions are not modelled).
-ALWAYS_TRUE = {"survives_explosion", "entity_properties", "location_check"}
+ALWAYS_TRUE = {"survives_explosion", "location_check"}
 
 
 def short(name):
@@ -109,6 +109,9 @@ def atom(data, c):
 def token(data, c):
     """One condition as `?[!]atom[|atom]`, None when it always holds."""
     kind = kind_of(c)
+    if kind == "entity_properties":
+        # "this" is whoever broke the block: there is none when the world breaks it.
+        return "?entity" if c.get("entity") == "this" else None
     if kind in ALWAYS_TRUE:
         return None
     if kind == "inverted":

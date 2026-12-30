@@ -11,7 +11,7 @@ const load = (f) => JSON.parse(fs.readFileSync(f, 'utf8'))
 const normal = (state) => state.replace(RANDOM_AGE, '$1[age=*')
 
 // Loot that is a matter of chance.
-const CHANCE_DROPS = [[/leaves$/, /./], [/(grass|fern)$/, /^wheat_seeds$/]]
+const CHANCE_DROPS = [[/leaves$/, /./], [/(grass|fern)$/, /^wheat_seeds$/], [/_vines$/, /_vines$/]]
 
 function dropText(result) {
   const chance = CHANCE_DROPS.filter(([item]) => item.test(result.item)).map(([, drop]) => drop)
