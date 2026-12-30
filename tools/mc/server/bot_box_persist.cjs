@@ -4,7 +4,7 @@
 const { api } = require('./box_api.cjs')
 const { startBot } = require('./box_wire763.cjs')
 
-// Above the player's head: free in any terrain.
+// Above the player's head: free in any terrain. A click on air puts the block right there, as in vanilla.
 const CHEST = [2, 3, 0]
 const tool = { damage: 7, enchantments: [['efficiency', 3], ['unbreaking', 2]] }
 
@@ -16,7 +16,8 @@ async function fill(a) {
   await a.give(12, 'cobblestone', 12)
   await a.give(36, 'chest', 1)
   await a.hold(36)
-  await a.use(CHEST[0], CHEST[1] - 1, CHEST[2])
+  // Top face of an air block: the chest lands in the clicked cell itself; the second click opens it.
+  await a.use(...CHEST)
   await a.use(...CHEST)
   await a.sync()
   await a.shift(27)
