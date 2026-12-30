@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/death.fi -- the moment a player dies.
+
+import std.rt
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.vitals.viewers
+import mc.server.vitals.gamerules
+import mc.server.vitals.death_message
+import mc.server.vitals.death_loot
+import mc.server.ent.ent_table
+
+export { die }
+
+// Entity event 3: fall over and fade, shown to everyone including the dying player.
+const STATUS_DEATH: i64 = 3
+
+fn send_combat_death(srv: *mut sv_state.Server, s: *mut sv_state.Session, text: *mut rt.Buf) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "playerId", (*s).eid as i64) }
+    sv_send.vals_component(srv, &v, "message", rt.buf_ptr(text), rt.buf_len(text))
+    sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_DEATH_COMBAT_EVENT, &v)
+    rt.buf_free(&v)
+}
+
+fn announce(srv: *mut sv_state.Server, text: *mut rt.Buf) {
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let o: *mut sv_state.Session = sv_state.session_at(srv, i)
+        unsafe { if (*o).used && (*o).joined && !(*o).closing { sv_send.send_chat_json(srv, o, rt.buf_ptr(text), rt.buf_len(text)) } }
+        i = i + 1
+    }
+}
+
+fn send_death_status(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "entityStatus", STATUS_DEATH)
+    viewers.send_all(srv, s, mc_sem.SEM_PLAY_S2C_ENTITY_STATUS, &v)
+    rt.buf_free(&v)
+}
+
+fn die(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, attacker: *mut ent_table.Entity) {
+    var text: rt.Buf = rt.buf_new()
+    var shown: bool = false
+    unsafe {
+        (*s).vit.dead = true
+        (*s).vit.death_ticks = 0
+        (*s).vit.use_left = 0
+        (*s).vit.fire_ticks = 0
+        (*s).vit.frozen_ticks = 0
+        (*s).health = 0.0f
+        shown = gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.SHOW_DEATH_MESSAGES)
+    }
+    if shown { death_message.death_message(&text, srv, s, kind, attacker) } else { sv_send.json_text(&text, 0 as u64, 0 as usize) }
+    send_combat_death(srv, s, &text)
+    if shown { announce(sv_state.srv_root(srv), &text) }
+    send_death_status(srv, s)
+    rt.buf_free(&text)
+    death_loot.drop_loot(srv, s)
+}

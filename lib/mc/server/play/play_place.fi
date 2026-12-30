@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/play/play_place.fi -- the use-on-block packet: the block's own action first, then what the item in the hand does on that face.
+
+import std.bytes
+import std.rt
+import mc.mc_registry
+import mc.mc_version
+import mc.server.block.place.pl_ctx
+import mc.server.block.place.pl_run
+import mc.server.inv.sv_inv
+import mc.server.menu.use_block
+import mc.server.play.play_fields
+import mc.server.play.play_reach
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.sv_block_sync
+import mc.server.sv_blocks
+import mc.server.sv_ops
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.use.use_hand
+import mc.server.vitals.spawn.block_use
+
+export { handle_place }
+
+// Operator level vanilla asks for before command, structure and jigsaw blocks.
+const GAME_MASTER_LEVEL: i32 = 2
+
+fn read_click(srv: *mut sv_state.Server, id: i32, body: *mut bytes.Bytes, click: *mut pl_run.Click) -> bool {
+    unsafe {
+        if !play_fields.field_position(srv, id, body, &(*click).x, &(*click).y, &(*click).z) { return false }
+        if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "direction", body, &(*click).face) { return false }
+        (*click).cursor_x = play_fields.field_cursor(srv, id, "cursorX", body)
+        (*click).cursor_y = play_fields.field_cursor(srv, id, "cursorY", body)
+        (*click).cursor_z = play_fields.field_cursor(srv, id, "cursorZ", body)
+        return (*click).face >= 0 && (*click).face <= 5
+    }
+}
+
+// Sneaking with something in a hand skips the block's own action.
+fn skips_block_use(s: *mut sv_state.Session) -> bool {
+    unsafe { if !(*s).sneaking { return false } }
+    return sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_MAIN)) > 0 || sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_OFF)) > 0
+}
+
+// Windows, then beds, anchors and TNT, then redstone parts.
+fn use_clicked(srv: *mut sv_state.Server, s: *mut sv_state.Session, hand: i32, click: *mut pl_run.Click) -> bool {
+    unsafe {
+        if hand != use_hand.HAND_MAIN || skips_block_use(s) || !play_reach.block_in_reach(s, (*click).x, (*click).y, (*click).z) { return false }
+        if use_block.use_block(srv, s, (*click).x, (*click).y, (*click).z) { return true }
+        if block_use.use_block(srv, s, (*click).x, (*click).y, (*click).z) { return true }
+        if !(*srv).rs.enabled { return false }
+        return sv_blocks.block_in_height(srv, (*click).y) && rs_core.rs_use(&(*srv).rs, (*click).x, (*click).y, (*click).z)
+    }
+}
+
+fn item_is(srv: *mut sv_state.Server, item: i32, want: str) -> bool {
+    if item <= 0 { return false }
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        var l: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&reg, item, &l)
+        return l == want.n && rt.mem_eq(p, want.p as u64, l)
+    }
+}
+
+fn lights_portal(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, x: i32, y: i32, z: i32) -> bool {
+    if !item_is(srv, sv_inv.slot_item(s, slot), "flint_and_steel") || !sv_blocks.block_in_height(srv, y) || !play_reach.block_in_reach(s, x, y, z) { return false }
+    var ignite: fn(*mut sv_state.Server, *mut sv_state.Session, i32, i32, i32) -> bool = (*sv_state.srv_root(srv)).ignite
+    if !ignite(srv, s, x, y, z) { return false }
+    use_hand.hand_wear(srv, s, slot, 1)
+    return true
+}
+
+fn place_block(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, click: *mut pl_run.Click) -> bool {
+    unsafe {
+        if !(*srv).rs.enabled || (*s).gamemode == sv_ver.GM_SPECTATOR || !play_reach.block_in_reach(s, (*click).x, (*click).y, (*click).z) { return false }
+        var ctx: pl_ctx.PlaceCtx = pl_ctx.ctx_empty()
+        ctx.yaw = (*s).yaw
+        ctx.pitch = (*s).pitch
+        ctx.sneaking = (*s).sneaking
+        ctx.game_master = (*s).gamemode == sv_ver.GM_CREATIVE && sv_ops.op_level(srv, s) >= GAME_MASTER_LEVEL
+        if !pl_run.place_click(srv, &ctx, click) { return false }
+        use_hand.hand_consume(srv, s, slot, 1)
+        return true
+    }
+}
+
+fn use_item_on(srv: *mut sv_state.Server, s: *mut sv_state.Session, hand: i32, click: *mut pl_run.Click) {
+    unsafe {
+        let slot: i32 = use_hand.hand_slot(s, hand)
+        (*click).item = sv_inv.slot_item(s, slot)
+        let dx: i32 = (*click).x + rs_dir.dir_dx((*click).face)
+        let dy: i32 = (*click).y + rs_dir.dir_dy((*click).face)
+        let dz: i32 = (*click).z + rs_dir.dir_dz((*click).face)
+        if lights_portal(srv, s, slot, dx, dy, dz) || place_block(srv, s, slot, click) { return }
+        // The client may have guessed a block on either side of the face.
+        sv_block_sync.sync_resend(srv, s, (*click).x, (*click).y, (*click).z)
+        sv_block_sync.sync_resend(srv, s, dx, dy, dz)
+    }
+}
+
+fn handle_place(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
+    var hand: i32 = 0
+    var seq: i32 = 0
+    var click: pl_run.Click = pl_run.Click { x: 0, y: 0, z: 0, face: 0, cursor_x: 0.5, cursor_y: 0.5, cursor_z: 0.5, item: 0 }
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "hand", body, &hand) { return }
+    if !read_click(srv, id, body, &click) { return }
+    sv_send.field_varint(srv, mc_version.ST_PLAY, id, "sequence", body, &seq)
+    if !use_clicked(srv, s, hand, &click) { use_item_on(srv, s, hand, &click) }
+    sv_block_sync.sync_ack(srv, s, seq)
+}

@@ -91,16 +91,16 @@ def emit_registry(data_dir):
     ]
     for v in versions:
         lines.append("import mc.cmd.data.cmd_data_v%d" % v)
-    lines += ["", "export { data_for, entity_types_for, levels_for }", "", "fn data_for(protocol: i32, json: *mut str, parsers: *mut str) -> bool {"]
+    lines += ["", "export { data_for, entity_types_for, levels_for }", "", "fn data_for(protocol: i32, json: *mut str, parsers: *mut str) -> bool {", "    unsafe {"]
     for v in versions:
         lines += [
-            "    if protocol == %d {" % v,
-            "        *json = cmd_data_v%d.cmd_json()" % v,
-            "        *parsers = cmd_data_v%d.cmd_parsers()" % v,
-            "        return true",
-            "    }",
+            "        if protocol == %d {" % v,
+            "            *json = cmd_data_v%d.cmd_json()" % v,
+            "            *parsers = cmd_data_v%d.cmd_parsers()" % v,
+            "            return true",
+            "        }",
         ]
-    lines += ["    return false", "}"]
+    lines += ["        return false", "    }", "}"]
     for fn, getter in (("entity_types_for", "cmd_entity_types"), ("levels_for", "cmd_levels")):
         lines += ["", "fn %s(protocol: i32) -> str {" % fn]
         for v in versions:

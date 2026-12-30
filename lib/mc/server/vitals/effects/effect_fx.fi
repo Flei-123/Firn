@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/effects/effect_fx.fi -- the packets that tell a client about its effects and the speed they give it.
+
+import std.rt
+import mc.mc_encode
+import mc.mc_sem
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.vitals.viewers
+import mc.server.vitals.effects.effect_state
+
+export { send_effect, send_removal, send_speed, FLAGS_SHOWN, FLAGS_HIDDEN }
+
+// ambient 1, particles 2, icon 4
+const FLAGS_SHOWN: i32 = 6
+const FLAGS_HIDDEN: i32 = 4
+// From this protocol on effect ids are plain registry ids, one below 1.20.1's.
+const ZERO_BASED_PROTOCOL: i32 = 766
+const PLAYER_SPEED: f64 = 0.10000000149011612
+const SPEED_PER_LEVEL: f64 = 0.20000000298023224
+const SLOWNESS_PER_LEVEL: f64 = 0.0 - 0.15000000596046448
+const SPRINT_BONUS: f64 = 0.30000001192092896
+const MULTIPLY_TOTAL: i64 = 2
+
+fn wire_id(s: *mut sv_state.Session, effect: i32) -> i64 {
+    unsafe { if (*s).proto >= ZERO_BASED_PROTOCOL { return (effect - 1) as i64 } }
+    return effect as i64
+}
+
+// 1.20.1 has a signed byte here, so levels above 127 wrap like vanilla's.
+fn wire_amplifier(s: *mut sv_state.Session, amplifier: i32) -> i64 {
+    unsafe { if (*s).proto >= ZERO_BASED_PROTOCOL { return amplifier as i64 } }
+    return (((amplifier + 128) & 255) - 128) as i64
+}
+
+fn send_effect(srv: *mut sv_state.Server, s: *mut sv_state.Session, effect: i32, amplifier: i32, ticks: i32, flags: i32) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "effectId", wire_id(s, effect))
+    mc_encode.vals_i64(&v, "amplifier", wire_amplifier(s, amplifier))
+    mc_encode.vals_i64(&v, "duration", ticks as i64)
+    // 763 calls the byte hideParticles, newer versions flags.
+    mc_encode.vals_i64(&v, "hideParticles", flags as i64)
+    mc_encode.vals_i64(&v, "flags", flags as i64)
+    mc_encode.vals_raw(&v, "factorCodec?", "0")
+    viewers.send_self(srv, s, mc_sem.SEM_PLAY_S2C_ENTITY_EFFECT, &v)
+    rt.buf_free(&v)
+}
+
+fn send_removal(srv: *mut sv_state.Server, s: *mut sv_state.Session, effect: i32) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "effectId", wire_id(s, effect))
+    viewers.send_self(srv, s, mc_sem.SEM_PLAY_S2C_REMOVE_ENTITY_EFFECT, &v)
+    rt.buf_free(&v)
+}
+
+// The value store takes literal paths; a player has at most three speed modifiers.
+struct ModifierPaths {
+    uuid: str,
+    amount: str,
+    operation: str,
+}
+
+fn modifier_paths(index: i32) -> ModifierPaths {
+    if index == 0 { return ModifierPaths { uuid: "properties[0].modifiers[0].uuid", amount: "properties[0].modifiers[0].amount", operation: "properties[0].modifiers[0].operation" } }
+    if index == 1 { return ModifierPaths { uuid: "properties[0].modifiers[1].uuid", amount: "properties[0].modifiers[1].amount", operation: "properties[0].modifiers[1].operation" } }
+    return ModifierPaths { uuid: "properties[0].modifiers[2].uuid", amount: "properties[0].modifiers[2].amount", operation: "properties[0].modifiers[2].operation" }
+}
+
+fn push_modifier(v: *mut rt.Buf, n: *mut i32, uuid: str, amount: f64) {
+    unsafe {
+        let path: ModifierPaths = modifier_paths(*n)
+        mc_encode.vals_raw(v, path.uuid, uuid)
+        mc_encode.vals_f64(v, path.amount, amount)
+        mc_encode.vals_i64(v, path.operation, MULTIPLY_TOTAL)
+        *n = *n + 1
+    }
+}
+
+fn push_speed_modifiers(v: *mut rt.Buf, n: *mut i32, s: *mut sv_state.Session) {
+    unsafe {
+        let fast: i32 = effect_state.level(&(*s).vit, effect_state.SPEED)
+        let slow: i32 = effect_state.level(&(*s).vit, effect_state.SLOWNESS)
+        if fast > 0 { push_modifier(v, n, "uuid:91aeaa56-376b-4498-935b-2f7f68070635", SPEED_PER_LEVEL * fast as f64) }
+        if slow > 0 { push_modifier(v, n, "uuid:7107de5e-7ce8-4030-940e-514c1f160890", SLOWNESS_PER_LEVEL * slow as f64) }
+        if (*s).vit.sprinting { push_modifier(v, n, "uuid:662a6b8d-da3e-4c1c-8813-96ea6097278d", SPRINT_BONUS) }
+    }
+}
+
+// The client moves at the speed the server names; the packet replaces all modifiers, so sprinting is listed too.
+fn send_speed(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    // Newer versions identify modifiers differently; their clients keep the base speed for now.
+    unsafe { if (*s).proto >= ZERO_BASED_PROTOCOL { return } }
+    var v: rt.Buf = rt.buf_new()
+    var n: i32 = 0
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    sv_send.vals_str(&v, "properties[0].name", "minecraft:generic.movement_speed")
+    mc_encode.vals_f64(&v, "properties[0].value", PLAYER_SPEED)
+    push_speed_modifiers(&v, &n, s)
+    if n == 0 { mc_encode.vals_raw(&v, "properties[0].modifiers", "#0") }
+    viewers.send_self(srv, s, mc_sem.SEM_PLAY_S2C_UPDATE_ATTRIBUTES, &v)
+    rt.buf_free(&v)
+}

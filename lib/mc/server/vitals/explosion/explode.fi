@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/explosion/explode.fi -- an explosion: hurt and push what sees it, break the blocks, tell the clients.
+
+import std.math
+import std.rt
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.inv.sv_inv_key
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_table
+import mc.server.vitals.damage
+import mc.server.vitals.damage_fx
+import mc.server.vitals.viewers
+import mc.server.vitals.env.pose
+import mc.server.vitals.explosion.blocks
+import mc.server.vitals.explosion.exposure
+
+export { Blast, explode }
+
+struct Blast {
+    x: f64,
+    y: f64,
+    z: f64,
+    radius: f32,
+    // Damage kind the victims die of, and who set it off (null for nobody).
+    kind: i32,
+    by: *mut ent_table.Entity,
+    // Only some of the broken blocks drop, and fire is left behind.
+    decay: bool,
+    fire: bool,
+}
+
+const PLAYER_WIDTH: f64 = 0.6
+const DAMAGE_SCALE: f64 = 7.0
+const HEAR_DISTANCE_SQ: f64 = 4096.0
+// From this protocol on the explosion packet is laid out differently; those clients get the push as plain velocity.
+const NEW_PACKET_PROTOCOL: i32 = 766
+
+struct Push {
+    // Within twice the radius: hurt at least a little, even with no line of sight.
+    reached: bool,
+    // Share of the full strength that arrives.
+    impact: f64,
+    dir: [f64; 3],
+}
+
+// What a body at `feet` with its eyes at `eye` height gets from the blast.
+fn push_on(srv: *mut sv_state.Server, b: *mut Blast, feet: [f64; 3], width: f64, height: f64, eye: f64) -> Push {
+    var p: Push = Push { reached: false, impact: 0.0, dir: [0.0, 0.0, 0.0] }
+    unsafe {
+        let dx: f64 = feet[0] - (*b).x
+        let dy: f64 = feet[1] - (*b).y
+        let dz: f64 = feet[2] - (*b).z
+        let far: f64 = math.sqrt(dx * dx + dy * dy + dz * dz) / ((*b).radius as f64 * 2.0)
+        if far > 1.0 { return p }
+        let up: f64 = feet[1] + eye - (*b).y
+        let len: f64 = math.sqrt(dx * dx + up * up + dz * dz)
+        if len == 0.0 { return p }
+        p.reached = true
+        p.dir = [dx / len, up / len, dz / len]
+        p.impact = (1.0 - far) * exposure.seen(srv, [(*b).x, (*b).y, (*b).z], feet, width, height)
+    }
+    return p
+}
+
+fn damage_of(b: *mut Blast, impact: f64) -> f32 {
+    unsafe { return math.floor((impact * impact + impact) / 2.0 * DAMAGE_SCALE * (*b).radius as f64 * 2.0 + 1.0) as f32 }
+}
+
+// Hurts a player and throws it. The hit sends the velocity itself; returns what the explosion packet has to carry.
+fn hit_player(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut Blast) -> [f64; 3] {
+    var motion: [f64; 3] = [0.0, 0.0, 0.0]
+    unsafe {
+        if !damage.is_alive(s) || (*s).gamemode == sv_ver.GM_SPECTATOR { return motion }
+        let posture: i32 = (*s).vit.pose
+        let p: Push = push_on(srv, b, [(*s).x, (*s).y, (*s).z], PLAYER_WIDTH, pose.height_of(posture), pose.eye_of(posture))
+        if !p.reached { return motion }
+        if (*s).gamemode != sv_ver.GM_CREATIVE { motion = [p.dir[0] * p.impact, p.dir[1] * p.impact, p.dir[2] * p.impact] }
+        (*s).vit.blast_push = motion
+        damage.hurt_player(srv, s, (*b).kind, damage_of(b, p.impact), (*b).by)
+    }
+    return motion
+}
+
+// A push no hit delivered still reaches clients whose explosion packet we do not send.
+fn throw_unsent(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        let push: [f64; 3] = (*s).vit.blast_push
+        (*s).vit.blast_push = [0.0, 0.0, 0.0]
+        if (*s).proto < NEW_PACKET_PROTOCOL || (push[0] == 0.0 && push[1] == 0.0 && push[2] == 0.0) { return }
+        let e: *mut ent_table.Entity = viewers.entity_of(srv, s)
+        if e as u64 == 0 as u64 { return }
+        (*e).vx = push[0]
+        (*e).vy = push[1]
+        (*e).vz = push[2]
+    }
+    damage_fx.motion(srv, s)
+}
+
+fn hit_entity(srv: *mut sv_state.Server, e: *mut ent_table.Entity, b: *mut Blast) {
+    unsafe {
+        let p: Push = push_on(srv, b, [(*e).x, (*e).y, (*e).z], (*e).width, (*e).height, (*e).height * 0.85)
+        if !p.reached { return }
+        ent_hurt.hurt_entity(srv, e, (*b).kind, damage_of(b, p.impact), (*b).by)
+        (*e).vx = (*e).vx + p.dir[0] * p.impact
+        (*e).vy = (*e).vy + p.dir[1] * p.impact
+        (*e).vz = (*e).vz + p.dir[2] * p.impact
+        (*e).impulse = true
+    }
+}
+
+fn hit_entities(srv: *mut sv_state.Server, b: *mut Blast) {
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP {
+        unsafe {
+            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if (*e).used && !(*e).dead && (*e).kind != ent_table.KIND_PLAYER { hit_entity(srv, e, b) }
+        }
+        i = i + 1
+    }
+}
+
+fn push_records(v: *mut rt.Buf, a: *mut blocks.Affected) {
+    var n: i32 = 0
+    var i: usize = 0
+    var path: rt.Buf = rt.buf_new()
+    while i < blocks.CELLS {
+        unsafe {
+            if rt.ld8((*a).cells, i) != 0 {
+                let d: [i32; 3] = blocks.offset_of(i)
+                sv_inv_key.indexed(&path, "affectedBlockOffsets[", n as i64, "].x")
+                mc_encode.vals_i64(v, rt.buf_str(&path), d[0] as i64)
+                sv_inv_key.indexed(&path, "affectedBlockOffsets[", n as i64, "].y")
+                mc_encode.vals_i64(v, rt.buf_str(&path), d[1] as i64)
+                sv_inv_key.indexed(&path, "affectedBlockOffsets[", n as i64, "].z")
+                mc_encode.vals_i64(v, rt.buf_str(&path), d[2] as i64)
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    if n == 0 { mc_encode.vals_raw(v, "affectedBlockOffsets", "#0") }
+    rt.buf_free(&path)
+}
+
+fn send_packet(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut Blast, a: *mut blocks.Affected, motion: [f64; 3]) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe {
+        mc_encode.vals_f64(&v, "x", (*b).x)
+        mc_encode.vals_f64(&v, "y", (*b).y)
+        mc_encode.vals_f64(&v, "z", (*b).z)
+        mc_encode.vals_f32(&v, "radius", (*b).radius)
+    }
+    push_records(&v, a)
+    mc_encode.vals_f32(&v, "playerMotionX", motion[0] as f32)
+    mc_encode.vals_f32(&v, "playerMotionY", motion[1] as f32)
+    mc_encode.vals_f32(&v, "playerMotionZ", motion[2] as f32)
+    sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_EXPLOSION, &v)
+    rt.buf_free(&v)
+}
+
+fn reaches(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut Blast) -> bool {
+    if !sv_state.session_in(srv, s) { return false }
+    unsafe {
+        let dx: f64 = (*s).x - (*b).x
+        let dy: f64 = (*s).y - (*b).y
+        let dz: f64 = (*s).z - (*b).z
+        return dx * dx + dy * dy + dz * dz < HEAR_DISTANCE_SQ
+    }
+}
+
+fn explode(srv: *mut sv_state.Server, blast: Blast) {
+    var b: Blast = blast
+    var a: blocks.Affected = blocks.collect(srv, [b.x, b.y, b.z], b.radius)
+    // Entities first, so that what the broken blocks drop survives the blast.
+    hit_entities(srv, &b)
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        i = i + 1
+        if !reaches(srv, s, &b) { continue }
+        let motion: [f64; 3] = hit_player(srv, s, &b)
+        unsafe { if (*s).proto < NEW_PACKET_PROTOCOL { send_packet(srv, s, &b, &a, motion) } }
+        throw_unsent(srv, s)
+    }
+    blocks.destroy(srv, &a, b.radius, b.decay, b.fire)
+    blocks.affected_free(&a)
+}

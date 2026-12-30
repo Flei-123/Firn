@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/explosion/blocks.fi -- which blocks a blast breaks (vanilla Explosion's rays against blast resistance) and breaking them.
+
+import std.math
+import std.rt
+import mc.mc_registry
+import mc.server.ent.ent_drop
+import mc.server.ent.ent_table
+import mc.server.rs.rs_core
+import mc.server.sv_blocks
+import mc.server.sv_block_sync
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.vitals.explosion.prime
+import mc.server.vitals.spawn.block_props
+
+export { Affected, collect, destroy, affected_free, offset_of, SPAN, CELLS }
+
+// Offsets from the center block run from -16 to 15 on each axis; the strongest blast reaches far less.
+const HALF_SPAN: i32 = 16
+const SPAN: i32 = 32
+const CELLS: usize = 32768
+const RAY_GRID: i32 = 16
+const RAY_STEP: f64 = 0.3
+const RAY_FADE: f64 = 0.22500001
+const CHAIN_FUSE_FEWEST: i32 = 10
+const CHAIN_FUSE_SPREAD: i32 = 20
+const CHANCE_SCALE: i32 = 1000000
+const FIRE_ONE_IN: i32 = 3
+const BOTTOM_Y: i32 = 0 - 64
+const TOP_Y: i32 = 319
+
+struct Affected {
+    // One octet per cell around the center, 1 for hit.
+    cells: u64,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+}
+
+fn affected_free(a: *mut Affected) { unsafe { rt.heap_free((*a).cells, CELLS) } }
+
+// The offset from the center block of a cell index.
+fn offset_of(index: usize) -> [i32; 3] {
+    let i: i32 = index as i32
+    return [i % SPAN - HALF_SPAN, (i / SPAN) % SPAN - HALF_SPAN, i / (SPAN * SPAN) - HALF_SPAN]
+}
+
+fn mark(a: *mut Affected, x: i32, y: i32, z: i32) {
+    unsafe {
+        let dx: i32 = x - (*a).cx + HALF_SPAN
+        let dy: i32 = y - (*a).cy + HALF_SPAN
+        let dz: i32 = z - (*a).cz + HALF_SPAN
+        if dx < 0 || dx >= SPAN || dy < 0 || dy >= SPAN || dz < 0 || dz >= SPAN { return }
+        rt.st8((*a).cells, (dx + dy * SPAN + dz * SPAN * SPAN) as usize, 1 as u8)
+    }
+}
+
+// How much a ray loses crossing this cell.
+fn drag(srv: *mut sv_state.Server, state: i32) -> f64 {
+    if state <= 0 { return 0.0 }
+    unsafe {
+        let resistance_of: fn(i32) -> f32 = (*sv_ver.adapter_of(srv)).blast_resistance
+        return (resistance_of(mc_registry.reg_block_of_state(&(*srv).ents.reg, state)) as f64 + RAY_STEP) * RAY_STEP
+    }
+}
+
+fn cast(srv: *mut sv_state.Server, a: *mut Affected, from: [f64; 3], dir: [f64; 3], power: f64) {
+    var left: f64 = power
+    var at: [f64; 3] = from
+    while left > 0.0 {
+        let x: i32 = math.floor(at[0]) as i32
+        let y: i32 = math.floor(at[1]) as i32
+        let z: i32 = math.floor(at[2]) as i32
+        if y < BOTTOM_Y || y > TOP_Y { return }
+        left = left - drag(srv, sv_blocks.block_get(srv, x, y, z))
+        if left > 0.0 { mark(a, x, y, z) }
+        at = [at[0] + dir[0] * RAY_STEP, at[1] + dir[1] * RAY_STEP, at[2] + dir[2] * RAY_STEP]
+        left = left - RAY_FADE
+    }
+}
+
+// The direction through one point of the surface of the ray cube.
+fn direction(i: i32, j: i32, k: i32) -> [f64; 3] {
+    let edge: f64 = (RAY_GRID - 1) as f64
+    let x: f64 = i as f64 / edge * 2.0 - 1.0
+    let y: f64 = j as f64 / edge * 2.0 - 1.0
+    let z: f64 = k as f64 / edge * 2.0 - 1.0
+    let len: f64 = math.sqrt(x * x + y * y + z * z)
+    return [x / len, y / len, z / len]
+}
+
+fn on_surface(n: i32) -> bool { return n == 0 || n == RAY_GRID - 1 }
+
+fn collect(srv: *mut sv_state.Server, from: [f64; 3], radius: f32) -> Affected {
+    var a: Affected = Affected { cells: rt.heap_alloc(CELLS), cx: math.floor(from[0]) as i32, cy: math.floor(from[1]) as i32, cz: math.floor(from[2]) as i32 }
+    rt.mem_set(a.cells, 0 as u8, CELLS)
+    var i: i32 = 0
+    while i < RAY_GRID {
+        var j: i32 = 0
+        while j < RAY_GRID {
+            var k: i32 = 0
+            while k < RAY_GRID {
+                if on_surface(i) || on_surface(j) || on_surface(k) {
+                    var power: f64 = 0.0
+                    unsafe { power = radius as f64 * (0.7 + ent_table.rng_unit(&(*srv).ents) * 0.6) }
+                    cast(srv, &a, from, direction(i, j, k), power)
+                }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return a
+}
+
+fn lucky(srv: *mut sv_state.Server, share: f64) -> bool {
+    unsafe { return rs_core.rs_random(&(*srv).rs, CHANCE_SCALE) < (share * CHANCE_SCALE as f64) as i32 }
+}
+
+// With decay only one block in `radius` leaves its drop.
+fn destroy_one(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, radius: f32, decay: bool) {
+    let state: i32 = sv_blocks.block_get(srv, x, y, z)
+    if state <= 0 { return }
+    if block_props.is_block(srv, state, "tnt") {
+        sv_block_sync.sync_apply(srv, x, y, z, 0)
+        var fuse: i32 = CHAIN_FUSE_FEWEST
+        unsafe { fuse = CHAIN_FUSE_FEWEST + rs_core.rs_random(&(*srv).rs, CHAIN_FUSE_SPREAD) }
+        prime.prime_at(srv, x as f64 + 0.5, y as f64, z as f64 + 0.5, fuse, 0)
+        return
+    }
+    if !decay || lucky(srv, 1.0 / radius as f64) { ent_drop.drop_block(srv, x, y, z, state) }
+    sv_block_sync.sync_apply(srv, x, y, z, 0)
+}
+
+fn light(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    if sv_blocks.block_get(srv, x, y, z) != 0 || sv_blocks.block_get(srv, x, y - 1, z) <= 0 { return }
+    unsafe {
+        if rs_core.rs_random(&(*srv).rs, FIRE_ONE_IN) != 0 { return }
+        let fire: str = "fire"
+        sv_block_sync.sync_apply(srv, x, y, z, mc_registry.reg_state_by_text(&(*srv).ents.reg, fire.p as u64, fire.n))
+    }
+}
+
+fn destroy(srv: *mut sv_state.Server, a: *mut Affected, radius: f32, decay: bool, fire: bool) {
+    var i: usize = 0
+    while i < CELLS {
+        unsafe {
+            if rt.ld8((*a).cells, i) != 0 {
+                let d: [i32; 3] = offset_of(i)
+                destroy_one(srv, (*a).cx + d[0], (*a).cy + d[1], (*a).cz + d[2], radius, decay)
+                if fire { light(srv, (*a).cx + d[0], (*a).cy + d[1], (*a).cz + d[2]) }
+            }
+        }
+        i = i + 1
+    }
+}

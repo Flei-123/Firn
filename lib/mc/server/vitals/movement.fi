@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/movement.fi -- what moving costs and causes: fall distance, jump, sprint and swim exhaustion, sneak and sprint state.
+
+import std.math
+import std.bytes
+import mc.mc_version
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_ver
+import mc.server.use.use_sneak
+import mc.server.vitals.world.sleep
+import mc.server.vitals.hunger
+import mc.server.vitals.env.probe
+import mc.server.vitals.env.fall
+
+export { player_moved, handle_action }
+
+const SPRINT_PER_BLOCK: f32 = 0.1f
+const SWIM_PER_BLOCK: f32 = 0.01f
+const JUMP: f32 = 0.05f
+const SPRINT_JUMP: f32 = 0.2f
+
+fn tire(srv: *mut sv_state.Server, s: *mut sv_state.Session, dx: f64, dy: f64, dz: f64, was_ground: bool) {
+    unsafe {
+        let flat: f32 = math.sqrt(dx * dx + dz * dz) as f32
+        if was_ground && !(*s).on_ground && dy > 0.0 {
+            var jump: f32 = JUMP
+            if (*s).vit.sprinting { jump = SPRINT_JUMP }
+            hunger.add_exhaustion(s, jump)
+        }
+        let t: probe.Touch = probe.look(srv, s)
+        if t.water {
+            var swum: f32 = flat
+            if t.eye_water { swum = math.sqrt(dx * dx + dy * dy + dz * dz) as f32 }
+            hunger.add_exhaustion(s, SWIM_PER_BLOCK * swum)
+        } else if (*s).on_ground && (*s).vit.sprinting {
+            hunger.add_exhaustion(s, SPRINT_PER_BLOCK * flat)
+        }
+    }
+}
+
+// Called for every accepted movement packet with the position and ground state before it.
+fn player_moved(srv: *mut sv_state.Server, s: *mut sv_state.Session, ox: f64, oy: f64, oz: f64, was_ground: bool) {
+    unsafe {
+        if !(*s).joined || (*s).vit.dead { return }
+        let dx: f64 = (*s).x - ox
+        let dy: f64 = (*s).y - oy
+        let dz: f64 = (*s).z - oz
+        if dx != 0.0 || dz != 0.0 { (*s).vit.moved = true }
+        if !hunger.takes_damage_mode(s) {
+            (*s).vit.fall_distance = 0.0f
+            return
+        }
+        tire(srv, s, dx, dy, dz, was_ground)
+        fall.fall_moved(srv, s, dy)
+    }
+}
+
+// entity_action: sneaking (before 1.21.6), leaving a bed and sprinting.
+fn handle_action(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
+    var wire: i32 = 0 - 1
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "actionId", body, &wire) { return }
+    unsafe {
+        var action_of: fn(i32) -> i32 = (*sv_ver.adapter_of(srv)).action_of
+        let act: i32 = action_of(wire)
+        if act == use_sneak.ACT_SNEAK_ON { (*s).sneaking = true }
+        if act == use_sneak.ACT_SNEAK_OFF { (*s).sneaking = false }
+        if act == use_sneak.ACT_LEAVE_BED { sleep.leave_bed(srv, s) }
+        if act == use_sneak.ACT_SPRINT_ON { (*s).vit.sprinting = true }
+        if act == use_sneak.ACT_SPRINT_OFF { (*s).vit.sprinting = false }
+    }
+}

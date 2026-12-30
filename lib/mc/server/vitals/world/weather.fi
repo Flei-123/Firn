@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/world/weather.fi -- rain and thunder: the cycle, the fading levels and telling the clients (vanilla advanceWeatherCycle).
+// All functions take the root server; the levels live there and only the overworld has weather.
+
+import mc.server.rs.rs_core
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.vitals.gamerules
+import mc.server.vitals.world.game_event
+import mc.server.vitals.world.weather_state
+
+export { advance, set, reset, send_join, is_raining, is_thundering, sample_rain, sample_thunder, sample_delay }
+
+const DELAY_FEWEST: i32 = 12000
+const DELAY_MOST: i32 = 180000
+const RAIN_FEWEST: i32 = 12000
+const RAIN_MOST: i32 = 24000
+const THUNDER_FEWEST: i32 = 3600
+const THUNDER_MOST: i32 = 15600
+const FADE_PER_TICK: f32 = 0.01f
+const RAINING_ABOVE: f32 = 0.2f
+const THUNDERING_ABOVE: f32 = 0.9f
+
+fn between(root: *mut sv_state.Server, fewest: i32, most: i32) -> i32 {
+    unsafe { return fewest + rs_core.rs_random(&(*root).rs, most - fewest + 1) }
+}
+
+fn sample_rain(root: *mut sv_state.Server) -> i32 { return between(root, RAIN_FEWEST, RAIN_MOST) }
+
+fn sample_thunder(root: *mut sv_state.Server) -> i32 { return between(root, THUNDER_FEWEST, THUNDER_MOST) }
+
+fn sample_delay(root: *mut sv_state.Server) -> i32 { return between(root, DELAY_FEWEST, DELAY_MOST) }
+
+fn is_raining(root: *mut sv_state.Server) -> bool { unsafe { return (*root).rain_level > RAINING_ABOVE } }
+
+fn is_thundering(root: *mut sv_state.Server) -> bool { unsafe { return (*root).thunder_level * (*root).rain_level > THUNDERING_ABOVE } }
+
+// One timer: counts down and flips the flag at zero, or draws the next span.
+fn step(root: *mut sv_state.Server, left: i32, on: *mut bool, fewest: i32, most: i32) -> i32 {
+    unsafe {
+        if left > 0 {
+            if left == 1 { *on = !*on }
+            return left - 1
+        }
+        if *on { return between(root, fewest, most) }
+        return sample_delay(root)
+    }
+}
+
+fn run_timers(root: *mut sv_state.Server) {
+    unsafe {
+        let w: *mut weather_state.Weather = &(*root).weather
+        if (*w).clear_time > 0 {
+            (*w).clear_time = (*w).clear_time - 1
+            (*w).thunder_time = 1
+            if (*w).thundering { (*w).thunder_time = 0 }
+            (*w).rain_time = 1
+            if (*w).raining { (*w).rain_time = 0 }
+            (*w).thundering = false
+            (*w).raining = false
+            return
+        }
+        (*w).thunder_time = step(root, (*w).thunder_time, &(*w).thundering, THUNDER_FEWEST, THUNDER_MOST)
+        (*w).rain_time = step(root, (*w).rain_time, &(*w).raining, RAIN_FEWEST, RAIN_MOST)
+    }
+}
+
+fn faded(level: f32, on: bool) -> f32 {
+    var next: f32 = level - FADE_PER_TICK
+    if on { next = level + FADE_PER_TICK }
+    if next < 0.0f { return 0.0f }
+    if next > 1.0f { return 1.0f }
+    return next
+}
+
+// Level changes go to the overworld; the start and end of rain go to everyone, like vanilla.
+fn broadcast(root: *mut sv_state.Server, reason: i32, value: f32, everywhere: bool) {
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        i = i + 1
+        unsafe { if (*s).used && (*s).joined && !(*s).closing && (everywhere || (*s).dim == sv_dim.DIM_OVERWORLD) { game_event.send(sv_state.srv_dim(root, s), s, reason, value) } }
+    }
+}
+
+fn advance(root: *mut sv_state.Server) {
+    unsafe {
+        let rained: bool = is_raining(root)
+        if gamerules.on(&(*root).rules, gamerules.DO_WEATHER_CYCLE) { run_timers(root) }
+        let rain_before: f32 = (*root).rain_level
+        let thunder_before: f32 = (*root).thunder_level
+        (*root).thunder_level = faded(thunder_before, (*root).weather.thundering)
+        (*root).rain_level = faded(rain_before, (*root).weather.raining)
+        if rain_before != (*root).rain_level { broadcast(root, game_event.RAIN_LEVEL, (*root).rain_level, false) }
+        if thunder_before != (*root).thunder_level { broadcast(root, game_event.THUNDER_LEVEL, (*root).thunder_level, false) }
+        if rained == is_raining(root) { return }
+        var reason: i32 = game_event.START_RAINING
+        if rained { reason = game_event.STOP_RAINING }
+        broadcast(root, reason, 0.0f, true)
+        broadcast(root, game_event.RAIN_LEVEL, (*root).rain_level, true)
+        broadcast(root, game_event.THUNDER_LEVEL, (*root).thunder_level, true)
+    }
+}
+
+// What /weather sets: a forced clear span, or how long this weather lasts.
+fn set(root: *mut sv_state.Server, clear_time: i32, span: i32, raining: bool, thundering: bool) {
+    unsafe { (*root).weather = weather_state.Weather { clear_time: clear_time, rain_time: span, thunder_time: span, raining: raining, thundering: thundering } }
+}
+
+// After a slept-through storm.
+fn reset(root: *mut sv_state.Server) {
+    unsafe {
+        let clear: i32 = (*root).weather.clear_time
+        set(root, clear, 0, false, false)
+    }
+}
+
+fn send_join(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    let root: *mut sv_state.Server = sv_state.srv_root(srv)
+    unsafe {
+        if (*s).dim != sv_dim.DIM_OVERWORLD || !is_raining(root) { return }
+        game_event.send(srv, s, game_event.START_RAINING, 0.0f)
+        game_event.send(srv, s, game_event.RAIN_LEVEL, (*root).rain_level)
+        game_event.send(srv, s, game_event.THUNDER_LEVEL, (*root).thunder_level)
+    }
+}

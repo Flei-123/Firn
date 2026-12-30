@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/dig/dig_progress.fi -- survival digging takes its time: the server counts along, shows cracks to others and
+// breaks a block the client finished too early once the time is really up (vanilla ServerPlayerGameMode).
+
+import std.rt
+import mc.mc_dig
+import mc.mc_encode
+import mc.mc_registry
+import mc.mc_sem
+import mc.server.sv_blocks
+import mc.server.sv_state
+import mc.server.vitals.viewers
+import mc.server.vitals.vitals_state
+import mc.server.vitals.env.probe
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.dig.block_break
+
+export { start, finish, abort, tick }
+
+// A finish is accepted from this share of the full time on, to forgive latency.
+const EARLY_SHARE: f64 = 0.7
+const STAGES: f64 = 10.0
+const NO_CRACK: i32 = 0 - 1
+
+// Share of the block one tick of digging removes, with the player as it stands now.
+fn per_tick(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        let state: i32 = sv_blocks.block_get(srv, x, y, z)
+        let block: i32 = mc_registry.reg_block_of_state(&(*srv).ents.reg, state)
+        if block < 0 { return 0.0 }
+        let touch: probe.Touch = probe.look(srv, s)
+        var haste: i32 = effect_state.level(&(*s).vit, effect_state.HASTE)
+        let conduit: i32 = effect_state.level(&(*s).vit, effect_state.CONDUIT_POWER)
+        if conduit > haste { haste = conduit }
+        return mc_dig.dig_damage_fx(&(*srv).ents.loot.dig, block, mc_registry.reg_block_hardness_milli(&(*srv).ents.reg, block), block_break.held_item(s), 0, haste,
+            effect_state.level(&(*s).vit, effect_state.MINING_FATIGUE), (*s).on_ground, touch.eye_water)
+    }
+}
+
+// The cracks of a player's digging are drawn by the others; its own client draws them itself.
+fn show_crack(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32, stage: i32) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "location.x", x as i64)
+    mc_encode.vals_i64(&v, "location.y", y as i64)
+    mc_encode.vals_i64(&v, "location.z", z as i64)
+    mc_encode.vals_i64(&v, "destroyStage", stage as i64)
+    viewers.send(srv, s, viewers.AUDIENCE_OTHERS, mc_sem.SEM_PLAY_S2C_BLOCK_BREAK_ANIMATION, &v)
+    rt.buf_free(&v)
+}
+
+fn elapsed(s: *mut sv_state.Session, since: i32) -> f64 { unsafe { return ((*s).vit.age - since + 1) as f64 } }
+
+fn start(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) {
+    unsafe {
+        if sv_blocks.block_get(srv, x, y, z) <= 0 { return }
+        let step: f64 = per_tick(srv, s, x, y, z)
+        if step >= 1.0 {
+            block_break.break_block(srv, s, x, y, z)
+            return
+        }
+        let d: *mut vitals_state.Dig = &(*s).vit.dig
+        (*d).active = true
+        (*d).x = x
+        (*d).y = y
+        (*d).z = z
+        (*d).since = (*s).vit.age
+        (*d).stage = (step * STAGES) as i32
+        show_crack(srv, s, x, y, z, (*d).stage)
+    }
+}
+
+fn finish(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) {
+    unsafe {
+        let d: *mut vitals_state.Dig = &(*s).vit.dig
+        if (*d).x != x || (*d).y != y || (*d).z != z || sv_blocks.block_get(srv, x, y, z) <= 0 { return }
+        if per_tick(srv, s, x, y, z) * elapsed(s, (*d).since) >= EARLY_SHARE {
+            (*d).active = false
+            show_crack(srv, s, x, y, z, NO_CRACK)
+            block_break.break_block(srv, s, x, y, z)
+        } else if !(*d).waiting {
+            (*d).active = false
+            (*d).waiting = true
+            (*d).wait_x = x
+            (*d).wait_y = y
+            (*d).wait_z = z
+            (*d).wait_since = (*d).since
+        }
+    }
+}
+
+fn abort(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) {
+    unsafe {
+        let d: *mut vitals_state.Dig = &(*s).vit.dig
+        if (*d).active && ((*d).x != x || (*d).y != y || (*d).z != z) { show_crack(srv, s, (*d).x, (*d).y, (*d).z, NO_CRACK) }
+        (*d).active = false
+        show_crack(srv, s, x, y, z, NO_CRACK)
+    }
+}
+
+// Moves the cracks on; returns the share done.
+fn advance(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32, since: i32) -> f64 {
+    let done: f64 = per_tick(srv, s, x, y, z) * elapsed(s, since)
+    let stage: i32 = (done * STAGES) as i32
+    unsafe {
+        if stage != (*s).vit.dig.stage {
+            (*s).vit.dig.stage = stage
+            show_crack(srv, s, x, y, z, stage)
+        }
+    }
+    return done
+}
+
+fn tick(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        let d: *mut vitals_state.Dig = &(*s).vit.dig
+        if (*d).waiting {
+            if sv_blocks.block_get(srv, (*d).wait_x, (*d).wait_y, (*d).wait_z) <= 0 {
+                (*d).waiting = false
+            } else if advance(srv, s, (*d).wait_x, (*d).wait_y, (*d).wait_z, (*d).wait_since) >= 1.0 {
+                (*d).waiting = false
+                block_break.break_block(srv, s, (*d).wait_x, (*d).wait_y, (*d).wait_z)
+            }
+        } else if (*d).active {
+            if sv_blocks.block_get(srv, (*d).x, (*d).y, (*d).z) <= 0 {
+                show_crack(srv, s, (*d).x, (*d).y, (*d).z, NO_CRACK)
+                (*d).stage = NO_CRACK
+                (*d).active = false
+            } else {
+                advance(srv, s, (*d).x, (*d).y, (*d).z, (*d).since)
+            }
+        }
+    }
+}

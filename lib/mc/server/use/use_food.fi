@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/use/use_food.fi -- eating and drinking: started by the use packet, finished by the tick after the item's use time.
+
+import mc.mc_sem
+import mc.mc_encode
+import std.rt
+import mc.server.sv_state
+import mc.server.rs.rs_core
+import mc.server.inv.sv_inv
+import mc.server.ent.ent_meta
+import mc.server.use.use_hand
+import mc.server.vitals.viewers
+import mc.server.vitals.hunger
+import mc.server.vitals.item_name
+import mc.server.vitals.food_table
+import mc.server.vitals.damage_fx
+import mc.server.vitals.vitals_state
+import mc.server.vitals.effects.effects
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effect_fx
+
+export { food_use, use_tick, release }
+
+// Entity status "finished using the item".
+const STATUS_USE_DONE: i64 = 9
+// Living entity flags: 1 using an item, 2 with the off hand.
+const META_HAND_STATE: i32 = 8
+const HAND_ACTIVE: i32 = 1
+const HAND_OFFHAND: i32 = 2
+const BURP_SOUND: str = "minecraft:entity.player.burp"
+
+fn show_hand(srv: *mut sv_state.Server, s: *mut sv_state.Session, state: i32) {
+    var list: ent_meta.MetaList = ent_meta.meta_new()
+    ent_meta.meta_byte(&list, META_HAND_STATE, state)
+    viewers.send_meta(srv, s, viewers.AUDIENCE_OTHERS, &list)
+}
+
+// True when the item is food or drink, whether or not the player is hungry enough to start.
+fn food_use(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32) -> bool {
+    let food: food_table.Food = food_table.lookup(item_name.held(srv, s, slot))
+    if !food.known { return false }
+    unsafe {
+        if !food.always && (*s).food >= 20 && !use_hand.hand_is_creative(s) { return true }
+        if (*s).vit.use_slot == slot && (*s).vit.use_left > 0 { return true }
+        (*s).vit.use_left = food.ticks
+        (*s).vit.use_slot = slot
+        (*s).vit.use_item = sv_inv.slot_item(s, slot)
+    }
+    var state: i32 = HAND_ACTIVE
+    if slot == sv_inv.OFFHAND { state = HAND_ACTIVE | HAND_OFFHAND }
+    show_hand(srv, s, state)
+    return true
+}
+
+fn release(s: *mut sv_state.Session) {
+    unsafe {
+        (*s).vit.use_left = 0
+        (*s).vit.use_slot = vitals_state.NO_USE
+    }
+}
+
+// Scrolling away or losing the stack ends the meal.
+fn still_holding(s: *mut sv_state.Session) -> bool {
+    unsafe {
+        let slot: i32 = (*s).vit.use_slot
+        if slot != sv_inv.OFFHAND && slot != use_hand.hand_slot(s, use_hand.HAND_MAIN) { return false }
+        return sv_inv.slot_item(s, slot) == (*s).vit.use_item && sv_inv.slot_count(s, slot) > 0
+    }
+}
+
+fn chance(srv: *mut sv_state.Server, percent: i32) -> bool { unsafe { return rs_core.rs_random(&(*srv).rs, 100) < percent } }
+
+fn apply_side_effects(srv: *mut sv_state.Server, s: *mut sv_state.Session, name: str) {
+    var i: usize = 0
+    while true {
+        let side: food_table.SideEffect = food_table.effect_of(name, i)
+        if side.effect == 0 { return }
+        if side.percent >= 100 || chance(srv, side.percent) {
+            effects.apply(srv, s, side.effect, side.ticks, side.amplifier, effect_fx.FLAGS_SHOWN)
+        }
+        i = i + 1
+    }
+}
+
+fn hand_over(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, leftover: str) {
+    let rest: i32 = item_name.id_of(srv, leftover)
+    if leftover.n > 0 && rest > 0 {
+        if !use_hand.hand_is_creative(s) { use_hand.hand_exchange(srv, s, slot, rest) }
+        return
+    }
+    use_hand.hand_consume(srv, s, slot, 1)
+}
+
+fn finish(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32) {
+    let name: str = item_name.held(srv, s, slot)
+    let food: food_table.Food = food_table.lookup(name)
+    if !food.known { return }
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "entityStatus", STATUS_USE_DONE)
+    viewers.send_self(srv, s, mc_sem.SEM_PLAY_S2C_ENTITY_STATUS, &v)
+    rt.buf_free(&v)
+    hunger.eat(s, food.nutrition, food.saturation_modifier)
+    if name == "milk_bucket" { effects.clear(srv, s) }
+    if name == "honey_bottle" { effects.remove(srv, s, effect_state.POISON) }
+    apply_side_effects(srv, s, name)
+    if food.nutrition > 0 { damage_fx.sound_to(srv, s, BURP_SOUND, viewers.AUDIENCE_ALL) }
+    hand_over(srv, s, slot, food.leftover)
+}
+
+fn use_tick(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        if (*s).vit.use_slot == vitals_state.NO_USE { return }
+        if (*s).vit.use_left > 0 && still_holding(s) {
+            (*s).vit.use_left = (*s).vit.use_left - 1
+            if (*s).vit.use_left > 0 { return }
+            finish(srv, s, (*s).vit.use_slot)
+        }
+        release(s)
+        show_hand(srv, s, 0)
+    }
+}
