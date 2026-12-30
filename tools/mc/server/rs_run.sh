@@ -62,5 +62,5 @@ echo "firn vs vanilla:"; node "$TOOLS/$CHECK" "$W/firn.json" "$W/vanilla.json" |
 echo "negative control (wrong expectation must fail):"
 if node "$TOOLS/$CHECK" "$W/firn.json" - wrong >/dev/null; then echo "  FAIL  wrong expectation not detected"; ERR=1; else echo "  ok    wrong expectation detected"; fi
 # Both worlds are thrown away, so the servers are killed by the cleanup instead of saving them.
-[ -n "${RS_KEEP:-}" ] && mkdir -p "$RS_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/f.out "$RS_KEEP"/ 2>/dev/null
+[ -n "${RS_KEEP:-}" ] && mkdir -p "$RS_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/f.out "$W"/vanilla/server.out "$RS_KEEP"/ 2>/dev/null
 exit $ERR
