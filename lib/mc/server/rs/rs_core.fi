@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import std.rt
+import mc.mc_bdata
 import mc.mc_registry
 import mc.server.rs.rs_dir
 import mc.server.tick.tick_sched
 
 export {
-    Rs, Comp, TAG_NONE, TAG_WIRE, TAG_LEVER, TAG_TORCH, TAG_LAMP, TAG_REPEATER, TAG_BUTTON, TAG_OBSERVER, TAG_COMPARATOR, TAG_BLOCK,
+    Rs, Comp, TAG_NONE, TAG_WIRE, TAG_LEVER, TAG_TORCH, TAG_LAMP, TAG_REPEATER, TAG_BUTTON, TAG_OBSERVER, TAG_COMPARATOR, TAG_BLOCK, TAG_LIQUID, TAG_OTHER,
     PRIO_EXTREMELY_HIGH, PRIO_VERY_HIGH, PRIO_HIGH, PRIO_NORMAL,
     comp_default, rs_new, rs_free, rs_register, rs_kind_of_state, rs_tag_of_state, rs_get, rs_set,
-    rs_update_at, rs_update_except, rs_notify, rs_is_conductor, rs_schedule, rs_pending, rs_will_tick_this_tick,
+    rs_update_at, rs_update_except, rs_notify, rs_is_conductor, rs_schedule, rs_schedule_fluid, rs_random, rs_unit, rs_block_at, rs_facts_open, rs_break, rs_pending, rs_will_tick_this_tick,
     rs_run_ticks, rs_signal, rs_direct_signal, rs_direct_signal_to, rs_best_neighbor_signal, rs_has_neighbor_signal,
     rs_comp_at, rs_alias, rs_aux_get, rs_aux_set, rs_shape_update, rs_use, rs_place_state, rs_same_block, block_default_state,
 }
@@ -24,13 +25,17 @@ const TAG_BUTTON: i32 = 6
 const TAG_OBSERVER: i32 = 7
 const TAG_COMPARATOR: i32 = 8
 const TAG_BLOCK: i32 = 9
+const TAG_LIQUID: i32 = 10
+const TAG_OTHER: i32 = 11
+
+const EVENT_BLOCK_BROKEN: i32 = 2001
 
 const PRIO_EXTREMELY_HIGH: i32 = 0 - 3
 const PRIO_VERY_HIGH: i32 = 0 - 2
 const PRIO_HIGH: i32 = 0 - 1
 const PRIO_NORMAL: i32 = 0
 
-const MAX_COMPS: usize = 24
+const MAX_COMPS: usize = 64
 const MAX_AUX: usize = 128
 
 struct Comp {
@@ -46,6 +51,7 @@ struct Comp {
     removed: fn(*mut Rs, i32, i32, i32, i32),
     place_state: fn(*mut Rs, i32, i32, i32, i32, i32, i32) -> i32,
     shape: fn(*mut Rs, i32, i32, i32, i32, i32),
+    random_tick: fn(*mut Rs, i32, i32, i32, i32),
 }
 
 struct AuxEntry {
@@ -64,12 +70,21 @@ struct Rs {
     shapes: fn(*mut Rs, i32, i32, i32),
     kind_of: u64,
     nblocks: usize,
-    comps: [Comp; 24],
+    comps: [Comp; 64],
     ncomp: usize,
     wires_give_power: bool,
     prev: i32,
     look: i32,
     sched: tick_sched.Sched,
+    facts: mc_bdata.BlockData,
+    fluids: tick_sched.Sched,
+    fluid_tick: fn(*mut Rs, i32, i32, i32, i32),
+    fluid_shape: fn(*mut Rs, i32, i32, i32, i32, i32),
+    fluid_left: fn(*mut Rs, i32) -> i32,
+    event: fn(u64, i32, i32, i32, i32, i32),
+    drop: fn(u64, i32, i32, i32, i32),
+    nether: bool,
+    seed: u64,
     aux: [AuxEntry; 128],
     naux: usize,
 }
@@ -82,10 +97,12 @@ fn nop_shape(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32, d: i32) {}
 fn nop_shapes(rs: *mut Rs, x: i32, y: i32, z: i32) {}
 fn nop_get(ctx: u64, x: i32, y: i32, z: i32) -> i32 { return 0 }
 fn nop_set(ctx: u64, x: i32, y: i32, z: i32, s: i32) {}
+fn nop_left(rs: *mut Rs, s: i32) -> i32 { return 0 }
+fn nop_event(ctx: u64, id: i32, x: i32, y: i32, z: i32, data: i32) {}
 
 fn comp_default(tag: i32) -> Comp {
     return Comp { tag: tag, conductor: false, source: false, neighbor_changed: nop_cb, tick: nop_cb, signal: nop_sig, direct: nop_sig,
-        use_block: nop_use, placed: nop_cb, removed: nop_cb, place_state: nop_place, shape: nop_shape }
+        use_block: nop_use, placed: nop_cb, removed: nop_cb, place_state: nop_place, shape: nop_shape, random_tick: nop_cb }
 }
 
 fn rs_new(reg: mc_registry.Registry) -> Rs {
@@ -98,13 +115,35 @@ fn rs_new(reg: mc_registry.Registry) -> Rs {
     }
     let a: AuxEntry = AuxEntry { x: 0, y: 0, z: 0, val: 0 }
     return Rs { enabled: false, reg: reg, ctx: 0, world_get: nop_get, world_set: nop_set, shapes: nop_shapes, kind_of: ko, nblocks: nb,
-        comps: [comp_default(0); 24], ncomp: 0, wires_give_power: true, prev: 0, look: 0, sched: tick_sched.sched_new(), aux: [a; 128], naux: 0 }
+        comps: [comp_default(0); 64], ncomp: 0, wires_give_power: true, prev: 0, look: 0, sched: tick_sched.sched_new(),
+        facts: mc_bdata.bdata_open(""), fluids: tick_sched.sched_new(), fluid_tick: nop_cb, fluid_shape: nop_shape, fluid_left: nop_left, event: nop_event, drop: nop_set, nether: false, seed: 25214903917, aux: [a; 128], naux: 0 }
 }
 
 fn rs_free(rs: *mut Rs) {
     unsafe { rt.heap_free((*rs).kind_of, (*rs).nblocks + 1) }
     unsafe { tick_sched.sched_free(&(*rs).sched) }
+    unsafe { tick_sched.sched_free(&(*rs).fluids) }
+    unsafe { mc_bdata.bdata_free(&(*rs).facts) }
 }
+
+fn rs_facts_open(rs: *mut Rs, blob: str) -> bool {
+    unsafe {
+        (*rs).facts = mc_bdata.bdata_open(blob)
+        return mc_bdata.bdata_ok(&(*rs).facts)
+    }
+}
+
+// The 48 bit linear congruential generator of java.util.Random.
+fn next_bits(rs: *mut Rs, bits: u32) -> u64 {
+    unsafe {
+        (*rs).seed = ((*rs).seed *% 25214903917 as u64 +% 11 as u64) & 281474976710655 as u64
+        return (*rs).seed >> (48 as u32 - bits) as u64
+    }
+}
+
+fn rs_random(rs: *mut Rs, bound: i32) -> i32 { return (next_bits(rs, 31) % (bound as u64)) as i32 }
+
+fn rs_unit(rs: *mut Rs) -> f32 { return (next_bits(rs, 24) as f32) / 16777216.0f }
 
 fn rs_alias(rs: *mut Rs, name: str, kind: i32) -> bool {
     unsafe {
@@ -190,6 +229,10 @@ fn rs_get(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 {
     }
 }
 
+fn rs_block_at(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 {
+    unsafe { return mc_registry.reg_block_of_state(&(*rs).reg, rs_get(rs, x, y, z)) }
+}
+
 fn rs_is_conductor(rs: *mut Rs, state: i32) -> bool {
     unsafe {
         if state <= 0 { return false }
@@ -240,6 +283,8 @@ fn rs_shape_update(rs: *mut Rs, x: i32, y: i32, z: i32) {
                 let f: fn(*mut Rs, i32, i32, i32, i32, i32) = (*rs).comps[k as usize].shape
                 f(rs, nx, ny, nz, s, rs_dir.dir_opposite(d))
             }
+            let wet: fn(*mut Rs, i32, i32, i32, i32, i32) = (*rs).fluid_shape
+            wet(rs, nx, ny, nz, s, rs_dir.dir_opposite(d))
             i = i + 1
         }
     }
@@ -287,6 +332,22 @@ fn rs_schedule(rs: *mut Rs, x: i32, y: i32, z: i32, kind: i32, delay: i32, prio:
     unsafe { tick_sched.sched_add(&(*rs).sched, x, y, z, kind, delay, prio) }
 }
 
+fn rs_schedule_fluid(rs: *mut Rs, x: i32, y: i32, z: i32, kind: i32, delay: i32) {
+    unsafe { tick_sched.sched_add(&(*rs).fluids, x, y, z, kind, delay, PRIO_NORMAL) }
+}
+
+// Fluid ticks run after every block tick of the same game tick.
+fn run_fluid_ticks(rs: *mut Rs) {
+    unsafe {
+        var t: tick_sched.Tick = tick_sched.Tick { x: 0, y: 0, z: 0, kind: 0 }
+        tick_sched.sched_begin(&(*rs).fluids)
+        while tick_sched.sched_next(&(*rs).fluids, &t) {
+            let f: fn(*mut Rs, i32, i32, i32, i32) = (*rs).fluid_tick
+            f(rs, t.x, t.y, t.z, t.kind)
+        }
+    }
+}
+
 fn rs_run_ticks(rs: *mut Rs) {
     unsafe {
         var t: tick_sched.Tick = tick_sched.Tick { x: 0, y: 0, z: 0, kind: 0 }
@@ -298,6 +359,19 @@ fn rs_run_ticks(rs: *mut Rs) {
                 f(rs, t.x, t.y, t.z, s)
             }
         }
+        run_fluid_ticks(rs)
+    }
+}
+
+// Vanilla destroyBlock: the block goes with its drops and leaves the fluid it held.
+fn rs_break(rs: *mut Rs, x: i32, y: i32, z: i32, drops: bool) {
+    unsafe {
+        let s: i32 = rs_get(rs, x, y, z)
+        if s <= 0 { return }
+        (*rs).event((*rs).ctx, EVENT_BLOCK_BROKEN, x, y, z, s)
+        if drops { (*rs).drop((*rs).ctx, x, y, z, s) }
+        let leave: fn(*mut Rs, i32) -> i32 = (*rs).fluid_left
+        rs_set(rs, x, y, z, leave(rs, s), 3)
     }
 }
 

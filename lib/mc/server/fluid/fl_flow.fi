@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/fluid/fl_flow.fi -- how water and lava spread: vanilla FlowingFluid (1.20.1) with the WaterFluid and LavaFluid constants.
+
+import mc.mc_bdata
+import mc.server.fluid.fl_state
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_state
+
+export { flow_tick, flow_schedule, flow_delay }
+
+const FAR: i32 = 1000
+const SOURCES_TO_SPREAD_ASIDE: i32 = 3
+const FALLING_SPREAD: i32 = 7
+// Lava gives way to water only when it stands at least this high.
+const LAVA_REPLACE_HEIGHT: f32 = 0.44444445f
+const FLAGS_ALL: i32 = 3
+const FLAGS_CLIENTS: i32 = 2
+const EVENT_FIZZ: i32 = 1501
+
+struct Spread {
+    fluid: [i32; 6],
+    used: [bool; 6],
+}
+
+fn fast_lava(rs: *mut rs_core.Rs) -> bool { unsafe { return (*rs).nether } }
+
+fn flow_delay(rs: *mut rs_core.Rs, kind: i32) -> i32 {
+    if kind == fl_state.WATER { return 5 }
+    if fast_lava(rs) { return 10 }
+    return 30
+}
+
+fn drop_off(rs: *mut rs_core.Rs, kind: i32) -> i32 {
+    if kind == fl_state.WATER || fast_lava(rs) { return 1 }
+    return 2
+}
+
+fn slope_range(rs: *mut rs_core.Rs, kind: i32) -> i32 {
+    if kind == fl_state.WATER || fast_lava(rs) { return 4 }
+    return 2
+}
+
+fn flow_schedule(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, kind: i32, delay: i32) {
+    rs_core.rs_schedule_fluid(rs, x, y, z, kind, delay)
+}
+
+fn is_source_of(kind: i32, f: i32) -> bool { return fl_state.fl_kind(f) == kind && fl_state.fl_is_source(f) }
+
+fn has(rs: *mut rs_core.Rs, state: i32, flag: u32) -> bool {
+    unsafe { return mc_bdata.bd_has(&(*rs).facts, state, flag) }
+}
+
+fn holds(rs: *mut rs_core.Rs, state: i32, f: i32) -> bool {
+    if fl_state.fl_kind(f) == fl_state.LAVA { return has(rs, state, mc_bdata.BF_HOLDS_LAVA) }
+    if fl_state.fl_is_source(f) { return has(rs, state, mc_bdata.BF_HOLDS_SOURCE) }
+    return has(rs, state, mc_bdata.BF_HOLDS_WATER)
+}
+
+fn wall_open(rs: *mut rs_core.Rs, dir: i32, from: i32, to: i32) -> bool {
+    unsafe {
+        let a: i32 = mc_bdata.bd_shape(&(*rs).facts, from)
+        let b: i32 = mc_bdata.bd_shape(&(*rs).facts, to)
+        if mc_bdata.bd_box_count(&(*rs).facts, a) == 0 && mc_bdata.bd_box_count(&(*rs).facts, b) == 0 { return true }
+        var axis: i32 = 0
+        if rs_dir.dir_dy(dir) != 0 { axis = 1 }
+        if rs_dir.dir_dz(dir) != 0 { axis = 2 }
+        return !mc_bdata.bd_face_covered(&(*rs).facts, a, b, axis, rs_dir.dir_dx(dir) + rs_dir.dir_dy(dir) + rs_dir.dir_dz(dir) > 0)
+    }
+}
+
+fn horizontal(i: i32) -> i32 {
+    if i == 0 { return rs_dir.NORTH }
+    if i == 1 { return rs_dir.EAST }
+    if i == 2 { return rs_dir.SOUTH }
+    return rs_dir.WEST
+}
+
+// The fluid the cell should hold given its neighbours (vanilla getNewLiquid).
+fn new_liquid(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, state: i32) -> i32 {
+    var highest: i32 = 0
+    var sources: i32 = 0
+    var i: i32 = 0
+    while i < 4 {
+        let d: i32 = horizontal(i)
+        let ns: i32 = rs_core.rs_get(rs, x + rs_dir.dir_dx(d), y, z + rs_dir.dir_dz(d))
+        let nf: i32 = fl_state.fl_of(rs, ns)
+        if fl_state.fl_kind(nf) == kind && wall_open(rs, d, state, ns) {
+            if fl_state.fl_is_source(nf) { sources = sources + 1 }
+            if fl_state.fl_amount(nf) > highest { highest = fl_state.fl_amount(nf) }
+        }
+        i = i + 1
+    }
+    if kind == fl_state.WATER && sources >= 2 {
+        let below: i32 = rs_core.rs_get(rs, x, y - 1, z)
+        if has(rs, below, mc_bdata.BF_SOLID) || is_source_of(kind, fl_state.fl_of(rs, below)) { return fl_state.fl_source(kind) }
+    }
+    let above: i32 = rs_core.rs_get(rs, x, y + 1, z)
+    if fl_state.fl_kind(fl_state.fl_of(rs, above)) == kind && wall_open(rs, rs_dir.UP, state, above) { return fl_state.fl_flowing(kind, fl_state.FULL, true) }
+    let amount: i32 = highest - drop_off(rs, kind)
+    if amount <= 0 { return fl_state.NONE }
+    return fl_state.fl_flowing(kind, amount, false)
+}
+
+fn is_hole(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let below: i32 = rs_core.rs_get(rs, x, y - 1, z)
+    if !wall_open(rs, rs_dir.DOWN, state, below) { return false }
+    return fl_state.fl_kind(fl_state.fl_of(rs, below)) == kind || holds(rs, below, fl_state.fl_flowing(kind, 1, false))
+}
+
+fn can_pass(rs: *mut rs_core.Rs, kind: i32, from: i32, dir: i32, to: i32, incoming: i32) -> bool {
+    return !is_source_of(kind, fl_state.fl_of(rs, to)) && wall_open(rs, dir, from, to) && holds(rs, to, incoming)
+}
+
+// Steps to the nearest drop, searching at most slope_range blocks and never straight back.
+fn slope_distance(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, steps: i32, back: i32, state: i32) -> i32 {
+    var best: i32 = FAR
+    var i: i32 = 0
+    while i < 4 {
+        let d: i32 = horizontal(i)
+        i = i + 1
+        if d == back { continue }
+        let nx: i32 = x + rs_dir.dir_dx(d)
+        let nz: i32 = z + rs_dir.dir_dz(d)
+        let ns: i32 = rs_core.rs_get(rs, nx, y, nz)
+        if !can_pass(rs, kind, state, d, ns, fl_state.fl_flowing(kind, 1, false)) { continue }
+        if is_hole(rs, kind, nx, y, nz, ns) { return steps }
+        if steps < slope_range(rs, kind) {
+            let far: i32 = slope_distance(rs, kind, nx, y, nz, steps + 1, rs_dir.dir_opposite(d), ns)
+            if far < best { best = far }
+        }
+    }
+    return best
+}
+
+// Only the directions with the shortest way to a drop receive fluid.
+fn spread_targets(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, state: i32) -> Spread {
+    var out: Spread = Spread { fluid: [0; 6], used: [false; 6] }
+    var lowest: i32 = FAR
+    var i: i32 = 0
+    while i < 4 {
+        let d: i32 = horizontal(i)
+        i = i + 1
+        let nx: i32 = x + rs_dir.dir_dx(d)
+        let nz: i32 = z + rs_dir.dir_dz(d)
+        let ns: i32 = rs_core.rs_get(rs, nx, y, nz)
+        let fluid: i32 = new_liquid(rs, kind, nx, y, nz, ns)
+        if !can_pass(rs, kind, state, d, ns, fluid) { continue }
+        var dist: i32 = 0
+        if !is_hole(rs, kind, nx, y, nz, ns) { dist = slope_distance(rs, kind, nx, y, nz, 1, rs_dir.dir_opposite(d), ns) }
+        if dist < lowest { out.used = [false; 6] }
+        if dist <= lowest {
+            out.used[d as usize] = true
+            out.fluid[d as usize] = fluid
+            lowest = dist
+        }
+    }
+    return out
+}
+
+fn height_at(rs: *mut rs_core.Rs, f: i32, x: i32, y: i32, z: i32) -> f32 {
+    if fl_state.fl_kind(fl_state.fl_at(rs, x, y + 1, z)) == fl_state.fl_kind(f) { return 1.0f }
+    return (fl_state.fl_amount(f) as f32) / 9.0f
+}
+
+fn gives_way(rs: *mut rs_core.Rs, old: i32, x: i32, y: i32, z: i32, incoming: i32, dir: i32) -> bool {
+    let kind: i32 = fl_state.fl_kind(old)
+    if kind == fl_state.NONE { return true }
+    if kind == fl_state.WATER { return dir == rs_dir.DOWN && incoming != fl_state.WATER }
+    return incoming == fl_state.WATER && height_at(rs, old, x, y, z) >= LAVA_REPLACE_HEIGHT
+}
+
+fn can_spread_to(rs: *mut rs_core.Rs, from: i32, dir: i32, x: i32, y: i32, z: i32, to: i32, fluid: i32) -> bool {
+    return gives_way(rs, fl_state.fl_of(rs, to), x, y, z, fl_state.fl_kind(fluid), dir) && wall_open(rs, dir, from, to) && holds(rs, to, fluid)
+}
+
+fn fizz(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) {
+    unsafe { (*rs).event((*rs).ctx, EVENT_FIZZ, x, y, z, 0) }
+}
+
+fn waterlog(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, fluid: i32) {
+    unsafe {
+        if !is_source_of(fl_state.WATER, fluid) || rs_state.sbool(&(*rs).reg, state, "waterlogged") { return }
+        rs_core.rs_set(rs, x, y, z, rs_state.sset_bool(&(*rs).reg, state, "waterlogged", true), FLAGS_ALL)
+        flow_schedule(rs, x, y, z, fl_state.WATER, flow_delay(rs, fl_state.WATER))
+    }
+}
+
+fn spread_to(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, state: i32, dir: i32, fluid: i32) {
+    unsafe {
+        if kind == fl_state.LAVA && dir == rs_dir.DOWN && fl_state.fl_kind(fl_state.fl_of(rs, state)) == fl_state.WATER {
+            if fl_state.fl_is_liquid_block(rs, state) { rs_core.rs_set(rs, x, y, z, rs_core.block_default_state(rs, rs_state.block_named(&(*rs).reg, "stone")), FLAGS_ALL) }
+            fizz(rs, x, y, z)
+            return
+        }
+        if has(rs, state, mc_bdata.BF_LIQUID_CONTAINER) {
+            waterlog(rs, x, y, z, state, fluid)
+            return
+        }
+        if !has(rs, state, mc_bdata.BF_AIR) {
+            if kind == fl_state.WATER { (*rs).drop((*rs).ctx, x, y, z, state) } else { fizz(rs, x, y, z) }
+        }
+        rs_core.rs_set(rs, x, y, z, fl_state.fl_block_state(rs, fluid), FLAGS_ALL)
+    }
+}
+
+fn spread_aside(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, fluid: i32, state: i32) {
+    if !fl_state.fl_falling(fluid) && fl_state.fl_amount(fluid) - drop_off(rs, kind) <= 0 { return }
+    let t: Spread = spread_targets(rs, kind, x, y, z, state)
+    var d: i32 = 0
+    while d < 6 {
+        if t.used[d as usize] {
+            let nx: i32 = x + rs_dir.dir_dx(d)
+            let nz: i32 = z + rs_dir.dir_dz(d)
+            let ns: i32 = rs_core.rs_get(rs, nx, y, nz)
+            if can_spread_to(rs, state, d, nx, y, nz, ns, t.fluid[d as usize]) { spread_to(rs, kind, nx, y, nz, ns, d, t.fluid[d as usize]) }
+        }
+        d = d + 1
+    }
+}
+
+fn sources_beside(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32) -> i32 {
+    var n: i32 = 0
+    var i: i32 = 0
+    while i < 4 {
+        let d: i32 = horizontal(i)
+        if is_source_of(kind, fl_state.fl_at(rs, x + rs_dir.dir_dx(d), y, z + rs_dir.dir_dz(d))) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn spread(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, fluid: i32) {
+    if fluid == fl_state.NONE { return }
+    let state: i32 = rs_core.rs_get(rs, x, y, z)
+    let below: i32 = rs_core.rs_get(rs, x, y - 1, z)
+    let falling: i32 = new_liquid(rs, kind, x, y - 1, z, below)
+    if can_spread_to(rs, state, rs_dir.DOWN, x, y - 1, z, below, falling) {
+        spread_to(rs, kind, x, y - 1, z, below, rs_dir.DOWN, falling)
+        if sources_beside(rs, kind, x, y, z) >= SOURCES_TO_SPREAD_ASIDE { spread_aside(rs, kind, x, y, z, fluid, state) }
+    } else if fl_state.fl_is_source(fluid) || !is_hole(rs, kind, x, y, z, state) {
+        spread_aside(rs, kind, x, y, z, fluid, state)
+    }
+}
+
+// Rising lava often waits four times as long.
+fn respread_delay(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32, old: i32, next: i32) -> i32 {
+    let delay: i32 = flow_delay(rs, kind)
+    if kind == fl_state.WATER || next == fl_state.NONE || fl_state.fl_falling(old) || fl_state.fl_falling(next) { return delay }
+    if height_at(rs, next, x, y, z) > height_at(rs, old, x, y, z) && rs_core.rs_random(rs, 4) != 0 { return delay * 4 }
+    return delay
+}
+
+fn flow_tick(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, kind: i32) {
+    let state: i32 = rs_core.rs_get(rs, x, y, z)
+    var fluid: i32 = fl_state.fl_of(rs, state)
+    if fl_state.fl_kind(fluid) != kind { return }
+    if !fl_state.fl_is_source(fluid) {
+        let next: i32 = new_liquid(rs, kind, x, y, z, state)
+        let delay: i32 = respread_delay(rs, kind, x, y, z, fluid, next)
+        if next == fl_state.NONE {
+            rs_core.rs_set(rs, x, y, z, 0, FLAGS_ALL)
+        } else if next != fluid {
+            rs_core.rs_set(rs, x, y, z, fl_state.fl_block_state(rs, next), FLAGS_CLIENTS)
+            flow_schedule(rs, x, y, z, kind, delay)
+            rs_core.rs_update_at(rs, x, y, z)
+        }
+        fluid = next
+    }
+    spread(rs, kind, x, y, z, fluid)
+}
