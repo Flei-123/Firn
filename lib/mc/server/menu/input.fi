@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/input.fi -- the window packets of a client: click, close, creative slot.
+
+import std.rt
+import std.bytes
+import mc.mc_sem
+import mc.mc_version
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_ver
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.menu.menu
+import mc.server.menu.menu_state
+import mc.server.menu.registry
+import mc.server.menu.drag
+import mc.server.menu.clicks
+import mc.server.menu.sync
+import mc.server.menu.open
+
+export { click_handle, close_handle, creative_handle, apply_click }
+
+const MODE_PICKUP: i32 = 0
+const MODE_QUICK_MOVE: i32 = 1
+const MODE_SWAP: i32 = 2
+const MODE_CLONE: i32 = 3
+const MODE_THROW: i32 = 4
+const MODE_DRAG: i32 = 5
+const MODE_PICKUP_ALL: i32 = 6
+const OUTSIDE: i32 = 0 - 999
+const CREATIVE: i32 = 1
+
+fn route(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, slot: i32, button: i32, mode: i32) {
+    var n: i32 = 0
+    var creative: bool = false
+    unsafe { n = (*m).n }
+    unsafe { creative = (*s).gamemode == CREATIVE }
+    let valid: bool = slot >= 0 && slot < n
+    let empty_hand: bool = stack.is_none(sv_inv.cursor_get(s))
+    if (mode == MODE_PICKUP || mode == MODE_QUICK_MOVE) && (button == 0 || button == 1) {
+        if slot == OUTSIDE {
+            clicks.click_outside(srv, s, button == 0)
+        } else if valid && mode == MODE_QUICK_MOVE {
+            clicks.quick_move(srv, s, m, slot)
+        } else if valid {
+            clicks.pickup(srv, s, m, slot, button == 0)
+        }
+    } else if mode == MODE_SWAP && valid {
+        clicks.swap(srv, s, m, slot, button)
+    } else if mode == MODE_CLONE && valid && creative && empty_hand {
+        clicks.clone_slot(srv, s, m, slot)
+    } else if mode == MODE_THROW && valid && empty_hand {
+        clicks.throw_slot(srv, s, m, slot, button != 0)
+    } else if mode == MODE_PICKUP_ALL && valid {
+        clicks.pickup_all(srv, s, m, slot, button != 0)
+    }
+}
+
+fn apply_click(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, button: i32, mode: i32) {
+    var m: menu.Menu = menu.menu_empty()
+    registry.build_current(srv, s, &m)
+    let valid: bool = slot >= 0 && slot < m.n
+    if !valid && slot != OUTSIDE && slot != 0 - 1 { return }
+    if mode == MODE_DRAG {
+        drag.drag_click(srv, s, &m, slot, button, clicks.pickup)
+    } else if drag.drag_active(s) {
+        drag.drag_reset(s)
+    } else {
+        route(srv, s, &m, slot, button, mode)
+    }
+    sync.push_all(srv, s)
+}
+
+fn byte_at(v: *mut bytes.Bytes, i: usize) -> i32 {
+    unsafe { return rt.ld8((*v).data, i) as i32 }
+}
+
+fn field(srv: *mut sv_state.Server, id: i32, name: str, body: *mut bytes.Bytes, width: usize, out: *mut i32) -> bool {
+    var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !sv_send.field_view(srv, mc_version.ST_PLAY, id, name, body, &v) || v.len != width { return false }
+    var n: i32 = 0
+    var i: usize = 0
+    while i < width {
+        n = (n << 8) | byte_at(&v, i)
+        i = i + 1
+    }
+    let half: i32 = 1 << ((width * 8 - 1) as i32)
+    if n >= half { n = n - half - half }
+    unsafe { *out = n }
+    return true
+}
+
+fn click_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_WINDOW_CLICK) { return false }
+    var window: i32 = 0
+    var slot: i32 = 0
+    var button: i32 = 0
+    var mode: i32 = 0
+    // the window id is one octet in 763 and a varint in 777; window numbers stay below 128
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "windowId", body, &window) && !field(srv, id, "windowId", body, 1, &window) { return true }
+    if !field(srv, id, "slot", body, 2, &slot) || !field(srv, id, "mouseButton", body, 1, &button) { return true }
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "mode", body, &mode) { return true }
+    unsafe { if window != (*s).win.id { return true } }
+    apply_click(srv, s, slot, button, mode)
+    return true
+}
+
+fn close_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_CLOSE_WINDOW) { return false }
+    open.close(srv, s)
+    return true
+}
+
+// The creative inventory writes a slot of window 0 directly.
+fn creative_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
+    unsafe { if (*s).gamemode != CREATIVE || (*s).win.id != menu_state.WINDOW_PLAYER { return } }
+    var slot: i32 = 0
+    if !field(srv, id, "slot", body, 2, &slot) { return }
+    if slot < sv_inv.CRAFT_FIRST || slot >= sv_inv.SLOTS { return }
+    var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !sv_send.field_view(srv, mc_version.ST_PLAY, id, "item", body, &v) { return }
+    var it: stack.Stack = stack.none()
+    unsafe {
+        let read: fn(u64, *mut bytes.Bytes) -> stack.Stack = (*sv_ver.adapter_of(srv)).items.read
+        it = read(srv as u64, &v)
+    }
+    var m: menu.Menu = menu.menu_empty()
+    registry.build_current(srv, s, &m)
+    menu.put(srv, s, &m, slot, it)
+    if slot < sv_inv.CRAFT_END { sync.push_slot(srv, s, sv_inv.RESULT) }
+}

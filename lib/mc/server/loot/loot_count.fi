@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/loot/loot_count.fi -- the loot functions that change how many items a candidate gives (vanilla set_count, apply_bonus,
+// limit_count).
+
+import std.rt
+import mc.server.loot.loot_text
+import mc.server.loot.loot_cond
+
+export { apply }
+
+const COMMA: u8 = 44 as u8
+const AT: u8 = 64 as u8 // '@'
+const AMPERSAND: u8 = 38 as u8
+const UNIFORM: u8 = 117 as u8 // 'u'
+const BINOMIAL: u8 = 98 as u8 // 'b'
+const PER_MILLION: i32 = 1000000
+
+// The `index`-th number of a comma separated list.
+fn arg(c: *mut loot_cond.Break, list: loot_text.Span, index: i32) -> i32 {
+    unsafe {
+        var item: loot_text.Span = loot_text.span_until((*c).text, list.from, list.to, COMMA)
+        var i: i32 = 0
+        while i < index {
+            item = loot_text.span_until((*c).text, item.to + 1, list.to, COMMA)
+            i = i + 1
+        }
+        return loot_text.span_num((*c).text, item)
+    }
+}
+
+fn binomial(c: *mut loot_cond.Break, trials: i32, per_million: i32) -> i32 {
+    var hits: i32 = 0
+    var i: i32 = 0
+    while i < trials {
+        if loot_cond.below(c, PER_MILLION) < per_million { hits = hits + 1 }
+        i = i + 1
+    }
+    return hits
+}
+
+// A constant, `u<min>,<max>` or `b<trials>,<chance>`.
+fn value(c: *mut loot_cond.Break, s: loot_text.Span) -> i32 {
+    unsafe {
+        let kind: u8 = rt.ld8((*c).text, s.from)
+        let list: loot_text.Span = loot_text.Span { from: s.from + 1, to: s.to }
+        if kind == UNIFORM { return arg(c, list, 0) + loot_cond.below(c, arg(c, list, 1) - arg(c, list, 0) + 1) }
+        if kind == BINOMIAL { return binomial(c, arg(c, list, 0), arg(c, list, 1)) }
+        return loot_text.span_num((*c).text, s)
+    }
+}
+
+fn change(c: *mut loot_cond.Break, body: loot_text.Span, count: i32) -> i32 {
+    unsafe {
+        let p: u64 = (*c).text
+        let fortune: i32 = (*c).fortune
+        var ok: bool = false
+        var rest: loot_text.Span = loot_text.span_skip(p, body, "count:", &ok)
+        if ok { return value(c, rest) }
+        rest = loot_text.span_skip(p, body, "add:", &ok)
+        if ok { return count + value(c, rest) }
+        if loot_text.span_is(p, body, "ore") {
+            if fortune <= 0 { return count }
+            let extra: i32 = loot_cond.below(c, fortune + 2) - 1
+            if extra <= 0 { return count }
+            return count * (extra + 1)
+        }
+        rest = loot_text.span_skip(p, body, "uniform:", &ok)
+        if ok { return count + loot_cond.below(c, arg(c, rest, 0) * fortune + 1) }
+        rest = loot_text.span_skip(p, body, "binom:", &ok)
+        if ok { return count + binomial(c, fortune + arg(c, rest, 0), arg(c, rest, 1)) }
+        rest = loot_text.span_skip(p, body, "limit:", &ok)
+        if !ok { return count }
+        if arg(c, rest, 0) >= 0 && count < arg(c, rest, 0) { return arg(c, rest, 0) }
+        if arg(c, rest, 1) >= 0 && count > arg(c, rest, 1) { return arg(c, rest, 1) }
+        return count
+    }
+}
+
+// `name[@condition&condition]`: the count after the function, unchanged when a guard fails.
+fn apply(c: *mut loot_cond.Break, function: loot_text.Span, count: i32) -> i32 {
+    unsafe {
+        let body: loot_text.Span = loot_text.span_until((*c).text, function.from, function.to, AT)
+        var at: usize = body.to + 1
+        while at < function.to {
+            let guard: loot_text.Span = loot_text.span_until((*c).text, at, function.to, AMPERSAND)
+            if !loot_cond.holds(c, guard) { return count }
+            at = guard.to + 1
+        }
+        return change(c, body, count)
+    }
+}

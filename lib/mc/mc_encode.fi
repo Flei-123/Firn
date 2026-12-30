@@ -30,6 +30,7 @@
 //                      omitted); an optional NBT that is omitted is written as the 0 tag
 //   bitfield member    `path.member=N`;  bitflags: `path.flag=true`, a flag that is not
 //                      listed is false
+//   pre-encoded       `path.$raw=hex:..` replaces the whole container at `path`
 //   registry holder    `path.<idName>=N` (registry id) or the inline value under
 //                      `path.<inlineName>...`
 //   holder set         `path.<tagName>=...` (a tag name) or `path.<listName>=#N` + elements
@@ -83,6 +84,7 @@ struct E {
     calls: u64,
     err: *mut rt.Buf,
     errset: bool,
+    has_raw: bool, // the store carries `$raw` overrides, so containers must look for one
 }
 
 // ------------------------------------------------------------------- helpers
@@ -1105,6 +1107,32 @@ fn call_target(e: *mut E, ret: *mut u64) -> u64 {
     }
 }
 
+// Only the few stores with pre-encoded values pay for the per-container lookup.
+fn holds_raw(vals: u64, vlen: usize) -> bool {
+    var i: usize = 0
+    while i + 5 <= vlen {
+        unsafe {
+            if rt.ld8(vals, i) == 36 as u8 && rt.mem_eq(vals + i as u64, "$raw=".p as u64, 5) { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// `path.$raw=hex:..` stands for the whole container at `path` (item stacks whose data components only the sender understands).
+fn put_raw_override(e: *mut E) -> bool {
+    unsafe {
+        let mark: usize = (*e).plen
+        path_push(e, "$raw".p as u64, 4, true)
+        let found: bool = find(e, false)
+        (*e).plen = mark
+        if !found { return false }
+        var h: u64 = 0
+        text_octets(e, true, &h)
+        return true
+    }
+}
+
 fn exec_type(e: *mut E) {
     unsafe {
         if (*e).bad {
@@ -1126,6 +1154,10 @@ fn exec_type(e: *mut E) {
         } else if op == mc_schema.O_CONTAINER {
             let blen: u64 = rd_u(e)
             let end: u64 = (*e).pc + blen
+            if (*e).has_raw && put_raw_override(e) {
+                (*e).pc = end
+                return
+            }
             while (*e).pc < end {
                 if (*e).bad {
                     return
@@ -1445,6 +1477,7 @@ fn encode(schema: u64, vals: u64, vlen: usize, out: *mut bytes.Bytes, err: *mut 
             calls: 0,
             err: err,
             errset: false,
+            has_raw: holds_raw(vals, vlen),
         }
         exec_type(&e)
         var ok: bool = !e.bad
