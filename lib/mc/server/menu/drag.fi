@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/drag.fi -- spreading the cursor stack over slots with a held mouse button (vanilla quick craft).
+
+import mc.server.sv_state
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.menu.menu
+import mc.server.menu.rules
+import mc.server.menu.ops
+
+export { drag_click, drag_reset, drag_active }
+
+const TYPE_SPREAD: i32 = 0
+const TYPE_ONE: i32 = 1
+const TYPE_FILL: i32 = 2
+const STAGE_START: i32 = 0
+const STAGE_ADD: i32 = 1
+const STAGE_END: i32 = 2
+const CREATIVE: i32 = 1
+const WORD: i32 = 64
+
+fn drag_active(s: *mut sv_state.Session) -> bool {
+    unsafe { return (*s).win.drag_kind >= 0 }
+}
+
+fn drag_reset(s: *mut sv_state.Session) {
+    unsafe {
+        (*s).win.drag_kind = 0 - 1
+        (*s).win.drag_lo = 0 as u64
+        (*s).win.drag_hi = 0 as u64
+    }
+}
+
+fn marked(s: *mut sv_state.Session, k: i32) -> bool {
+    unsafe {
+        if k < WORD { return sv_inv.has((*s).win.drag_lo, k) }
+        return sv_inv.has((*s).win.drag_hi, k - WORD)
+    }
+}
+
+fn mark(s: *mut sv_state.Session, k: i32) {
+    unsafe {
+        if k < WORD { (*s).win.drag_lo = (*s).win.drag_lo | sv_inv.bit(k) } else { (*s).win.drag_hi = (*s).win.drag_hi | sv_inv.bit(k - WORD) }
+    }
+}
+
+fn mask_size(s: *mut sv_state.Session, m: *mut menu.Menu) -> i32 {
+    var n: i32 = 0
+    var k: i32 = 0
+    unsafe {
+        while k < (*m).n {
+            if marked(s, k) { n = n + 1 }
+            k = k + 1
+        }
+    }
+    return n
+}
+
+fn droppable(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32) -> bool {
+    let held: stack.Stack = sv_inv.cursor_get(s)
+    return ops.can_quick_replace(srv, m, k, held) && rules.may_place(srv, m, k, held)
+}
+
+fn drag_add(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32) {
+    unsafe {
+        if k < 0 || k >= (*m).n { return }
+        let room: bool = (*s).win.drag_kind == TYPE_FILL || sv_inv.cursor_get(s).count > mask_size(s, m)
+        if room && droppable(srv, s, m, k) { mark(s, k) }
+    }
+}
+
+fn place_count(kind: i32, carried: i32, size: i32, max: i32) -> i32 {
+    if kind == TYPE_SPREAD { return carried / size }
+    if kind == TYPE_ONE { return 1 }
+    if kind == TYPE_FILL { return max }
+    return carried
+}
+
+fn spread(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, kind: i32, size: i32) {
+    let held: stack.Stack = sv_inv.cursor_get(s)
+    let max: i32 = sv_inv.stack_max(srv, held.item)
+    var remaining: i32 = held.count
+    var k: i32 = 0
+    var n: i32 = 0
+    unsafe { n = (*m).n }
+    while k < n {
+        if marked(s, k) && droppable(srv, s, m, k) && (kind == TYPE_FILL || held.count >= size) {
+            let have: i32 = menu.get(m, k).count
+            var cap: i32 = rules.cap_of(srv, m, k, held)
+            if max < cap { cap = max }
+            var put: i32 = place_count(kind, held.count, size, max) + have
+            if put > cap { put = cap }
+            remaining = remaining - (put - have)
+            menu.put(srv, s, m, k, stack.with_count(held, put))
+        }
+        k = k + 1
+    }
+    sv_inv.cursor_put(s, stack.with_count(held, remaining))
+}
+
+fn only_marked(s: *mut sv_state.Session, m: *mut menu.Menu) -> i32 {
+    var only: i32 = 0
+    var k: i32 = 0
+    unsafe {
+        while k < (*m).n {
+            if marked(s, k) { only = k }
+            k = k + 1
+        }
+    }
+    return only
+}
+
+fn drag_end(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu,
+    pickup: fn(*mut sv_state.Server, *mut sv_state.Session, *mut menu.Menu, i32, bool)) {
+    let size: i32 = mask_size(s, m)
+    var kind: i32 = 0
+    unsafe { kind = (*s).win.drag_kind }
+    if size == 1 {
+        let only: i32 = only_marked(s, m)
+        drag_reset(s)
+        if kind == TYPE_SPREAD { pickup(srv, s, m, only, true) }
+        if kind == TYPE_ONE { pickup(srv, s, m, only, false) }
+        return
+    }
+    if size > 1 && !stack.is_none(sv_inv.cursor_get(s)) { spread(srv, s, m, kind, size) }
+    drag_reset(s)
+}
+
+fn drag_start(s: *mut sv_state.Session, kind: i32) {
+    drag_reset(s)
+    unsafe {
+        if kind == TYPE_SPREAD || kind == TYPE_ONE || (kind == TYPE_FILL && (*s).gamemode == CREATIVE) { (*s).win.drag_kind = kind }
+    }
+}
+
+// `button` packs the stage (low two bits) and the drag type.
+fn drag_click(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, slot: i32, button: i32,
+    pickup: fn(*mut sv_state.Server, *mut sv_state.Session, *mut menu.Menu, i32, bool)) {
+    var prev: i32 = 0
+    if drag_active(s) { prev = 1 }
+    let stage: i32 = button & 3
+    if (prev != 1 || stage != STAGE_END) && prev != stage {
+        drag_reset(s)
+    } else if stack.is_none(sv_inv.cursor_get(s)) {
+        drag_reset(s)
+    } else if stage == STAGE_START {
+        drag_start(s, (button >> 2) & 3)
+    } else if stage == STAGE_ADD {
+        drag_add(srv, s, m, slot)
+    } else if stage == STAGE_END {
+        drag_end(srv, s, m, pickup)
+    } else {
+        drag_reset(s)
+    }
+}

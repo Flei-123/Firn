@@ -1,40 +1,189 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/v777/sv_slot_v777.fi -- item stacks of protocol 777 (count first, item id, data component counts) as value store entries and parsed from client slots.
+// lib/mc/server/v777/sv_slot_v777.fi -- item stacks of protocol 777: count, item id and a data component patch.
+//
+// A client sends every component with its byte length (creative slot), so components this server does not know are kept as
+// octets and sent back unchanged. The tag blob is the patch without the damage component:
+//   varint added, varint removed, added x (varint type, varint length, octets), removed x (varint type)
 
 import std.rt
 import std.bytes
 import mc.mc_encode
+import mc.server.sv_state
+import mc.server.item.codec
+import mc.server.item.stack
+import mc.server.item.tag_pool
+import mc.server.v777.sv_enchant_v777
 
-export { put_slot, read_slot }
+export { item_codec, put_slot }
 
-fn put_int(v: *mut rt.Buf, prefix: str, name: str, val: i64) {
-    var k: rt.Buf = rt.buf_new()
-    unsafe { rt.buf_push_bytes(&k, prefix.p as u64, prefix.n) }
-    unsafe { rt.buf_push_bytes(&k, name.p as u64, name.n) }
-    mc_encode.vals_i64(v, rt.buf_str(&k), val)
-    rt.buf_free(&k)
+const COMPONENT_DAMAGE: i32 = 3
+const COMPONENT_ENCHANTMENTS: i32 = 13
+const MAX_COMPONENTS: i32 = 256
+
+fn server_of(srv: u64) -> *mut sv_state.Server {
+    unsafe { return sv_state.srv_root(srv as *mut sv_state.Server) }
 }
 
-fn put_slot(v: *mut rt.Buf, prefix: str, item: i32, count: i32) {
-    if item <= 0 || count <= 0 {
-        put_int(v, prefix, ".itemCount", 0)
+fn varint(b: *mut bytes.Bytes) -> i32 {
+    let v: i32 = bytes.get_varint(b) catch (0 - 1)
+    if v < 0 { unsafe { (*b).bad = true } }
+    return v
+}
+
+// Span of `n` octets at the cursor, which moves behind it.
+fn take(b: *mut bytes.Bytes, n: i32) -> u64 {
+    unsafe {
+        if n < 0 || (n as usize) > (*b).len - (*b).pos {
+            (*b).bad = true
+            return 0 as u64
+        }
+        let at: u64 = (*b).data + (*b).pos as u64
+        (*b).pos = (*b).pos + n as usize
+        return at
+    }
+}
+
+fn read_damage(at: u64, n: i32) -> i32 {
+    var v: bytes.Bytes = bytes.Bytes { data: at, cap: n as usize, len: n as usize, pos: 0, bad: false }
+    let d: i32 = bytes.get_varint(&v) catch 0
+    if d < 0 { return 0 }
+    return d
+}
+
+// Copies the added components to `out` and returns how many stayed (damage goes to the stack).
+fn read_added(b: *mut bytes.Bytes, added: i32, out: *mut bytes.Bytes, damage: *mut i32) -> i32 {
+    var kept: i32 = 0
+    var i: i32 = 0
+    while i < added {
+        let kind: i32 = varint(b)
+        let n: i32 = varint(b)
+        let at: u64 = take(b, n)
+        unsafe { if (*b).bad { return 0 } }
+        if kind == COMPONENT_DAMAGE {
+            unsafe { *damage = read_damage(at, n) }
+        } else {
+            bytes.put_varint(out, kind)
+            bytes.put_varint(out, n)
+            bytes.put_raw(out, at, n as usize)
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    return kept
+}
+
+fn read_patch(srv: u64, b: *mut bytes.Bytes, damage: *mut i32) -> i32 {
+    let added: i32 = varint(b)
+    let removed: i32 = varint(b)
+    if added < 0 || removed < 0 || added > MAX_COMPONENTS || removed > MAX_COMPONENTS { return 0 }
+    var body: bytes.Bytes = bytes.bytes_new()
+    let kept: i32 = read_added(b, added, &body, damage)
+    var i: i32 = 0
+    while i < removed {
+        bytes.put_varint(&body, varint(b))
+        i = i + 1
+    }
+    var tag: i32 = 0
+    var bad: bool = false
+    unsafe { bad = (*b).bad }
+    if !bad && (kept > 0 || removed > 0) {
+        var blob: bytes.Bytes = bytes.bytes_new()
+        bytes.put_varint(&blob, kept)
+        bytes.put_varint(&blob, removed)
+        bytes.put_raw(&blob, bytes.bytes_ptr(&body), bytes.bytes_len(&body))
+        unsafe { tag = tag_pool.pool_intern(&(*server_of(srv)).tags, bytes.bytes_ptr(&blob), bytes.bytes_len(&blob)) }
+        bytes.bytes_free(&blob)
+    }
+    bytes.bytes_free(&body)
+    return tag
+}
+
+fn read_slot(srv: u64, b: *mut bytes.Bytes) -> stack.Stack {
+    var st: stack.Stack = stack.none()
+    st.count = bytes.get_varint(b) catch 0
+    if st.count <= 0 { return stack.none() }
+    st.item = bytes.get_varint(b) catch 0
+    if st.item <= 0 { return stack.none() }
+    st.tag = read_patch(srv, b, &st.damage)
+    return st
+}
+
+// The patch of a tag, opened behind its two counts.
+fn open_patch(srv: u64, tag: i32, added: *mut i32, removed: *mut i32) -> bytes.Bytes {
+    var n: usize = 0
+    var at: u64 = 0
+    unsafe { at = tag_pool.pool_blob(&(*server_of(srv)).tags, tag, &n) }
+    var v: bytes.Bytes = bytes.Bytes { data: at, cap: n, len: n, pos: 0, bad: false }
+    var a: i32 = 0
+    var r: i32 = 0
+    if n > 0 {
+        a = varint(&v)
+        r = varint(&v)
+    }
+    unsafe { *added = a }
+    unsafe { *removed = r }
+    return v
+}
+
+fn write_slot(srv: u64, st: stack.Stack, out: *mut bytes.Bytes) {
+    if stack.is_none(st) {
+        bytes.put_varint(out, 0)
         return
     }
-    put_int(v, prefix, ".itemCount", count as i64)
-    put_int(v, prefix, ".itemId", item as i64)
-    put_int(v, prefix, ".addedComponentCount", 0)
-    put_int(v, prefix, ".removedComponentCount", 0)
+    var added: i32 = 0
+    var removed: i32 = 0
+    var patch: bytes.Bytes = open_patch(srv, st.tag, &added, &removed)
+    bytes.put_varint(out, st.count)
+    bytes.put_varint(out, st.item)
+    var total: i32 = added
+    if st.damage > 0 { total = total + 1 }
+    bytes.put_varint(out, total)
+    bytes.put_varint(out, removed)
+    if st.damage > 0 {
+        bytes.put_varint(out, COMPONENT_DAMAGE)
+        bytes.put_varint(out, st.damage)
+    }
+    var i: i32 = 0
+    while i < added {
+        bytes.put_varint(out, varint(&patch))
+        let n: i32 = varint(&patch)
+        let at: u64 = take(&patch, n)
+        bytes.put_raw(out, at, n as usize)
+        i = i + 1
+    }
+    i = 0
+    while i < removed {
+        bytes.put_varint(out, varint(&patch))
+        i = i + 1
+    }
 }
 
-fn read_slot(b: *mut bytes.Bytes, item: *mut i32, count: *mut i32) {
-    unsafe {
-        *item = 0
-        *count = 0
-        let c: i32 = bytes.get_varint(b) catch 0
-        if c <= 0 { return }
-        let id: i32 = bytes.get_varint(b) catch 0
-        if id <= 0 { return }
-        *item = id
-        *count = c
+fn put_slot(srv: u64, v: *mut rt.Buf, prefix: str, st: stack.Stack) {
+    var raw: bytes.Bytes = bytes.bytes_new()
+    write_slot(srv, st, &raw)
+    var k: rt.Buf = rt.buf_new()
+    unsafe { rt.buf_push_bytes(&k, prefix.p as u64, prefix.n) }
+    unsafe { rt.buf_push_bytes(&k, ".$raw".p as u64, 5) }
+    mc_encode.vals_hex(v, rt.buf_str(&k), bytes.bytes_ptr(&raw), bytes.bytes_len(&raw))
+    rt.buf_free(&k)
+    bytes.bytes_free(&raw)
+}
+
+fn enchant_level(srv: u64, st: stack.Stack, name: str) -> i32 {
+    var added: i32 = 0
+    var removed: i32 = 0
+    var patch: bytes.Bytes = open_patch(srv, st.tag, &added, &removed)
+    var i: i32 = 0
+    while i < added {
+        let kind: i32 = varint(&patch)
+        let n: i32 = varint(&patch)
+        let at: u64 = take(&patch, n)
+        if kind == COMPONENT_ENCHANTMENTS { return sv_enchant_v777.level_in(at, n, name) }
+        i = i + 1
     }
+    return 0
+}
+
+fn item_codec() -> codec.ItemCodec {
+    return codec.ItemCodec { read: read_slot, put: put_slot, enchant_level: enchant_level, tag_is_nbt: false }
 }
