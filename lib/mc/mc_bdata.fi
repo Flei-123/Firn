@@ -8,6 +8,8 @@ export {
     BlockData, Box, bdata_open, bdata_ok, bdata_free, bd_flags, bd_has, bd_fluid, bd_shape, bd_push, bd_emission, bd_light_block,
     bd_outline, bd_sturdy, bd_passable, SUPPORT_FULL, SUPPORT_CENTER, SUPPORT_RIGID, PATH_LAND, PATH_WATER, PATH_AIR,
     bd_box_count, bd_box, bd_hardness, bd_resistance, bd_friction, bd_speed, bd_jump, bd_face_covered,
+    bd_family, bd_tag, bd_ignite_odds, bd_burn_odds, bd_block_link, bd_item_block, bd_item_wall, bd_item_kind, bd_item_compost, bd_instrument,
+    LINK_STRIPPED, LINK_NEXT_STAGE, LINK_WAXED, LINK_FLATTENED, LINK_POTTED,
     BF_BLOCKS_MOTION, BF_SOLID, BF_REPLACEABLE, BF_RANDOM_TICKS, BF_LIQUID_CONTAINER, BF_HOLDS_WATER, BF_HOLDS_LAVA, BF_AIR,
     BF_NEEDS_TOOL, BF_IGNITED_BY_LAVA, BF_CONDUCTOR, BF_SUFFOCATING, BF_OCCLUDES, BF_BLOCK_ENTITY, BF_SIGNAL_SOURCE, BF_HOLDS_SOURCE,
     PUSH_NORMAL, PUSH_DESTROY, PUSH_BLOCK, PUSH_IGNORE, PUSH_ONLY,
@@ -47,7 +49,14 @@ const PATH_AIR: i32 = 2
 const FACES: i32 = 6
 const PATH_SHIFT: i32 = 18
 
-const HEADER_NUMS: usize = 6
+// Columns of the block table that name another block.
+const LINK_STRIPPED: usize = 10
+const LINK_NEXT_STAGE: usize = 11
+const LINK_WAXED: usize = 12
+const LINK_FLATTENED: usize = 13
+const LINK_POTTED: usize = 14
+
+const HEADER_NUMS: usize = 7
 const NUM_BYTES: usize = 4
 const REC_WORDS: usize = 8
 const R_FLAGS: usize = 0
@@ -58,7 +67,18 @@ const R_EMISSION: usize = 4
 const R_LIGHT_BLOCK: usize = 5
 const R_OUTLINE: usize = 6
 const R_SUPPORT: usize = 7
-const BLOCK_WORDS: usize = 5
+const BLOCK_WORDS: usize = 16
+const B_INSTRUMENT: usize = 15
+const B_FAMILY: usize = 5
+const B_TAGS: usize = 6
+const TAG_BITS: i32 = 28
+const B_IGNITE: usize = 8
+const B_BURN: usize = 9
+const ITEM_WORDS: usize = 4
+const I_BLOCK: usize = 0
+const I_WALL: usize = 1
+const I_KIND: usize = 2
+const I_COMPOST: usize = 3
 const NO_VALUE: u32 = 268435455
 const GRID: i32 = 32
 const GRID_BIAS: i32 = 16
@@ -81,6 +101,8 @@ struct BlockData {
     shapes_at: usize,
     boxes_at: usize,
     blocks_at: usize,
+    nitems: usize,
+    items_at: usize,
     // state id -> record index
     rec_of: u64,
 }
@@ -111,8 +133,8 @@ fn expand_runs(blob: u64, runs_at: usize, nruns: usize, nstates: usize) -> u64 {
 fn bdata_open(text: str) -> BlockData {
     unsafe {
         let blob: u64 = text.p as u64
-        if text.n < NUM_BYTES * (HEADER_NUMS + 1) || !rt.mem_eq(blob, "FBD1".p as u64, 4) {
-            return BlockData { blob: 0, nstates: 0, nblocks: 0, nshapes: 0, recs_at: 0, shapes_at: 0, boxes_at: 0, blocks_at: 0, rec_of: 0 }
+        if text.n < NUM_BYTES * (HEADER_NUMS + 1) || !rt.mem_eq(blob, "FBD2".p as u64, 4) {
+            return BlockData { blob: 0, nstates: 0, nblocks: 0, nshapes: 0, recs_at: 0, shapes_at: 0, boxes_at: 0, blocks_at: 0, nitems: 0, items_at: 0, rec_of: 0 }
         }
         let recs_at: usize = NUM_BYTES * (HEADER_NUMS + 1)
         let runs_at: usize = recs_at + head(blob, 1) * REC_WORDS * NUM_BYTES
@@ -120,7 +142,8 @@ fn bdata_open(text: str) -> BlockData {
         let boxes_at: usize = shapes_at + head(blob, 3) * 2 * NUM_BYTES
         let blocks_at: usize = boxes_at + head(blob, 4) * 6
         return BlockData { blob: blob, nstates: head(blob, 0), nblocks: head(blob, 5), nshapes: head(blob, 3), recs_at: recs_at,
-            shapes_at: shapes_at, boxes_at: boxes_at, blocks_at: blocks_at, rec_of: expand_runs(blob, runs_at, head(blob, 2), head(blob, 0)) }
+            shapes_at: shapes_at, boxes_at: boxes_at, blocks_at: blocks_at, nitems: head(blob, 6),
+            items_at: blocks_at + head(blob, 5) * BLOCK_WORDS * NUM_BYTES, rec_of: expand_runs(blob, runs_at, head(blob, 2), head(blob, 0)) }
     }
 }
 
@@ -202,6 +225,47 @@ fn bd_friction(d: *mut BlockData, block: i32) -> f64 { return block_value(d, blo
 fn bd_speed(d: *mut BlockData, block: i32) -> f64 { return block_value(d, block, 3) }
 
 fn bd_jump(d: *mut BlockData, block: i32) -> f64 { return block_value(d, block, 4) }
+
+fn block_word(d: *mut BlockData, block: i32, f: usize) -> u32 {
+    unsafe {
+        if block < 0 || block as usize >= (*d).nblocks { return 0 as u32 }
+        return num((*d).blob, (*d).blocks_at + ((block as usize) * BLOCK_WORDS + f) * NUM_BYTES)
+    }
+}
+
+// Behaviour family of the block (mc_bfamily), by the game class that implements it.
+fn bd_family(d: *mut BlockData, block: i32) -> i32 { return block_word(d, block, B_FAMILY) as i32 }
+
+fn bd_tag(d: *mut BlockData, block: i32, tag: i32) -> bool {
+    let word: u32 = block_word(d, block, B_TAGS + (tag / TAG_BITS) as usize)
+    return ((word >> ((tag % TAG_BITS) as u32)) & 1 as u32) == 1 as u32
+}
+
+fn bd_ignite_odds(d: *mut BlockData, block: i32) -> i32 { return block_word(d, block, B_IGNITE) as i32 }
+
+fn bd_burn_odds(d: *mut BlockData, block: i32) -> i32 { return block_word(d, block, B_BURN) as i32 }
+
+// Note block instrument of the block, in the order of the property values.
+fn bd_instrument(d: *mut BlockData, block: i32) -> i32 { return block_word(d, block, B_INSTRUMENT) as i32 }
+
+// The block that `block` turns into along the given link, -1 when there is none.
+fn bd_block_link(d: *mut BlockData, block: i32, link: usize) -> i32 { return (block_word(d, block, link) as i32) - 1 }
+
+fn item_word(d: *mut BlockData, item: i32, f: usize) -> u32 {
+    unsafe {
+        if item < 0 || item as usize >= (*d).nitems { return 0 as u32 }
+        return num((*d).blob, (*d).items_at + ((item as usize) * ITEM_WORDS + f) * NUM_BYTES)
+    }
+}
+
+// The block an item places, -1 for items that place nothing.
+fn bd_item_block(d: *mut BlockData, item: i32) -> i32 { return (item_word(d, item, I_BLOCK) as i32) - 1 }
+
+fn bd_item_wall(d: *mut BlockData, item: i32) -> i32 { return (item_word(d, item, I_WALL) as i32) - 1 }
+
+fn bd_item_kind(d: *mut BlockData, item: i32) -> i32 { return item_word(d, item, I_KIND) as i32 }
+
+fn bd_item_compost(d: *mut BlockData, item: i32) -> f64 { return (item_word(d, item, I_COMPOST) as f64) / 10000.0 }
 
 // Marks the part of the 32x32 face that the boxes touching the plane cover; axis 0 x, 1 y, 2 z; high = the plane at 1.
 fn mark_face(d: *mut BlockData, shape: i32, axis: i32, high: bool, rows: *mut [u32; 32]) {

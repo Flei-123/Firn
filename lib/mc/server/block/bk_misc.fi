@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_misc.fi -- single families with their own placement rule: dripstone, bamboo, note block, jigsaw.
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_plant
+import mc.server.block.bk_query
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_state
+
+export { misc_bind }
+
+// Instruments from this one on are mob heads and sound from above the note block.
+const FIRST_HEAD_INSTRUMENT: i32 = 16
+const FLAGS_SEND: i32 = 2
+
+// Bamboo on top of a sapling turns it into a stalk.
+fn shape_sapling(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d != rs_dir.UP || bk_query.family_at(rs, x, y + 1, z) != mc_bfamily.FAM_BAMBOO_STALK { return }
+    rs_core.rs_set(rs, x, y, z, bk_query.default_of(rs, "bamboo"), FLAGS_SEND)
+}
+
+// Vanilla recalculates the thickness of a stalagmite or stalactite whenever its column changes.
+fn shape_drip(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d != rs_dir.UP && d != rs_dir.DOWN { return }
+    var tip: i32 = rs_dir.UP
+    if bk_query.prop_is(rs, state, "vertical_direction", "down") { tip = rs_dir.DOWN }
+    let thickness: str = drip_thickness(rs, x, y, z, tip, bk_query.prop_is(rs, state, "thickness", "tip_merge"))
+    let next: i32 = bk_query.with_text(rs, state, "thickness", thickness)
+    if next != state { rs_core.rs_set(rs, x, y, z, next, FLAGS_SEND) }
+}
+
+fn drip_with(rs: *mut rs_core.Rs, state: i32, tip: i32) -> bool {
+    if bk_query.family(rs, state) != mc_bfamily.FAM_POINTED_DRIPSTONE { return false }
+    return bk_query.prop_is(rs, state, "vertical_direction", rs_dir.dir_name(tip))
+}
+
+fn drip_anchored(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, tip: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, x, y - rs_dir.dir_dy(tip), z)
+    return bk_query.sturdy(rs, n, tip) || drip_with(rs, n, tip)
+}
+
+fn drip_thickness(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, tip: i32, merge: bool) -> str {
+    let next: i32 = bk_query.state_at(rs, x, y + rs_dir.dir_dy(tip), z)
+    let back: i32 = rs_dir.dir_opposite(tip)
+    if drip_with(rs, next, back) {
+        if !merge && !bk_query.prop_is(rs, next, "thickness", "tip_merge") { return "tip" }
+        return "tip_merge"
+    }
+    if !drip_with(rs, next, tip) { return "tip" }
+    if bk_query.prop_is(rs, next, "thickness", "tip") || bk_query.prop_is(rs, next, "thickness", "tip_merge") { return "frustum" }
+    if drip_with(rs, bk_query.state_at(rs, x, y - rs_dir.dir_dy(tip), z), tip) { return "middle" }
+    return "base"
+}
+
+fn place_dripstone(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        var tip: i32 = rs_dir.dir_opposite(pl_ctx.ctx_vertical_look(c))
+        if !drip_anchored(rs, (*c).x, (*c).y, (*c).z, tip) {
+            tip = rs_dir.dir_opposite(tip)
+            if !drip_anchored(rs, (*c).x, (*c).y, (*c).z, tip) { return 0 - 1 }
+        }
+        let s: i32 = bk_query.with_text(rs, state, "vertical_direction", rs_dir.dir_name(tip))
+        return bk_query.with_text(rs, s, "thickness", drip_thickness(rs, (*c).x, (*c).y, (*c).z, tip, !(*c).sneaking))
+    }
+}
+
+fn dripstone_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    var tip: i32 = rs_dir.DOWN
+    if bk_query.prop_is(rs, state, "vertical_direction", "up") { tip = rs_dir.UP }
+    return drip_anchored(rs, x, y, z, tip)
+}
+
+// The bamboo item starts a shoot, or lengthens the stalk it is set on or under.
+fn place_bamboo(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        if bk_query.water_at(rs, (*c).x, (*c).y, (*c).z) || bk_query.lava_at(rs, (*c).x, (*c).y, (*c).z) { return 0 - 1 }
+        let below: i32 = bk_query.state_at(rs, (*c).x, (*c).y - 1, (*c).z)
+        if !bk_query.tagged(rs, below, mc_bfamily.TAG_BAMBOO_PLANTABLE_ON) { return 0 - 1 }
+        let f: i32 = bk_query.family(rs, below)
+        if f == mc_bfamily.FAM_BAMBOO_SAPLING { return bk_query.with_int(rs, state, "age", 0) }
+        if f == mc_bfamily.FAM_BAMBOO_STALK {
+            if bk_query.int_of(rs, below, "age") > 0 { return bk_query.with_int(rs, state, "age", 1) }
+            return bk_query.with_int(rs, state, "age", 0)
+        }
+        let above: i32 = bk_query.state_at(rs, (*c).x, (*c).y + 1, (*c).z)
+        if bk_query.family(rs, above) == mc_bfamily.FAM_BAMBOO_STALK { return bk_query.with_int(rs, state, "age", bk_query.int_of(rs, above, "age")) }
+        return bk_query.default_of(rs, "bamboo_sapling")
+    }
+}
+
+fn instrument_of(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    unsafe { return mc_bdata.bd_instrument(&(*rs).facts, bk_query.block_of(rs, state)) }
+}
+
+fn with_instrument(rs: *mut rs_core.Rs, state: i32, x: i32, y: i32, z: i32) -> i32 {
+    var sound: i32 = instrument_of(rs, bk_query.state_at(rs, x, y + 1, z))
+    if sound < FIRST_HEAD_INSTRUMENT {
+        sound = instrument_of(rs, bk_query.state_at(rs, x, y - 1, z))
+        if sound >= FIRST_HEAD_INSTRUMENT { sound = 0 }
+    }
+    unsafe { return rs_state.sset(&(*rs).reg, state, "instrument", sound) }
+}
+
+fn place_note(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { return with_instrument(rs, state, (*c).x, (*c).y, (*c).z) }
+}
+
+fn shape_note(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if rs_dir.dir_horizontal(d) { return }
+    let s: i32 = with_instrument(rs, state, x, y, z)
+    if s != state { rs_core.rs_set(rs, x, y, z, s, 2) }
+}
+
+// Orientation is "<front>_<top>"; only a jigsaw facing up or down turns its top.
+fn jigsaw_orientation(front: i32, top: i32) -> str {
+    if front == rs_dir.NORTH { return "north_up" }
+    if front == rs_dir.SOUTH { return "south_up" }
+    if front == rs_dir.WEST { return "west_up" }
+    if front == rs_dir.EAST { return "east_up" }
+    if front == rs_dir.UP {
+        if top == rs_dir.NORTH { return "up_north" }
+        if top == rs_dir.SOUTH { return "up_south" }
+        if top == rs_dir.WEST { return "up_west" }
+        return "up_east"
+    }
+    if top == rs_dir.NORTH { return "down_north" }
+    if top == rs_dir.SOUTH { return "down_south" }
+    if top == rs_dir.WEST { return "down_west" }
+    return "down_east"
+}
+
+fn place_jigsaw(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let top: i32 = rs_dir.dir_opposite(pl_ctx.ctx_horizontal(c))
+        return bk_query.with_text(rs, state, "orientation", jigsaw_orientation((*c).face, top))
+    }
+}
+
+fn misc_bind(rs: *mut rs_core.Rs) {
+    var sapling: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    sapling.survives = bk_plant.bamboo_held
+    sapling.shape = shape_sapling
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_BAMBOO_SAPLING, sapling)
+    var drip: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    drip.place_state = place_dripstone
+    drip.survives = dripstone_held
+    drip.shape = shape_drip
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_POINTED_DRIPSTONE, drip)
+    var note: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    note.conductor = true
+    note.place_state = place_note
+    note.shape = shape_note
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_NOTE, note)
+    var bamboo: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    bamboo.place_state = place_bamboo
+    bamboo.survives = bk_plant.bamboo_held
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_BAMBOO_STALK, bamboo)
+    var jigsaw: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    jigsaw.place_state = place_jigsaw
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_JIGSAW, jigsaw)
+}

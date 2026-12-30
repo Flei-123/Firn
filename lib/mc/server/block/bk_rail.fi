@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_rail.fi -- rails: which way a rail lies and how it bends the rails beside it (vanilla RailState).
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.bk_support
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { rail_bind, rail_held }
+
+const NS: i32 = 0
+const EW: i32 = 1
+const UP_EAST: i32 = 2
+const UP_WEST: i32 = 3
+const UP_NORTH: i32 = 4
+const UP_SOUTH: i32 = 5
+const SOUTH_EAST: i32 = 6
+const SOUTH_WEST: i32 = 7
+const NORTH_WEST: i32 = 8
+const NORTH_EAST: i32 = 9
+const NONE: i32 = 0 - 1
+const MAX_LINKS: usize = 4
+
+struct Rail {
+    x: i32,
+    y: i32,
+    z: i32,
+    state: i32,
+    // Powered, detector and activator rails cannot curve.
+    straight: bool,
+    n: usize,
+    lx: [i32; 4],
+    ly: [i32; 4],
+    lz: [i32; 4],
+}
+
+fn shape_name(s: i32) -> str {
+    if s == NS { return "north_south" }
+    if s == EW { return "east_west" }
+    if s == UP_EAST { return "ascending_east" }
+    if s == UP_WEST { return "ascending_west" }
+    if s == UP_NORTH { return "ascending_north" }
+    if s == UP_SOUTH { return "ascending_south" }
+    if s == SOUTH_EAST { return "south_east" }
+    if s == SOUTH_WEST { return "south_west" }
+    if s == NORTH_WEST { return "north_west" }
+    return "north_east"
+}
+
+fn shape_of(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    var s: i32 = NS
+    while s <= NORTH_EAST {
+        if bk_query.prop_is(rs, state, "shape", shape_name(s)) { return s }
+        s += 1
+    }
+    return NS
+}
+
+fn is_rail(rs: *mut rs_core.Rs, state: i32) -> bool {
+    let f: i32 = bk_query.family(rs, state)
+    return f == mc_bfamily.FAM_RAIL || f == mc_bfamily.FAM_POWERED_RAIL || f == mc_bfamily.FAM_DETECTOR_RAIL
+}
+
+fn rail_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool { return is_rail(rs, bk_query.state_at(rs, x, y, z)) }
+
+fn link(r: *mut Rail, x: i32, y: i32, z: i32) {
+    unsafe {
+        if (*r).n >= MAX_LINKS { return }
+        (*r).lx[(*r).n] = x
+        (*r).ly[(*r).n] = y
+        (*r).lz[(*r).n] = z
+        (*r).n += 1
+    }
+}
+
+// The two ends a rail of this shape reaches.
+fn links_of(r: *mut Rail, shape: i32) {
+    unsafe {
+        (*r).n = 0
+        let x: i32 = (*r).x
+        let y: i32 = (*r).y
+        let z: i32 = (*r).z
+        if shape == NS { link(r, x, y, z - 1); link(r, x, y, z + 1) }
+        if shape == EW { link(r, x - 1, y, z); link(r, x + 1, y, z) }
+        if shape == UP_EAST { link(r, x - 1, y, z); link(r, x + 1, y + 1, z) }
+        if shape == UP_WEST { link(r, x - 1, y + 1, z); link(r, x + 1, y, z) }
+        if shape == UP_NORTH { link(r, x, y + 1, z - 1); link(r, x, y, z + 1) }
+        if shape == UP_SOUTH { link(r, x, y, z - 1); link(r, x, y + 1, z + 1) }
+        if shape == SOUTH_EAST { link(r, x + 1, y, z); link(r, x, y, z + 1) }
+        if shape == SOUTH_WEST { link(r, x - 1, y, z); link(r, x, y, z + 1) }
+        if shape == NORTH_WEST { link(r, x - 1, y, z); link(r, x, y, z - 1) }
+        if shape == NORTH_EAST { link(r, x + 1, y, z); link(r, x, y, z - 1) }
+    }
+}
+
+fn rail_new(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> Rail {
+    var r: Rail = Rail { x: x, y: y, z: z, state: state, straight: bk_query.family(rs, state) != mc_bfamily.FAM_RAIL, n: 0,
+        lx: [0; 4], ly: [0; 4], lz: [0; 4] }
+    links_of(&r, shape_of(rs, state))
+    return r
+}
+
+// The rail at the column of (x, z): level, one up or one down.
+fn find(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, out: *mut Rail) -> bool {
+    var i: i32 = 0
+    while i < 3 {
+        var h: i32 = y
+        if i == 1 { h = y + 1 }
+        if i == 2 { h = y - 1 }
+        let s: i32 = bk_query.state_at(rs, x, h, z)
+        if is_rail(rs, s) {
+            unsafe { *out = rail_new(rs, x, h, z, s) }
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn linked(r: *mut Rail, x: i32, z: i32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*r).n {
+            if (*r).lx[i] == x && (*r).lz[i] == z { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+// Keeps only the ends that another rail answers.
+fn drop_soft(rs: *mut rs_core.Rs, r: *mut Rail) {
+    unsafe {
+        var kept: usize = 0
+        var i: usize = 0
+        while i < (*r).n {
+            var o: Rail = empty_rail()
+            if find(rs, (*r).lx[i], (*r).ly[i], (*r).lz[i], &o) && linked(&o, (*r).x, (*r).z) {
+                (*r).lx[kept] = o.x
+                (*r).ly[kept] = o.y
+                (*r).lz[kept] = o.z
+                kept += 1
+            }
+            i += 1
+        }
+        (*r).n = kept
+    }
+}
+
+fn empty_rail() -> Rail { return Rail { x: 0, y: 0, z: 0, state: 0, straight: false, n: 0, lx: [0; 4], ly: [0; 4], lz: [0; 4] } }
+
+fn can_connect(r: *mut Rail, to: *mut Rail) -> bool {
+    unsafe { return linked(r, (*to).x, (*to).z) || (*r).n != 2 }
+}
+
+// Tilts a straight piece towards a neighbour rail that lies one block higher.
+fn tilted(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, shape: i32) -> i32 {
+    var s: i32 = shape
+    if s == NS {
+        if rail_at(rs, x, y + 1, z - 1) { s = UP_NORTH }
+        if rail_at(rs, x, y + 1, z + 1) { s = UP_SOUTH }
+    }
+    if s == EW {
+        if rail_at(rs, x + 1, y + 1, z) { s = UP_EAST }
+        if rail_at(rs, x - 1, y + 1, z) { s = UP_WEST }
+    }
+    return s
+}
+
+fn write_shape(rs: *mut rs_core.Rs, r: *mut Rail, shape: i32) {
+    unsafe {
+        (*r).state = bk_query.with_text(rs, (*r).state, "shape", shape_name(shape))
+        rs_core.rs_set(rs, (*r).x, (*r).y, (*r).z, (*r).state, 3)
+    }
+}
+
+fn connect_to(rs: *mut rs_core.Rs, r: *mut Rail, to: *mut Rail) {
+    unsafe {
+        link(r, (*to).x, (*to).y, (*to).z)
+        let x: i32 = (*r).x
+        let z: i32 = (*r).z
+        let n: bool = linked(r, x, z - 1)
+        let s: bool = linked(r, x, z + 1)
+        let w: bool = linked(r, x - 1, z)
+        let e: bool = linked(r, x + 1, z)
+        var shape: i32 = NONE
+        if n || s { shape = NS }
+        if w || e { shape = EW }
+        if !(*r).straight {
+            if s && e && !n && !w { shape = SOUTH_EAST }
+            if s && w && !n && !e { shape = SOUTH_WEST }
+            if n && w && !s && !e { shape = NORTH_WEST }
+            if n && e && !s && !w { shape = NORTH_EAST }
+        }
+        shape = tilted(rs, x, (*r).y, z, shape)
+        if shape == NONE { shape = NS }
+        write_shape(rs, r, shape)
+    }
+}
+
+fn neighbor_rail(rs: *mut rs_core.Rs, r: *mut Rail, x: i32, z: i32) -> bool {
+    var o: Rail = empty_rail()
+    unsafe { if !find(rs, x, (*r).y, z, &o) { return false } }
+    drop_soft(rs, &o)
+    return can_connect(&o, r)
+}
+
+// Which way to lie given the neighbours that would take a connection; `powered` picks among crossings.
+fn choose(rs: *mut rs_core.Rs, r: *mut Rail, powered: bool, fallback: i32) -> i32 {
+    unsafe {
+        let n: bool = neighbor_rail(rs, r, (*r).x, (*r).z - 1)
+        let s: bool = neighbor_rail(rs, r, (*r).x, (*r).z + 1)
+        let w: bool = neighbor_rail(rs, r, (*r).x - 1, (*r).z)
+        let e: bool = neighbor_rail(rs, r, (*r).x + 1, (*r).z)
+        let along_z: bool = n || s
+        let along_x: bool = w || e
+        var shape: i32 = NONE
+        if along_z && !along_x { shape = NS }
+        if along_x && !along_z { shape = EW }
+        let se: bool = s && e
+        let sw: bool = s && w
+        let ne: bool = n && e
+        let nw: bool = n && w
+        if !(*r).straight {
+            if se && !n && !w { shape = SOUTH_EAST }
+            if sw && !n && !e { shape = SOUTH_WEST }
+            if nw && !s && !e { shape = NORTH_WEST }
+            if ne && !s && !w { shape = NORTH_EAST }
+        }
+        if shape == NONE {
+            if along_z && along_x { shape = fallback } else if along_z { shape = NS } else if along_x { shape = EW }
+            if !(*r).straight { shape = curve_of(shape, powered, se, sw, ne, nw) }
+        }
+        shape = tilted(rs, (*r).x, (*r).y, (*r).z, shape)
+        if shape == NONE { return fallback }
+        return shape
+    }
+}
+
+fn curve_of(shape: i32, powered: bool, se: bool, sw: bool, ne: bool, nw: bool) -> i32 {
+    var s: i32 = shape
+    if powered {
+        if se { s = SOUTH_EAST }
+        if sw { s = SOUTH_WEST }
+        if ne { s = NORTH_EAST }
+        if nw { s = NORTH_WEST }
+    } else {
+        if nw { s = NORTH_WEST }
+        if ne { s = NORTH_EAST }
+        if sw { s = SOUTH_WEST }
+        if se { s = SOUTH_EAST }
+    }
+    return s
+}
+
+// Vanilla RailState.place: lay this rail, then let the rails it reaches turn towards it.
+fn lay(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, powered: bool) {
+    var r: Rail = rail_new(rs, x, y, z, state)
+    let shape: i32 = choose(rs, &r, powered, shape_of(rs, state))
+    links_of(&r, shape)
+    write_shape(rs, &r, shape)
+    var i: usize = 0
+    while i < r.n {
+        var o: Rail = empty_rail()
+        if find(rs, r.lx[i], r.ly[i], r.lz[i], &o) {
+            drop_soft(rs, &o)
+            if can_connect(&o, &r) { connect_to(rs, &o, &r) }
+        }
+        i += 1
+    }
+}
+
+fn placed(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    // A rail only finds its way when it appears, not when its shape or power changes.
+    unsafe { if rs_core.rs_same_block(rs, (*rs).prev, state) { return } }
+    lay(rs, x, y, z, state, rs_core.rs_has_neighbor_signal(rs, x, y, z))
+}
+
+fn place(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    var shape: str = "north_south"
+    let d: i32 = pl_ctx.ctx_horizontal(c)
+    if d == rs_dir.EAST || d == rs_dir.WEST { shape = "east_west" }
+    return bk_query.with_text(rs, state, "shape", shape)
+}
+
+// A slope also needs the block it climbs onto.
+fn rail_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    if !bk_support.on_rigid(rs, x, y, z, state) { return false }
+    let s: i32 = shape_of(rs, state)
+    var d: i32 = NONE
+    if s == UP_EAST { d = rs_dir.EAST }
+    if s == UP_WEST { d = rs_dir.WEST }
+    if s == UP_NORTH { d = rs_dir.NORTH }
+    if s == UP_SOUTH { d = rs_dir.SOUTH }
+    if d == NONE { return true }
+    return bk_query.sturdy_rigid(rs, bk_query.state_at(rs, bk_query.side_x(x, d), y, bk_query.side_z(z, d)))
+}
+
+fn rail_bind(rs: *mut rs_core.Rs) {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.place_state = place
+    c.placed = placed
+    c.survives = rail_held
+    let kind: i32 = rs_core.rs_register_family(rs, mc_bfamily.FAM_RAIL, c)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_POWERED_RAIL, kind)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_DETECTOR_RAIL, kind)
+}

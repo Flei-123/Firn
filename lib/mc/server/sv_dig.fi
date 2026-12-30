@@ -9,10 +9,12 @@ import mc.mc_bdata
 import mc.mc_registry
 import mc.server.sv_state
 import mc.server.sv_ver
+import mc.server.sv_ops
 import mc.server.sv_send
+import mc.server.block.place.pl_ctx
+import mc.server.block.place.pl_run
 import mc.server.sv_blocks
 import mc.server.sv_block_sync
-import mc.server.fluid.fl_block
 import mc.server.use.use_hand
 import mc.server.use.use_item
 import mc.server.inv.sv_inv
@@ -22,17 +24,17 @@ import mc.server.inv.sv_inv_close
 import mc.server.inv.sv_inv_sync
 import mc.server.rs.rs_core
 import mc.server.rs.rs_dir
-import std.math
 
 export { dig_handle, pos_unpack }
 
 const STATUS_START: i32 = 0
 const STATUS_CANCEL: i32 = 1
 const STATUS_FINISH: i32 = 2
-const HAND_MAIN: i32 = 0
-const REACH_SQ: f64 = 64.0
+// Operator level vanilla asks for before command, structure and jigsaw blocks.
+const GAME_MASTER_LEVEL: i32 = 2
+// Vanilla MAX_INTERACTION_DISTANCE: six blocks from the eyes to the middle of the block.
+const REACH_SQ: f64 = 36.0
 const EYE_HEIGHT: f64 = 1.62
-const HOTBAR_FIRST: i32 = 36
 const HOTBAR_COUNT: i32 = 9
 
 fn pos_unpack(v: i64, x: *mut i32, y: *mut i32, z: *mut i32) {
@@ -54,33 +56,6 @@ fn in_reach(s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
         let dy: f64 = (y as f64) + 0.5 - ((*s).y + EYE_HEIGHT)
         let dz: f64 = (z as f64) + 0.5 - (*s).z
         return dx * dx + dy * dy + dz * dz <= REACH_SQ
-    }
-}
-
-fn horizontal_dir(s: *mut sv_state.Session) -> i32 {
-    unsafe {
-        var q: i32 = math.floor(((*s).yaw as f64) / 90.0 + 0.5) as i32
-        q = ((q % 4) + 4) % 4
-        if q == 0 { return rs_dir.SOUTH }
-        if q == 1 { return rs_dir.WEST }
-        if q == 2 { return rs_dir.NORTH }
-        return rs_dir.EAST
-    }
-}
-
-fn look_dir(s: *mut sv_state.Session) -> i32 {
-    unsafe {
-        let h: i32 = horizontal_dir(s)
-        let rad: f64 = ((*s).pitch as f64) * 0.017453292519943295
-        let yr: f64 = ((*s).yaw as f64) * 0.017453292519943295
-        var m: f64 = math.fabs(math.sin(yr))
-        let c: f64 = math.fabs(math.cos(yr))
-        if c > m { m = c }
-        if math.fabs(math.sin(rad)) > math.cos(rad) * m {
-            if (*s).pitch > 0.0f { return rs_dir.DOWN }
-            return rs_dir.UP
-        }
-        return h
     }
 }
 
@@ -133,93 +108,87 @@ fn handle_dig(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body
     }
 }
 
-fn face_offset(face: i32, dx: *mut i32, dy: *mut i32, dz: *mut i32) {
+fn item_is(reg: *mut mc_registry.Registry, item: i32, want: str) -> bool {
+    if item <= 0 { return false }
+    var l: usize = 0
+    let p: u64 = mc_registry.reg_item_name(reg, item, &l)
+    return l == want.n && rt.mem_eq(p, want.p as u64, l)
+}
+
+fn field_cursor(srv: *mut sv_state.Server, id: i32, name: str, body: *mut bytes.Bytes) -> f64 {
+    var v: f32 = 0.5f
+    // A broken or missing value counts as the middle of the face.
+    if !sv_send.field_f32(srv, mc_version.ST_PLAY, id, name, body, &v) || v != v || v < 0.0f || v > 1.0f { return 0.5 }
+    return v as f64
+}
+
+fn read_click(srv: *mut sv_state.Server, id: i32, body: *mut bytes.Bytes, click: *mut pl_run.Click) -> bool {
     unsafe {
-        *dx = 0
-        *dy = 0
-        *dz = 0
-        if face == 0 { *dy = 0 - 1 }
-        if face == 1 { *dy = 1 }
-        if face == 2 { *dz = 0 - 1 }
-        if face == 3 { *dz = 1 }
-        if face == 4 { *dx = 0 - 1 }
-        if face == 5 { *dx = 1 }
+        if !field_position(srv, id, body, &(*click).x, &(*click).y, &(*click).z) { return false }
+        if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "direction", body, &(*click).face) { return false }
+        (*click).cursor_x = field_cursor(srv, id, "cursorX", body)
+        (*click).cursor_y = field_cursor(srv, id, "cursorY", body)
+        (*click).cursor_z = field_cursor(srv, id, "cursorZ", body)
+        return (*click).face >= 0 && (*click).face <= 5
     }
 }
 
-fn held_item_is(reg: *mut mc_registry.Registry, s: *mut sv_state.Session, want: str) -> bool {
+// Sneaking with something in a hand skips the block's own action.
+fn skips_block_use(s: *mut sv_state.Session) -> bool {
+    unsafe { if !(*s).sneaking { return false } }
+    return sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_MAIN)) > 0 || sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_OFF)) > 0
+}
+
+fn use_clicked(srv: *mut sv_state.Server, s: *mut sv_state.Session, hand: i32, click: *mut pl_run.Click) -> bool {
     unsafe {
-        if (*s).held < 0 || (*s).held >= HOTBAR_COUNT { return false }
-        let item: i32 = (*s).inv[(HOTBAR_FIRST + (*s).held) as usize]
-        if item <= 0 { return false }
-        var l: usize = 0
-        let p: u64 = mc_registry.reg_item_name(reg, item, &l)
-        return l == want.n && rt.mem_eq(p, want.p as u64, l)
+        if !(*srv).rs.enabled || hand != use_hand.HAND_MAIN || skips_block_use(s) { return false }
+        return sv_blocks.block_in_height(srv, (*click).y) && rs_core.rs_use(&(*srv).rs, (*click).x, (*click).y, (*click).z)
     }
 }
 
-fn held_block_state(reg: *mut mc_registry.Registry, s: *mut sv_state.Session) -> i32 {
+fn lights_portal(srv: *mut sv_state.Server, s: *mut sv_state.Session, item: i32, x: i32, y: i32, z: i32) -> bool {
     unsafe {
-        if (*s).held < 0 || (*s).held >= HOTBAR_COUNT { return 0 - 1 }
-        let item: i32 = (*s).inv[(HOTBAR_FIRST + (*s).held) as usize]
-        if item <= 0 { return 0 - 1 }
-        var l: usize = 0
-        let p: u64 = mc_registry.reg_item_name(reg, item, &l)
-        var b: i32 = mc_registry.reg_block_by_name(reg, p, l)
-        if l == 8 && rt.mem_eq(p, "redstone".p as u64, 8) { b = mc_registry.reg_block_by_name(reg, "redstone_wire".p as u64, 13) }
-        if b < 0 { return 0 - 1 }
-        return mc_registry.reg_block_default_state(reg, b)
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        if !item_is(&reg, item, "flint_and_steel") || !sv_blocks.block_in_height(srv, y) || !in_reach(s, x, y, z) { return false }
+        let ignite: fn(*mut sv_state.Server, *mut sv_state.Session, i32, i32, i32) -> bool = (*sv_state.srv_root(srv)).ignite
+        return ignite(srv, s, x, y, z)
+    }
+}
+
+fn place_block(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, click: *mut pl_run.Click) -> bool {
+    unsafe {
+        if !(*srv).rs.enabled || (*s).gamemode == sv_ver.GM_SPECTATOR || !in_reach(s, (*click).x, (*click).y, (*click).z) { return false }
+        var ctx: pl_ctx.PlaceCtx = pl_ctx.ctx_empty()
+        ctx.yaw = (*s).yaw
+        ctx.pitch = (*s).pitch
+        ctx.sneaking = (*s).sneaking
+        ctx.game_master = (*s).gamemode == sv_ver.GM_CREATIVE && sv_ops.op_level(srv, s) >= GAME_MASTER_LEVEL
+        if !pl_run.place_click(srv, &ctx, click) { return false }
+        use_hand.hand_consume(srv, s, slot, 1)
+        return true
     }
 }
 
 fn handle_place(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
-    unsafe {
-        var hand: i32 = 0
-        var face: i32 = 0
-        var seq: i32 = 0
-        var x: i32 = 0
-        var y: i32 = 0
-        var z: i32 = 0
-        if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "hand", body, &hand) { return }
-        if !field_position(srv, id, body, &x, &y, &z) { return }
-        if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "direction", body, &face) { return }
-        sv_send.field_varint(srv, mc_version.ST_PLAY, id, "sequence", body, &seq)
-        var dx: i32 = 0
-        var dy: i32 = 0
-        var dz: i32 = 0
-        face_offset(face, &dx, &dy, &dz)
-        let tx: i32 = x + dx
-        let ty: i32 = y + dy
-        let tz: i32 = z + dz
-        var reg: mc_registry.Registry = (*srv).ver.registry_of()
-        if (*srv).rs.enabled && hand == HAND_MAIN && sv_blocks.block_in_height(srv, y) && rs_core.rs_use(&(*srv).rs, x, y, z) {
-            sv_block_sync.sync_ack(srv, s, seq)
-            return
+    var hand: i32 = 0
+    var seq: i32 = 0
+    var click: pl_run.Click = pl_run.Click { x: 0, y: 0, z: 0, face: 0, cursor_x: 0.5, cursor_y: 0.5, cursor_z: 0.5, item: 0 }
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "hand", body, &hand) { return }
+    if !read_click(srv, id, body, &click) { return }
+    sv_send.field_varint(srv, mc_version.ST_PLAY, id, "sequence", body, &seq)
+    if !use_clicked(srv, s, hand, &click) {
+        let slot: i32 = use_hand.hand_slot(s, hand)
+        click.item = sv_inv.slot_item(s, slot)
+        let dx: i32 = click.x + rs_dir.dir_dx(click.face)
+        let dy: i32 = click.y + rs_dir.dir_dy(click.face)
+        let dz: i32 = click.z + rs_dir.dir_dz(click.face)
+        if !lights_portal(srv, s, click.item, dx, dy, dz) && !place_block(srv, s, slot, &click) {
+            // The client may have guessed a block on either side of the face.
+            sv_block_sync.sync_resend(srv, s, click.x, click.y, click.z)
+            sv_block_sync.sync_resend(srv, s, dx, dy, dz)
         }
-        if hand == HAND_MAIN && held_item_is(&reg, s, "flint_and_steel") && sv_blocks.block_in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
-            let ignite: fn(*mut sv_state.Server, *mut sv_state.Session, i32, i32, i32) -> bool = (*sv_state.srv_root(srv)).ignite
-            if ignite(srv, s, tx, ty, tz) {
-                sv_block_sync.sync_ack(srv, s, seq)
-                return
-            }
-        }
-        var state: i32 = held_block_state(&reg, s)
-        if state > 0 && (*srv).rs.enabled {
-            (*srv).rs.look = look_dir(s)
-            state = rs_core.rs_place_state(&(*srv).rs, state, face, horizontal_dir(s), tx, ty, tz)
-        }
-        if hand == HAND_MAIN && state > 0 && sv_blocks.block_in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
-            let cur: i32 = sv_blocks.block_get(srv, tx, ty, tz)
-            if cur >= 0 && mc_bdata.bd_has(&(*srv).rs.facts, cur, mc_bdata.BF_REPLACEABLE) {
-                sv_block_sync.sync_apply(srv, tx, ty, tz, fl_block.fluid_enters(&(*srv).rs, state, cur))
-                use_hand.hand_consume(srv, s, use_hand.hand_slot(s, hand), 1)
-                sv_block_sync.sync_ack(srv, s, seq)
-                return
-            }
-        }
-        sv_block_sync.sync_resend(srv, s, tx, ty, tz)
-        sv_block_sync.sync_ack(srv, s, seq)
     }
+    sv_block_sync.sync_ack(srv, s, seq)
 }
 
 fn handle_creative_slot(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
@@ -245,6 +214,11 @@ fn handle_held(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, bod
     unsafe { if slot >= 0 && slot < HOTBAR_COUNT { (*s).held = slot } }
 }
 
+fn sneak_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    let read: fn(*mut sv_state.Server, *mut sv_state.Session, i32, *mut bytes.Bytes) -> bool = (*sv_ver.adapter_of(srv)).sneak_read
+    return read(srv, s, id, body)
+}
+
 fn dig_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
     if sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_BLOCK_DIG) {
         handle_dig(srv, s, id, body)
@@ -256,6 +230,8 @@ fn dig_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body
         handle_held(srv, s, id, body)
     } else if sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_USE_ITEM) {
         use_item.handle_use(srv, s, id, body)
+    } else if sneak_handle(srv, s, id, body) {
+        return true
     } else if sv_inv_click.click_handle(srv, s, id, body) {
         return true
     } else if sv_inv_close.close_handle(srv, s, id, body) {

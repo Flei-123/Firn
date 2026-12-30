@@ -133,4 +133,4 @@ function startBot(scenario, opts) {
   setTimeout(finish, 90000)
 }
 
-module.exports = { startBot }
+module.exports = { startBot, describe }

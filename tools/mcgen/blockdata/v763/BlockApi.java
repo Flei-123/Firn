@@ -1,7 +1,16 @@
 import java.lang.reflect.Method;
+import java.util.List;
+import java.util.Map;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.item.AxeItem;
+import net.minecraft.world.item.HoneycombItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ShovelItem;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.ComposterBlock;
+import net.minecraft.world.level.block.FlowerPotBlock;
+import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FlowingFluid;
 import net.minecraft.world.level.material.Fluid;
@@ -38,5 +47,18 @@ final class BlockApi {
             if (s.isPathfindable(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, t)) out |= 1 << t.ordinal();
         }
         return out;
+    }
+
+    /** Stripped, next copper stage, waxed, shovel path, potted: in the column order of the dump. */
+    static List<Map<?, ?>> blockTables() throws Exception {
+        return List.of((Map<?, ?>) BlockDump.constant(AxeItem.class, "STRIPPABLES", null),
+            (Map<?, ?>) BlockDump.constant(WeatheringCopper.class, "NEXT_BY_BLOCK", null),
+            (Map<?, ?>) BlockDump.constant(HoneycombItem.class, "WAXABLES", null),
+            (Map<?, ?>) BlockDump.constant(ShovelItem.class, "FLATTENABLES", null),
+            (Map<?, ?>) BlockDump.constant(FlowerPotBlock.class, "POTTED_BY_CONTENT", null));
+    }
+
+    static float compostChance(Item item) {
+        return ComposterBlock.COMPOSTABLES.getFloat(item);
     }
 }

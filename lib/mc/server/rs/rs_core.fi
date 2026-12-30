@@ -3,6 +3,7 @@
 import std.rt
 import mc.mc_bdata
 import mc.mc_registry
+import mc.server.block.place.pl_ctx
 import mc.server.rs.rs_dir
 import mc.server.tick.tick_sched
 
@@ -12,7 +13,8 @@ export {
     comp_default, rs_new, rs_free, rs_register, rs_kind_of_state, rs_tag_of_state, rs_get, rs_set,
     rs_update_at, rs_update_except, rs_notify, rs_is_conductor, rs_schedule, rs_schedule_fluid, rs_random, rs_unit, rs_block_at, rs_facts_open, rs_break, rs_alias_suffix, rs_block_name_ends, rs_block_without_suffix, rs_pending, rs_will_tick_this_tick,
     rs_run_ticks, rs_signal, rs_direct_signal, rs_direct_signal_to, rs_best_neighbor_signal, rs_has_neighbor_signal,
-    rs_comp_at, rs_alias, rs_aux_get, rs_aux_set, rs_shape_update, rs_use, rs_place_state, rs_same_block, block_default_state,
+    rs_comp_at, rs_alias, rs_shape_update, rs_use, rs_same_block, block_default_state, rs_register_family, rs_family_alias,
+    REPLACE_DEFAULT, REPLACE_NO, REPLACE_YES, AuxEntry, MAX_AUX,
 }
 
 const TAG_NONE: i32 = 0
@@ -35,7 +37,12 @@ const PRIO_VERY_HIGH: i32 = 0 - 2
 const PRIO_HIGH: i32 = 0 - 1
 const PRIO_NORMAL: i32 = 0
 
-const MAX_COMPS: usize = 64
+// Answers of Comp.replaceable.
+const REPLACE_DEFAULT: i32 = 0 - 1
+const REPLACE_NO: i32 = 0
+const REPLACE_YES: i32 = 1
+
+const MAX_COMPS: usize = 160
 const MAX_AUX: usize = 128
 
 struct Comp {
@@ -49,7 +56,14 @@ struct Comp {
     use_block: fn(*mut Rs, i32, i32, i32, i32) -> bool,
     placed: fn(*mut Rs, i32, i32, i32, i32),
     removed: fn(*mut Rs, i32, i32, i32, i32),
-    place_state: fn(*mut Rs, i32, i32, i32, i32, i32, i32) -> i32,
+    // Vanilla getStateForPlacement: the state this block takes at the click, -1 when it cannot go there.
+    place_state: fn(*mut Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    // Vanilla canSurvive: may the state stand at the position.
+    survives: fn(*mut Rs, i32, i32, i32, i32) -> bool,
+    // Vanilla canBeReplaced for the block already at the placement position (REPLACE_*).
+    replaceable: fn(*mut Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    // Vanilla setPlacedBy: the second half of doors, beds and tall plants.
+    placed_by: fn(*mut Rs, i32, i32, i32, i32),
     shape: fn(*mut Rs, i32, i32, i32, i32, i32),
     random_tick: fn(*mut Rs, i32, i32, i32, i32),
 }
@@ -70,11 +84,10 @@ struct Rs {
     shapes: fn(*mut Rs, i32, i32, i32),
     kind_of: u64,
     nblocks: usize,
-    comps: [Comp; 64],
+    comps: [Comp; 160],
     ncomp: usize,
     wires_give_power: bool,
     prev: i32,
-    look: i32,
     sched: tick_sched.Sched,
     facts: mc_bdata.BlockData,
     fluids: tick_sched.Sched,
@@ -86,6 +99,8 @@ struct Rs {
     // A block starts to fall: position and state.
     fall: fn(u64, i32, i32, i32, i32),
     min_y: i32,
+    // First block height above the world.
+    max_y: i32,
     nether: bool,
     seed: u64,
     aux: [AuxEntry; 128],
@@ -95,7 +110,9 @@ struct Rs {
 fn nop_cb(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32) {}
 fn nop_sig(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32, d: i32) -> i32 { return 0 }
 fn nop_use(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32) -> bool { return false }
-fn nop_place(rs: *mut Rs, s: i32, face: i32, hdir: i32, x: i32, y: i32, z: i32) -> i32 { return s }
+fn nop_place(rs: *mut Rs, s: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return s }
+fn nop_survives(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32) -> bool { return true }
+fn nop_replaceable(rs: *mut Rs, s: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return REPLACE_DEFAULT }
 fn nop_shape(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32, d: i32) {}
 fn nop_shapes(rs: *mut Rs, x: i32, y: i32, z: i32) {}
 fn nop_get(ctx: u64, x: i32, y: i32, z: i32) -> i32 { return 0 }
@@ -105,7 +122,8 @@ fn nop_event(ctx: u64, id: i32, x: i32, y: i32, z: i32, data: i32) {}
 
 fn comp_default(tag: i32) -> Comp {
     return Comp { tag: tag, conductor: false, source: false, neighbor_changed: nop_cb, tick: nop_cb, signal: nop_sig, direct: nop_sig,
-        use_block: nop_use, placed: nop_cb, removed: nop_cb, place_state: nop_place, shape: nop_shape, random_tick: nop_cb }
+        use_block: nop_use, placed: nop_cb, removed: nop_cb, place_state: nop_place, survives: nop_survives,
+        replaceable: nop_replaceable, placed_by: nop_cb, shape: nop_shape, random_tick: nop_cb }
 }
 
 fn rs_new(reg: mc_registry.Registry) -> Rs {
@@ -118,8 +136,8 @@ fn rs_new(reg: mc_registry.Registry) -> Rs {
     }
     let a: AuxEntry = AuxEntry { x: 0, y: 0, z: 0, val: 0 }
     return Rs { enabled: false, reg: reg, ctx: 0, world_get: nop_get, world_set: nop_set, shapes: nop_shapes, kind_of: ko, nblocks: nb,
-        comps: [comp_default(0); 64], ncomp: 0, wires_give_power: true, prev: 0, look: 0, sched: tick_sched.sched_new(),
-        facts: mc_bdata.bdata_open(""), fluids: tick_sched.sched_new(), fluid_tick: nop_cb, fluid_shape: nop_shape, fluid_left: nop_left, event: nop_event, drop: nop_set, fall: nop_set, min_y: 0, nether: false, seed: 25214903917, aux: [a; 128], naux: 0 }
+        comps: [comp_default(0); 160], ncomp: 0, wires_give_power: true, prev: 0, sched: tick_sched.sched_new(),
+        facts: mc_bdata.bdata_open(""), fluids: tick_sched.sched_new(), fluid_tick: nop_cb, fluid_shape: nop_shape, fluid_left: nop_left, event: nop_event, drop: nop_set, fall: nop_set, min_y: 0, max_y: 256, nether: false, seed: 25214903917, aux: [a; 128], naux: 0 }
 }
 
 fn rs_free(rs: *mut Rs) {
@@ -169,6 +187,32 @@ fn rs_register(rs: *mut Rs, name: str, c: Comp) -> i32 {
     }
 }
 
+// Every block of the family (mc_bfamily) that has no kind yet gets this one.
+fn rs_family_alias(rs: *mut Rs, family: i32, kind: i32) {
+    unsafe {
+        var b: i32 = 0
+        while b < (*rs).nblocks as i32 {
+            if kind >= 0 && mc_bdata.bd_family(&(*rs).facts, b) == family && rt.ld8((*rs).kind_of, b as usize) == 0 as u8 {
+                rt.st8((*rs).kind_of, b as usize, (kind + 1) as u8)
+                (*rs).enabled = true
+            }
+            b = b + 1
+        }
+    }
+}
+
+// Blocks registered by name before keep their own behaviour.
+fn rs_register_family(rs: *mut Rs, family: i32, c: Comp) -> i32 {
+    unsafe {
+        if (*rs).ncomp >= MAX_COMPS { return 0 - 1 }
+        let kind: i32 = (*rs).ncomp as i32
+        (*rs).comps[(*rs).ncomp] = c
+        (*rs).ncomp = (*rs).ncomp + 1
+        rs_family_alias(rs, family, kind)
+        return kind
+    }
+}
+
 fn name_ends(rs: *mut Rs, block: i32, suffix: str) -> bool {
     unsafe {
         var l: usize = 0
@@ -199,42 +243,6 @@ fn rs_block_without_suffix(rs: *mut Rs, state: i32, suffix: str) -> i32 {
         var l: usize = 0
         let p: u64 = mc_registry.reg_block_name(&(*rs).reg, mc_registry.reg_block_of_state(&(*rs).reg, state), &l)
         return mc_registry.reg_block_by_name(&(*rs).reg, p, l - suffix.n)
-    }
-}
-
-fn aux_find(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 {
-    unsafe {
-        var i: usize = 0
-        while i < (*rs).naux {
-            let e: *mut AuxEntry = &(*rs).aux[i]
-            if (*e).x == x && (*e).y == y && (*e).z == z { return i as i32 }
-            i = i + 1
-        }
-        return 0 - 1
-    }
-}
-
-fn rs_aux_get(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 {
-    let i: i32 = aux_find(rs, x, y, z)
-    if i < 0 { return 0 }
-    unsafe { return (*rs).aux[i as usize].val }
-}
-
-fn rs_aux_set(rs: *mut Rs, x: i32, y: i32, z: i32, v: i32) {
-    unsafe {
-        let i: i32 = aux_find(rs, x, y, z)
-        if i >= 0 {
-            if v == 0 {
-                (*rs).naux = (*rs).naux - 1
-                (*rs).aux[i as usize] = (*rs).aux[(*rs).naux]
-            } else {
-                (*rs).aux[i as usize].val = v
-            }
-            return
-        }
-        if v == 0 || (*rs).naux >= MAX_AUX { return }
-        (*rs).aux[(*rs).naux] = AuxEntry { x: x, y: y, z: z, val: v }
-        (*rs).naux = (*rs).naux + 1
     }
 }
 
@@ -477,15 +485,6 @@ fn rs_use(rs: *mut Rs, x: i32, y: i32, z: i32) -> bool {
         if k < 0 { return false }
         let f: fn(*mut Rs, i32, i32, i32, i32) -> bool = (*rs).comps[k as usize].use_block
         return f(rs, x, y, z, s)
-    }
-}
-
-fn rs_place_state(rs: *mut Rs, state: i32, face: i32, hdir: i32, x: i32, y: i32, z: i32) -> i32 {
-    unsafe {
-        let k: i32 = rs_kind_of_state(rs, state)
-        if k < 0 { return state }
-        let f: fn(*mut Rs, i32, i32, i32, i32, i32, i32) -> i32 = (*rs).comps[k as usize].place_state
-        return f(rs, state, face, hdir, x, y, z)
     }
 }
 
