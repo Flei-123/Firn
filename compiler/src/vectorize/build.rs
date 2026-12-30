@@ -15,8 +15,6 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    pub(crate) const SSE2: Shape = Shape { bits: 128, unroll: 2 };
-
     pub(crate) fn vector(self) -> FTy {
         if self.bits == 256 { FTy::V256 } else { FTy::V128 }
     }
@@ -26,7 +24,7 @@ impl Shape {
         self.bits / ebits * self.unroll
     }
 
-    fn is_wide(self) -> bool {
+    pub(crate) fn is_wide(self) -> bool {
         self.bits == 256
     }
 }

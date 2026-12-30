@@ -8,13 +8,15 @@
 //! ones die, together with the registers they held across blocks.
 //!
 //! Done only when EVERY reader of the product is such an address (otherwise it stays anyway), and
-//! never into a deeper loop: there a hoisted address is worth its register.
+//! never into a deeper loop: there a hoisted address is worth its register. Except for several
+//! `static` arrays behind one index: `[symbol + i*F]` needs no base register, so the index alone
+//! replaces all their hoisted addresses.
 //! Runs on SSA, so a copy reads the same operands as the original wherever that dominates.
 //! `FIRN_NO_ADDRCOPY=1` switches it off.
 
 use crate::chainsink::scaled_index;
 use crate::fir::{BinOp, Func, Inst, Op, Term, Val};
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 
 type Place = (usize, usize);
 
@@ -70,24 +72,49 @@ fn accesses_through(op: &Op, sum: Val) -> bool {
     }
 }
 
+/// The values that are the address of a `static` and can be named in a memory operand.
+fn symbol_addresses(f: &Func) -> HashSet<Val> {
+    let indexed_symbols =
+        crate::target::x86_64_machine() && !crate::target::windows() && !crate::target::pic();
+    let insts = f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|_| indexed_symbols);
+    insts.filter(|i| matches!(i.op, Op::GlobalAddr { .. })).filter_map(|i| i.dst).collect()
+}
+
+fn based_on(sum: &Inst, bases: &HashSet<Val>) -> bool {
+    match &sum.op {
+        Op::PtrAdd { base: x, .. } | Op::Bin(_, x, _) => bases.contains(x),
+        _ => false,
+    }
+}
+
 /// Every access behind the product at `at`, or nothing if anything else reads it.
-fn accesses(f: &Func, uses: &Uses, depth: &[u32], at: Place) -> Option<Vec<Access>> {
+fn accesses(f: &Func, uses: &Uses, depth: &[u32], symbols: &HashSet<Val>, at: Place) -> Option<Vec<Access>> {
     let product = inst(f, at).dst?;
     let mut found = Vec::new();
+    let (mut sums, mut deeper) = (0, false);
     for &sum_at in uses.at.get(&product)? {
         let sum = inst(f, sum_at);
         let d = sum.dst.filter(|_| adds_product(sum, product))?;
         if uses.by_terminator.contains(&d) {
             return None;
         }
+        sums += 1;
         for &place in uses.at.get(&d)? {
-            if !accesses_through(&inst(f, place).op, d) || depth[place.0] > depth[at.0] {
+            if !accesses_through(&inst(f, place).op, d) {
                 return None;
+            }
+            if depth[place.0] > depth[at.0] {
+                if !based_on(sum, symbols) {
+                    return None;
+                }
+                deeper = true;
             }
             found.push(Access { place, sum: sum.clone(), product: inst(f, at).clone() });
         }
     }
-    (found.len() > 1 && !uses.by_terminator.contains(&product)).then_some(found)
+    // One hoisted address costs no more than the index register that would replace it.
+    let worth_it = !deeper || sums > 1;
+    (worth_it && found.len() > 1 && !uses.by_terminator.contains(&product)).then_some(found)
 }
 
 fn find(f: &Func) -> Vec<Access> {
@@ -102,10 +129,11 @@ fn find(f: &Func) -> Vec<Access> {
         return Vec::new();
     }
     let (uses, depth) = (collect_uses(f), crate::regalloc::loop_depth(f));
+    let symbols = symbol_addresses(f);
     let mut all = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, _) in b.insts.iter().enumerate().filter(|(_, i)| scaled(i)) {
-            all.extend(accesses(f, &uses, &depth, (bi, ii)).into_iter().flatten());
+            all.extend(accesses(f, &uses, &depth, &symbols, (bi, ii)).into_iter().flatten());
         }
     }
     all

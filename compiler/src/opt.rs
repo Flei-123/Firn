@@ -327,6 +327,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "the load of `a[i] += b[i]` moves next to its addition, which becomes `add [mem], reg` (FIRN_NO_LOADSINK=1 switches it off); late pass on x86-64",
     },
     PassInfo {
+        name: "cmpclone",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "a comparison that only steers branches is repeated in front of each branch instead of kept as a boolean (FIRN_NO_CMPCLONE=1 switches it off); late pass on x86-64",
+    },
+    PassInfo {
         name: "wrapbr",
         scope: Scope::Func,
         debug_preserving: false,

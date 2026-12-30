@@ -6,6 +6,7 @@ Instrument for the block "A: Schneller als Rust". Run `/root/jarvis/bin/heavy ba
 
 * default: instructions (callgrind, exact) AND wall clock (CPU time, median 5, interleaved); JSON to `bench/.work/rust_suite.json`
 * `MODE=instr JOBS=6` instructions only (main instrument, about 6 min); `MODE=wall JOBS=1` clock only; `ONLY=a,b` subset; `FIRNC_BIN=<path>` other compiler; `NO_SAFE=1` skip release-safe
+* `SIMD=sse2` (default) builds Firn with `FIRN_NO_AVX2=1` so both sides use the same vector width; `SIMD=avx2` builds both with AVX2. `RUST_SUITE_FLAGS="-O -C overflow-checks=on"` compares against checked Rust
 * Rust instruction counts are cached in `bench/.work/rust_cache.json` (key = source hash + flags): an A/B run of a new compiler only recounts Firn. `NO_CACHE=1` forces a recount
 * A/B: `python3 bench/rust_suite_cmp.py old.json new.json [fast_instr|safe_instr|fast_wall]`; committed baseline: `bench/rust_suite_baseline.json`
 * every pair prints one value (the vec* pairs only the exit code); Firn release-fast, release-safe and Rust must agree, otherwise the pair is marked MISMATCH and gets no factor
