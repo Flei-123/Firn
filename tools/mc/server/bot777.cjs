@@ -54,8 +54,6 @@ function sendCommand(text) {
   send(ID.chatCommandSigned, Buffer.concat([str(text), i64(Date.now()), i64(0), varint(0), varint(0), Buffer.alloc(3), Buffer.from([0])]))
 }
 
-const vitals = createVitals({ send, varint, readVarint, result })
-
 function nextLine(i) {
   if (i >= lines.length) return finish()
   const line = lines[i]
@@ -129,4 +127,5 @@ function onPlay(id, body) {
 
 const link = connect({ host, port, name, onPlay, onClose: finish })
 const send = link.send
+const vitals = createVitals({ send, varint, readVarint, result })
 setTimeout(finish, 120000)
