@@ -20,6 +20,8 @@ let gm = -1
 let gmWaiters = []
 let pos = null
 let teleported = false
+// A vanilla server on a loaded host can stall for several seconds; giving up earlier records a stale inventory.
+const REPLY_TIMEOUT_MS = 30000
 const errors = []
 
 const toStack = (it) => (it && it.present ? { id: it.itemId, n: it.itemCount } : null)
@@ -61,7 +63,7 @@ async function setMode(m) {
   await new Promise((res) => {
     gmWaiters.push(res)
     c.chat('/gamemode ' + m)
-    setTimeout(res, 3000)
+    setTimeout(res, REPLY_TIMEOUT_MS)
   })
   await sleep(100)
 }
@@ -69,7 +71,8 @@ async function setMode(m) {
 async function sync() {
   const before = fulls
   c.write('window_click', { windowId: 0, stateId: stateId + 77, slot: -1, mouseButton: 0, mode: 0, changedSlots: [], cursorItem: { present: false } })
-  for (let i = 0; i < 100 && fulls === before; i++) await sleep(30)
+  const giveUp = Date.now() + REPLY_TIMEOUT_MS
+  while (fulls === before && Date.now() < giveUp) await sleep(30)
   await sleep(120)
 }
 
