@@ -37,7 +37,8 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
 public class WgStructureBlockOracle {
     static final Set<String> SUPPORTED = Set.of(
             "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
-            "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut");
+            "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
+            "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -129,7 +130,8 @@ public class WgStructureBlockOracle {
                     region.rnd = WgCodePieces.levelRandom(vanilla, seed, at);
                     for (var piece : start.getPieces()) settle(piece, region, index, step);
                     region.placingStructure = true;
-                    start.placeInChunk(level, manager, generator, rnd, area, at);
+                    if (WgOceanRuins.matches(start)) WgOceanRuins.place(start, level, manager, generator, rnd, area, at, region, seed);
+                    else start.placeInChunk(level, manager, generator, rnd, area, at);
                     region.placingStructure = false;
                     region.rnd = features;
                 }
@@ -284,6 +286,7 @@ public class WgStructureBlockOracle {
     static void compareEntities(Dump dump, World world, Totals totals) throws Exception {
         ChunkPos at = new ChunkPos(dump.cx, dump.cz);
         var want = new ArrayList<String>();
+        WgOceanRuins.entities(world.seed, at, want);
         for (StructureStart start : world.references(at, s -> true)) {
             for (var piece : start.getPieces()) {
                 var box = piece.getBoundingBox();

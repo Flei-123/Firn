@@ -19,9 +19,13 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
 
 ## Limits
 
-- Only the five villages and the pillager outpost start; other structure types end the weighted draw.
+- Ported: villages, pillager outpost (jigsaw), buried treasure, desert pyramid, jungle temple, swamp hut
+  (`code/`), igloo, shipwreck, ocean ruin (`tmpl/`). The other structure types do not start and end the weighted draw.
+- Archaeology loot of suspicious sand and gravel is not recorded, so brushing finds nothing.
+- Stair and fence connection rules exist twice: here (`tmpl/tp_connect`) and in the server (`block/bk_stairs`,
+  `block/bk_connect`), which works on its own state table.
 - Beardifier and placement run in the feature pipeline, so a world needs features to show structures.
-- The `capped` processor, position predicates and block entity modifiers are not supported.
+- For jigsaw templates the `capped` processor, position predicates and block entity modifiers are not supported.
 - Residents of a kind the server has no mob for (villagers, golems, cats) are named in its log and not spawned.
 
 ## Data and gates
@@ -31,4 +35,5 @@ The data is extracted from the user's own jar (`tools/mc/wgen/extract_struct_dat
 - `tools/mc/wgen/structure_gate.sh`: which chunks may start a structure.
 - `tools/mc/wgen/start_gate.sh`: starts, pieces, junctions and ring positions.
 - `tools/mc/wgen/village_gate.sh`: generated village chunks block by block.
+- `tools/mc/wgen/landmark_gate.sh`, `template_gate.sh`: the code-built and the template structures block by block.
 - `tools/mc/wgen/village_server_gate.sh`: the same village as the server delivers it, with its chests, against the real server.

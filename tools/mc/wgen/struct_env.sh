@@ -34,6 +34,12 @@ struct_oracle() {
     CP="$W/c:$CP"
 }
 
+# struct_block_oracle: the classes behind WgStructureBlockOracle, the same set for every block gate.
+struct_block_oracle() {
+    struct_oracle WgStructureBlockOracle WgCodePieces WgOceanRuins WgTemplateEntities WgSurfaceOracle WgCarve \
+        WgFeatures WgVanilla
+}
+
 # oracle_blocks <dump> <terrain|full>: WgStructureBlockOracle against a dump; needs struct_data and struct_oracle. It runs in the
 # work dir, where vanilla may write its logs.
 oracle_blocks() {(
@@ -73,4 +79,17 @@ expect_red() {
     else
         echo "  FAIL  negative control shows no difference"; ERR=1
     fi
+}
+
+# gate_structures <label> <chunk list> <structure_set>...: full block comparison, then the negative control with the
+# placement grids of those sets moved, which puts the structures elsewhere.
+gate_structures() {
+    local label=$1 chunks=$2
+    shift 2
+    check_blocks "$label blocks identical" full $chunks
+    [ $ERR = 0 ] && echo "  ok    structures covered: $(grep -o ']: start [-0-9]* [a-z_]*' "$W/report_full.txt" \
+        | awk '{print $NF}' | sort | uniq -c | tr -s ' \n' ' ')"
+    cp -r "$W/data" "$W/bad"
+    for f in "$@"; do sed -i -E 's/("salt": *)([0-9]+)/\11\2/' "$W/bad/structure_set/$f.json"; done
+    expect_red "$W/bad" $chunks
 }

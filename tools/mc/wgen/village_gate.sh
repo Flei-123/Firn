@@ -13,7 +13,7 @@ ERR=0
 
 struct_probe village_probe
 struct_data
-struct_oracle WgStructureBlockOracle WgCodePieces WgTemplateEntities WgSurfaceOracle WgCarve WgFeatures WgVanilla
+struct_block_oracle
 
 check_blocks "village terrain (beardifier, surface, carvers) identical" terrain $CHUNKS
 check_blocks "village blocks identical" full $CHUNKS

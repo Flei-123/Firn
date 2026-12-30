@@ -5,6 +5,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.WgVanilla;
+import net.minecraft.world.level.levelgen.structure.TemplateStructurePiece;
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
@@ -18,7 +19,8 @@ import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStr
 public class WgStartOracle {
     // Firn prints in structure set order (the set names sorted), so this list follows it.
     static final List<String> NAMES = List.of(
-            "buried_treasure", "desert_pyramid", "jungle_pyramid", "pillager_outpost", "swamp_hut",
+            "buried_treasure", "desert_pyramid", "igloo", "jungle_pyramid", "ocean_ruin_cold", "ocean_ruin_warm",
+            "pillager_outpost", "shipwreck", "shipwreck_beached", "swamp_hut",
             "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
 
     public static void main(String[] args) throws Exception {
@@ -67,7 +69,9 @@ public class WgStartOracle {
 
     static void printCode(PrintStream out, StructurePiece p) {
         var b = p.getBoundingBox();
-        out.println("  c " + heading(p) + " " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.maxX() + " "
+        int turn = p instanceof TemplateStructurePiece template
+                ? template.placeSettings().getRotation().ordinal() : heading(p);
+        out.println("  c " + turn + " " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.maxX() + " "
                 + b.maxY() + " " + b.maxZ());
     }
 

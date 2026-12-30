@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_ruin_build.fi -- places one ocean ruin template: settles it over the floor, lets it rot,
+// hides suspicious sand or gravel in it and handles its chest and drowned markers.
+import std.rt
+import mc.gen.mg_mth
+import mc.gen.mg_random
+import mc.gen.wgft_def
+import mc.gen.wgft_region
+import mc.gen.structure.st_element
+import mc.gen.structure.st_names
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_stamp
+import mc.gen.structure.st_state
+import mc.gen.structure.st_text
+import mc.gen.structure.st_tpl
+import mc.gen.structure.tmpl.tp_place
+import mc.gen.structure.tmpl.tp_ruin_start
+
+export { OceanRuin, ocean_ruin_load, ocean_ruin_build }
+
+const SUSPICIOUS_MAX: i32 = 5
+const SEA_WATER_TOP: i32 = 63
+
+struct OceanRuin {
+    big_loot: i32,
+    small_loot: i32,
+    drowned: i32,
+    sand: i32,
+    gravel: i32,
+    chest_dry: i32,
+    chest_wet: i32,
+}
+
+fn ocean_ruin_load(lib: *mut st_pool.Lib, out: *mut OceanRuin) -> bool {
+    unsafe {
+        (*out).big_loot = st_names.intern((*lib).names, "chests/underwater_ruin_big")
+        (*out).small_loot = st_names.intern((*lib).names, "chests/underwater_ruin_small")
+        (*out).drowned = st_names.intern((*lib).names, "drowned")
+        (*out).sand = st_state.state_intern((*lib).states, "suspicious_sand")
+        (*out).gravel = st_state.state_intern((*lib).states, "suspicious_gravel")
+        (*out).chest_dry = st_state.state_intern((*lib).states, "chest[facing=north,type=single,waterlogged=false]")
+        if (*out).sand == st_state.NO_STATE || (*out).gravel == st_state.NO_STATE || (*out).chest_dry == st_state.NO_STATE { return false }
+        (*out).chest_wet = st_state.state_at((*lib).states, (*out).chest_dry).wet
+        return tp_ruin_start.preload_templates(lib)
+    }
+}
+
+fn is_sunk(p: *tp_place.Placement, code: u16) -> bool {
+    unsafe {
+        if (*(*(*p).region).ft).air[code as usize] || (*(*(*p).region).ft).water_source[code as usize] { return true }
+        let name: str = st_state.block_of_code((*(*p).lib).states, code)
+        // BlockTags.ICE: ice, packed_ice, blue_ice, frosted_ice.
+        return st_text.str_ends(name, "ice")
+    }
+}
+
+// The floor under the ruin's footprint: sinks to the lowest point when most of it hangs over deeper water.
+fn footprint_height(p: *tp_place.Placement, y0: i32) -> i32 {
+    unsafe {
+        let r: *mut wgft_region.Region = (*p).region
+        let t: *st_tpl.Tpl = (*p).tpl
+        let area: st_rot.Box = tp_ruin_start.corner_box((*p).x, (*p).z, (*p).rot, (*t).sx - 1, (*t).sz - 1)
+        let top: i32 = y0 - 1
+        var lowest: i32 = 512
+        var deep: i32 = 0
+        var z: i32 = area.z0
+        while z <= area.z1 {
+            var x: i32 = area.x0
+            while x <= area.x1 {
+                var y: i32 = top
+                while y > (*r).min_y + 1 && is_sunk(p, wgft_region.block_at(r, x, y, z)) { y = y - 1 }
+                if y < lowest { lowest = y }
+                if y < top - 2 { deep = deep + 1 }
+                x = x + 1
+            }
+            z = z + 1
+        }
+        if top - lowest > 2 && deep > area.x1 - area.x0 - 2 { return lowest + 1 }
+        return y0
+    }
+}
+
+// BlockRotProcessor: a draw seeded by the world position decides whether a block survived.
+fn survived(p: *tp_place.Placement, b: *st_tpl.TBlock, integrity: f32) -> bool {
+    unsafe {
+        var rng: mg_random.Rng = mg_random.rng_legacy(mg_mth.get_seed(tp_place.cell_x(p, (*b).x, (*b).z), (*p).y + (*b).y, tp_place.cell_z(p, (*b).x, (*b).z)))
+        return mg_random.rng_next_float(&rng) <= integrity
+    }
+}
+
+fn block_name(p: *tp_place.Placement, b: *st_tpl.TBlock) -> str {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        return st_state.block_of_code(states, st_state.state_at(states, st_tpl.tpl_state((*p).tpl, b, 0)).code)
+    }
+}
+
+// The surviving blocks in vanilla's list order: full cubes first, then the rest (ruins only have stairs there).
+fn survivors(p: *tp_place.Placement, integrity: f32, out: *mut i32) -> usize {
+    unsafe {
+        var n: usize = 0
+        var partial: i32 = 0
+        while partial < 2 {
+            var i: usize = 0
+            while i < (*(*p).tpl).nblocks {
+                let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+                let stairs: bool = st_text.str_ends(block_name(p, b), "_stairs")
+                if stairs == (partial == 1) && tp_place.kept(p, b, true) && survived(p, b, integrity) {
+                    *(((out as u64) + ((n * 4) as u64)) as *mut i32) = i as i32
+                    n = n + 1
+                }
+                i = i + 1
+            }
+            partial = partial + 1
+        }
+        return n
+    }
+}
+
+fn entry(list: *mut i32, i: usize) -> i32 {
+    unsafe { return *(((list as u64) + ((i * 4) as u64)) as *mut i32) }
+}
+
+// CappedProcessor: up to five sand (or gravel) blocks in a world-seeded random order turn suspicious.
+fn suspicious(p: *tp_place.Placement, list: *mut i32, n: usize, seed: i64, from: str, out: *mut [i32; 5]) -> i32 {
+    unsafe {
+        let order: *mut i32 = rt.heap_alloc((n + 1) * 4) as *mut i32
+        var i: usize = 0
+        while i < n {
+            *(((order as u64) + ((i * 4) as u64)) as *mut i32) = i as i32
+            i = i + 1
+        }
+        var base: mg_random.Rng = mg_random.rng_legacy(seed)
+        let factory: mg_random.PosFactory = mg_random.rng_fork_positional(&base)
+        var rng: mg_random.Rng = mg_random.pos_at(&factory, (*p).x, (*p).y, (*p).z)
+        st_element.shuffle_i32(order, n, &rng)
+        var found: i32 = 0
+        i = 0
+        while i < n && found < SUSPICIOUS_MAX {
+            let at: i32 = entry(list, entry(order, i) as usize)
+            if block_name(p, st_tpl.tpl_block((*p).tpl, at as usize)) == from {
+                (*out)[found as usize] = at
+                found = found + 1
+            }
+            i = i + 1
+        }
+        rt.heap_free(order as u64, (n + 1) * 4)
+        return found
+    }
+}
+
+fn place_survivors(k: *OceanRuin, p: *tp_place.Placement, seed: i64, integrity: f32, cold: bool) {
+    unsafe {
+        let cap: usize = ((*(*p).tpl).nblocks + 1) * 4
+        let list: *mut i32 = rt.heap_alloc(cap) as *mut i32
+        let n: usize = survivors(p, integrity, list)
+        var from: str = "sand"
+        var to: i32 = (*k).sand
+        if cold {
+            from = "gravel"
+            to = (*k).gravel
+        }
+        var turned: [i32; 5] = [0 - 1; 5]
+        let nturned: i32 = suspicious(p, list, n, seed, from, &turned)
+        var i: usize = 0
+        while i < n {
+            let at: i32 = entry(list, i)
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, at as usize)
+            var state: i32 = st_tpl.tpl_state((*p).tpl, b, 0)
+            var j: i32 = 0
+            while j < nturned {
+                if turned[j as usize] == at { state = to }
+                j = j + 1
+            }
+            tp_place.put_block(p, b, state)
+            i = i + 1
+        }
+        rt.heap_free(list as u64, cap)
+    }
+}
+
+fn chest_marker(k: *OceanRuin, p: *tp_place.Placement, x: i32, y: i32, z: i32, large: bool) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        var chest: i32 = (*k).chest_dry
+        if (*(*(*p).region).ft).water_source[wgft_region.block_at((*p).region, x, y, z) as usize] { chest = (*k).chest_wet }
+        wgft_region.set_block((*p).region, x, y, z, st_state.state_code(states, chest))
+        var table: i32 = (*k).small_loot
+        if large { table = (*k).big_loot }
+        let seed: i64 = mg_random.rng_next_long((*p).rng)
+        st_stamp.set_loot((*p).out, st_stamp.Loot { x: x, y: y, z: z, table: table, seed: seed })
+    }
+}
+
+// A drowned lives where the marker is; its cell is water up to sea level and air above.
+fn drowned_marker(k: *OceanRuin, p: *tp_place.Placement, x: i32, y: i32, z: i32) {
+    unsafe {
+        var fill: u16 = (*(*(*p).region).ft).water_code
+        if y > SEA_WATER_TOP { fill = (*(*(*p).region).ft).air_code }
+        wgft_region.set_block((*p).region, x, y, z, fill)
+        st_stamp.add_resident((*p).out, st_stamp.Resident { id: (*k).drowned, x: (x as f64) + 0.5, y: y as f64, z: (z as f64) + 0.5, yaw: 0.0f })
+    }
+}
+
+fn markers(k: *OceanRuin, p: *tp_place.Placement, large: bool) {
+    unsafe {
+        var i: usize = 0
+        while i < (*(*p).tpl).nblocks {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+            i = i + 1
+            if (*b).mark == st_names.NO_NAME { continue }
+            let x: i32 = tp_place.cell_x(p, (*b).x, (*b).z)
+            let y: i32 = (*p).y + (*b).y
+            let z: i32 = tp_place.cell_z(p, (*b).x, (*b).z)
+            if !tp_place.in_chunk(p, x, y, z) { continue }
+            let mark: str = st_names.name_of((*(*p).lib).names, (*b).mark)
+            if mark == "chest" { chest_marker(k, p, x, y, z, large) }
+            if mark == "drowned" { drowned_marker(k, p, x, y, z) }
+        }
+    }
+}
+
+// `p` carries the template and position; `seed` is the world seed.
+fn ocean_ruin_build(k: *OceanRuin, p: *mut tp_place.Placement, seed: i64, integrity: f32, flags: i32) {
+    unsafe {
+        (*p).pivot_x = 0
+        (*p).pivot_z = 0
+        let floor: i32 = wgft_region.height_of((*p).region, wgft_def.HM_FLOOR_WG, (*p).x, (*p).z)
+        (*p).y = footprint_height(p, floor)
+        place_survivors(k, p, seed, integrity, (flags & tp_ruin_start.COLD) != 0)
+        markers(k, p, (flags & tp_ruin_start.LARGE) != 0)
+    }
+}

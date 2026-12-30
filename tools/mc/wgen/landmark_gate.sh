@@ -13,17 +13,9 @@ ERR=0
 
 struct_probe village_probe
 struct_data
-struct_oracle WgStructureBlockOracle WgCodePieces WgTemplateEntities WgSurfaceOracle WgCarve WgFeatures WgVanilla
+struct_block_oracle
 
-check_blocks "landmark blocks identical" full $CHUNKS
-[ $ERR = 0 ] && echo "  ok    structures covered: $(grep -o ']: start [-0-9]* [a-z_]*' "$W/report_full.txt" | awk '{print $NF}' | sort | uniq -c | tr -s ' \n' ' ')"
-
-# Negative control: moved placement grids put the structures elsewhere.
-cp -r "$W/data" "$W/bad"
-for f in buried_treasures desert_pyramids jungle_temples swamp_huts; do
-    sed -i -E 's/("salt": *)([0-9]+)/\11\2/' "$W/bad/structure_set/$f.json"
-done
-expect_red "$W/bad" $CHUNKS
+gate_structures landmark "$CHUNKS" buried_treasures desert_pyramids jungle_temples swamp_huts
 
 [ $ERR = 0 ] && echo "mc/wgen landmarks: all ok" || echo "mc/wgen landmarks: FAILED"
 exit $ERR
