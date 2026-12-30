@@ -96,7 +96,8 @@ Listed for users in [docs/EFFECTS.md](../EFFECTS.md#limits).
 
 The set of a function depends on the bodies of everything it calls, so a check
 of the changed functions only (`compiler/src/recheck/`) is not enough. When a
-program contains a clause, the partial check asks for a full one and no partial
+program contains a `needs` clause (or runs with `--require-needs`), the partial
+check asks for a full one and no partial
 state is stored, exactly like contracts do. The verdict of an unchanged program
 is keyed by all sources and all flags and stays valid. Programs without clauses
 keep the fast path.
@@ -104,6 +105,15 @@ keep the fast path.
 Storing the sets per function in the recheck state would keep the fast path for
 programs with clauses; it is a later optimisation with the same observable
 behaviour.
+
+## Test substitutes (not built yet)
+
+Second part of r1866. `std.mock` holds spies and call logs only; nothing in
+`std` replaces the clock, random bytes or files. The plan is to extend it, with
+one seam per resource in the `std` function that carries the resource, switched
+at compile time (a constant that is true under `--test`), so that other builds
+contain neither the branch nor the substitute. A run-time hook in every build
+was rejected: it costs a load and a branch in each call.
 
 ## Alternatives considered
 
