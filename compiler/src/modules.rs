@@ -356,7 +356,8 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
     if crate::prelude::needs_tostr(out.iter().map(|f| f.src.as_str())) {
         implicit.push("tostr");
     }
-    let user_sources = out.iter().filter(|f| !is_library_file(&f.path)).map(|f| f.src.as_str());
+    let libraries = LibraryDirs::find();
+    let user_sources = out.iter().filter(|f| !libraries.holds(&f.path)).map(|f| f.src.as_str());
     implicit.extend(crate::prelude::needed_method_modules(user_sources.clone()));
     if crate::prelude::walks_sequences(user_sources) {
         implicit.push(crate::textloop::MODULE);
@@ -389,9 +390,19 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
     Ok(out)
 }
 
-pub(crate) fn is_library_file(path: &Path) -> bool {
-    let file = crate::disk::canonical(path);
-    extra_search_paths().iter().any(|dir| file.starts_with(crate::disk::canonical(dir)))
+/// The directories of the compiler's libraries. Ask once and use it for every file of a program:
+/// finding them anew for each of thousands of files cost a tenth of a check.
+pub(crate) struct LibraryDirs(Vec<PathBuf>);
+
+impl LibraryDirs {
+    pub(crate) fn find() -> LibraryDirs {
+        LibraryDirs(extra_search_paths().iter().map(|d| crate::disk::canonical(d)).collect())
+    }
+
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        let file = crate::disk::canonical(path);
+        self.0.iter().any(|dir| file.starts_with(dir))
+    }
 }
 
 fn std_module_path(parts: &[String]) -> Option<PathBuf> {
@@ -667,15 +678,10 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         files.iter().map(|f| crate::token_cache::lex_file_cached(&f.src, f.id, dg)).collect();
     // MODULE IDENTITY (module_names.rs): a unique internal name per file.
     let stems: Vec<String> = files.iter().map(module_name).collect();
-    let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| crate::disk::canonical(d)).collect();
-    let library: Vec<bool> = files
-        .iter()
-        .map(|f| {
-            let file = crate::disk::canonical(&f.path);
-            library_dirs.iter().any(|d| file.starts_with(d))
-        })
-        .collect();
+    let libraries = LibraryDirs::find();
+    let library: Vec<bool> = files.iter().map(|f| libraries.holds(&f.path)).collect();
     let names = module_names::unique_names(files, &stems, &library);
+    let at_name = module_names::positions(&names);
     crate::scoped_names::apply(files, &names, &library, &mut all);
     for (f, toks) in files.iter().zip(&all) {
         crate::sema_generic::hook_prescan(toks);
@@ -748,7 +754,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             // only here are the inclusions of EVERY file known with their
             // position.
             let target = import_map[infos.len()].get(&imp.alias).cloned().unwrap_or_default();
-            let at = names.iter().position(|n| *n == target);
+            let at = at_name.get(target.as_str()).copied();
             let module_is_kernel = at.map(|i| declares_kernel[i]).unwrap_or(false);
             // r736: imports INSIDE a std module (std.io -> rt/str/num/textfmt) are not
             // reported again: the importing user line already got its one error.
@@ -777,12 +783,12 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     // Qualified generic calls `m.f[T](..)`: the parser resolved the template
     // by its program-wide name; here the module and its export list are
     // checked like for every other `m.item`.
+    let at_file: HashMap<u32, usize> = files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
     for u in crate::sema_generic::qual_uses() {
-        let at = files
-            .iter()
-            .position(|f| f.id == u.file)
-            .and_then(|i| import_map[i].get(&u.alias))
-            .and_then(|t| names.iter().position(|n| n == t));
+        let at = at_file
+            .get(&u.file)
+            .and_then(|&i| import_map[i].get(&u.alias))
+            .and_then(|t| at_name.get(t.as_str()).copied());
         let Some(at) = at else {
             dg.error(u.span, format!("module '{}' is not imported", u.alias));
             continue;
@@ -843,6 +849,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         let mut r = Renamer {
             me: idx,
             infos: &infos,
+            at_name: &at_name,
             alias: renamer_aliases(&import_map[idx], std_io.as_deref()),
             dg,
             locals: Vec::new(),
@@ -951,6 +958,8 @@ struct Renamer<'a, 'b> {
     acx: &'a AliasCtx,
     me: usize,
     infos: &'a [ModuleInfo],
+    /// module_names::positions of the infos
+    at_name: &'a HashMap<&'a str, usize>,
     /// alias name -> last path part (= module name of the target file)
     alias: HashMap<String, String>,
     dg: &'b mut Diags,
@@ -987,7 +996,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 }
                 None => return None,
             };
-            let info = match self.infos.iter().find(|i| i.name == target) {
+            let info = match self.at_name.get(target.as_str()).map(|&i| &self.infos[i]) {
                 Some(i) => i,
                 None => {
                     self.dg
@@ -1143,6 +1152,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 acx,
                 me: decl.home,
                 infos: self.infos,
+                at_name: self.at_name,
                 alias: acx.imports[decl.home].clone(),
                 dg: &mut *self.dg,
                 locals: Vec::new(),

@@ -9,7 +9,7 @@
 | `--no-cache` | neither read nor write the cache |
 | `FIRN_NO_CACHE=1` | same, from the environment |
 | `FIRN_CACHE_DIR=<dir>` | cache location (default `~/.cache/firn`) |
-| `FIRN_CACHE_MAX_MB=<n>` | size cap, default 512; the oldest entries (by last use) go first, down to 80 % of the cap; 0 keeps nothing |
+| `FIRN_CACHE_MAX_MB=<n>` | size cap, default 2048 (a program of a million lines needs about 430 per profile); the oldest entries (by last use) go first, down to 80 % of the cap; 0 keeps nothing |
 | `FIRN_CACHE_LOG=1` | lines on stderr: `cache: miss`, `cache: store`, `cache: hit`, `cache: skip`, `cache: off`, plus `cache: objload` (object served) and `cache: objsave` (object stored) |
 
 ## Key
@@ -65,7 +65,7 @@ hidden build inputs): its keys hold the functions themselves.
 
 | Layer | What is stored | Key besides the context |
 |---|---|---|
-| 1 `opt_memo.rs` | the body after `opt::optimize_func` and after the late chain (`opt_late.rs`), the statistics, the "did not settle" and `ivsr` marks | the FIR of the input body; for each name it calls or addresses: length getter offset, immutable static size, "address is taken" |
+| 1 `opt_memo.rs` | the body after `opt::optimize_func` and after the late chain (`opt_late.rs`) if the step changed it, the statistics, the "did not settle" and `ivsr` marks | the FIR of the input body; for each name it calls or addresses: length getter offset, immutable static size, "address is taken" |
 | 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together), the sites for the stack table; the frame size asked for the recursion budget | the FIR (phis are resolved on a miss); symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
 | 3 `asm_memo.rs` | one function parsed, its own jumps settled, as runs of bytes with relocations, labels and line positions (`asm_x86/fold.rs`, `frag.rs`) | the assembler text of the function, program wide label numbers (panic messages, float pool, stack table) counted per function |
 
