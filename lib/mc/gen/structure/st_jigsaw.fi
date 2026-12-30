@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_jigsaw.fi -- jigsaw assembly (vanilla 1.20.1 JigsawPlacement): grows pieces breadth first.
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.mg_random
+import mc.gen.structure.st_names
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_element
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_free
+import mc.gen.structure.st_world
+
+export { assemble, pool_max_size }
+
+const GROUND_DELTA: i32 = 1
+const NO_HEIGHT: i32 = 0 - 2147483647
+const MAX_CANDIDATES: usize = 1024
+const MAX_QUEUE: usize = 2048
+
+struct Job {
+    piece: usize,
+    space: i32,
+    depth: i32,
+}
+
+struct Placer {
+    lib: *mut st_pool.Lib,
+    world: *mut st_world.World,
+    rng: *mut mg_random.Rng,
+    pieces: *mut st_piece.Pieces,
+    spaces: st_free.Spaces,
+    max_depth: i32,
+    expansion: bool,
+    head: usize,
+    tail: usize,
+    queue: [Job; 2048],
+}
+
+// State of the parent jigsaw while candidates are tried against it.
+struct Source {
+    jig: st_element.JigW,
+    piece: usize,
+    space: i32,
+    depth: i32,
+    rigid: bool,
+    min_y: i32,
+    ground_delta: i32,
+    height: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+}
+
+fn pool_max_size(lib: *st_pool.Lib, pool: i32) -> i32 {
+    unsafe {
+        let p: *st_pool.Pool = st_pool.pool_at(lib, pool)
+        var best: i32 = 0
+        var k: usize = 0
+        while k < (*p).n {
+            let el: i32 = st_pool.pool_item(p, k)
+            if (*st_pool.element_at(lib, el)).kind != st_pool.EL_EMPTY {
+                let box: st_rot.Box = st_element.element_box(lib, el, 0, 0, 0, st_rot.ROT_NONE)
+                let span: i32 = box.y1 - box.y0 + 1
+                if span > best { best = span }
+            }
+            k = k + 1
+        }
+        return best
+    }
+}
+
+fn pool_index(lib: *st_pool.Lib, name: i32) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < (*lib).npools {
+            if (*lib).pools[i].name == name { return i as i32 }
+            i = i + 1
+        }
+        return st_pool.NO_POOL
+    }
+}
+
+// How far a candidate may grow upwards: the tallest piece any inward facing jigsaw of it could attach.
+fn expansion_height(pl: *Placer, box: *st_rot.Box, jigs: *[st_element.JigW; 96], n: usize) -> i32 {
+    unsafe {
+        var best: i32 = 0
+        var i: usize = 0
+        while i < n {
+            let j: st_element.JigW = (*jigs)[i]
+            let fx: i32 = j.x + st_element.dir_dx(j.front)
+            let fy: i32 = j.y + st_element.dir_dy(j.front)
+            let fz: i32 = j.z + st_element.dir_dz(j.front)
+            var point: st_rot.Box = st_rot.Box { x0: fx, y0: fy, z0: fz, x1: fx, y1: fy, z1: fz }
+            let pool: i32 = pool_index((*pl).lib, j.pool)
+            if pool != st_pool.NO_POOL && st_rot.box_contains(box, &point) {
+                let own: i32 = pool_max_size((*pl).lib, pool)
+                let fallback: i32 = pool_max_size((*pl).lib, (*st_pool.pool_at((*pl).lib, pool)).fallback)
+                if own > best { best = own }
+                if fallback > best { best = fallback }
+            }
+            i = i + 1
+        }
+        return best
+    }
+}
+
+fn can_attach(s: *st_element.JigW, c: *st_element.JigW) -> bool {
+    unsafe {
+        var opposite: i32 = ((*c).front + 2) % 4
+        if (*c).front == st_element.DIR_UP { opposite = st_element.DIR_DOWN }
+        if (*c).front == st_element.DIR_DOWN { opposite = st_element.DIR_UP }
+        if (*s).front != opposite { return false }
+        if (*s).aligned && (*s).top != (*c).top { return false }
+        return (*s).target == (*c).name
+    }
+}
+
+fn surface_at_source(pl: *Placer, src: *mut Source) -> i32 {
+    unsafe {
+        if (*src).height == NO_HEIGHT {
+            (*src).height = st_world.world_height((*pl).world, (*src).jig.x, (*src).jig.z, st_world.HEIGHT_SURFACE)
+        }
+        return (*src).height
+    }
+}
+
+fn link(pl: *mut Placer, src: *mut Source, child: *mut st_piece.Piece, child_jig_y: i32, dy: i32, base_y: i32, child_rigid: bool) {
+    unsafe {
+        var ground: i32 = 0
+        if (*src).rigid {
+            ground = (*src).min_y + ((*src).jig.y - (*src).min_y)
+        } else if child_rigid {
+            ground = base_y + child_jig_y
+        } else {
+            ground = surface_at_source(pl, src) + dy / 2
+        }
+        let parent: *mut st_piece.Piece = st_piece.piece_at((*pl).pieces, (*src).piece)
+        let source_rel: i32 = (*src).jig.y - (*src).min_y
+        st_piece.junction_push(parent, st_piece.Junction { x: (*src).tx, ground: ground - source_rel + (*src).ground_delta, z: (*src).tz, dy: dy, terrain: !child_rigid })
+        st_piece.junction_push(child, st_piece.Junction { x: (*src).jig.x, ground: ground - child_jig_y + (*child).ground_delta, z: (*src).jig.z, dy: 0 - dy, terrain: !(*src).rigid })
+    }
+}
+
+fn enqueue(pl: *mut Placer, job: Job) {
+    unsafe {
+        if (*pl).tail >= MAX_QUEUE { return }
+        (*pl).queue[(*pl).tail] = job
+        (*pl).tail = (*pl).tail + 1
+    }
+}
+
+// Tries to attach candidate jigsaw `c` of element `el`; true once a piece was placed.
+fn try_jigsaw(pl: *mut Placer, src: *mut Source, el: i32, rot: i32, c: *st_element.JigW, grow: i32) -> bool {
+    unsafe {
+        let lib: *mut st_pool.Lib = (*pl).lib
+        let px: i32 = (*src).tx - (*c).x
+        let py: i32 = (*src).ty - (*c).y
+        let pz: i32 = (*src).tz - (*c).z
+        var box: st_rot.Box = st_element.element_box(lib, el, px, py, pz, rot)
+        let rigid: bool = !(*st_pool.element_at(lib, el)).terrain
+        let jig_y: i32 = (*c).y
+        let dy: i32 = (*src).jig.y - (*src).min_y - jig_y + st_element.dir_dy((*src).jig.front)
+        var want: i32 = (*src).min_y + dy
+        if !((*src).rigid && rigid) { want = surface_at_source(pl, src) - jig_y }
+        let shift: i32 = want - box.y0
+        st_rot.box_move(&box, 0, shift, 0)
+        if grow > 0 {
+            var top: i32 = grow + 1
+            if box.y1 - box.y0 > top { top = box.y1 - box.y0 }
+            if box.y0 + top > box.y1 { box.y1 = box.y0 + top }
+        }
+        if !st_free.space_fits(&(*pl).spaces, (*src).space, &box) { return false }
+        st_free.space_take(&(*pl).spaces, (*src).space, &box)
+        var delta: i32 = GROUND_DELTA
+        if rigid { delta = (*src).ground_delta - dy }
+        var piece: st_piece.Piece = st_piece.Piece { element: el, x: px, y: py + shift, z: pz, rot: rot, ground_delta: delta, box: box, njunc: 0, cap: 0, junc: 0 }
+        link(pl, src, &piece, jig_y, dy, want, rigid)
+        let at: usize = st_piece.pieces_push((*pl).pieces, &piece)
+        if (*src).depth + 1 <= (*pl).max_depth { enqueue(pl, Job { piece: at, space: (*src).space, depth: (*src).depth + 1 }) }
+        return true
+    }
+}
+
+fn try_rotation(pl: *mut Placer, src: *mut Source, el: i32, rot: i32) -> bool {
+    unsafe {
+        let lib: *mut st_pool.Lib = (*pl).lib
+        var jigs: [st_element.JigW; 96] = [st_element.JigW { x: 0, y: 0, z: 0, front: 0, top: 0, name: 0, target: 0, pool: 0, aligned: false }; 96]
+        let n: usize = st_element.element_jigs(lib, el, 0, 0, 0, rot, (*pl).rng, &jigs)
+        var box: st_rot.Box = st_element.element_box(lib, el, 0, 0, 0, rot)
+        var grow: i32 = 0
+        if (*pl).expansion && box.y1 - box.y0 + 1 <= 16 { grow = expansion_height(pl, &box, &jigs, n) }
+        var i: usize = 0
+        while i < n {
+            if can_attach(&(*src).jig, &jigs[i]) && try_jigsaw(pl, src, el, rot, &jigs[i], grow) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn try_element(pl: *mut Placer, src: *mut Source, el: i32) -> bool {
+    var rots: [i32; 4] = [0, 1, 2, 3]
+    unsafe { st_element.shuffle_i32((&rots[0]) as *mut i32, 4, (*pl).rng) }
+    var i: usize = 0
+    while i < 4 {
+        if try_rotation(pl, src, el, rots[i]) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn append_shuffled(pl: *mut Placer, pool: i32, out: *mut [i32; 1024], at: usize) -> usize {
+    unsafe {
+        let p: *st_pool.Pool = st_pool.pool_at((*pl).lib, pool)
+        var n: usize = 0
+        while n < (*p).n && at + n < MAX_CANDIDATES {
+            (*out)[at + n] = st_pool.pool_item(p, n)
+            n = n + 1
+        }
+        st_element.shuffle_i32((&(*out)[at]) as *mut i32, n, (*pl).rng)
+        return at + n
+    }
+}
+
+fn pool_usable(lib: *st_pool.Lib, pool: i32) -> bool {
+    unsafe {
+        let p: *st_pool.Pool = st_pool.pool_at(lib, pool)
+        return (*p).n > 0 || st_names.name_of((*lib).names, (*p).name) == "empty"
+    }
+}
+
+fn try_pool(pl: *mut Placer, src: *mut Source) {
+    unsafe {
+        let lib: *mut st_pool.Lib = (*pl).lib
+        let pool: i32 = pool_index(lib, (*src).jig.pool)
+        if pool == st_pool.NO_POOL || !pool_usable(lib, pool) { return }
+        let fallback: i32 = (*st_pool.pool_at(lib, pool)).fallback
+        if !pool_usable(lib, fallback) { return }
+        var list: [i32; 1024] = [0; 1024]
+        var n: usize = 0
+        if (*src).depth != (*pl).max_depth { n = append_shuffled(pl, pool, &list, 0) }
+        n = append_shuffled(pl, fallback, &list, n)
+        var i: usize = 0
+        while i < n {
+            if (*st_pool.element_at(lib, list[i])).kind == st_pool.EL_EMPTY { return }
+            if try_element(pl, src, list[i]) { return }
+            i = i + 1
+        }
+    }
+}
+
+fn try_children(pl: *mut Placer, job: Job) {
+    unsafe {
+        let parent: st_piece.Piece = *st_piece.piece_at((*pl).pieces, job.piece)
+        let rigid: bool = !(*st_pool.element_at((*pl).lib, parent.element)).terrain
+        var jigs: [st_element.JigW; 96] = [st_element.JigW { x: 0, y: 0, z: 0, front: 0, top: 0, name: 0, target: 0, pool: 0, aligned: false }; 96]
+        let n: usize = st_element.element_jigs((*pl).lib, parent.element, parent.x, parent.y, parent.z, parent.rot, (*pl).rng, &jigs)
+        var inner: i32 = 0 - 1
+        var i: usize = 0
+        while i < n {
+            let j: st_element.JigW = jigs[i]
+            var src: Source = Source {
+                jig: j, piece: job.piece, space: job.space, depth: job.depth, rigid: rigid, min_y: parent.box.y0,
+                ground_delta: parent.ground_delta, height: NO_HEIGHT,
+                tx: j.x + st_element.dir_dx(j.front), ty: j.y + st_element.dir_dy(j.front), tz: j.z + st_element.dir_dz(j.front),
+            }
+            var target: st_rot.Box = st_rot.Box { x0: src.tx, y0: src.ty, z0: src.tz, x1: src.tx, y1: src.ty, z1: src.tz }
+            var own: st_rot.Box = parent.box
+            // Jigsaws pointing into their own piece share one space bounded by that piece.
+            if st_rot.box_contains(&own, &target) {
+                if inner < 0 { inner = st_free.space_open(&(*pl).spaces, &own) }
+                src.space = inner
+            }
+            try_pool(pl, &src)
+            i = i + 1
+        }
+    }
+}
+
+// Appends every child of pieces[0]; `limit` is the box assembly may not leave.
+fn assemble(lib: *mut st_pool.Lib, world: *mut st_world.World, rng: *mut mg_random.Rng, pieces: *mut st_piece.Pieces, limit: *st_rot.Box, max_depth: i32, expansion: bool) {
+    unsafe {
+        if max_depth <= 0 { return }
+        let bytes: usize = wgdf_graph.wg_size_of[Placer]()
+        let pl: *mut Placer = rt.heap_alloc(bytes) as *mut Placer
+        (*pl).lib = lib
+        (*pl).world = world
+        (*pl).rng = rng
+        (*pl).pieces = pieces
+        (*pl).spaces = st_free.spaces_new()
+        (*pl).max_depth = max_depth
+        (*pl).expansion = expansion
+        (*pl).head = 0
+        (*pl).tail = 0
+        let space: i32 = st_free.space_open(&(*pl).spaces, limit)
+        var first: st_rot.Box = (*st_piece.piece_at(pieces, 0)).box
+        st_free.space_take(&(*pl).spaces, space, &first)
+        enqueue(pl, Job { piece: 0, space: space, depth: 0 })
+        while (*pl).head < (*pl).tail {
+            let job: Job = (*pl).queue[(*pl).head]
+            (*pl).head = (*pl).head + 1
+            try_children(pl, job)
+        }
+        st_free.spaces_free(&(*pl).spaces)
+        rt.heap_free(pl as u64, bytes)
+    }
+}

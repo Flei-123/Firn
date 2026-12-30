@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_generate.fi -- tries to start one structure in a chunk: position, biome check, pieces.
+import mc.gen.mg_random
+import mc.gen.mg_wgen
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_names
+import mc.gen.structure.st_def
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_element
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_jigsaw
+import mc.gen.structure.st_world
+import mc.gen.structure.st_biomes
+
+export { Request, generate }
+
+const GROUND_DELTA: i32 = 1
+
+struct Request {
+    lib: *mut st_pool.Lib,
+    world: *mut st_world.World,
+    def: *st_def.Structure,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+}
+
+// The first piece and the point its biome is checked at.
+struct StartPoint {
+    piece: st_piece.Piece,
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+// Offset of the named start jigsaw from the piece origin; false if the element has none.
+fn named_offset(q: *Request, el: i32, x: i32, y: i32, z: i32, rot: i32, rng: *mut mg_random.Rng, out: *mut [i32; 3]) -> bool {
+    unsafe {
+        var jigs: [st_element.JigW; 96] = [st_element.JigW { x: 0, y: 0, z: 0, front: 0, top: 0, name: 0, target: 0, pool: 0, aligned: false }; 96]
+        let n: usize = st_element.element_jigs((*q).lib, el, x, y, z, rot, rng, &jigs)
+        var i: usize = 0
+        while i < n {
+            if jigs[i].name == (*(*q).def).start_jigsaw {
+                (*out)[0] = jigs[i].x - x
+                (*out)[1] = jigs[i].y - y
+                (*out)[2] = jigs[i].z - z
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn start_point(q: *Request, rng: *mut mg_random.Rng, out: *mut StartPoint) -> bool {
+    unsafe {
+        let def: *st_def.Structure = (*q).def
+        let lib: *mut st_pool.Lib = (*q).lib
+        var x: i32 = (*q).cx * 16
+        var y: i32 = (*def).start_y
+        var z: i32 = (*q).cz * 16
+        let base_y: i32 = y
+        let rot: i32 = mg_random.rng_next_int_bound(rng, 4)
+        let pool: *st_pool.Pool = st_pool.pool_at(lib, (*def).pool)
+        if (*pool).n == 0 { return false }
+        let el: i32 = st_pool.pool_item(pool, mg_random.rng_next_int_bound(rng, (*pool).n as i32) as usize)
+        if (*st_pool.element_at(lib, el)).kind == st_pool.EL_EMPTY { return false }
+        var offset: [i32; 3] = [0; 3]
+        if (*def).start_jigsaw != st_names.NO_NAME && !named_offset(q, el, x, y, z, rot, rng, &offset) { return false }
+        x = x - offset[0]
+        y = y - offset[1]
+        z = z - offset[2]
+        var box: st_rot.Box = st_element.element_box(lib, el, x, y, z, rot)
+        let mx: i32 = (box.x1 + box.x0) / 2
+        let mz: i32 = (box.z1 + box.z0) / 2
+        var height: i32 = y
+        if (*def).project { height = base_y + st_world.world_height((*q).world, mx, mz, st_world.HEIGHT_SURFACE) }
+        let shift: i32 = height - (box.y0 + GROUND_DELTA)
+        st_rot.box_move(&box, 0, shift, 0)
+        (*out).piece = st_piece.Piece { element: el, x: x, y: y + shift, z: z, rot: rot, ground_delta: GROUND_DELTA, box: box, njunc: 0, cap: 0, junc: 0 }
+        (*out).x = mx
+        (*out).y = height + offset[1]
+        (*out).z = mz
+        return true
+    }
+}
+
+fn biome_allows(q: *Request, p: *StartPoint) -> bool {
+    unsafe {
+        let biome: usize = st_world.world_biome((*q).world, (*p).x >> 2, (*p).y >> 2, (*p).z >> 2)
+        return st_biomes.mask_has(&(*(*q).def).biomes, biome)
+    }
+}
+
+// Fills `pieces` when the structure starts in this chunk. The rng outlives assembly, which does not keep it.
+#[allow_escape]
+fn generate(q: *Request, pieces: *mut st_piece.Pieces) -> bool {
+    unsafe {
+        if !(*(*q).def).supported { return false }
+        var rng: mg_random.Rng = mg_random.rng_legacy(0)
+        mg_wgen.set_large_feature_seed(&rng, (*q).seed, (*q).cx, (*q).cz)
+        var point: StartPoint = StartPoint { piece: st_piece.Piece { element: 0, x: 0, y: 0, z: 0, rot: 0, ground_delta: 0, box: st_rot.Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, njunc: 0, cap: 0, junc: 0 }, x: 0, y: 0, z: 0 }
+        if !start_point(q, &rng, &point) || !biome_allows(q, &point) { return false }
+        st_piece.pieces_push(pieces, &point.piece)
+        let max: i32 = (*(*q).def).max_distance
+        let limit: st_rot.Box = st_rot.Box { x0: point.x - max, y0: point.y - max, z0: point.z - max, x1: point.x + max, y1: point.y + max, z1: point.z + max }
+        st_jigsaw.assemble((*q).lib, (*q).world, &rng, pieces, &limit, (*(*q).def).size, (*(*q).def).expansion)
+        return true
+    }
+}

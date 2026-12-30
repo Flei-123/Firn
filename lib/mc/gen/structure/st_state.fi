@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_state.fi -- block states used by structures: codes, rotations and waterlogged twins.
+// All states are registered at load time: feature masks are computed over the registry once, afterwards.
+import std.rt
+import mc.gen.wgsr_def
+import mc.gen.wgdf_graph
+import mc.gen.structure.st_names
+import mc.gen.structure.st_text
+
+export {
+    State, States, states_new, states_free, state_intern, state_at, state_code, state_name, block_of_code,
+    F_AIR, F_STRUCT_BLOCK, F_JIGSAW, F_VOID, F_CONTAINER, F_SOURCE, NO_STATE,
+}
+
+const MAX_STATES: usize = 6144
+const NO_STATE: i32 = 0 - 1
+const F_AIR: u8 = 1
+const F_STRUCT_BLOCK: u8 = 2
+const F_JIGSAW: u8 = 4
+const F_VOID: u8 = 8
+const F_CONTAINER: u8 = 16
+const F_SOURCE: u8 = 32
+
+struct State {
+    code: u16,
+    flags: u8,
+    rot: [i32; 4],
+    wet: i32,
+    name: i32,
+    text: i32,
+}
+
+struct States {
+    sd: *mut wgsr_def.SrDef,
+    names: *mut st_names.Names,
+    n: usize,
+    st: [State; 6144],
+    by_text: [i32; 8192],
+    failed: bool,
+}
+
+fn states_bytes() -> usize {
+    return wgdf_graph.wg_size_of[States]()
+}
+
+fn states_new(sd: *mut wgsr_def.SrDef, names: *mut st_names.Names) -> *mut States {
+    unsafe {
+        let s: *mut States = rt.heap_alloc(states_bytes()) as *mut States
+        rt.mem_set(s as u64, 0 as u8, states_bytes())
+        (*s).sd = sd
+        (*s).names = names
+        var i: usize = 0
+        while i < 8192 {
+            (*s).by_text[i] = NO_STATE
+            i = i + 1
+        }
+        return s
+    }
+}
+
+fn states_free(s: *mut States) {
+    unsafe { rt.heap_free(s as u64, states_bytes()) }
+}
+
+fn state_at(s: *States, id: i32) -> *State {
+    unsafe { return &(*s).st[id as usize] }
+}
+
+fn state_code(s: *States, id: i32) -> u16 {
+    unsafe { return (*s).st[id as usize].code }
+}
+
+// Block name of a state without properties.
+fn state_name(s: *States, id: i32) -> str {
+    unsafe { return st_names.name_of((*s).names, (*s).st[id as usize].name) }
+}
+
+// Block name (no properties) behind a generator block code, "" when unknown.
+fn block_of_code(s: *States, code: u16) -> str {
+    unsafe {
+        let sd: *wgsr_def.SrDef = (*s).sd
+        if code == 83 { return str { p: &(*sd).default_name[0], n: (*sd).default_len } }
+        if code == 65 { return "air" }
+        if code == 87 { return "water" }
+        if code == 76 { return "lava" }
+        if code == 67 { return "copper_ore" }
+        if code == 99 { return "raw_copper_block" }
+        if code == 71 { return "granite" }
+        if code == 73 { return "deepslate_iron_ore" }
+        if code == 105 { return "raw_iron_block" }
+        if code == 84 { return "tuff" }
+        let full: str = wgsr_def.code_name_of(sd, code as i32)
+        return st_text.str_range(full, 0, st_text.str_find(full, 91 as u8, 0))
+    }
+}
+
+fn is_container(name: str) -> bool {
+    if name == "chest" || name == "trapped_chest" || name == "barrel" { return true }
+    if name == "dispenser" || name == "dropper" || name == "hopper" { return true }
+    return st_text.str_ends(name, "shulker_box")
+}
+
+fn flags_of(text: str, name: str) -> u8 {
+    var f: u8 = 0
+    if name == "air" { f = f | F_AIR }
+    if name == "structure_block" { f = f | F_STRUCT_BLOCK }
+    if name == "jigsaw" { f = f | F_JIGSAW }
+    if name == "structure_void" { f = f | F_VOID }
+    if is_container(name) { f = f | F_CONTAINER }
+    if text == "water" || text == "lava" { f = f | F_SOURCE }
+    return f
+}
+
+fn wet_text(text: str, out: *mut st_text.Text) -> bool {
+    var i: usize = 0
+    let dry: str = "waterlogged=false"
+    while i + dry.n <= text.n {
+        if st_text.str_range(text, i, i + dry.n) == dry {
+            st_text.text_clear(out)
+            st_text.text_push(out, st_text.str_range(text, 0, i))
+            st_text.text_push(out, "waterlogged=true")
+            st_text.text_push(out, st_text.str_range(text, i + dry.n, text.n))
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn state_register(s: *mut States, text: str, text_id: i32) -> i32 {
+    unsafe {
+        let code: i32 = wgsr_def.block_code((*s).sd, text.p as u64, text.n)
+        if (*s).n >= MAX_STATES || code < 0 {
+            (*s).failed = true
+            return NO_STATE
+        }
+        let id: i32 = (*s).n as i32
+        let name: str = st_text.str_range(text, 0, st_text.str_find(text, 91 as u8, 0))
+        let st: *mut State = &(*s).st[(*s).n]
+        (*st).code = code as u16
+        (*st).flags = flags_of(text, name)
+        (*st).name = st_names.intern((*s).names, name)
+        (*st).text = text_id
+        (*s).n = (*s).n + 1
+        return id
+    }
+}
+
+// Interns a canonical state text and, recursively, its rotations and waterlogged twin.
+// Interning copies the text, so the local buffer does not escape.
+#[allow_escape]
+fn state_intern(s: *mut States, text: str) -> i32 {
+    unsafe {
+        let tid: i32 = st_names.intern((*s).names, text)
+        if tid < 0 { return NO_STATE }
+        if (*s).by_text[tid as usize] != NO_STATE { return (*s).by_text[tid as usize] }
+        let stable: str = st_names.name_of((*s).names, tid)
+        let id: i32 = state_register(s, stable, tid)
+        if id == NO_STATE { return NO_STATE }
+        (*s).by_text[tid as usize] = id
+        let st: *mut State = &(*s).st[id as usize]
+        var buf: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        (*st).rot[0] = id
+        var r: i32 = 1
+        while r < 4 {
+            st_text.rotate_text(stable, r, &buf)
+            (*st).rot[r as usize] = state_intern(s, st_text.text_str(&buf))
+            r = r + 1
+        }
+        (*st).wet = id
+        if wet_text(stable, &buf) { (*st).wet = state_intern(s, st_text.text_str(&buf)) }
+        return id
+    }
+}

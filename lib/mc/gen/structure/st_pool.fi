@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_pool.fi -- template pools and their elements, with everything they reference.
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.wgdf_load
+import mc.gen.structure.st_names
+import mc.gen.structure.st_json
+import mc.gen.structure.st_state
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_proc
+
+export {
+    Element, Pool, Lib, lib_new, lib_free, pool_closure, pool_at, element_at, pool_item,
+    EL_EMPTY, EL_SINGLE, EL_LEGACY, EL_FEATURE, EL_LIST, NO_POOL,
+}
+
+const MAX_POOLS: usize = 256
+const MAX_ELEMENTS: usize = 4096
+const MAX_SUB: usize = 6
+const NO_POOL: i32 = 0 - 1
+const EL_EMPTY: u8 = 0
+const EL_SINGLE: u8 = 1
+const EL_LEGACY: u8 = 2
+const EL_FEATURE: u8 = 3
+const EL_LIST: u8 = 4
+
+struct Element {
+    kind: u8,
+    terrain: bool,
+    tpl: i32,
+    proc: i32,
+    feature: i32,
+    nsub: usize,
+    sub: [i32; 6],
+}
+
+struct Pool {
+    name: i32,
+    fallback_name: i32,
+    fallback: i32,
+    n: usize,
+    cap: usize,
+    items: u64,
+}
+
+// Everything jigsaw assembly and placement read; immutable after loading.
+struct Lib {
+    root: str,
+    names: *mut st_names.Names,
+    states: *mut st_state.States,
+    tpls: *mut st_tpl.TplSet,
+    procs: *mut st_proc.ProcSet,
+    npools: usize,
+    pools: [Pool; 256],
+    nel: usize,
+    el: [Element; 4096],
+    failed: bool,
+}
+
+fn lib_new(root: str, names: *mut st_names.Names, states: *mut st_state.States) -> *mut Lib {
+    unsafe {
+        let l: *mut Lib = rt.heap_alloc(wgdf_graph.wg_size_of[Lib]()) as *mut Lib
+        rt.mem_set(l as u64, 0 as u8, wgdf_graph.wg_size_of[Lib]())
+        (*l).root = root
+        (*l).names = names
+        (*l).states = states
+        (*l).tpls = st_tpl.tpl_set_new()
+        (*l).procs = st_proc.proc_set_new()
+        return l
+    }
+}
+
+fn lib_free(l: *mut Lib) {
+    unsafe {
+        var i: usize = 0
+        while i < (*l).npools {
+            if (*l).pools[i].cap > 0 { rt.heap_free((*l).pools[i].items, (*l).pools[i].cap * 4) }
+            i = i + 1
+        }
+        st_tpl.tpl_set_free((*l).tpls)
+        st_proc.proc_set_free((*l).procs)
+        rt.heap_free(l as u64, wgdf_graph.wg_size_of[Lib]())
+    }
+}
+
+fn pool_at(l: *Lib, i: i32) -> *Pool {
+    unsafe { return &(*l).pools[i as usize] }
+}
+
+fn element_at(l: *Lib, i: i32) -> *Element {
+    unsafe { return &(*l).el[i as usize] }
+}
+
+// The k-th entry of the weighted template list.
+fn pool_item(p: *Pool, k: usize) -> i32 {
+    unsafe { return rt.ld32((*p).items, k) as i32 }
+}
+
+fn processors_of(l: *mut Lib, doc: *mut st_json.Doc, obj: u32) -> i32 {
+    unsafe {
+        let j: u32 = st_json.field(doc, obj, "processors")
+        if j == st_json.NONE { return st_proc.NO_LIST }
+        // Either the name of a processor list or the list itself.
+        if st_json.field(doc, j, "processors") != st_json.NONE {
+            return st_proc.proc_inline((*l).procs, doc, j, (*l).root, (*l).states, (*l).names)
+        }
+        let name: str = st_json.bare_field(doc, obj, "processors")
+        return st_proc.proc_load((*l).procs, (*l).root, name, (*l).states, (*l).names)
+    }
+}
+
+fn single_load(l: *mut Lib, doc: *mut st_json.Doc, obj: u32, e: *mut Element) -> bool {
+    unsafe {
+        (*e).tpl = st_tpl.tpl_load((*l).tpls, (*l).root, st_json.bare_field(doc, obj, "location"), (*l).states, (*l).names)
+        (*e).proc = processors_of(l, doc, obj)
+        return (*e).tpl >= 0 && (*e).proc >= st_proc.NO_LIST
+    }
+}
+
+fn element_body(l: *mut Lib, doc: *mut st_json.Doc, obj: u32, e: *mut Element) -> bool {
+    unsafe {
+        let kind: str = st_json.bare_field(doc, obj, "element_type")
+        if kind == "empty_pool_element" { return true }
+        (*e).terrain = st_json.bare_field(doc, obj, "projection") == "terrain_matching"
+        if kind == "single_pool_element" || kind == "legacy_single_pool_element" {
+            if kind == "single_pool_element" { (*e).kind = EL_SINGLE } else { (*e).kind = EL_LEGACY }
+            return single_load(l, doc, obj, e)
+        }
+        if kind == "feature_pool_element" {
+            (*e).kind = EL_FEATURE
+            (*e).feature = st_names.intern((*l).names, st_json.bare_field(doc, obj, "feature"))
+            return true
+        }
+        if kind != "list_pool_element" { return false }
+        (*e).kind = EL_LIST
+        let list: u32 = st_json.field(doc, obj, "elements")
+        (*e).nsub = st_json.count(doc, list)
+        if (*e).nsub > MAX_SUB { return false }
+        var i: usize = 0
+        while i < (*e).nsub {
+            let sub: i32 = element_load(l, doc, st_json.item(doc, list, i))
+            if sub < 0 { return false }
+            // A list element forces its projection onto its members.
+            (*l).el[sub as usize].terrain = (*e).terrain
+            (*e).sub[i] = sub
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn element_load(l: *mut Lib, doc: *mut st_json.Doc, obj: u32) -> i32 {
+    unsafe {
+        if (*l).nel >= MAX_ELEMENTS { return 0 - 1 }
+        let id: i32 = (*l).nel as i32
+        (*l).nel = (*l).nel + 1
+        let e: *mut Element = &(*l).el[id as usize]
+        (*e).kind = EL_EMPTY
+        (*e).proc = st_proc.NO_LIST
+        if !element_body(l, doc, obj, e) { return 0 - 1 }
+        return id
+    }
+}
+
+fn pool_push(p: *mut Pool, element: i32, weight: i32) {
+    unsafe {
+        let need: usize = (*p).n + (weight as usize)
+        if need > (*p).cap {
+            var cap: usize = (*p).cap * 2
+            if cap < need + 16 { cap = need + 16 }
+            let grown: u64 = rt.heap_alloc(cap * 4)
+            if (*p).cap > 0 {
+                rt.mem_copy(grown, (*p).items, (*p).n * 4)
+                rt.heap_free((*p).items, (*p).cap * 4)
+            }
+            (*p).items = grown
+            (*p).cap = cap
+        }
+        var k: i32 = 0
+        while k < weight {
+            rt.st32((*p).items, (*p).n, element as u32)
+            (*p).n = (*p).n + 1
+            k = k + 1
+        }
+    }
+}
+
+fn pool_read(l: *mut Lib, doc: *mut st_json.Doc, p: *mut Pool) -> bool {
+    unsafe {
+        let top: u32 = st_json.top(doc)
+        (*p).fallback_name = st_names.intern((*l).names, st_json.bare_field(doc, top, "fallback"))
+        let list: u32 = st_json.field(doc, top, "elements")
+        var i: usize = 0
+        while i < st_json.count(doc, list) {
+            let entry: u32 = st_json.item(doc, list, i)
+            let e: i32 = element_load(l, doc, st_json.field(doc, entry, "element"))
+            if e < 0 { return false }
+            pool_push(p, e, st_json.int_field(doc, entry, "weight", 1))
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn pool_load(l: *mut Lib, name: i32) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < (*l).npools {
+            if (*l).pools[i].name == name { return i as i32 }
+            i = i + 1
+        }
+        if (*l).npools >= MAX_POOLS { return NO_POOL }
+        var doc: st_json.Doc = st_json.doc_blank()
+        var result: i32 = NO_POOL
+        if st_json.doc_open((*l).root, "template_pool", st_names.name_of((*l).names, name), &doc) {
+            let p: *mut Pool = &(*l).pools[(*l).npools]
+            (*p).name = name
+            (*p).fallback = NO_POOL
+            if pool_read(l, &doc, p) {
+                result = (*l).npools as i32
+                (*l).npools = (*l).npools + 1
+            }
+        }
+        st_json.doc_close(&doc)
+        return result
+    }
+}
+
+// Pools named by the jigsaws of a pool's templates.
+fn load_targets(l: *mut Lib, pool: i32) -> bool {
+    unsafe {
+        let p: *Pool = pool_at(l, pool)
+        var k: usize = 0
+        while k < (*p).n {
+            let e: *Element = element_at(l, pool_item(p, k))
+            var at: *Element = e
+            if (*e).kind == EL_LIST { at = element_at(l, (*e).sub[0]) }
+            if (*at).kind == EL_SINGLE || (*at).kind == EL_LEGACY {
+                let t: *st_tpl.Tpl = st_tpl.tpl_at((*l).tpls, (*at).tpl)
+                var j: usize = 0
+                while j < (*t).njig {
+                    if pool_load(l, (*st_tpl.tpl_jig(t, j)).pool) == NO_POOL { return false }
+                    j = j + 1
+                }
+            }
+            k = k + 1
+        }
+        return true
+    }
+}
+
+// Loads `name` and every pool reachable from it. NO_POOL if any part is unsupported.
+fn pool_closure(l: *mut Lib, name: str) -> i32 {
+    unsafe {
+        let start: i32 = pool_load(l, st_names.intern((*l).names, name))
+        if start == NO_POOL { return NO_POOL }
+        var i: usize = 0
+        while i < (*l).npools {
+            let fallback: i32 = pool_load(l, (*l).pools[i].fallback_name)
+            if fallback == NO_POOL { return NO_POOL }
+            (*l).pools[i].fallback = fallback
+            if !load_targets(l, i as i32) { return NO_POOL }
+            i = i + 1
+        }
+        return start
+    }
+}
