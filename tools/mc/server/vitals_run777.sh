@@ -36,6 +36,7 @@ grep -aq 'Done (' "$W/van.log" || fail "vanilla did not start"
 grep -aq 'Done (' "$W/fir.log" || fail "firn did not start"
 # 777 has no /gamerule yet, so regeneration stays on: hunger goes first, and below 18 food nothing heals the damage.
 # The "data get" lines only answer on vanilla and are there to read in a kept recording.
+# Eating takes 32 ticks: the wait after "!use" covers a loaded server, and ends before the first regeneration tick (112).
 cat > "$W/script.txt" <<SCRIPT
 !loaded
 gamemode creative
@@ -51,7 +52,7 @@ damage Bot 7 minecraft:magic
 !wait 2000
 !mark eat
 !use
-!wait 2500
+!wait 4000
 data get entity Bot foodLevel
 !mark death
 damage Bot 100 minecraft:magic
