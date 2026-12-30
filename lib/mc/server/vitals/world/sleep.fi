@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/world/sleep.fi -- lying down in a bed, waking up, and skipping the night once enough players sleep
+// (vanilla ServerPlayer.startSleepInBed and SleepStatus).
+
+import std.rt
+import mc.mc_encode
+import mc.mc_sem
+import mc.server.sv_blocks
+import mc.server.sv_dim
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.ent.ent_meta
+import mc.server.vitals.gamerules
+import mc.server.vitals.viewers
+import mc.server.vitals.vitals_state
+import mc.server.vitals.spawn.block_props
+import mc.server.vitals.spawn.spawn_point
+import mc.server.vitals.world.daylight
+import mc.server.vitals.world.weather
+
+export { use_bed, wake, leave_bed, tick }
+
+const BED_REACH: f64 = 3.0
+const BED_REACH_UP: f64 = 2.0
+const MATTRESS: f64 = 0.6875
+const DEEP_SLEEP_TICKS: i32 = 100
+const DAY_TICKS: i64 = 24000
+const WAKE_ANIMATION: i64 = 2
+// Synced entity data index of the bed a living entity sleeps in.
+const META_SLEEPING_POS: i32 = 14
+const META_POSE: i32 = 6
+const POSE_SLEEPING: i32 = 2
+const POSE_STANDING: i32 = 0
+const MSG_OCCUPIED: str = "{\"translate\":\"block.minecraft.bed.occupied\"}"
+const MSG_TOO_FAR: str = "{\"translate\":\"block.minecraft.bed.too_far_away\"}"
+const MSG_OBSTRUCTED: str = "{\"translate\":\"block.minecraft.bed.obstructed\"}"
+const MSG_NO_SLEEP: str = "{\"translate\":\"block.minecraft.bed.no_sleep\"}"
+const MSG_SKIPPING: str = "{\"translate\":\"sleep.skipping_night\"}"
+const MSG_NOT_POSSIBLE: str = "{\"translate\":\"sleep.not_possible\"}"
+
+struct Bed {
+    x: i32,
+    y: i32,
+    z: i32,
+    // Towards the head end.
+    dx: i32,
+    dz: i32,
+}
+
+// The head half of the bed that was clicked.
+fn head_of(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> Bed {
+    let state: i32 = sv_blocks.block_get(srv, x, y, z)
+    var b: Bed = Bed { x: x, y: y, z: z, dx: 0, dz: 0 }
+    if block_props.prop_is(srv, state, "facing", "north") { b.dz = 0 - 1 }
+    if block_props.prop_is(srv, state, "facing", "south") { b.dz = 1 }
+    if block_props.prop_is(srv, state, "facing", "west") { b.dx = 0 - 1 }
+    if block_props.prop_is(srv, state, "facing", "east") { b.dx = 1 }
+    if block_props.prop_is(srv, state, "part", "foot") {
+        b.x = x + b.dx
+        b.z = z + b.dz
+    }
+    return b
+}
+
+fn action(srv: *mut sv_state.Server, s: *mut sv_state.Session, message: str) { sv_send.send_action_json(srv, s, message.p as u64, message.n) }
+
+// Value index 0 of a boolean property is "true".
+fn set_occupied(srv: *mut sv_state.Server, b: *mut Bed, occupied: bool) {
+    unsafe {
+        var value: i32 = 1
+        if occupied { value = 0 }
+        block_props.set_prop_at(srv, (*b).x, (*b).y, (*b).z, "occupied", value)
+        block_props.set_prop_at(srv, (*b).x - (*b).dx, (*b).y, (*b).z - (*b).dz, "occupied", value)
+    }
+}
+
+fn near(s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let dx: f64 = (*s).x - (x as f64 + 0.5)
+        let dy: f64 = (*s).y - y as f64
+        let dz: f64 = (*s).z - (z as f64 + 0.5)
+        return dx >= 0.0 - BED_REACH && dx <= BED_REACH && dy >= 0.0 - BED_REACH_UP && dy <= BED_REACH_UP && dz >= 0.0 - BED_REACH && dz <= BED_REACH
+    }
+}
+
+fn reachable(s: *mut sv_state.Session, b: *mut Bed) -> bool {
+    unsafe { return near(s, (*b).x, (*b).y, (*b).z) || near(s, (*b).x - (*b).dx, (*b).y, (*b).z - (*b).dz) }
+}
+
+fn obstructed(srv: *mut sv_state.Server, b: *mut Bed) -> bool {
+    unsafe { return !spawn_point.free(srv, (*b).x, (*b).y + 1, (*b).z) || !spawn_point.free(srv, (*b).x - (*b).dx, (*b).y + 1, (*b).z - (*b).dz) }
+}
+
+fn set_spawn(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut Bed) {
+    unsafe { spawn_point.set_and_tell(srv, s, (*b).x, (*b).y, (*b).z) }
+}
+
+fn lie_down(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut Bed) {
+    unsafe {
+        (*s).vit.sleeping = true
+        (*s).vit.sleep_ticks = 0
+        (*s).vit.bed_x = (*b).x
+        (*s).vit.bed_y = (*b).y
+        (*s).vit.bed_z = (*b).z
+        (*s).x = (*b).x as f64 + 0.5
+        (*s).y = (*b).y as f64 + MATTRESS
+        (*s).z = (*b).z as f64 + 0.5
+        var list: ent_meta.MetaList = ent_meta.meta_new()
+        ent_meta.meta_pose(&list, META_POSE, POSE_SLEEPING)
+        ent_meta.meta_opt_pos(&list, META_SLEEPING_POS, (*b).x, (*b).y, (*b).z)
+        viewers.send_meta(srv, s, viewers.AUDIENCE_ALL, &list)
+    }
+    set_occupied(srv, b, true)
+}
+
+// Right click on a bed in the overworld.
+fn use_bed(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) {
+    var b: Bed = head_of(srv, x, y, z)
+    let state: i32 = sv_blocks.block_get(srv, b.x, b.y, b.z)
+    if block_props.prop_is(srv, state, "occupied", "true") {
+        action(srv, s, MSG_OCCUPIED)
+    } else if !reachable(s, &b) {
+        action(srv, s, MSG_TOO_FAR)
+    } else if obstructed(srv, &b) {
+        action(srv, s, MSG_OBSTRUCTED)
+    } else {
+        set_spawn(srv, s, &b)
+        if daylight.is_day(srv) {
+            action(srv, s, MSG_NO_SLEEP)
+            return
+        }
+        lie_down(srv, s, &b)
+        if percentage(srv) > 100 { action(srv, s, MSG_NOT_POSSIBLE) }
+        announce(sv_state.srv_root(srv))
+    }
+}
+
+fn get_up(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "animation", WAKE_ANIMATION)
+    viewers.send(srv, s, viewers.AUDIENCE_ALL, mc_sem.SEM_PLAY_S2C_ENTITY_ANIMATION, &v)
+    rt.buf_free(&v)
+    var list: ent_meta.MetaList = ent_meta.meta_new()
+    ent_meta.meta_pose(&list, META_POSE, POSE_STANDING)
+    ent_meta.meta_no_pos(&list, META_SLEEPING_POS)
+    viewers.send_meta(srv, s, viewers.AUDIENCE_ALL, &list)
+}
+
+// Out of bed and standing beside it.
+fn wake(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        if !(*s).vit.sleeping { return }
+        (*s).vit.sleeping = false
+        var b: Bed = head_of(srv, (*s).vit.bed_x, (*s).vit.bed_y, (*s).vit.bed_z)
+        set_occupied(srv, &b, false)
+        get_up(srv, s)
+        var at: [f64; 3] = [(*s).x, (*s).y, (*s).z]
+        var spot: vitals_state.SpawnPoint = vitals_state.SpawnPoint { set: true, dim: (*s).dim, x: b.x, y: b.y, z: b.z }
+        if spawn_point.stand_spot(srv, &spot, &at) {
+            (*s).x = at[0]
+            (*s).y = at[1]
+            (*s).z = at[2]
+        }
+        let send: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, f32, f32, i64) -> bool = (*sv_ver.adapter_of(srv)).send_position_to
+        send(srv, s, (*s).x, (*s).y, (*s).z, (*s).yaw, (*s).pitch, 0)
+    }
+}
+
+// The player chose to get up.
+fn leave_bed(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe { if !(*s).vit.sleeping { return } }
+    wake(srv, s)
+    announce(sv_state.srv_root(srv))
+}
+
+struct Count {
+    active: i32,
+    sleeping: i32,
+    deep: i32,
+}
+
+fn count(root: *mut sv_state.Server) -> Count {
+    var c: Count = Count { active: 0, sleeping: 0, deep: 0 }
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        i = i + 1
+        unsafe {
+            if !(*s).used || !(*s).joined || (*s).closing || (*s).dim != sv_dim.DIM_OVERWORLD || (*s).gamemode == sv_ver.GM_SPECTATOR { continue }
+            c.active = c.active + 1
+            if (*s).vit.sleeping {
+                c.sleeping = c.sleeping + 1
+                if (*s).vit.sleep_ticks >= DEEP_SLEEP_TICKS { c.deep = c.deep + 1 }
+            }
+        }
+    }
+    return c
+}
+
+fn percentage(srv: *mut sv_state.Server) -> i32 {
+    unsafe { return gamerules.get(&(*sv_state.srv_root(srv)).rules, gamerules.PLAYERS_SLEEPING_PERCENTAGE) }
+}
+
+fn needed(root: *mut sv_state.Server, active: i32) -> i32 {
+    let n: i32 = (active * percentage(root) + 99) / 100
+    if n < 1 { return 1 }
+    return n
+}
+
+fn announce_text(out: *mut rt.Buf, sleeping: i32, wanted: i32) {
+    sv_send.push_str(out, "{\"translate\":\"sleep.players_sleeping\",\"with\":[{\"text\":\"")
+    rt.buf_push_dec_i64(out, sleeping as i64)
+    sv_send.push_str(out, "\"},{\"text\":\"")
+    rt.buf_push_dec_i64(out, wanted as i64)
+    sv_send.push_str(out, "\"}]}")
+}
+
+// Tells the overworld how many more sleepers the night needs.
+fn announce(root: *mut sv_state.Server) {
+    if percentage(root) > 100 { return }
+    let c: Count = count(root)
+    let wanted: i32 = needed(root, c.active)
+    var text: rt.Buf = rt.buf_new()
+    if c.sleeping >= wanted { sv_send.push_str(&text, MSG_SKIPPING) } else { announce_text(&text, c.sleeping, wanted) }
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        i = i + 1
+        unsafe { if (*s).used && (*s).joined && !(*s).closing && (*s).dim == sv_dim.DIM_OVERWORLD { sv_send.send_action_json(root, s, rt.buf_ptr(&text), rt.buf_len(&text)) } }
+    }
+    rt.buf_free(&text)
+}
+
+// A sleeper whose bed is gone or whose night is over gets up.
+fn sleeper_tick(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        if !(*s).vit.sleeping { return }
+        if (*s).vit.dead {
+            (*s).vit.sleeping = false
+            return
+        }
+        let bed: i32 = sv_blocks.block_get(srv, (*s).vit.bed_x, (*s).vit.bed_y, (*s).vit.bed_z)
+        if !block_props.name_ends(srv, bed, "_bed") || daylight.is_day(srv) {
+            wake(srv, s)
+        } else if (*s).vit.sleep_ticks < DEEP_SLEEP_TICKS {
+            (*s).vit.sleep_ticks = (*s).vit.sleep_ticks + 1
+        }
+    }
+}
+
+fn skip_night(root: *mut sv_state.Server) {
+    unsafe {
+        if gamerules.on(&(*root).rules, gamerules.DO_DAYLIGHT_CYCLE) {
+            let next: i64 = (*root).day_time + DAY_TICKS
+            (*root).day_time = next - next % DAY_TICKS
+        }
+        var i: usize = 0
+        while i < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(root, i)
+            i = i + 1
+            if (*s).used && (*s).joined && !(*s).closing { wake(sv_state.srv_dim(root, s), s) }
+        }
+        if gamerules.on(&(*root).rules, gamerules.DO_WEATHER_CYCLE) && weather.is_raining(root) { weather.reset(root) }
+    }
+}
+
+fn tick(root: *mut sv_state.Server) {
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        i = i + 1
+        unsafe { if (*s).used && (*s).joined && !(*s).closing { sleeper_tick(sv_state.srv_dim(root, s), s) } }
+    }
+    let c: Count = count(root)
+    if c.sleeping > 0 && percentage(root) <= 100 && c.deep >= needed(root, c.active) { skip_night(root) }
+}

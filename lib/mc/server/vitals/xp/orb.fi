@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/xp/orb.fi -- experience orbs: splitting, flying to players, merging and being collected (vanilla ExperienceOrb).
+// object_data is the value of one orb, count how many merged into it, data the followed session slot + 1.
+
+import std.math
+import std.rt
+import std.text
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_ver
+import mc.server.ent.ent_fluid
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_physics
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.vitals.xp.experience
+
+export { KIND_XP_ORB, orb_kind, award }
+
+// Entity kind ids 5 to 15 belong to vitals.
+const KIND_XP_ORB: i32 = 5
+const SIZE: f64 = 0.5
+const RANGE_CHUNKS: i32 = 6
+const INTERVAL: i32 = 20
+const GRAVITY: f64 = 0.03
+const DRAG: f64 = 0.98
+const LIFETIME: i32 = 6000
+const SCAN_EVERY: i32 = 20
+const FOLLOW_DISTANCE: f64 = 8.0
+const FOLLOW_PULL: f64 = 0.1
+const MERGE_GROUPS: i32 = 40
+const PLAYER_EYE: f64 = 1.62
+const PICKUP_DELAY_TICKS: i32 = 2
+const SPLIT: str = "2477 1237 617 307 149 73 37 17 7 3 1"
+
+// The largest orb size not above `amount`.
+fn split_value(amount: i32) -> i32 {
+    var i: usize = 0
+    while i < 11 {
+        let size: i32 = text.int32(text.field(SPLIT, " ", i))
+        if amount >= size { return size }
+        i = i + 1
+    }
+    return 1
+}
+
+fn is_orb(e: *mut ent_table.Entity) -> bool { unsafe { return (*e).used && !(*e).dead && (*e).kind == KIND_XP_ORB } }
+
+// Orbs of one value merge only within the same id group, so a pile never collapses into a single orb.
+fn same_group(e: *mut ent_table.Entity, group: i32, value: i32) -> bool {
+    unsafe { return is_orb(e) && ((*e).eid - group) % MERGE_GROUPS == 0 && (*e).object_data == value }
+}
+
+fn merge_into_existing(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, value: i32) -> bool {
+    unsafe {
+        let group: i32 = (ent_table.rng_unit(&(*srv).ents) * MERGE_GROUPS as f64) as i32
+        var i: usize = 0
+        while i < ent_table.TABLE_CAP {
+            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            i = i + 1
+            if !same_group(e, group, value) || math.fabs((*e).x - x) > 0.5 + SIZE / 2.0 || math.fabs((*e).z - z) > 0.5 + SIZE / 2.0 || math.fabs((*e).y - y) > 0.5 + SIZE { continue }
+            (*e).count = (*e).count + 1
+            (*e).age = 0
+            return true
+        }
+        return false
+    }
+}
+
+fn spawn_one(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, value: i32) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, KIND_XP_ORB, x, y, z, (ent_table.rng_unit(t) * 360.0) as f32)
+        if e as u64 == 0 as u64 { return }
+        (*e).vx = (ent_table.rng_unit(t) * 0.2 - 0.1) * 2.0
+        (*e).vy = ent_table.rng_unit(t) * 0.4
+        (*e).vz = (ent_table.rng_unit(t) * 0.2 - 0.1) * 2.0
+        (*e).object_data = value
+        (*e).count = 1
+    }
+}
+
+fn award(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, amount: i32) {
+    var left: i32 = amount
+    while left > 0 {
+        let value: i32 = split_value(left)
+        left = left - value
+        if !merge_into_existing(srv, x, y, z, value) { spawn_one(srv, x, y, z, value) }
+    }
+}
+
+fn can_take(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    unsafe { return sv_state.session_in(srv, s) && (*s).gamemode != sv_ver.GM_SPECTATOR && !(*s).vit.dead && (*s).health > 0.0f }
+}
+
+fn distance_sq(s: *mut sv_state.Session, e: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        let dx: f64 = (*s).x - (*e).x
+        let dy: f64 = (*s).y - (*e).y
+        let dz: f64 = (*s).z - (*e).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+// Slot + 1 of the nearest player in reach, 0 for none.
+fn nearest(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> u64 {
+    var best: f64 = FOLLOW_DISTANCE * FOLLOW_DISTANCE
+    var found: u64 = 0
+    var j: usize = 0
+    while j < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, j)
+        if can_take(srv, s) && distance_sq(s, e) < best {
+            best = distance_sq(s, e)
+            found = (j + 1) as u64
+        }
+        j = j + 1
+    }
+    return found
+}
+
+fn absorb_neighbours(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var i: usize = 0
+        while i < ent_table.TABLE_CAP {
+            let o: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            i = i + 1
+            if o as u64 == e as u64 || !same_group(o, (*e).eid, (*e).object_data) { continue }
+            if math.fabs((*o).x - (*e).x) >= 1.0 || math.fabs((*o).z - (*e).z) >= 1.0 || math.fabs((*o).y - (*e).y) >= 1.0 { continue }
+            (*e).count = (*e).count + (*o).count
+            if (*o).age < (*e).age { (*e).age = (*o).age }
+            (*o).dead = true
+        }
+    }
+}
+
+fn follow(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).data == 0 { return }
+        let s: *mut sv_state.Session = sv_state.session_at(srv, ((*e).data - 1) as usize)
+        if !can_take(srv, s) {
+            (*e).data = 0
+            return
+        }
+        let dx: f64 = (*s).x - (*e).x
+        let dy: f64 = (*s).y + PLAYER_EYE / 2.0 - (*e).y
+        let dz: f64 = (*s).z - (*e).z
+        let far: f64 = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if far >= FOLLOW_DISTANCE || far < 0.0001 { return }
+        let near: f64 = 1.0 - far / FOLLOW_DISTANCE
+        let pull: f64 = near * near * FOLLOW_PULL / far
+        (*e).vx = (*e).vx + dx * pull
+        (*e).vy = (*e).vy + dy * pull
+        (*e).vz = (*e).vz + dz * pull
+    }
+}
+
+fn accelerate(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).water_depth > 0.0 {
+            (*e).vx = (*e).vx * 0.99
+            (*e).vz = (*e).vz * 0.99
+            if (*e).vy < 0.06 { (*e).vy = (*e).vy + 0.0005 }
+        } else {
+            (*e).vy = (*e).vy - GRAVITY
+        }
+        if (*e).lava_depth <= 0.0 { return }
+        let t: *mut ent_table.Table = &(*srv).ents
+        (*e).vx = (ent_table.rng_unit(t) - ent_table.rng_unit(t)) * 0.2
+        (*e).vy = 0.2
+        (*e).vz = (ent_table.rng_unit(t) - ent_table.rng_unit(t)) * 0.2
+    }
+}
+
+fn fly(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        ent_physics.entity_move(srv, e, 0.0)
+        var f: f64 = DRAG
+        if (*e).on_ground { f = ent_physics.ground_friction(srv, e) * DRAG }
+        (*e).vx = (*e).vx * f
+        (*e).vy = (*e).vy * DRAG
+        (*e).vz = (*e).vz * f
+        if (*e).on_ground { (*e).vy = (*e).vy * (0.0 - 0.9) }
+    }
+}
+
+// The player's box grown by one block sideways and half a block up and down reaches the orb.
+fn touches(s: *mut sv_state.Session, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let reach: f64 = 0.3 + 1.0 + SIZE / 2.0
+        if math.fabs((*e).x - (*s).x) >= reach || math.fabs((*e).z - (*s).z) >= reach { return false }
+        return (*e).y < (*s).y + 1.8 + 0.5 && (*e).y + SIZE > (*s).y - 0.5
+    }
+}
+
+// One orb of the pile goes to a touching player; mending needs item damage, which stacks do not carry yet.
+fn try_collect(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var j: usize = 0
+        while j < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, j)
+            j = j + 1
+            if !can_take(srv, s) || (*s).vit.xp_delay > 0 || !touches(s, e) { continue }
+            (*s).vit.xp_delay = PICKUP_DELAY_TICKS
+            ent_track.track_collect(srv, e, s, 1)
+            experience.give_points(srv, s, (*e).object_data)
+            (*e).count = (*e).count - 1
+            if (*e).count <= 0 { (*e).dead = true }
+            return
+        }
+    }
+}
+
+fn orb_tick(ctx: u64, e: *mut ent_table.Entity) {
+    unsafe {
+        let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+        ent_fluid.fluid_drift(srv, e)
+        accelerate(srv, e)
+        if (*e).age % SCAN_EVERY == 0 {
+            (*e).data = nearest(srv, e)
+            absorb_neighbours(srv, e)
+        }
+        follow(srv, e)
+        fly(srv, e)
+        (*e).age = (*e).age + 1
+        if (*e).age >= LIFETIME { (*e).dead = true }
+        if !(*e).dead { try_collect(srv, e) }
+    }
+}
+
+// Orbs have their own spawn packet where the version knows one; false leaves it to the generic packet.
+fn send_spawn(srv: u64, s: u64, e: *mut ent_table.Entity) -> bool {
+    var v: rt.Buf = rt.buf_new()
+    unsafe {
+        mc_encode.vals_i64(&v, "entityId", (*e).eid as i64)
+        mc_encode.vals_f64(&v, "x", (*e).x)
+        mc_encode.vals_f64(&v, "y", (*e).y)
+        mc_encode.vals_f64(&v, "z", (*e).z)
+        mc_encode.vals_i64(&v, "count", (*e).object_data as i64)
+    }
+    let sent: bool = sv_send.send_vals(srv as *mut sv_state.Server, s as *mut sv_state.Session, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_SPAWN_EXPERIENCE_ORB, &v)
+    rt.buf_free(&v)
+    return sent
+}
+
+fn orb_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, SIZE, SIZE)
+    k.range_chunks = RANGE_CHUNKS
+    k.interval = INTERVAL
+    k.persist = false
+    k.tick = orb_tick
+    k.spawn = send_spawn
+    return k
+}

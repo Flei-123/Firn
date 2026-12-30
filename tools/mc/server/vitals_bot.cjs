@@ -25,6 +25,9 @@ function damageNames(codec) {
   return names
 }
 
+// minecraft-protocol hands a long over as its two halves.
+const signed64 = ([high, low]) => Number(BigInt.asIntN(64, (BigInt(high) << 32n) | BigInt(low >>> 0)))
+
 function recorder(client, data, res) {
   let me = null
   let types = {}
@@ -42,6 +45,7 @@ function recorder(client, data, res) {
     system_chat: (d) => {
       const key = translateKey(d.content)
       if (key.startsWith('death.')) rec('deathchat', { key })
+      else if (key.startsWith('block.minecraft.') || key.startsWith('sleep.')) rec('notice', { key })
       else if (res.chatLog) res.chatLog.push(d.content)
     },
     respawn: () => rec('respawn', {}),
@@ -55,15 +59,21 @@ function recorder(client, data, res) {
         rec('speed', { speed: Math.round(speed * 1e5) / 1e5 })
       }
     },
+    // What a death leaves behind: how many item entities appear and what the orbs are worth together.
+    spawn_entity: (d) => { if (res.watchDrops && d.type === data.entitiesByName.item.id) rec('item', {}) },
+    spawn_entity_experience_orb: (d) => { if (res.watchDrops) rec('orb', { value: d.count }) },
+    update_time: (d) => { res.time = signed64(d.time) },
+    animation: (d) => { if (d.entityId === me) rec('anim', { animation: d.animation }) },
     game_state_change: (d) => rec('state', { reason: d.reason, value: d.gameMode }),
     entity_metadata: (d) => {
       if (d.entityId !== me) return
       // A reset is about the respawn; how far the breath had recovered by then is timing.
+      for (const m of d.metadata) if (m.key === 6 && res.watchPose) rec('pose', { pose: m.value })
       for (const m of d.metadata) if (m.key === 1 && res.current && res.current.name !== 'reset') rec('air', { air: m.value })
     },
     // Relative to the bot, which the two servers spawn in different spots.
-    block_change: (d) => res.watchBlocks && rec('block', { x: d.location.x - Math.floor(res.pos.x), y: d.location.y - Math.floor(res.pos.y), z: d.location.z - Math.floor(res.pos.z), state: d.type }),
-    block_break_animation: (d) => rec('crack', { stage: d.destroyStage }),
+    // The floor below is left out: grass there decays at random.
+    block_change: (d) => res.watchBlocks && d.location.y >= Math.floor(res.pos.y) && rec('block', { x: d.location.x - Math.floor(res.pos.x), y: d.location.y - Math.floor(res.pos.y), z: d.location.z - Math.floor(res.pos.z), state: d.type }),
     sound_effect: (d) => {
       // soundId is the 0 based registry id, the name table counts from 1.
       const name = d.sound.data ? d.sound.data.soundName : (soundNames[d.sound.soundId + 1] || {}).name
@@ -82,6 +92,27 @@ function api(client, data, res) {
     sleep,
     async cmd(text, after = 300) { client.chat('/' + text); await sleep(after) },
     watch(flag, on) { res[flag] = on },
+    // A second player next to the bot: some things the server only shows to others.
+    async observer(name) {
+      const eye = mc.createClient({ ...res.server, username: name, auth: 'offline', version: '1.20.1', hideErrors: true })
+      eye.on('position', (d) => eye.write('teleport_confirm', { teleportId: d.teleportId }))
+      eye.on('block_break_animation', (d) => { if (res.current) res.current.events.push({ k: 'crack', t: Date.now() - res.t0, stage: d.destroyStage }) })
+      await sleep(3000)
+    },
+    // Whether the sun stands still and whether it is early morning, from the last time packet.
+    clock() {
+      const frozen = res.time < 0
+      if (res.current) res.current.events.push({ k: 'clock', t: Date.now() - res.t0, frozen, morning: Math.abs(res.time) % 24000 < 1000 })
+    },
+    // Block coordinates relative to where the bot stands now.
+    rebase() { res.base = { x: Math.floor(res.pos.x), y: Math.floor(res.pos.y), z: Math.floor(res.pos.z) } },
+    at(x, y, z) { const p = block(x, y, z); return `${p.x} ${p.y} ${p.z}` },
+    // Records whether the server put the bot next to a block; the exact spot differs between servers.
+    near(name, x, y, z, reach) {
+      const p = block(x, y, z)
+      const near = Math.abs(res.pos.x - p.x - 0.5) <= reach && Math.abs(res.pos.z - p.z - 0.5) <= reach
+      if (res.current) res.current.events.push({ k: 'near', t: Date.now() - res.t0, name, near })
+    },
     async mark(name) { res.current = { name, events: [] }; res.sections.push(res.current) },
     async move(x, y, z, onGround = true, after = 100) {
       res.pos = at(x, y, z)
@@ -127,7 +158,8 @@ function run(scenario, limitMs) {
   const [host, portArg] = process.argv.slice(2)
   const data = require(path.join(root, 'minecraft-data'))('1.20.1')
   const res = { chatLog: [], sections: [], errors: [], kicked: null, t0: 0, base: null, pos: null }
-  const client = mc.createClient({ host, port: parseInt(portArg, 10), username: NAME, auth: 'offline', version: '1.20.1', hideErrors: true })
+  res.server = { host, port: parseInt(portArg, 10) }
+  const client = mc.createClient({ ...res.server, username: NAME, auth: 'offline', version: '1.20.1', hideErrors: true })
   let started = false
   let done = false
   const finish = () => {

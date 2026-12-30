@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/world/lightning.fi -- thunderstorm strikes and the lightning bolt entity (vanilla ServerLevel.tickChunk, LightningBolt).
+
+import std.math
+import mc.server.rs.rs_core
+import mc.server.sv_blocks
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.vitals.damage
+import mc.server.vitals.damage_kind
+import mc.server.vitals.env.fire
+import mc.server.vitals.world.weather
+
+export { KIND_LIGHTNING, lightning_kind, strike_at, tick }
+
+// Entity kind ids 5 to 15 belong to vitals.
+const KIND_LIGHTNING: i32 = 7
+const LIFE_TICKS: i32 = 2
+const STRIKE_DAMAGE: f32 = 5.0f
+const BURN_SECONDS: i32 = 8
+const REACH: f64 = 3.0
+const REACH_UP: f64 = 9.0
+// One strike per loaded chunk in this many ticks of thunder.
+const CHANCE: i32 = 100000
+const CHUNK_RADIUS: i32 = 8
+const TOP_Y: i32 = 319
+const BOTTOM_Y: i32 = 0 - 64
+
+fn in_box(e: *mut ent_table.Entity, s: *mut sv_state.Session) -> bool {
+    unsafe {
+        let dy: f64 = (*s).y - (*e).y
+        return math.fabs((*s).x - (*e).x) <= REACH && math.fabs((*s).z - (*e).z) <= REACH && dy >= 0.0 - REACH && dy <= REACH_UP
+    }
+}
+
+fn hit_players(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        i = i + 1
+        if !sv_state.session_in(srv, s) || !in_box(e, s) || !damage.is_alive(s) { continue }
+        if damage.hurt_player(srv, s, damage_kind.LIGHTNING_BOLT, STRIKE_DAMAGE, 0 as u64 as *mut ent_table.Entity) { fire.ignite_for(s, BURN_SECONDS) }
+    }
+}
+
+fn bolt_tick(ctx: u64, e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).age == 0 { hit_players(ctx as *mut sv_state.Server, e) }
+        (*e).age = (*e).age + 1
+        if (*e).age > LIFE_TICKS { (*e).dead = true }
+    }
+}
+
+fn lightning_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, 0.0, 0.0)
+    k.range_chunks = 16
+    k.sends_velocity = false
+    k.persist = false
+    k.tick = bolt_tick
+    return k
+}
+
+fn strike_at(srv: *mut sv_state.Server, x: f64, y: f64, z: f64) -> bool {
+    return ent_spawn.spawn_entity(srv, KIND_LIGHTNING, x, y, z, 0.0f) as u64 != 0 as u64
+}
+
+// Height above the highest block of a column.
+fn surface(srv: *mut sv_state.Server, x: i32, z: i32) -> i32 {
+    var y: i32 = TOP_Y
+    while y > BOTTOM_Y && sv_blocks.block_get(srv, x, y, z) == 0 { y = y - 1 }
+    return y + 1
+}
+
+fn strike_in(srv: *mut sv_state.Server, cx: i32, cz: i32) {
+    unsafe {
+        let x: i32 = cx * 16 + rs_core.rs_random(&(*srv).rs, 16)
+        let z: i32 = cz * 16 + rs_core.rs_random(&(*srv).rs, 16)
+        strike_at(srv, x as f64 + 0.5, surface(srv, x, z) as f64, z as f64 + 0.5)
+    }
+}
+
+// Every chunk around a player rolls the dice.
+fn storm_around(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    var cx: i32 = 0
+    var cz: i32 = 0
+    unsafe {
+        cx = math.floor((*s).x / 16.0) as i32
+        cz = math.floor((*s).z / 16.0) as i32
+    }
+    var dx: i32 = 0 - CHUNK_RADIUS
+    while dx <= CHUNK_RADIUS {
+        var dz: i32 = 0 - CHUNK_RADIUS
+        while dz <= CHUNK_RADIUS {
+            unsafe { if rs_core.rs_random(&(*srv).rs, CHANCE) == 0 { strike_in(srv, cx + dx, cz + dz) } }
+            dz = dz + 1
+        }
+        dx = dx + 1
+    }
+}
+
+fn tick(root: *mut sv_state.Server) {
+    if !weather.is_raining(root) || !weather.is_thundering(root) { return }
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        i = i + 1
+        unsafe { if (*s).used && (*s).joined && !(*s).closing && (*s).dim == sv_dim.DIM_OVERWORLD { storm_around(sv_state.srv_dim(root, s), s) } }
+    }
+}

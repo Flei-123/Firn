@@ -15,6 +15,16 @@ function byKind(section) {
     if (k === 'xp' && v.level === 0 && v.total === 0) continue
     ;(out[k] = out[k] || []).push(v)
   }
+  // A bar resent unchanged carries no news either.
+  if (out.xp) out.xp = out.xp.filter((v, i) => i === 0 || JSON.stringify(v) !== JSON.stringify(out.xp[i - 1]))
+  // Weather fades over 100 ticks; where each level ends up is what counts.
+  if (out.state) out.state = out.state.filter((v, i) => (v.reason !== 7 && v.reason !== 8) || !out.state.slice(i + 1).some((w) => w.reason === v.reason))
+  // Orbs appear in any order; only their values matter.
+  if (out.orb) out.orb.sort((a, b) => a.value - b.value)
+  // Collecting happens in whatever order the orbs arrive; the end state counts.
+  if (section.name === 'collect' && out.xp) out.xp = [out.xp[out.xp.length - 1]]
+  // How far cracks got depends on tick phases; where they started and ended does not.
+  if (out.crack) out.crack = [out.crack[0], { stage: out.crack[out.crack.length - 1].stage < 0 ? -1 : 'growing' }]
   if (out.air) out.air = [{ air: Math.min(...out.air.map((a) => a.air)) }, out.air[out.air.length - 1]]
   return out
 }

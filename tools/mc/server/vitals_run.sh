@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/server/vitals_run.sh [damage|hazard|hunger] -- the player's body against vanilla 1.20.1: the same bot runs on both servers and what each
+# tools/mc/server/vitals_run.sh [damage|hazard|hunger|death|dig|world] -- the player's body against vanilla 1.20.1: the same bot runs on both servers and what each
 # tells it (health, damage, death, effects, sounds, ...) is compared per scenario. VITALS_KEEP=<dir> keeps the recordings.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -11,7 +11,7 @@ JAVA=${MC_JAVA:-java}
 TOOLS="$REPO/tools/mc/server"
 STAGE=${1:-damage}
 BOT="$TOOLS/bot_$STAGE.cjs"
-[ -f "$BOT" ] || { echo "usage: vitals_run.sh [damage|hazard|hunger]"; exit 2; }
+[ -f "$BOT" ] || { echo "usage: vitals_run.sh [damage|hazard|hunger|death|dig|world]"; exit 2; }
 W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
@@ -19,7 +19,12 @@ trap cleanup EXIT
 ERR=0
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 VPORT=$(free_port); FPORT=$(free_port)
-$FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
+# VITALS_SRV=<binary> tests an already built server, so the tree may change while the gate runs.
+if [ -n "${VITALS_SRV:-}" ]; then
+    cp "$VITALS_SRV" "$W/mcsrv"
+else
+    $FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
+fi
 mkdir -p "$W/vanilla"
 cat > "$W/vanilla/server.properties" <<PROPS
 online-mode=false
@@ -57,6 +62,7 @@ echo "vanilla:"; node "$TOOLS/check_vitals.cjs" "$W/vanilla.json" || ERR=1
 echo "firn vs vanilla:"; node "$TOOLS/check_vitals.cjs" "$W/firn.json" "$W/vanilla.json" || ERR=1
 echo "negative control (skewed reference must fail):"
 if node "$TOOLS/check_vitals.cjs" "$W/firn.json" "$W/vanilla.json" wrong >/dev/null; then echo "  FAIL  skew not detected"; ERR=1; else echo "  ok    skew detected"; fi
+# A loaded vanilla server can hang in its shutdown; the exit trap kills it.
 echo stop >&3
-wait $VPID 2>/dev/null
+for i in $(seq 1 60); do kill -0 "$VPID" 2>/dev/null || break; sleep 1; done
 exit $ERR
