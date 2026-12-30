@@ -11,6 +11,6 @@ Shared helpers for the node bots of the Minecraft gates.
   socket. Test: `node tools/mc/botlib/fence_test.cjs` (run by `tools/mc/run.sh`).
 - `arrivals.cjs`: `Arrivals.after(action)`, waits for the respawn and the position of a dimension change. Used by
   `tools/mc/wgen/pkt_bot*.cjs` and `portal_bot*.cjs`. Test: `node tools/mc/botlib/arrivals_test.cjs`.
-- `server_tick.cjs`: `createTick(wire, ...)`, one server tick per acknowledged "stop digging". Used by the placement,
-  redstone, fluid and container bots (`tools/mc/server/{place_bot,rs_bot_common,box_wire763,box_wire777}.cjs`) to time
-  block behaviour in ticks, not milliseconds.
+- `server_tick.cjs`: server time as seen from the block acknowledgements, so bots time block behaviour in ticks, not
+  milliseconds. `createTick` waits one tick (`tools/mc/server/{place_bot,box_wire763,box_wire777}.cjs`);
+  `createTickCounter` counts ticks for event times (`tools/mc/server/rs_bot_common.cjs`, redstone and fluid).
