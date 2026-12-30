@@ -56,7 +56,6 @@ if [ "$TARGET" = windows ]; then
     EXT=.exe
     ART=exe
     PLATFORM=windows-x86_64
-    export WINEPREFIX=${WINEPREFIX:-/root/.wine-firn} WINEDEBUG=-all
     TARGETFLAGS="--target=x86_64-windows"
 else
     EXT=""
@@ -74,6 +73,12 @@ cleanup() {
     rm -rf "$W"
 }
 trap cleanup EXIT
+if [ "$TARGET" = windows ]; then
+    # A prefix of its own: cleanup stops the wineserver, which other runs may be using.
+    export WINEPREFIX="$W/wineprefix" WINEDEBUG=-all
+    . tools/fui/wineboot.sh
+    wine_boot || exit 1
+fi
 
 PASS=0
 FAIL=0

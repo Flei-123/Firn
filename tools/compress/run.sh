@@ -73,7 +73,8 @@ if [ -z "$WINE" ]; then
     done
 fi
 if [ -n "$WINE" ] && command -v x86_64-w64-mingw32-ld >/dev/null 2>&1; then
-    export WINEPREFIX=${WINEPREFIX:-${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.wine-firn}
+    # A prefix of its own: the section stops the wineserver, which other runs may be using.
+    export WINEPREFIX="$W/wineprefix"
     export WINEDEBUG=${WINEDEBUG:--all}
     if "$FIRNC" --target=x86_64-windows --opt-level=dev-fast -o "$W/probe_win.exe" tools/compress/probe.fi > "$W/probe_win.log" 2>&1; then
         # CHECK_QUICK=3 and decode+encode only: a smoke test of the platform seam (files, descriptors,
@@ -84,12 +85,11 @@ if [ -n "$WINE" ] && command -v x86_64-w64-mingw32-ld >/dev/null 2>&1; then
         WJ=${WINE_JOBS:-2}
         # The real cost: wine starts a fresh wineserver (plus wineboot, services) for EVERY probe
         # run and tears it down afterwards (~4-5 s each, 0.4 s with a warm server). Keep one
-        # persistent server for the whole section and stop it again at the end. Wine stages share
-        # ~/.wine-firn and never run in parallel with each other, so killing it here is safe.
+        # persistent server for the whole section and stop it again at the end.
         wineserver -p 2>/dev/null || true
         # warm up ONCE before the parallel jobs: two cold starts at the same time raced on the
         # first process (a 120 s TIMEOUT on the very first probe run was seen)
-        timeout 120 "$WINE" cmd /c exit >/dev/null 2>&1 || true
+        . tools/fui/wineboot.sh && wine_boot || exit 1
         trap 'wineserver -k 2>/dev/null || true; rm -rf "$W"' EXIT
         FMTS=(lz4 zstd xz lzma bz2 br gz auto)
         WPIDS=()
