@@ -44,19 +44,19 @@
 .Lstk_chain:
     test rax, rax
     jz .Lstk_physical
-    lea rax, [rax+rax*4]
+    shl rax, 4
     lea rsi, [rip + .Lstk_ctx]
-    lea rax, [rsi+rax*2-10]
+    lea rax, [rsi+rax-16]
     mov qword ptr [rbp-128], rax
-    movzx eax, word ptr [rax+4]
+    mov eax, dword ptr [rax+4]
     call .Lstk_string
     call .Lstk_emit
     mov rsi, qword ptr [rbp-128]
     mov eax, dword ptr [rsi]
     mov qword ptr [rbp-112], rax
-    movzx eax, word ptr [rsi+6]
+    mov eax, dword ptr [rsi+8]
     mov qword ptr [rbp-120], rax
-    movzx eax, word ptr [rsi+8]
+    mov eax, dword ptr [rsi+12]
     jmp .Lstk_chain
 .Lstk_physical:
     mov rdi, qword ptr [rbp-72]
