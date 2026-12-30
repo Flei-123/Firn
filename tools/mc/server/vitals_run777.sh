@@ -27,7 +27,8 @@ fi
 mkdir -p "$W/van" "$W/fir"
 cp "$JAR" "$W/van/server.jar"; echo "eula=true" > "$W/van/eula.txt"; echo "$OPS" > "$W/van/ops.json"; echo "$OPS" > "$W/fir/ops.json"
 VPORT=$(free_port); FPORT=$(free_port)
-printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=survival\ndifficulty=easy\nlevel-type=minecraft\\:flat\nview-distance=4\nspawn-protection=0\nwhite-list=false\nenforce-whitelist=false\nspawn-monsters=false\n' "$VPORT" > "$W/van/server.properties"
+printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\ndifficulty=easy\nlevel-type=minecraft\\:flat\nview-distance=4\nspawn-protection=0\nwhite-list=false\nenforce-whitelist=false\nspawn-monsters=false\n' "$VPORT" > "$W/van/server.properties"
+echo 'gamemode=creative' > "$W/fir/server.properties"
 mkfifo "$W/vin" "$W/fin"; exec 3<>"$W/vin"; exec 4<>"$W/fin"
 ( cd "$W/van" && exec "$JAVA" -Xmx1G -jar server.jar nogui < "$W/vin" > "$W/van.log" 2>&1 ) & PIDS="$PIDS $!"
 ( cd "$W/fir" && exec "$W/fmc" nogui --protocol 777 --port "$FPORT" < "$W/fin" > "$W/fir.log" 2>&1 ) & PIDS="$PIDS $!"
@@ -36,10 +37,10 @@ grep -aq 'Done (' "$W/van.log" || fail "vanilla did not start"
 grep -aq 'Done (' "$W/fir.log" || fail "firn did not start"
 # 777 has no /gamerule yet, so regeneration stays on: hunger goes first, and below 18 food nothing heals the damage.
 # The "data get" lines only answer on vanilla and are there to read in a kept recording.
-# Eating takes 32 ticks: the wait after "!use" covers a loaded server, and ends before the first regeneration tick (112).
+# Players join in creative: a creative slot packet sent right after "/gamemode creative" can overtake the command on a loaded
+# server and is then dropped, so there is no mode switch before "!give".
 cat > "$W/script.txt" <<SCRIPT
 !loaded
-gamemode creative
 !give $HOTBAR $BREAD_ID
 data get entity Bot Inventory
 gamemode survival
@@ -52,7 +53,7 @@ damage Bot 7 minecraft:magic
 !wait 2000
 !mark eat
 !use
-!wait 4000
+!wait 2500
 data get entity Bot foodLevel
 !mark death
 damage Bot 100 minecraft:magic
