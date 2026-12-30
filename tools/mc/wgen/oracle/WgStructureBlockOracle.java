@@ -38,7 +38,7 @@ public class WgStructureBlockOracle {
             "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
     static final int REFERENCE_RADIUS = 8;
 
-    record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot) {}
+    record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
 
     static final class Totals {
         int chunks;
@@ -48,6 +48,8 @@ public class WgStructureBlockOracle {
         long wrong;
         int containers;
         int wrongContainers;
+        int entities;
+        int wrongEntities;
         // Differences per "chunk kind vanilla>firn", to tell one cause from another.
         final Map<String, Integer> kinds = new TreeMap<>();
     }
@@ -145,14 +147,16 @@ public class WgStructureBlockOracle {
             for (StructureStart start : w.references(at, s -> true)) seen.add(describe(vanilla, dump.seed, start));
             compare(dump, WgFeatures.last, totals);
             compareLoot(dump, WgFeatures.last, totals);
+            if (!terrain) compareEntities(dump, w, totals);
         }
         seen.forEach(System.out::println);
         totals.kinds.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed()).limit(30)
                 .forEach(e -> System.out.println("KIND " + e.getValue() + " " + e.getKey()));
         System.out.println("chunks " + totals.chunks + " blocks " + totals.blocks + " structure_blocks "
                 + totals.structureBlocks + " reduced_name_matches " + totals.relaxed + " wrong " + totals.wrong
-                + " containers " + totals.containers + " wrong_containers " + totals.wrongContainers);
-        System.exit(totals.wrong == 0 && totals.wrongContainers == 0 && totals.chunks > 0 ? 0 : 1);
+                + " containers " + totals.containers + " wrong_containers " + totals.wrongContainers
+                + " entities " + totals.entities + " wrong_entities " + totals.wrongEntities);
+        System.exit(totals.wrong == 0 && totals.wrongContainers == 0 && totals.wrongEntities == 0 && totals.chunks > 0 ? 0 : 1);
     }
 
     static String describe(WgVanilla vanilla, long seed, StructureStart start) {
@@ -170,10 +174,12 @@ public class WgStructureBlockOracle {
             String[] p = line.split(" ");
             if (p[0].equals("chunk")) {
                 current = new Dump(Long.parseLong(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]),
-                        new ArrayList<>(), new TreeSet<>());
+                        new ArrayList<>(), new TreeSet<>(), new ArrayList<>());
                 dumps.add(current);
             } else if (p[0].equals("loot")) {
                 current.loot.add(line.substring(5));
+            } else if (p[0].equals("entity")) {
+                current.entities.add(line.substring(7));
             } else if (current != null) {
                 current.columns.add(line);
             }
@@ -249,7 +255,7 @@ public class WgStructureBlockOracle {
             var tag = box.saveWithoutMetadata();
             if (!tag.contains("LootTable")) continue;
             want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + tag.getLong("LootTableSeed") + " "
-                    + tag.getString("LootTable"));
+                    + new ResourceLocation(tag.getString("LootTable")).getPath());
         }
         Set<String> got = new TreeSet<>();
         for (String line : dump.loot) if (line.split(" ").length == 5) got.add(line);
@@ -257,5 +263,26 @@ public class WgStructureBlockOracle {
         if (want.equals(got)) return;
         totals.wrongContainers++;
         System.out.println("WRONG loot " + dump.cx + " " + dump.cz + " vanilla=" + want + " firn=" + got);
+    }
+
+    /** What StructureTemplate.placeEntities would create in the chunk, without creating the entities. */
+    static void compareEntities(Dump dump, World world, Totals totals) throws Exception {
+        ChunkPos at = new ChunkPos(dump.cx, dump.cz);
+        var want = new ArrayList<String>();
+        for (StructureStart start : world.references(at, s -> true)) {
+            for (var piece : start.getPieces()) {
+                var box = piece.getBoundingBox();
+                if (!box.intersects(at.getMinBlockX(), at.getMinBlockZ(), at.getMaxBlockX(), at.getMaxBlockZ())) continue;
+                var jigsaw = (PoolElementStructurePiece) piece;
+                WgTemplateEntities.add(world.vanilla, jigsaw.getElement(), jigsaw.getPosition(), jigsaw.getRotation(), at, want);
+            }
+        }
+        var got = new ArrayList<>(dump.entities);
+        want.sort(null);
+        got.sort(null);
+        totals.entities += want.size();
+        if (want.equals(got)) return;
+        totals.wrongEntities++;
+        System.out.println("WRONG entities " + dump.cx + " " + dump.cz + " vanilla=" + want + " firn=" + got);
     }
 }
