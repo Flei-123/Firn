@@ -37,7 +37,14 @@ mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
 VPID=$!
 for _ in $(seq 1 400); do grep -aq 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; tail -5 "$W/vanilla/server.out"; exit 1; }
-node tools/mc/wgen/village_bot.cjs 127.0.0.1 "$VPORT" >"$W/vanilla.json" 2>"$W/vbot.err" || { echo "  FAIL  bot on vanilla"; head -20 "$W/vbot.err"; grep -av ' INFO\]: Preparing' "$W/vanilla/server.out" | tail -8; exit 1; }
+# Generating the area can stall vanilla long enough to drop the player; what it generated stays, so a new join gets further.
+vanilla_dump() {
+    for _ in 1 2 3; do
+        node tools/mc/wgen/village_bot.cjs 127.0.0.1 "$VPORT" >"$W/vanilla.json" 2>"$W/vbot.err" && return 0
+    done
+    return 1
+}
+vanilla_dump || { echo "  FAIL  bot on vanilla"; head -20 "$W/vbot.err"; grep -av ' INFO\]: Preparing' "$W/vanilla/server.out" | tail -8; exit 1; }
 echo stop >&3
 wait "$VPID" 2>/dev/null; VPID=""
 
