@@ -57,20 +57,20 @@ pub(super) fn and_test(ra: &Ra, b: &Block) -> Option<AndTest> {
 }
 
 pub(super) fn emit_and_test(e: &mut Emitter, ra: &Ra, t: &AndTest, bits: u32) {
-    // `test` takes an immediate only as its second operand and at most one from memory.
     let (x, y) = if ra.a.imm(t.x).is_some() { (t.y, t.x) } else { (t.x, t.y) };
-    let mut left = ra.opnd_w(x, bits);
-    let mut right = ra.opnd_w(y, bits);
-    if left.contains('[') && !right.contains('[') && ra.a.imm(y).is_none() {
-        std::mem::swap(&mut left, &mut right);
+    let mut first = ra.opnd_w(x, bits);
+    let mut second = ra.opnd_w(y, bits);
+    // The encoder takes a memory operand only first, an immediate only second.
+    if second.contains('[') && ra.a.imm(x).is_none() {
+        std::mem::swap(&mut first, &mut second);
     }
     let wide_imm = ra.a.imm(y).is_some_and(|k| i32::try_from(k).is_err());
-    if ra.a.imm(x).is_some() || (left.contains('[') && right.contains('[')) || wide_imm {
+    if ra.a.imm(x).is_some() || second.contains('[') || wide_imm {
         ra.load_full(e, "rax", x);
         ra.load_full(e, "rcx", y);
         e.line(&format!("test {}, {}", rn("rax", bits), rn("rcx", bits)));
     } else {
-        e.line(&format!("test {}, {}", left, right));
+        e.line(&format!("test {}, {}", first, second));
     }
 }
 
