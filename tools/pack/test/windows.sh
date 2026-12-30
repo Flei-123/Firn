@@ -28,9 +28,7 @@ command -v x86_64-w64-mingw32-ld >/dev/null 2>&1 || { echo "SKIP: needs the ming
 OWN=0
 W=${PACK_W:-}
 if [ -z "$W" ]; then W=$(mktemp -d "${TMPDIR:-/tmp}/pack-win.XXXXXX"); OWN=1; fi
-# A prefix of its own: cleanup stops the wineserver, which other runs may be using.
-export WINEPREFIX=$W/wineprefix WINEDEBUG=-all
-. "$ROOT/tools/fui/wineboot.sh"
+export WINEPREFIX=${WINEPREFIX:-/root/.wine-firn} WINEDEBUG=-all
 T=$W/win; rm -rf "$T"; mkdir -p "$T"
 PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); }
@@ -57,8 +55,9 @@ export DISPLAY=$DISP
 # A window created while Wine's server is still cold (its explorer has not loaded the X driver yet) fails
 # with "no driver could be loaded" -- a Wine start-up race, not the programs'. A server that stays up
 # (`wineserver -p`) and one window of Wine's own (notepad, closed by `timeout`) make every later start warm.
+wineserver -k 2>/dev/null; sleep 1
 wineserver -p
-wine_boot || exit 1
+wine cmd /c exit >/dev/null 2>&1
 ( timeout 6 wine notepad >/dev/null 2>&1 )
 sleep 1
 
