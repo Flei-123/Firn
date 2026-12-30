@@ -57,7 +57,8 @@ async function build(bot) {
 function snapshot(bot) {
   const names = [...Object.keys(PENS)].map((n) => [bot.data.entitiesByName[n].id, n])
   const known = new Map(names)
-  return [...bot.entities.values()].filter((e) => !e.gone && known.has(e.type)).map((e) => ({
+  // Only the platform: the generated world below has animals of its own.
+  return [...bot.entities.values()].filter((e) => !e.gone && known.has(e.type) && e.y >= Y - 1).map((e) => ({
     species: known.get(e.type),
     x: e.x,
     y: e.y,

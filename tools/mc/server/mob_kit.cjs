@@ -39,7 +39,7 @@ function tracker(client, data, state) {
     update_health: (d) => push('own_health', state.me, d.health),
     spawn_entity: (d) => {
       if (entities.has(d.entityId)) return Object.assign(entities.get(d.entityId), { x: d.x, y: d.y, z: d.z, gone: false })
-      entities.set(d.entityId, { id: d.entityId, type: d.type, x: d.x, y: d.y, z: d.z, born: now(), gone: false })
+      entities.set(d.entityId, { id: d.entityId, type: d.type, x: d.x, y: d.y, z: d.z, born: now(), bornX: d.x, bornZ: d.z, gone: false })
     },
     spawn_entity_experience_orb: (d) => push('orb', d.entityId, d.count),
     entity_metadata: (d) => {

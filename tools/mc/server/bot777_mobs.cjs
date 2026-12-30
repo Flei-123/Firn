@@ -31,7 +31,8 @@ function onPlay(id, body) {
   } else if (id === ID.spawn) {
     const eid = c.varint()
     c.at += 16
-    spawned.set(eid, { type: c.varint(), meta: null, events: [] })
+    const type = c.varint()
+    spawned.set(eid, { type, x: body.readDoubleBE(c.at), z: body.readDoubleBE(c.at + 16), meta: null, events: [] })
   } else if (id === ID.metadata) {
     const eid = c.varint()
     const mob = spawned.get(eid)
@@ -52,7 +53,9 @@ async function summon(species, dy) {
   const [x, y, z] = origin
   send(ID.chatCommand, str(`summon minecraft:${species} ${(x + 3).toFixed(1)} ${(y + dy).toFixed(1)} ${z.toFixed(1)}`))
   await sleep(1500)
-  return [...spawned.entries()].find(([eid]) => !known.has(eid))
+  // By place: mobs that spawn on their own appear in the same window (26.3 names the spawning rule differently).
+  const there = (mob) => Math.abs(mob.x - (x + 3)) < 0.5 && Math.abs(mob.z - z) < 0.5
+  return [...spawned.entries()].find(([eid, mob]) => !known.has(eid) && there(mob))
 }
 
 async function run() {

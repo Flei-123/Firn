@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/spawn/spawn_rules.fi -- where a mob may appear: the block rules of vanilla 1.20.1 NaturalSpawner and the light
+// rules of its monsters and farm animals. A species picks one of the rules in its `spawn_rule` field: placement and conditions.
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.bk_skylight
+import mc.server.ent.ent_table
+import mc.server.mob.mob_world
+import mc.server.rs.rs_dir
+import mc.server.sv_blocks
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.vitals.world.daylight
+import mc.server.world.block_light
+
+export { monster_rule, animal_rule }
+
+// A lamp this bright or brighter is no floor to spawn on.
+const BRIGHT_FLOOR: i32 = 14
+const ANIMAL_LIGHT: i32 = 8
+// Vanilla dimension types: overworld and end test the light against a roll of 0..7 and allow no lamp light, the nether against
+// 7 and lamps up to 15.
+const LIGHT_ROLL: u64 = 8
+const NETHER_LIGHT: i32 = 7
+const NETHER_LAMPS: i32 = 15
+const SKY_ROLL: u64 = 32
+const THUNDER_DARKENING: i32 = 10
+
+fn state_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 { return sv_blocks.block_get(srv, x, y, z) }
+
+// A full top face of an opaque block that is not itself a bright lamp (glass, leaves and ice are no floors).
+fn floor_ok(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    let state: i32 = state_at(srv, x, y, z)
+    if state <= 0 { return false }
+    unsafe {
+        let facts: *mut mc_bdata.BlockData = &(*srv).rs.facts
+        if !mc_bdata.bd_sturdy(facts, state, rs_dir.UP, mc_bdata.SUPPORT_FULL) || !mc_bdata.bd_has(facts, state, mc_bdata.BF_OCCLUDES) { return false }
+        if mc_bdata.bd_emission(facts, state) >= BRIGHT_FLOOR { return false }
+        return !bk_query.is_named(&(*srv).rs, state, "bedrock")
+    }
+}
+
+fn empty_cell(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    let state: i32 = state_at(srv, x, y, z)
+    if state < 0 { return false }
+    if state == 0 { return true }
+    unsafe {
+        let facts: *mut mc_bdata.BlockData = &(*srv).rs.facts
+        if mc_bdata.bd_has(facts, state, mc_bdata.BF_CONDUCTOR | mc_bdata.BF_SIGNAL_SOURCE) || mc_bdata.bd_fluid(facts, state) != 0 { return false }
+        return !bk_query.tagged(&(*srv).rs, state, mc_bfamily.TAG_RAILS)
+    }
+}
+
+// Standing room of an ON_GROUND mob with its feet in (x, y, z).
+fn on_ground_ok(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    return floor_ok(srv, x, y - 1, z) && empty_cell(srv, x, y, z) && empty_cell(srv, x, y + 1, z)
+}
+
+fn sky_light(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        if (*srv).dim_kind != sv_dim.DIM_OVERWORLD { return 0 }
+        return bk_skylight.sky_spread(&(*srv).rs, x, y, z)
+    }
+}
+
+fn lamp_light(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, enough: i32) -> i32 {
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe { return block_light.block_light(srv, &(*w).light, x, y, z, enough) }
+}
+
+// Vanilla Monster.isDarkEnoughToSpawn.
+fn dark_enough(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let sky: i32 = sky_light(srv, x, y, z)
+        if sky > (ent_table.rng_next(&(*srv).ents) % SKY_ROLL) as i32 { return false }
+        let nether: bool = (*srv).dim_kind == sv_dim.DIM_NETHER
+        var lamp_limit: i32 = 0
+        if nether { lamp_limit = NETHER_LAMPS }
+        let lamp: i32 = lamp_light(srv, x, y, z, lamp_limit)
+        if lamp > lamp_limit { return false }
+        var darkening: i32 = daylight.sky_darkening(srv)
+        if (*sv_state.srv_root(srv)).thunder_level > 0.9f { darkening = THUNDER_DARKENING }
+        var light: i32 = sky - darkening
+        if lamp > light { light = lamp }
+        var limit: i32 = NETHER_LIGHT
+        if !nether { limit = (ent_table.rng_next(&(*srv).ents) % LIGHT_ROLL) as i32 }
+        return light <= limit
+    }
+}
+
+// Vanilla Monster.checkMonsterSpawnRules (difficulty is the spawner's business).
+fn monster_rule(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    return on_ground_ok(srv, x, y, z) && dark_enough(srv, x, y, z)
+}
+
+// Vanilla Animal.checkAnimalSpawnRules: grass below and light above 8, the sun's dimming not counted.
+fn animal_rule(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    if !on_ground_ok(srv, x, y, z) { return false }
+    unsafe { if !bk_query.is_named(&(*srv).rs, state_at(srv, x, y - 1, z), "grass_block") { return false } }
+    if sky_light(srv, x, y, z) > ANIMAL_LIGHT { return true }
+    return lamp_light(srv, x, y, z, ANIMAL_LIGHT) > ANIMAL_LIGHT
+}

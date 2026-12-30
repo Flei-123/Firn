@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/spawn/despawn.fi -- vanilla 1.20.1 Mob.checkDespawn: who disappears, and who stands still out of range.
+
+import mc.mc_mobdata as md
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.spawn.spawn_players
+import mc.server.sv_state
+import mc.server.vitals.world.daylight
+import mc.server.block.bk_skylight
+import mc.server.sv_dim
+
+export { keep_ticking }
+
+const FAR_SQ: f64 = 16384.0
+const NEAR_SQ: f64 = 1024.0
+const IDLE_LIMIT: i32 = 600
+const IDLE_ONE_IN: u64 = 800
+// Monsters in daylight age towards despawning; looked at once in a while, so the bonus is for the whole span.
+const BRIGHT_EVERY: i64 = 20
+const BRIGHT_BONUS: i32 = 40
+const BRIGHT_ABOVE: i32 = 12
+
+fn discard(e: *mut ent_table.Entity) -> bool {
+    unsafe { (*e).dead = true }
+    return false
+}
+
+// Rules of the server settings and the difficulty that remove a mob wherever it is.
+fn forbidden(srv: *mut sv_state.Server, sp: *mut mob_species.Species, category: i64) -> bool {
+    unsafe {
+        let root: *mut sv_state.Server = sv_state.srv_root(srv)
+        if ((*sp).flags & mob_species.SP_HOSTILE) != 0 as u32 { return (*root).cfg.difficulty == 0 }
+        if category == md.CAT_CREATURE || category == md.CAT_WATER_CREATURE { return !(*root).cfg.spawn_animals }
+        return false
+    }
+}
+
+fn age_in_daylight(srv: *mut sv_state.Server, e: *mut ent_table.Entity, m: *mut mob_rec.Mob) {
+    unsafe {
+        if ((*srv).game_time + (*e).eid as i64) % BRIGHT_EVERY != 0 || (*srv).dim_kind != sv_dim.DIM_OVERWORLD { return }
+        let sky: i32 = bk_skylight.sky_spread(&(*srv).rs, (*e).x as i32, (*e).y as i32, (*e).z as i32)
+        if sky - daylight.sky_darkening(srv) > BRIGHT_ABOVE { (*m).idle_ticks = (*m).idle_ticks + BRIGHT_BONUS }
+    }
+}
+
+// False when the mob was removed just now or is too far from every player to move.
+fn keep_ticking(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let sp: *mut mob_species.Species = mob_world.species_of(e)
+        let w: *mut mob_world.MobWorld = (*m).world as *mut mob_world.MobWorld
+        let category: i64 = md.md_fact(&(*w).data, (*m).type_index, md.FACT_CATEGORY)
+        if forbidden(srv, sp, category) { return discard(e) }
+        if ((*sp).flags & mob_species.SP_HOSTILE) != 0 as u32 { age_in_daylight(srv, e, m) }
+        let d: f64 = spawn_players.nearest_sq(srv, (*e).x, (*e).y, (*e).z)
+        if (*m).persistent {
+            (*m).idle_ticks = 0
+        } else if d >= 0.0 {
+            // Farm animals stay for good (vanilla Animal.removeWhenFarAway).
+            let removable: bool = category != md.CAT_CREATURE
+            if d > FAR_SQ && removable { return discard(e) }
+            if (*m).idle_ticks > IDLE_LIMIT && ent_table.rng_next(&(*srv).ents) % IDLE_ONE_IN == 0 as u64 && d > NEAR_SQ && removable {
+                return discard(e)
+            }
+            if d < NEAR_SQ { (*m).idle_ticks = 0 }
+        }
+        return spawn_players.in_view(srv, (*e).x, (*e).z)
+    }
+}
