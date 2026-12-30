@@ -4,10 +4,11 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 . tools/mc/wgen/struct_env.sh
-# Plains, desert, savanna, snowy and taiga villages, then zombie villages, then pillager outposts.
+# Plains, desert, savanna, snowy and taiga villages, then zombie villages, then pillager outposts. 5:-14:-30 has a bell in a turned
+# piece.
 CHUNKS=${VILLAGE_CHUNKS:-"5:-13:-29 5:-12:-28 5:17:39 5:38:122 5:-112:-102 5:-79:-96 11:-45:8 11:-43:-22 42:41:-19 \
 123456789012:0:4 -7:93:77 -7:51:-28 5:-303:-364 5:-537:-287 11:491:-121 11:90:-489 42:-50:-422 42:3:-368 \
-5:0:-153 5:41:-126 11:51:80 42:86:-46"}
+5:0:-153 5:41:-126 11:51:80 42:86:-46 5:-14:-30"}
 ERR=0
 
 struct_probe village_probe
