@@ -305,11 +305,7 @@ pub fn data_asm() -> String {
             let section = if !s.mutable {
                 crate::target::rodata()
             } else if zero {
-                if crate::target::windows() {
-                    ".section .bss,\"bw\""
-                } else {
-                    ".section .bss,\"aw\",@nobits"
-                }
+                crate::target::bss()
             } else {
                 ".section .data"
             };
