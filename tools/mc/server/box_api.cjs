@@ -67,6 +67,14 @@ function api(bot) {
       wire.dig(at(x, y, z), ++bot.seq, 2)
       await sleep(700)
     },
+    // Teleports along x; offsets of later calls count from the new spot.
+    async move(dx) {
+      // The reply to the teleport repeats this position, so it must already be the target.
+      bot.pos = { ...bot.pos, x: bot.pos.x + dx }
+      bot.base.x += dx
+      wire.command(`tp @s ~${dx} ~ ~`)
+      await sleep(1000)
+    },
     async command(text) {
       wire.command(text)
       await sleep(400)

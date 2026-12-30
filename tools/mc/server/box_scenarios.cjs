@@ -119,8 +119,12 @@ async function others(a, out) {
   }
 }
 
-// Whether the player picked up spilled stacks of the broken box is down to chance, so later scenarios start from a fresh inventory.
+// Which spilled stacks of the broken box the player picks up is down to chance, also later when a placed block pushes one of them
+// closer. So later scenarios move away from the spill and start from a fresh inventory.
+const FRESH_GROUND = 20
+
 async function restock(a) {
+  await a.move(FRESH_GROUND)
   for (let slot = 9; slot <= 45; slot++) await a.give(slot, null, 0)
   await prepare(a)
 }
