@@ -1,0 +1,193 @@
+// lib/mc/mc_quad_sort.fi -- draw order of translucent quads, shared by the CPU raster (mc_raster), OpenGL (gl_mc) and Vulkan (vk_mc) back ends.
+//
+// Blended quads of one section are drawn far to near. The key is the squared distance from the camera to the quad centre (middle of corners
+// 0 and 2), like the game: turning the camera does not change the order, only moving does. Each section keeps its order and sorts again only after
+// the camera moved far enough to change it, so standing still or looking around costs nothing.
+//
+//     let id = qs_add_quads(&s, quads, nq, words)                at mesh upload
+//     if qs_update(&s, id, cx, cy, cz) { qs_write_indices(..) }  per draw, camera relative to the section origin
+//     qs_remove(&s, id)                                          at mesh free
+//
+// Test: tests/7980_mc_quad_sort.fi
+
+import std.rt
+import std.vec
+import std.pycoll
+
+export { QuadSorts, qs_new, qs_free, qs_add_quads, qs_remove, qs_update, qs_at, qs_write_indices, qs_count, QS_NONE }
+
+const QS_NONE: u64 = 0
+
+// The camera has to move this far (blocks) before a section next to it is sorted again.
+const MIN_MOVE: f64 = 1.0
+// Far sections need more: below 1/16 of the distance the relative order of their quads hardly changes.
+const FAR_SHARE_SQ: f64 = 0.00390625
+
+struct Center { x: f32, y: f32, z: f32 }
+
+struct Keyed { dist: f64, quad: u32 }
+
+struct Section {
+    centers: vec.Vec[Center],
+    order: vec.Vec[u32],
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    fresh: bool // no order for any camera yet
+}
+
+struct QuadSorts {
+    items: vec.Vec[Section],
+    free_ids: vec.Vec[u32],
+    keyed: vec.Vec[Keyed], // scratch
+    sorts: u64 // sorts done so far
+}
+
+fn qs_new() -> QuadSorts {
+    return QuadSorts { items: vec.vec_new[Section](), free_ids: vec.vec_new[u32](), keyed: vec.vec_new[Keyed](), sorts: 0 as u64 }
+}
+
+fn section_free(p: *mut Section) {
+    unsafe {
+        vec.vec_free[Center](&(*p).centers)
+        vec.vec_free[u32](&(*p).order)
+    }
+}
+
+fn qs_free(s: *mut QuadSorts) {
+    unsafe {
+        var i: usize = 0
+        while i < vec.vec_len[Section](&(*s).items) {
+            section_free(vec.vec_elem_ptr[Section](&(*s).items, i))
+            i = i + 1
+        }
+        vec.vec_free[Section](&(*s).items)
+        vec.vec_free[u32](&(*s).free_ids)
+        vec.vec_free[Keyed](&(*s).keyed)
+    }
+}
+
+// Sorts done so far (a still or turning camera must not raise it).
+fn qs_count(s: *mut QuadSorts) -> u64 {
+    unsafe { return (*s).sorts }
+}
+
+fn section_at(s: *mut QuadSorts, id: u64) -> *mut Section {
+    unsafe { return vec.vec_elem_ptr[Section](&(*s).items, (id - 1 as u64) as usize) }
+}
+
+fn take_id(s: *mut QuadSorts) -> u64 {
+    unsafe {
+        if vec.vec_len[u32](&(*s).free_ids) > 0 { return vec.vec_pop[u32](&(*s).free_ids) as u64 }
+        vec.vec_push[Section](&(*s).items, Section { centers: vec.vec_new[Center](), order: vec.vec_new[u32](), cam_x: 0.0, cam_y: 0.0, cam_z: 0.0, fresh: true })
+        return vec.vec_len[Section](&(*s).items) as u64
+    }
+}
+
+// Middle of the corner coordinates 0 and 2 at `p` (four f64 of one axis).
+fn middle(p: u64) -> f32 {
+    unsafe { return ((*(p as *mut f64) + *((p + 16 as u64) as *mut f64)) * 0.5) as f32 }
+}
+
+// New section with nq model quads at `quads` (stride `words` f64, each x0..x3 y0..y3 z0..z3 first, section relative, see mc_raster.MQ_WORDS);
+// returns its id (never QS_NONE).
+fn qs_add_quads(s: *mut QuadSorts, quads: u64, nq: usize, words: usize) -> u64 {
+    unsafe {
+        let id: u64 = take_id(s)
+        let p: *mut Section = section_at(s, id)
+        (*p).fresh = true
+        var i: usize = 0
+        while i < nq {
+            let q: u64 = quads + (i * words * 8) as u64
+            vec.vec_push[Center](&(*p).centers, Center { x: middle(q), y: middle(q + 32 as u64), z: middle(q + 64 as u64) })
+            vec.vec_push[u32](&(*p).order, i as u32)
+            i = i + 1
+        }
+        return id
+    }
+}
+
+fn qs_remove(s: *mut QuadSorts, id: u64) {
+    unsafe {
+        if id == QS_NONE { return }
+        let p: *mut Section = section_at(s, id)
+        section_free(p)
+        (*p).centers = vec.vec_new[Center]()
+        (*p).order = vec.vec_new[u32]()
+        vec.vec_push[u32](&(*s).free_ids, id as u32)
+    }
+}
+
+fn farther(a: *Keyed, b: *Keyed) -> bool {
+    unsafe { return (*a).dist > (*b).dist }
+}
+
+fn needs_sort(p: *mut Section, cx: f64, cy: f64, cz: f64) -> bool {
+    unsafe {
+        if (*p).fresh { return true }
+        let mx: f64 = cx - (*p).cam_x
+        let my: f64 = cy - (*p).cam_y
+        let mz: f64 = cz - (*p).cam_z
+        let moved: f64 = mx * mx + my * my + mz * mz
+        // distance to the section centre (sections are 16 blocks wide)
+        let dx: f64 = cx - 8.0
+        let dy: f64 = cy - 8.0
+        let dz: f64 = cz - 8.0
+        return moved > MIN_MOVE * MIN_MOVE && moved > (dx * dx + dy * dy + dz * dz) * FAR_SHARE_SQ
+    }
+}
+
+// Camera (cx, cy, cz) relative to the section origin. true = the order was computed again and has to be sent to the GPU.
+fn qs_update(s: *mut QuadSorts, id: u64, cx: f64, cy: f64, cz: f64) -> bool {
+    unsafe {
+        let p: *mut Section = section_at(s, id)
+        if !needs_sort(p, cx, cy, cz) { return false }
+        let n: usize = vec.vec_len[Center](&(*p).centers)
+        vec.vec_clear[Keyed](&(*s).keyed)
+        var i: usize = 0
+        while i < n {
+            let c: *mut Center = vec.vec_elem_ptr[Center](&(*p).centers, i)
+            let x: f64 = (*c).x as f64 - cx
+            let y: f64 = (*c).y as f64 - cy
+            let z: f64 = (*c).z as f64 - cz
+            vec.vec_push[Keyed](&(*s).keyed, Keyed { dist: x * x + y * y + z * z, quad: i as u32 })
+            i = i + 1
+        }
+        pycoll.sort_stable_by[Keyed](&(*s).keyed, farther)
+        i = 0
+        while i < n {
+            vec.vec_set[u32](&(*p).order, i, (*vec.vec_elem_ptr[Keyed](&(*s).keyed, i)).quad)
+            i = i + 1
+        }
+        (*p).cam_x = cx
+        (*p).cam_y = cy
+        (*p).cam_z = cz
+        (*p).fresh = false
+        (*s).sorts = (*s).sorts + 1 as u64
+        return true
+    }
+}
+
+// The quad to draw as number i.
+fn qs_at(s: *mut QuadSorts, id: u64, i: usize) -> usize {
+    unsafe { return vec.vec_at[u32](&(*section_at(s, id)).order, i) as usize }
+}
+
+// Six u32 indices per quad (0 1 2, 0 2 3 of its four vertices) in draw order to `out`.
+fn qs_write_indices(s: *mut QuadSorts, id: u64, out: u64) {
+    unsafe {
+        let order: *mut vec.Vec[u32] = &(*section_at(s, id)).order
+        let n: usize = vec.vec_len[u32](order)
+        var i: usize = 0
+        while i < n {
+            let v: u32 = vec.vec_at[u32](order, i) * 4 as u32
+            rt.st32(out, i * 6, v)
+            rt.st32(out, i * 6 + 1, v + 1 as u32)
+            rt.st32(out, i * 6 + 2, v + 2 as u32)
+            rt.st32(out, i * 6 + 3, v)
+            rt.st32(out, i * 6 + 4, v + 2 as u32)
+            rt.st32(out, i * 6 + 5, v + 3 as u32)
+            i = i + 1
+        }
+    }
+}

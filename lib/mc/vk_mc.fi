@@ -31,6 +31,7 @@ import mc.mc_camera
 import mc.mc_texture
 import mc.mc_atlas_shadow
 import mc.mc_math
+import mc.mc_quad_sort
 import mc.mc_sky
 import gpu.vk
 import gpu.vk_mem
@@ -74,7 +75,7 @@ const M_NIDX: usize = 6
 const M_KEY: usize = 7
 const M_CLS: usize = 8 // 0 = voxel mesh, 2 = MESH_MODEL, 3 = MESH_MODEL_T (model quads, float vertices, own pipeline)
 const M_NQ: usize = 9 // model quads
-const M_MV: usize = 10 // MESH_MODEL_T: heap copy of the float vertices (MODEL_STRIDE per vertex) for the far-to-near sort
+const M_ORD: usize = 10 // MESH_MODEL_T: section id in VkBackend.sorts (far to near draw order), QS_NONE = none
 const MQW: usize = 30 // f64 per model quad (mc_model_mesh.MQ_WORDS)
 const MV_BYTES: usize = 48 // per model vertex: pos xyz | u v tile fk | sky block tint ao (12 f32)
 const DW: usize = 6 // words per deferred release
@@ -126,9 +127,7 @@ struct VkBackend {
     pipe_mod_op: vk_desc.VPipe, // MESH_MODEL / MESH_MODEL_T pass (optional: a failed build only disables model quads)
     pipe_mod_tr: vk_desc.VPipe,
     mcls: i32, // class of the NEXT mesh_upload (mesh_class): 2 = MESH_MODEL, 3 = MESH_MODEL_T
-    rv3: f64, // row 3 of projection * view rotation (view depth of a camera relative point), for the sort of MESH_MODEL_T
-    rv7: f64,
-    rv11: f64,
+    sorts: mc_quad_sort.QuadSorts, // draw order of the MESH_MODEL_T meshes
     cube: vk_mem.Buf, // unit cube for the entity boxes: 24 vertices (pos f32 x3 + face f32) at 0, 36 u16 indices at CUBE_IB
     ents_drawn: u64,
     pipe_hud_inv: vk_desc.VPipe,
@@ -203,7 +202,7 @@ fn blank() -> VkBackend {
     return VkBackend { ok: false, step: 0, v: vk.vk_new(), x: vk_mem.x_new(),
         fr: vk_frame.Frames { ok: false, pool: 0, n: 0, w: 0, icmd: 0, ifence: 0, serial: 0, done: 0, tpending: false },
         d: vk_desc.desc_none(), life: vk_life.life_new(), cache_path: "", base: 0, nslice: 0, slice_off: 0, ubo_over: 0, dirty: true,
-        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, rv3: 0.0, rv7: 0.0, rv11: 0.0, cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
+        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
         fs: [fslot_none(); 2], atlas: vk_mem.img_none(), ash: mc_atlas_shadow.shadow_new(), alayers: 0, atlas_tiles_sent: 0 as u64, tile: 0, layers_lost: 0, meshes: 0, mcap: 0, live: 0, dfr: 0, dcap: 0,
         dn: 0, cur: 0, next: 0, in_frame: false, has_last: false, last: 0, trec: false, readback: true, lost: false, inject_lost: false, trans: false,
         cx: 0.0, cy: 0.0, cz: 0.0, fade_a: 64.0, fade_inv: 0.0, day: 256.0, tr: 256.0, tg: 256.0, tb: 256.0, fog_on: false,
@@ -942,30 +941,21 @@ fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize)
         rt.st64((*b).meshes, q + M_KEY, key)
         rt.st64((*b).meshes, q + M_CLS, 0)
         rt.st64((*b).meshes, q + M_NQ, 0)
-        rt.st64((*b).meshes, q + M_MV, 0)
+        rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.QS_NONE)
         if cls >= 2 {
             rt.st64((*b).meshes, q + M_CLS, cls as u64)
             rt.st64((*b).meshes, q + M_NQ, nq as u64)
-            if cls == 3 {
-                let cv: u64 = rt.heap_alloc(nq * 4 * MV_BYTES)
-                if cv != 0 {
-                    rt.mem_copy(cv, st.ptr, nq * 4 * MV_BYTES)
-                    rt.st64((*b).meshes, q + M_MV, cv)
-                }
-            }
+            if cls == 3 { rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.qs_add_quads(&(*b).sorts, verts, nq, MQW)) }
         }
         (*b).live = (*b).live + 1
         return s + 1
     }
 }
 
-fn mesh_drop_copy(b: *mut VkBackend, q: usize) {
+fn mesh_drop_order(b: *mut VkBackend, q: usize) {
     unsafe {
-        let cv: u64 = rt.ld64((*b).meshes, q + M_MV)
-        if cv != 0 {
-            rt.heap_free(cv, (rt.ld64((*b).meshes, q + M_NQ) as usize) * 4 * MV_BYTES)
-            rt.st64((*b).meshes, q + M_MV, 0)
-        }
+        mc_quad_sort.qs_remove(&(*b).sorts, rt.ld64((*b).meshes, q + M_ORD))
+        rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.QS_NONE)
     }
 }
 
@@ -1041,7 +1031,7 @@ fn be_free(o: u64, h: usize) {
         }
         defer_add(b, 0, rt.ld64((*b).meshes, q + M_BUF), rt.ld64((*b).meshes, q + M_BLK) as usize, rt.ld64((*b).meshes, q + M_OFF),
             rt.ld64((*b).meshes, q + M_SIZE))
-        mesh_drop_copy(b, q)
+        mesh_drop_order(b, q)
         rt.st64((*b).meshes, q + M_USED, 0)
         (*b).live = (*b).live - 1
     }
@@ -1072,9 +1062,6 @@ fn be_begin(o: u64, cam: u64, rgba: u32) {
         rot.m[14] = 0.0
         var rv: mc_math.Mat4 = mc_math.Mat4 { m: [0.0; 16] }
         mc_math.mat4_mul(&rv, &(*c).proj, &rot)
-        (*b).rv3 = rv.m[3]
-        (*b).rv7 = rv.m[7]
-        (*b).rv11 = rv.m[11]
         // per-frame part of the Frame UBO (copied into a fresh slice whenever pass / fade / light change, see bake)
         let u: u64 = (*b).base
         var i: usize = 0
@@ -1311,83 +1298,6 @@ fn vkbe_hud(b: *mut VkBackend, rec: *mut rt.Buf) {
     }
 }
 
-// MESH_MODEL_T: stable merge sort of the quads FAR TO NEAR by the summed view depth of their corners (like mc_raster.raster_draw_models_ex);
-// the sorted index list goes into the per-frame bump buffer (index buffer of this draw).
-fn sort_model_idx(b: *mut VkBackend, cv: u64, nq: usize, ox: f64, oy: f64, oz: f64, out: u64) {
-    unsafe {
-        let ord: u64 = rt.heap_alloc(nq * 8 * 3)
-        if ord == 0 {
-            return
-        }
-        let tmp: u64 = ord + (nq * 8) as u64
-        let dep: u64 = ord + (nq * 16) as u64
-        var i: usize = 0
-        while i < nq {
-            var dsum: f64 = 0.0
-            var k: usize = 0
-            while k < 4 {
-                let vo: u64 = cv + ((i * 4 + k) * MV_BYTES) as u64
-                let x: f64 = ox - (*b).cx + (*(vo as *mut f32)) as f64
-                let y: f64 = oy - (*b).cy + (*((vo + 4 as u64) as *mut f32)) as f64
-                let z: f64 = oz - (*b).cz + (*((vo + 8 as u64) as *mut f32)) as f64
-                dsum = dsum + (*b).rv3 * x + (*b).rv7 * y + (*b).rv11 * z
-                k = k + 1
-            }
-            *((dep + (i * 8) as u64) as *mut f64) = dsum
-            rt.st64(ord, i, i as u64)
-            i = i + 1
-        }
-        var w: usize = 1
-        var src: u64 = ord
-        var dst: u64 = tmp
-        while w < nq {
-            var lo: usize = 0
-            while lo < nq {
-                var mid: usize = lo + w
-                if mid > nq { mid = nq }
-                var hi: usize = lo + 2 * w
-                if hi > nq { hi = nq }
-                var a: usize = lo
-                var c2: usize = mid
-                var o2: usize = lo
-                while a < mid && c2 < hi {
-                    let da: f64 = *((dep + rt.ld64(src, a) * 8 as u64) as *mut f64)
-                    let dc: f64 = *((dep + rt.ld64(src, c2) * 8 as u64) as *mut f64)
-                    if dc > da { // descending depth, ties keep the left (earlier) element first
-                        rt.st64(dst, o2, rt.ld64(src, c2))
-                        c2 = c2 + 1
-                    } else {
-                        rt.st64(dst, o2, rt.ld64(src, a))
-                        a = a + 1
-                    }
-                    o2 = o2 + 1
-                }
-                while a < mid {
-                    rt.st64(dst, o2, rt.ld64(src, a))
-                    a = a + 1
-                    o2 = o2 + 1
-                }
-                while c2 < hi {
-                    rt.st64(dst, o2, rt.ld64(src, c2))
-                    c2 = c2 + 1
-                    o2 = o2 + 1
-                }
-                lo = lo + 2 * w
-            }
-            let sw: u64 = src
-            src = dst
-            dst = sw
-            w = w * 2
-        }
-        var n: usize = 0
-        while n < nq {
-            quad_idx(out + (n * 24) as u64, (rt.ld64(src, n) as u32) * 4 as u32)
-            n = n + 1
-        }
-        rt.heap_free(ord, nq * 8 * 3)
-    }
-}
-
 // Draws a model slot (MESH_MODEL / MESH_MODEL_T) in submission order: own pipeline (float vertices), the same pass state as the voxel draws.
 fn draw_model(b: *mut VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
     unsafe {
@@ -1417,11 +1327,12 @@ fn draw_model(b: *mut VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
         vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_VB, cmd, 0, 1, (*b).vb, (*b).vb + 8, 0, 0, 0, 0, 0)
         var ib: u64 = buf
         var ioff: u64 = rt.ld64((*b).meshes, q + M_IOFF)
-        let cv: u64 = rt.ld64((*b).meshes, q + M_MV)
-        if rt.ld64((*b).meshes, q + M_CLS) == 3 && cv != 0 {
+        let ord: u64 = rt.ld64((*b).meshes, q + M_ORD)
+        if ord != mc_quad_sort.QS_NONE {
             let off: u64 = dyn_alloc(b, (nq * 24) as u64)
             if off != 0xFFFFFFFFFFFFFFFF as u64 {
-                sort_model_idx(b, cv, nq, ox, oy, oz, (*b).fs[(*b).cur].dyn.ptr + off)
+                mc_quad_sort.qs_update(&(*b).sorts, ord, (*b).cx - ox, (*b).cy - oy, (*b).cz - oz)
+                mc_quad_sort.qs_write_indices(&(*b).sorts, ord, (*b).fs[(*b).cur].dyn.ptr + off)
                 ib = (*b).fs[(*b).cur].dyn.buf
                 ioff = off
             }
@@ -1739,7 +1650,7 @@ fn vkbe_close(b: *mut VkBackend) {
             var s: usize = 0
             while s < (*b).mcap && (*b).meshes != 0 {
                 if rt.ld64((*b).meshes, s * MW + M_USED) != 0 {
-                    mesh_drop_copy(b, s * MW)
+                    mesh_drop_order(b, s * MW)
                     vk_mem.cx(&(*b).x, vk_mem.X_DESTROY_BUFFER, (*b).x.dev, rt.ld64((*b).meshes, s * MW + M_BUF), 0, 0, 0, 0, 0, 0, 0, 0)
                     rt.st64((*b).meshes, s * MW + M_USED, 0)
                 }
@@ -1773,6 +1684,7 @@ fn vkbe_close(b: *mut VkBackend) {
             vk_frame.frames_free(&(*b).x, &(*b).fr)
             vk_mem.x_close(&(*b).x)
         }
+        mc_quad_sort.qs_free(&(*b).sorts)
         if (*b).life.ok {
             if !(*b).life.lost { vk_life.cache_save(&(*b).v, &(*b).life, (*b).cache_path) }
             vk_life.life_close(&(*b).v, &(*b).life)

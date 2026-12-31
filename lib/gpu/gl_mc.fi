@@ -38,6 +38,7 @@ import mc.mc_camera
 import mc.mc_texture
 import mc.mc_atlas_shadow
 import mc.mc_math
+import mc.mc_quad_sort
 import gpu.glctx
 import gpu.gl33
 import gpu.glpool
@@ -107,7 +108,7 @@ const S_BK: usize = 15 // 1 = the indices are sorted by face direction (glbe_set
 const S_BKE: usize = 16 // 4 words: bucket ends (index counts, 7 buckets: faces -x +x -y +y -z +z, other), 2 x u32 per word
 const FB_N: usize = 7
 const S_MODEL: usize = 20 // 0 = voxel mesh, 2 = MESH_MODEL, 3 = MESH_MODEL_T (model quads, own program + float vertices)
-const S_MV: usize = 21 // CPU copy of the model vertices (12 f32 per vertex, 4 per quad), for the far-to-near sort of MESH_MODEL_T
+const S_ORD: usize = 21 // MESH_MODEL_T: section id in GlBackend.sorts (far to near draw order), QS_NONE = none
 const S_MNQ: usize = 22 // quads
 const MQW: usize = 30 // f64 per model quad (mc_model_mesh.MQ_WORDS)
 const MV_F: usize = 12 // f32 per model vertex
@@ -145,6 +146,7 @@ struct GlBackend {
     mu_pool: i32,
     ml: [i32; 20], // its uniform locations (MLOC_*)
     mcls: i32, // class of the NEXT mesh_upload (mc_backend MESH_*)
+    sorts: mc_quad_sort.QuadSorts, // draw order of the MESH_MODEL_T slots
     atlas_tex: u32, // texture array of atlas page 0: layer = tile - 1 (page p holds tiles p*page_layers .. (p+1)*page_layers - 1)
     atlas_x: [u32; 3], // texture arrays of atlas pages 1..3 (only when the atlas has more layers than GL_MAX_ARRAY_TEXTURE_LAYERS)
     n_apages: i32, // atlas pages in use (1..MAX_PAGES)
@@ -246,7 +248,7 @@ struct GlBackend {
 fn empty(c: glctx.GlCtx, w: i32, h: i32) -> GlBackend {
     return GlBackend { ok: false, step: 0, ctx: c, g: gl33.gl_new(),
         fbo: gl33.Fbo { fbo: 0 as u32, color: 0 as u32, depth: 0 as u32, w: w, h: h },
-        prog: 0 as u32, mprog: 0 as u32, mu: [0.0; 40], mu_ok: false, mrun: false, mu_pool: 0 - 1, ml: [0 - 1; 20], mcls: 0, atlas_tex: 0 as u32, atlas_x: [0 as u32; 3], n_apages: 0, page_layers: 1048576, limit_set: 0, l_atlas_x: [0 - 1; 3], l_pagel: 0 - 1, l_rv: 0 - 1, l_origin: 0 - 1, l_atlas: 0 - 1, l_tiles: 0 - 1, l_fog: 0 - 1,
+        prog: 0 as u32, mprog: 0 as u32, mu: [0.0; 40], mu_ok: false, mrun: false, mu_pool: 0 - 1, ml: [0 - 1; 20], mcls: 0, sorts: mc_quad_sort.qs_new(), atlas_tex: 0 as u32, atlas_x: [0 as u32; 3], n_apages: 0, page_layers: 1048576, limit_set: 0, l_atlas_x: [0 - 1; 3], l_pagel: 0 - 1, l_rv: 0 - 1, l_origin: 0 - 1, l_atlas: 0 - 1, l_tiles: 0 - 1, l_fog: 0 - 1,
         l_fogc: 0 - 1, l_light: 0 - 1, l_pool: 0 - 1, l_gran: 0 - 1, l_org: 0 - 1, l_filter: 0 - 1, l_trans: 0 - 1, l_fade: 0 - 1, fade_a: 64, fade_inv: 0, trans_pass: false, near: 0.05,
         w: w, h: h, atile: 16, acols: 16, max_layers: 0, layers_lost: 0, cx: 0.0, cy: 0.0, cz: 0.0, rv: [0.0 as f32; 16],
         fog_on: false, fog_start: 0.0, fog_end: 1.0, fog_r: 0.0, fog_g: 0.0, fog_b: 0.0, day: 256.0, tint_r: 256.0, tint_g: 224.0, tint_b: 176.0, cull: true,
@@ -637,6 +639,7 @@ fn glbe_close(gb: *mut GlBackend) {
             rt.heap_free((*gb).sc_offs, (*gb).pend_cap * FB_N * 8)
             rt.heap_free((*gb).sc_bv, (*gb).pend_cap * FB_N * 20)
         }
+        mc_quad_sort.qs_free(&(*gb).sorts)
         (*gb).pix = 0
         (*gb).tmp = 0
         (*gb).slots = 0
@@ -1443,11 +1446,8 @@ fn upload_models(gb: *mut GlBackend, s: usize, q: u64, nq: usize, cls: i32) {
         rt.st64((*gb).slots, b + S_NIDX, (nq * 6) as u64)
         rt.st64((*gb).slots, b + S_MODEL, cls as u64)
         rt.st64((*gb).slots, b + S_MNQ, nq as u64)
-        if cls == 3 {
-            rt.st64((*gb).slots, b + S_MV, cv) // kept for the sort
-        } else {
-            rt.heap_free(cv, vbytes)
-        }
+        rt.heap_free(cv, vbytes)
+        if cls == 3 { rt.st64((*gb).slots, b + S_ORD, mc_quad_sort.qs_add_quads(&(*gb).sorts, q, nq, MQW)) }
         rt.st64((*gb).slots, b + S_USED, 1 as u64)
         (*gb).up_bytes = (*gb).up_bytes + (vbytes + nq * 24) as u64
     }
@@ -1457,67 +1457,20 @@ fn qd(p: u64, i: usize) -> f64 {
     unsafe { return *((p + (i as u64) * (8 as u64)) as *mut f64) }
 }
 
-// Draws a model slot now (the collected voxel draws are submitted first so the draw order stays the submission order).
-// MESH_MODEL_T: the quads are sorted far to near by the mean view depth of their corners (like raster_draw_models_ex) and the index buffer
-// is rewritten; blending / depth write come from the pass state (apply_pass).
-fn model_sort_translucent(gb: *mut GlBackend, h: usize, ox: f64, oy: f64, oz: f64) {
+// MESH_MODEL_T: sends the far to near index list again when the camera moved far enough to change it.
+fn model_sort_translucent(gb: *mut GlBackend, b: usize, ox: f64, oy: f64, oz: f64) {
     unsafe {
+        let id: u64 = rt.ld64((*gb).slots, b + S_ORD)
+        if !mc_quad_sort.qs_update(&(*gb).sorts, id, (*gb).cx - ox, (*gb).cy - oy, (*gb).cz - oz) { return }
         let g: *mut gl33.Gl = &(*gb).g
-        let b: usize = (h - 1) * SLOT_WORDS
-        let nq: usize = rt.ld64((*gb).slots, b + S_MNQ) as usize
-        let vao: u32 = rt.ld64((*gb).slots, b + S_VAO) as u32
-        if rt.ld64((*gb).slots, b + S_MODEL) == 3 as u64 && rt.ld64((*gb).slots, b + S_MV) != 0 as u64 {
-            let cv: u64 = rt.ld64((*gb).slots, b + S_MV)
-            let ord: u64 = rt.heap_alloc(nq * 8 * 2 + nq * 24)
-            if ord != 0 {
-                let ix: u64 = ord + (nq * 16) as u64 // u32 x 6 per quad
-                var i: usize = 0
-                while i < nq {
-                    var dsum: f64 = 0.0
-                    var k: usize = 0
-                    while k < 4 {
-                        let vo: u64 = cv + ((i * 4 + k) * MV_F * 4) as u64
-                        let x: f64 = ox - (*gb).cx + (*(vo as *mut f32)) as f64
-                        let y: f64 = oy - (*gb).cy + (*((vo + 4 as u64) as *mut f32)) as f64
-                        let z: f64 = oz - (*gb).cz + (*((vo + 8 as u64) as *mut f32)) as f64
-                        dsum = dsum + (*gb).rv[3] as f64 * x + (*gb).rv[7] as f64 * y + (*gb).rv[11] as f64 * z
-                        k = k + 1
-                    }
-                    *((ord + (nq * 8 + i * 8) as u64) as *mut f64) = dsum
-                    rt.st64(ord, i, i as u64)
-                    i = i + 1
-                }
-                // stable insertion sort, descending depth (same as the CPU raster)
-                var a1: usize = 1
-                while a1 < nq {
-                    let ki: u64 = rt.ld64(ord, a1)
-                    let kd: f64 = *((ord + (nq * 8) as u64 + ki * 8 as u64) as *mut f64)
-                    var j: usize = a1
-                    while j > 0 && *((ord + (nq * 8) as u64 + rt.ld64(ord, j - 1) * 8 as u64) as *mut f64) < kd {
-                        rt.st64(ord, j, rt.ld64(ord, j - 1))
-                        j = j - 1
-                    }
-                    rt.st64(ord, j, ki)
-                    a1 = a1 + 1
-                }
-                var n: usize = 0
-                while n < nq {
-                    let qi: u32 = (rt.ld64(ord, n) as u32) * 4 as u32
-                    let io: u64 = ix + (n * 24) as u64
-                    *(io as *mut u32) = qi
-                    *((io + 4 as u64) as *mut u32) = qi + 1 as u32
-                    *((io + 8 as u64) as *mut u32) = qi + 2 as u32
-                    *((io + 12 as u64) as *mut u32) = qi
-                    *((io + 16 as u64) as *mut u32) = qi + 2 as u32
-                    *((io + 20 as u64) as *mut u32) = qi + 3 as u32
-                    n = n + 1
-                }
-                gl33.gl_bind_vao(g, vao)
-                gl33.gl_bind_buffer(g, gl33.GL_ELEMENT_ARRAY_BUFFER, rt.ld64((*gb).slots, b + S_IBO) as u32)
-                gl33.gl_buffer_sub_data(g, gl33.GL_ELEMENT_ARRAY_BUFFER, 0, nq * 24, ix)
-                rt.heap_free(ord, nq * 8 * 2 + nq * 24)
-            }
-        }
+        let bytes: usize = (rt.ld64((*gb).slots, b + S_MNQ) as usize) * 24
+        let ix: u64 = rt.heap_alloc(bytes)
+        if ix == 0 { return }
+        mc_quad_sort.qs_write_indices(&(*gb).sorts, id, ix)
+        gl33.gl_bind_vao(g, rt.ld64((*gb).slots, b + S_VAO) as u32)
+        gl33.gl_bind_buffer(g, gl33.GL_ELEMENT_ARRAY_BUFFER, rt.ld64((*gb).slots, b + S_IBO) as u32)
+        gl33.gl_buffer_sub_data(g, gl33.GL_ELEMENT_ARRAY_BUFFER, 0, bytes, ix)
+        rt.heap_free(ix, bytes)
     }
 }
 
@@ -1759,8 +1712,8 @@ fn draw_model(gb: *mut GlBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
         if (*gb).mode >= MODE_MULTI && ((*gb).pend_n > 0 || (*gb).mpend_n > 0) {
             flush_batch(gb)
         }
-        if rt.ld64((*gb).slots, b + S_MODEL) == 3 as u64 && rt.ld64((*gb).slots, b + S_MV) != 0 as u64 {
-            model_sort_translucent(gb, h, ox, oy, oz)
+        if rt.ld64((*gb).slots, b + S_ORD) != mc_quad_sort.QS_NONE {
+            model_sort_translucent(gb, b, ox, oy, oz)
         }
         model_run_begin(gb)
         let t: u64 = model_emit(gb, h, ox, oy, oz)
@@ -1926,10 +1879,8 @@ fn free_slot(gb: *mut GlBackend, handle: usize) {
             rt.heap_free(rt.ld64((*gb).slots, b + S_SI), (rt.ld64((*gb).slots, b + S_NIDX) as usize) * 4)
             (*gb).staged = (*gb).staged - 1
         }
-        if rt.ld64((*gb).slots, b + S_MV) != 0 as u64 {
-            rt.heap_free(rt.ld64((*gb).slots, b + S_MV), (rt.ld64((*gb).slots, b + S_MNQ) as usize) * 4 * MV_F * 4)
-            rt.st64((*gb).slots, b + S_MV, 0 as u64)
-        }
+        mc_quad_sort.qs_remove(&(*gb).sorts, rt.ld64((*gb).slots, b + S_ORD))
+        rt.st64((*gb).slots, b + S_ORD, mc_quad_sort.QS_NONE)
         rt.st64((*gb).slots, b + S_MODEL, 0 as u64)
         rt.st64((*gb).slots, b + S_USED, 0 as u64)
         rt.st64((*gb).slots, b + S_NV, 0 as u64)

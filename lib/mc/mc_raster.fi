@@ -36,6 +36,7 @@ import paint.png
 import mc.mc_camera
 import mc.mc_texture
 import mc.mc_lightmap
+import mc.mc_quad_sort
 
 export {
     Raster, Stats, raster_new, raster_free, raster_clear, raster_clear_depth, raster_set_camera, raster_set_atlas,
@@ -47,7 +48,7 @@ export {
     backend_set_fade, bayer8, backend_mesh_class, raster_draw_models, raster_draw_models_ex, MQ_WORDS,
 }
 
-const SLOT_WORDS: usize = 6
+const SLOT_WORDS: usize = 7
 const MQ_WORDS: usize = 30 // f64 per model quad, see raster_draw_models
 
 struct Stats {
@@ -98,6 +99,7 @@ struct Raster {
     fade_a: i32, // LOD cross-fade (backend_set_fade): 64 = off; else a pixel is drawn where bayer8(x, y) < fade_a (fade_inv: >= fade_a)
     fade_inv: bool,
     mesh_cls: i32, // class of the NEXT backend_mesh_upload (backend_mesh_class): 2 = MESH_MODEL, 3 = MESH_MODEL_T (model quads, see raster_draw_models)
+    sorts: mc_quad_sort.QuadSorts, // draw order of the MESH_MODEL_T slots
     qt: u32, // model quad tint (raster_draw_models): 0 = none, else R | G << 8 | B << 16 | 1 << 24, multiplies the texel (c * (t + 1) >> 8)
     // scratch
     vbuf: u64, // f64 [vcap * 8]
@@ -105,7 +107,7 @@ struct Raster {
     pa: u64, // f64 [8 * 8] clip input
     pb: u64, // f64 [8 * 8] clip output
     pc: u64, // f64 [3 * 8] raster_draw_tri converts 6 f64 records here
-    // mesh slots (backend_mesh_upload): SLOT_WORDS u64 per slot = verts, nverts, idx, nidx, used, key
+    // mesh slots (backend_mesh_upload): SLOT_WORDS u64 per slot = verts, nverts, idx, nidx, used, key, section id in sorts
     slots: u64,
     slot_cap: usize,
     st: Stats,
@@ -131,7 +133,7 @@ fn raster_new(w: i32, h: i32) -> Raster {
         fx: 0.0, fy: 0.0, fz: 1.0, near: 0.05, hw: 0.0, hh: 0.0, fpx: 1.0, fpy: 1.0,
         apx: 0, atile: 16, acols: 16, aw: 256,
         fog_on: false, fog_start: 0.0, fog_end: 1.0, fog_r: 0 as u32, fog_g: 0 as u32, fog_b: 0 as u32,
-        cull: true, edge_exp: true, day: 256, tint_r: 256, tint_g: 224, tint_b: 176, lm_on: false, lm_sky: 256, lm_gamma: 128, trans: false, lod_pass: false, flat_on: false, flat_rgb: 0 as u32, flat_em: false, skin_px: 0, skin_on: false, skin_layer: 0, fade_a: 64, fade_inv: false, mesh_cls: 0, qt: 0 as u32,
+        cull: true, edge_exp: true, day: 256, tint_r: 256, tint_g: 224, tint_b: 176, lm_on: false, lm_sky: 256, lm_gamma: 128, trans: false, lod_pass: false, flat_on: false, flat_rgb: 0 as u32, flat_em: false, skin_px: 0, skin_on: false, skin_layer: 0, fade_a: 64, fade_inv: false, mesh_cls: 0, sorts: mc_quad_sort.qs_new(), qt: 0 as u32,
         vbuf: 0, vcap: 0, pa: 0, pb: 0, pc: 0, slots: 0, slot_cap: 0,
         st: Stats { tris_in: 0 as u64, tris_drawn: 0 as u64, tris_culled: 0 as u64, tris_clipped: 0 as u64, pixels: 0 as u64 },
     }
@@ -162,6 +164,7 @@ fn raster_free(r: *mut Raster) {
         (*r).depth = 0
         (*r).vbuf = 0
         (*r).slots = 0
+        mc_quad_sort.qs_free(&(*r).sorts)
     }
 }
 
@@ -796,53 +799,21 @@ fn raster_draw_mesh(r: *mut Raster, verts: u64, nverts: usize, idx: u64, nidx: u
 // mesher: 3 = open, 0 = fully occluded) per corner.
 // Corners go round the quad; triangles (0 1 2) (0 2 3). Front faces are counter-clockwise seen from outside, like the mc_mesh quads.
 fn raster_draw_models(r: *mut Raster, q: u64, nq: usize, ox: f64, oy: f64, oz: f64) {
-    raster_draw_models_ex(r, q, nq, ox, oy, oz, false)
+    raster_draw_models_ex(r, q, nq, ox, oy, oz, mc_quad_sort.QS_NONE)
 }
 
-// Same with `sorted`: the quads are drawn FAR TO NEAR by the mean view depth of their corners (translucent mesh, MESH_MODEL_T): the blend order
-// must not depend on the mesher's cell order.
-fn raster_draw_models_ex(r: *mut Raster, q: u64, nq: usize, ox: f64, oy: f64, oz: f64, sorted: bool) {
+// Same in the draw order `ord` (a section id of (*r).sorts): translucent quads (MESH_MODEL_T) are drawn far to near, so the blend order
+// does not depend on the mesher's cell order. QS_NONE = mesher order.
+fn raster_draw_models_ex(r: *mut Raster, q: u64, nq: usize, ox: f64, oy: f64, oz: f64, ord: u64) {
     unsafe {
         if nq == 0 { return }
         ensure_vbuf(r, 4)
         let vb: u64 = (*r).vbuf
-        var ord: u64 = 0
-        if sorted && nq > 1 {
-            ord = rt.heap_alloc(nq * 16)
-            var i0: usize = 0
-            while i0 < nq {
-                let b0: usize = i0 * MQ_WORDS
-                var dsum: f64 = 0.0
-                var k0: usize = 0
-                while k0 < 4 {
-                    let ax: f64 = ox + ldd(q, b0 + k0) - (*r).cx
-                    let ay: f64 = oy + ldd(q, b0 + 4 + k0) - (*r).cy
-                    let az: f64 = oz + ldd(q, b0 + 8 + k0) - (*r).cz
-                    dsum = dsum + ax * (*r).fx + ay * (*r).fy + az * (*r).fz
-                    k0 = k0 + 1
-                }
-                stf(ord, nq + i0, dsum)
-                rt.st64(ord, i0, i0 as u64)
-                i0 = i0 + 1
-            }
-            // insertion sort, descending depth (stable); sections hold few translucent quads
-            var a1: usize = 1
-            while a1 < nq {
-                let ki: u64 = rt.ld64(ord, a1)
-                let kd: f64 = ldd(ord, nq + (ki as usize))
-                var j: usize = a1
-                while j > 0 && ldd(ord, nq + (rt.ld64(ord, j - 1) as usize)) < kd {
-                    rt.st64(ord, j, rt.ld64(ord, j - 1))
-                    j = j - 1
-                }
-                rt.st64(ord, j, ki)
-                a1 = a1 + 1
-            }
-        }
+        if ord != mc_quad_sort.QS_NONE { mc_quad_sort.qs_update(&(*r).sorts, ord, (*r).cx - ox, (*r).cy - oy, (*r).cz - oz) }
         var i: usize = 0
         while i < nq {
             var qi: usize = i
-            if ord != 0 { qi = rt.ld64(ord, i) as usize }
+            if ord != mc_quad_sort.QS_NONE { qi = mc_quad_sort.qs_at(&(*r).sorts, ord, i) }
             let base: usize = qi * MQ_WORDS
             i = i + 1
             let tile: u32 = ldd(q, base + 20) as u32
@@ -869,7 +840,6 @@ fn raster_draw_models_ex(r: *mut Raster, q: u64, nq: usize, ox: f64, oy: f64, oz
             raster_draw_tri8(r, vb, vb + (VREC * 16) as u64, vb + (VREC * 24) as u64, tile, fk)
         }
         (*r).qt = 0 as u32
-        if ord != 0 { rt.heap_free(ord, nq * 16) }
     }
 }
 
@@ -990,6 +960,9 @@ fn backend_mesh_upload(r: *mut Raster, key: u64, verts: u64, nverts: usize, idx:
         rt.st64((*r).slots, b + 3, nidx as u64)
         if (*r).mesh_cls == 2 { rt.st64((*r).slots, b + 4, 2 as u64) } else if (*r).mesh_cls == 3 { rt.st64((*r).slots, b + 4, 3 as u64) } else { rt.st64((*r).slots, b + 4, 1 as u64) }
         rt.st64((*r).slots, b + 5, key)
+        var ord: u64 = mc_quad_sort.QS_NONE
+        if (*r).mesh_cls == 3 && nverts > 0 { ord = mc_quad_sort.qs_add_quads(&(*r).sorts, vp, nverts / MQ_WORDS, MQ_WORDS) }
+        rt.st64((*r).slots, b + 6, ord)
         return s + 1
     }
 }
@@ -1005,6 +978,8 @@ fn backend_mesh_free(r: *mut Raster, handle: usize) {
             rt.heap_free(rt.ld64((*r).slots, b), nv * 8)
             rt.heap_free(rt.ld64((*r).slots, b + 2), ni * 4)
         }
+        mc_quad_sort.qs_remove(&(*r).sorts, rt.ld64((*r).slots, b + 6))
+        rt.st64((*r).slots, b + 6, mc_quad_sort.QS_NONE)
         rt.st64((*r).slots, b + 4, 0 as u64)
     }
 }
@@ -1026,7 +1001,7 @@ fn backend_draw(r: *mut Raster, handle: usize, ox: f64, oy: f64, oz: f64) {
             return
         }
         if rt.ld64((*r).slots, b + 4) == 3 as u64 {
-            raster_draw_models_ex(r, rt.ld64((*r).slots, b), rt.ld64((*r).slots, b + 1) as usize / MQ_WORDS, ox, oy, oz, true)
+            raster_draw_models_ex(r, rt.ld64((*r).slots, b), rt.ld64((*r).slots, b + 1) as usize / MQ_WORDS, ox, oy, oz, rt.ld64((*r).slots, b + 6))
             return
         }
         raster_draw_mesh(r, rt.ld64((*r).slots, b), rt.ld64((*r).slots, b + 1) as usize, rt.ld64((*r).slots, b + 2),
