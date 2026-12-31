@@ -97,20 +97,17 @@ impl Flow<'_> {
         let mut after = st.clone();
         self.run_deferred(&mut after, 0);
         for o in found {
-            if self.is_outside(&o.owner) {
-                self.frame.found.result = unite(std::mem::take(&mut self.frame.found.result), vec![o]);
-                continue;
-            }
+            // A `defer` runs after the value is computed, and its buffer may
+            // be a parameter's: the caller would get a dangling view.
             let freed = self.frame.pending.iter().find(|(path, _, _)| covers(path, &o.owner));
-            let name = self.owner_name(&o.owner);
-            match freed {
-                Some((_, cause, at)) if o.target == Target::Buffer => {
-                    self.report(report::value_outlives(&name, value.span, *at, *cause));
-                }
-                _ if self.ends_here(&o.owner, o.target) => {
-                    self.report(report::value_outlives(&name, value.span, value.span, Cause::Left));
-                }
-                _ => {}
+            if let Some((_, cause, at)) = freed.filter(|_| o.target == Target::Buffer) {
+                let (cause, at) = (*cause, *at);
+                self.report(report::value_outlives(&self.owner_name(&o.owner), value.span, at, cause));
+            } else if self.is_outside(&o.owner) {
+                self.frame.found.result = unite(std::mem::take(&mut self.frame.found.result), vec![o]);
+            } else if self.ends_here(&o.owner, o.target) {
+                let name = self.owner_name(&o.owner);
+                self.report(report::value_outlives(&name, value.span, value.span, Cause::Left));
             }
         }
         self.leave(&after, value.span);
