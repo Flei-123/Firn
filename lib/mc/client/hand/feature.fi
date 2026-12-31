@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/hand/feature.fi -- the game side of the first person hand: whose skin it wears, how high it is held and
+// which way it lags. draw.fi puts it on the screen.
+
+import std.rt
+import std.md5
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.hand.state
+import mc.mc_inv
+import mc.mc_inv_player
+import mc.mc_player_draw
+import mc.mc_pskin
+import mc.mc_gui_pack
+import mc.mc_registry
+import mc.quad.sheet
+import mc.hand.default_skin
+import mc.hand.item_use
+
+export { install, hand_set_identity, hand_take_skin, hand_item }
+
+const TICK_MS: f64 = 50.0
+const OFFHAND_SLOT: i32 = 45
+const LOWER_STEP: f64 = 0.4
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_open
+    f.tick = on_tick
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
+
+// The profile id that picks the default skin: the account's (16 bytes) or, offline, the one derived from the name.
+fn hand_set_identity(c: *mut cl_ctx.Ctx, account: u64, name: u64) {
+    var hi: u64 = 0 as u64
+    var lo: u64 = 0 as u64
+    if account != 0 as u64 {
+        var i: usize = 0
+        while i < 8 {
+            hi = (hi << 8 as u64) | (rt.ld8(account, i) as u64)
+            lo = (lo << 8 as u64) | (rt.ld8(account, i + 8) as u64)
+            i = i + 1
+        }
+    } else {
+        let _ = md5.md5_offline_uuid(name, rt.c_length(name), &hi, &lo)
+    }
+    unsafe {
+        (*c).st.hand.uuid_hi = hi
+        (*c).st.hand.uuid_lo = lo
+    }
+}
+
+// Takes over the player's downloaded skin (the caller must not free it).
+fn hand_take_skin(c: *mut cl_ctx.Ctx, skin: mc_pskin.Skin) {
+    unsafe {
+        mc_pskin.skin_free(&(*c).st.hand.skin)
+        (*c).st.hand.skin = skin
+    }
+}
+
+// Without an own skin: the default skin of the user's jar, used for every picture of the player.
+fn load_default_skin(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let h: *mut state.HandState = &(*c).st.hand
+        let index: i64 = default_skin.skin_index((*h).uuid_hi, (*h).uuid_lo)
+        var path: rt.Buf = rt.buf_new()
+        default_skin.skin_path(&path, index)
+        var png: rt.Buf = rt.buf_new()
+        if mc_gui_pack.gpack_entry(&(*c).st.quads.pk, rt.buf_str(&path), &png) && mc_pskin.skin_from_png(&(*h).skin, rt.buf_ptr(&png), rt.buf_len(&png)) {
+            mc_pskin.skin_set_slim(&(*h).skin, default_skin.skin_slim(index))
+            mc_player_draw.pd_set_self_skin(&(*c).pdraw, &(*h).skin)
+            mc_inv_player.ip_set_skin(&(*c).ipl, &(*h).skin)
+            cl_env.say(f"mcplay: default skin {index}\n")
+        }
+        rt.buf_free(&png)
+        rt.buf_free(&path)
+    }
+}
+
+fn on_open(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let h: *mut state.HandState = &(*c).st.hand
+        if !(*c).st.quads.ready { return }
+        if !mc_pskin.skin_ok(&(*h).skin) { load_default_skin(c) }
+        if (*h).skin_sprite < 0 && mc_pskin.skin_ok(&(*h).skin) { (*h).skin_sprite = sheet.sheet_add(&(*c).st.quads.sheet, "self_skin", &(*h).skin.t) }
+    }
+}
+
+// The item id in the main (state.MAIN) or off hand, state.NO_ITEM = empty.
+fn hand_item(c: *mut cl_ctx.Ctx, which: usize) -> i32 {
+    unsafe {
+        var slot: i32 = mc_inv.INV_HOTBAR0 + (*c).pl.slot
+        if which == state.OFF { slot = OFFHAND_SLOT }
+        let item: i32 = mc_inv.inv_item(&(*c).inv, slot)
+        if item < 0 || mc_inv.inv_count(&(*c).inv, slot) <= 0 { return state.NO_ITEM }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&(*c).reg, item, &n)
+        if n == 0 || (n == 3 && rt.mem_eq(p, "air".p as u64, 3)) { return state.NO_ITEM }
+        return item
+    }
+}
+
+// getAttackStrengthScale: how far the attack has recovered, 0..1.
+fn attack_strength(c: *mut cl_ctx.Ctx, item: i32) -> f64 {
+    unsafe {
+        let last: u64 = (*c).combat.last_attack_ms
+        if last == 0 as u64 { return 1.0 }
+        var n: usize = 0
+        var p: u64 = 0 as u64
+        if item >= 0 { p = mc_registry.reg_item_name(&(*c).reg, item, &n) }
+        let ticks: f64 = ((cl_env.now_ms() - last) as f64) / TICK_MS
+        let k: f64 = (ticks + 1.0) / (20.0 / item_use.attack_speed(p, n))
+        if k > 1.0 { return 1.0 }
+        return k
+    }
+}
+
+fn approach(value: f64, target: f64) -> f64 {
+    var d: f64 = target - value
+    if d > LOWER_STEP { d = LOWER_STEP }
+    if d < 0.0 - LOWER_STEP { d = 0.0 - LOWER_STEP }
+    return value + d
+}
+
+// ItemInHandRenderer.tick
+fn move_hand(s: *mut state.Slot, item: i32, ready: f64) {
+    unsafe {
+        (*s).prev = (*s).height
+        var target: f64 = 0.0
+        if (*s).shown == item { target = ready }
+        (*s).height = approach((*s).height, target)
+        if (*s).height < 0.1 { (*s).shown = item }
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let h: *mut state.HandState = &(*c).st.hand
+        let main: i32 = hand_item(c, state.MAIN)
+        let k: f64 = attack_strength(c, main)
+        move_hand(&(*h).slot[state.MAIN], main, k * k * k)
+        move_hand(&(*h).slot[state.OFF], hand_item(c, state.OFF), 1.0)
+        (*h).pitch_prev = (*h).pitch_lag
+        (*h).yaw_prev = (*h).yaw_lag
+        (*h).pitch_lag = (*h).pitch_lag + ((*c).pl.pitch - (*h).pitch_lag) * 0.5
+        var turn: f64 = (*c).pl.yaw - (*h).yaw_lag
+        while turn > 180.0 { turn = turn - 360.0 }
+        while turn < 0.0 - 180.0 { turn = turn + 360.0 }
+        // keeps lag and previous value on the same side of the 360 degree wrap
+        (*h).yaw_lag = (*c).pl.yaw - turn * 0.5
+        (*h).yaw_prev = (*h).yaw_lag - turn * 0.5
+        (*h).tick_ms = cl_env.now_ms()
+    }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_env.say(f"mcplay: hand arms={(*c).st.hand.drawn_arms} items={(*c).st.hand.drawn_items}\n")
+        state.hand_state_free(&(*c).st.hand)
+    }
+}

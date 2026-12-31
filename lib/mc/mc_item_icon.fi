@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
-import std.json
-import std.str
 import mc.mc_item_src
+import mc.mc_item_model
 import mc.mc_item_raster
 import mc.mc_item_name
 import mc.mc_model
@@ -11,13 +10,8 @@ import mc.mc_gui_tex
 import mc.mc_registry
 import mc.mc_raster
 
-export { IconCache, icons_src, icons_new, icons_free, icons_open, icons_ok, icons_draw, icons_get }
+export { IconCache, icons_src, icons_new, icons_free, icons_open, icons_ok, icons_draw, icons_get, tint_of }
 
-const KIND_MISSING: i32 = 0
-const KIND_FLAT: i32 = 1
-const KIND_ENTITY: i32 = 2
-const KIND_MODEL: i32 = 3
-const MAX_DEPTH: usize = 10
 const TEX_STRIDE: usize = 16
 const MAX_TEX: usize = 48
 const WHITE: u32 = 0xFFFFFFFF
@@ -115,91 +109,6 @@ fn tint_of(ic: *mut IconCache, p: u64, n: usize, idx: i32) -> u32 {
 
 fn push_lit(b: *mut rt.Buf, s: str) { unsafe { rt.buf_push_bytes(b, s.p as u64, s.length()) } }
 
-fn push_clean(b: *mut rt.Buf, p: u64, n: usize) {
-    unsafe {
-        if n > 10 && rt.mem_eq(p, "minecraft:".p as u64, 10) {
-            rt.buf_push_bytes(b, p + (10 as u64), n - 10)
-            return
-        }
-        rt.buf_push_bytes(b, p, n)
-    }
-}
-
-fn jget(d: *mut json.Json, obj: u32, key: str) -> u32 {
-    if obj == json.JSON_NONE { return json.JSON_NONE }
-    if json.json_kind(d, obj) != json.JSON_OBJECT { return json.JSON_NONE }
-    unsafe { return json.json_get(d, obj, key.p as u64, key.length()) }
-}
-
-fn take_str(d: *mut json.Json, v: u32, out: *mut rt.Buf) {
-    if rt.buf_len(out) > 0 { return }
-    if v == json.JSON_NONE { return }
-    if json.json_kind(d, v) != json.JSON_STRING { return }
-    let sp: str.Span = json.json_string(d, v)
-    unsafe { push_clean(out, sp.p as u64, sp.n) }
-}
-
-fn span_is(sp: str.Span, lit: str) -> bool {
-    unsafe { return sp.n == lit.length() && rt.mem_eq(sp.p as u64, lit.p as u64, sp.n) }
-}
-
-fn scan_level(ic: *mut IconCache, cur: *mut rt.Buf, l0: *mut rt.Buf, l1: *mut rt.Buf, part: *mut rt.Buf, kind: *mut i32) -> bool {
-    unsafe {
-        var path: rt.Buf = rt.buf_new()
-        push_lit(&path, "assets/minecraft/models/")
-        rt.buf_push_bytes(&path, rt.buf_ptr(cur), rt.buf_len(cur))
-        push_lit(&path, ".json")
-        var raw: rt.Buf = rt.buf_new()
-        let ok: bool = mc_item_src.isrc_read(&(*ic).src, rt.buf_ptr(&path), rt.buf_len(&path), &raw)
-        rt.buf_free(&path)
-        var more: bool = false
-        if ok {
-            var d: json.Json = json.json_new()
-            let pr: bool = json.json_parse(&d, rt.buf_ptr(&raw), rt.buf_len(&raw)) catch false
-            if pr {
-                let root: u32 = json.json_root(&d)
-                let tx: u32 = jget(&d, root, "textures")
-                take_str(&d, jget(&d, tx, "layer0"), l0)
-                take_str(&d, jget(&d, tx, "layer1"), l1)
-                take_str(&d, jget(&d, tx, "particle"), part)
-                let par: u32 = jget(&d, root, "parent")
-                if par != json.JSON_NONE && json.json_kind(&d, par) == json.JSON_STRING {
-                    let sp: str.Span = json.json_string(&d, par)
-                    if span_is(sp, "builtin/generated") {
-                        *kind = KIND_FLAT
-                    } else if span_is(sp, "builtin/entity") {
-                        *kind = KIND_ENTITY
-                    } else {
-                        rt.buf_clear(cur)
-                        push_clean(cur, sp.p as u64, sp.n)
-                        more = true
-                    }
-                }
-            }
-            json.json_free(&d)
-        } else {
-            *kind = KIND_MISSING
-        }
-        rt.buf_free(&raw)
-        return more
-    }
-}
-
-fn scan_model(ic: *mut IconCache, p: u64, n: usize, l0: *mut rt.Buf, l1: *mut rt.Buf, part: *mut rt.Buf) -> i32 {
-    var cur: rt.Buf = rt.buf_new()
-    push_lit(&cur, "item/")
-    rt.buf_push_bytes(&cur, p, n)
-    var kind: i32 = KIND_MODEL
-    var depth: usize = 0
-    var more: bool = true
-    while more && depth < MAX_DEPTH {
-        more = scan_level(ic, &cur, l0, l1, part, &kind)
-        depth = depth + 1
-    }
-    rt.buf_free(&cur)
-    return kind
-}
-
 fn load_tex(ic: *mut IconCache, p: u64, n: usize, out: *mut mc_gui_tex.GuiTex) -> bool {
     unsafe {
         var path: rt.Buf = rt.buf_new()
@@ -290,17 +199,17 @@ fn build_model(ic: *mut IconCache, p: u64, n: usize, size: i32, out: *mut mc_gui
 }
 
 fn build_icon(ic: *mut IconCache, p: u64, n: usize, size: i32, out: *mut mc_gui_tex.GuiTex) -> bool {
-    var l0: rt.Buf = rt.buf_new()
-    var l1: rt.Buf = rt.buf_new()
-    var part: rt.Buf = rt.buf_new()
-    let kind: i32 = scan_model(ic, p, n, &l0, &l1, &part)
+    var name: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&name, "item/".p as u64, 5)
+    rt.buf_push_bytes(&name, p, n)
+    var m: mc_item_model.ItemModel = mc_item_model.item_model_new()
+    unsafe { mc_item_model.item_model_read(&(*ic).src, rt.buf_ptr(&name), rt.buf_len(&name), &m) }
+    rt.buf_free(&name)
     var ok: bool = false
-    if kind == KIND_FLAT { ok = build_flat(ic, p, n, &l0, &l1, size, out) }
-    if kind == KIND_MODEL { ok = build_model(ic, p, n, size, out) }
-    if !ok && kind != KIND_MISSING && rt.buf_len(&part) > 0 { ok = build_flat(ic, p, n, &part, &l1, size, out) }
-    rt.buf_free(&l0)
-    rt.buf_free(&l1)
-    rt.buf_free(&part)
+    if m.kind == mc_item_model.KIND_FLAT { ok = build_flat(ic, p, n, &m.layer0, &m.layer1, size, out) }
+    if m.kind == mc_item_model.KIND_MODEL { ok = build_model(ic, p, n, size, out) }
+    if !ok && m.kind != mc_item_model.KIND_MISSING && rt.buf_len(&m.particle) > 0 { ok = build_flat(ic, p, n, &m.particle, &m.layer1, size, out) }
+    mc_item_model.item_model_free(&m)
     return ok
 }
 

@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/hand/mesh.fi -- the quads of one held item in model space (0..1), with its first person display transforms:
+// flat sprites are extruded, block models are baked, the shield is the game's code drawn model.
+
+import std.rt
+import mc.mc_gui_tex
+import mc.mc_gui_pack
+import mc.mc_item_src
+import mc.mc_item_icon
+import mc.mc_item_model
+import mc.mc_item_name
+import mc.mc_model
+import mc.quad.sheet
+import mc.quad.quad_list
+import mc.quad.xform
+import mc.quad.box_model
+import mc.hand.extrude
+
+export { Source, Mesh, mesh_new, mesh_free, mesh_build }
+
+const MAX_QUADS: usize = 1536
+const SHIELD_TEX: f64 = 64.0
+
+// Where models and pictures come from: the icon cache (models, item tints) and the quad stage (pack, sprite sheet).
+struct Source {
+    icons: *mut mc_item_icon.IconCache,
+    pk: *mut mc_gui_pack.GuiPack,
+    sheet: *mut sheet.Sheet,
+}
+
+struct Mesh {
+    quads: quad_list.QuadList,
+    hand: [mc_item_model.Display; 2],
+}
+
+fn mesh_new() -> Mesh {
+    var m: mc_item_model.ItemModel = mc_item_model.item_model_new()
+    let out: Mesh = Mesh { quads: quad_list.list_new(MAX_QUADS), hand: m.hand }
+    mc_item_model.item_model_free(&m)
+    return out
+}
+
+fn mesh_free(m: *mut Mesh) { unsafe { quad_list.list_free(&(*m).quads) } }
+
+fn push_lit(b: *mut rt.Buf, s: str) { unsafe { rt.buf_push_bytes(b, s.p as u64, s.length()) } }
+
+fn texture_path(out: *mut rt.Buf, name: u64, n: usize) {
+    push_lit(out, "assets/minecraft/textures/")
+    rt.buf_push_bytes(out, name, n)
+    push_lit(out, ".png")
+}
+
+// The sheet index of texture `name` ("item/stick"), -1 when the pack lacks it.
+fn load_sprite(src: *mut Source, name: u64, n: usize) -> i32 {
+    var path: rt.Buf = rt.buf_new()
+    texture_path(&path, name, n)
+    var i: i32 = 0 - 1
+    unsafe { i = sheet.sheet_load((*src).sheet, (*src).pk, rt.buf_str(&path)) }
+    rt.buf_free(&path)
+    return i
+}
+
+fn add_layer(m: *mut Mesh, src: *mut Source, tex: *mut rt.Buf, tint: u32, layer: i32) {
+    unsafe {
+        if rt.buf_len(tex) == 0 { return }
+        let at: i32 = load_sprite(src, rt.buf_ptr(tex), rt.buf_len(tex))
+        if at < 0 { return }
+        var path: rt.Buf = rt.buf_new()
+        texture_path(&path, rt.buf_ptr(tex), rt.buf_len(tex))
+        var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+        if mc_gui_pack.gpack_tex((*src).pk, rt.buf_str(&path), &t) { extrude.extrude_sprite(&(*m).quads, &t, sheet.sheet_get((*src).sheet, at), tint, layer) }
+        mc_gui_tex.gtex_free(&t)
+        rt.buf_free(&path)
+    }
+}
+
+fn corner_uv(b: *mut mc_model.Baked, i: usize, c: usize) -> [f64; 2] {
+    return [mc_model.baked_f(b, i, mc_model.U0 + c), mc_model.baked_f(b, i, mc_model.V0 + c)]
+}
+
+// The corner whose texture coordinate is (u, v), so that any face rotation becomes an upright uv rectangle.
+fn corner_at(b: *mut mc_model.Baked, i: usize, u: f64, v: f64) -> usize {
+    var best: usize = 0
+    var dist: f64 = 1.0e9
+    var c: usize = 0
+    while c < 4 {
+        let uv: [f64; 2] = corner_uv(b, i, c)
+        let d: f64 = (uv[0] - u) * (uv[0] - u) + (uv[1] - v) * (uv[1] - v)
+        if d < dist {
+            dist = d
+            best = c
+        }
+        c = c + 1
+    }
+    return best
+}
+
+fn corner_pos(b: *mut mc_model.Baked, i: usize, c: usize) -> [f64; 3] {
+    return [mc_model.baked_f(b, i, mc_model.X0 + c), mc_model.baked_f(b, i, mc_model.Y0 + c), mc_model.baked_f(b, i, mc_model.Z0 + c)]
+}
+
+fn baked_quad(b: *mut mc_model.Baked, i: usize, s: sheet.Sprite, tint: u32) -> quad_list.Quad {
+    var lo: [f64; 2] = corner_uv(b, i, 0)
+    var hi: [f64; 2] = lo
+    var c: usize = 1
+    while c < 4 {
+        let uv: [f64; 2] = corner_uv(b, i, c)
+        var a: usize = 0
+        while a < 2 {
+            if uv[a] < lo[a] { lo[a] = uv[a] }
+            if uv[a] > hi[a] { hi[a] = uv[a] }
+            a = a + 1
+        }
+        c = c + 1
+    }
+    let o: [f64; 3] = corner_pos(b, i, corner_at(b, i, lo[0], lo[1]))
+    let pu: [f64; 3] = corner_pos(b, i, corner_at(b, i, hi[0], lo[1]))
+    let pv: [f64; 3] = corner_pos(b, i, corner_at(b, i, lo[0], hi[1]))
+    var q: quad_list.Quad = quad_list.quad_new()
+    q.ox = o[0]
+    q.oy = o[1]
+    q.oz = o[2]
+    q.ux = pu[0] - o[0]
+    q.uy = pu[1] - o[1]
+    q.uz = pu[2] - o[2]
+    q.vx = pv[0] - o[0]
+    q.vy = pv[1] - o[1]
+    q.vz = pv[2] - o[2]
+    // texture coordinates are 0..16; an animated texture shows its first (square) frame
+    let k: f64 = (s.w as f64) / 16.0
+    q.u0 = (s.x as f64) + lo[0] * k
+    q.v0 = (s.y as f64) + lo[1] * k
+    q.u1 = (s.x as f64) + hi[0] * k
+    q.v1 = (s.y as f64) + hi[1] * k
+    q.r = (tint & 255 as u32) as i32
+    q.g = ((tint >> 8 as u32) & 255 as u32) as i32
+    q.b = ((tint >> 16 as u32) & 255 as u32) as i32
+    return q
+}
+
+fn add_blocks(m: *mut Mesh, src: *mut Source, model: str, item: u64, n: usize) {
+    unsafe {
+        var b: mc_model.Baked = mc_model.baked_new()
+        let count: i32 = mc_model.model_bake(mc_item_src.isrc_stack(mc_item_icon.icons_src((*src).icons)), model, 0, 0, false, &b)
+        var i: usize = 0
+        while count > 0 && i < mc_model.baked_count(&b) {
+            var name: mc_model.Name = mc_model.name_new()
+            let tex: usize = mc_model.baked_f(&b, i, mc_model.W_TEX) as usize
+            if mc_model.baked_tex_name(&b, tex, &name) {
+                let at: i32 = load_sprite(src, (&name.b[0]) as u64, name.n)
+                let tint: i32 = mc_model.baked_f(&b, i, mc_model.W_TINT) as i32
+                var colour: u32 = 0xFFFFFFFF
+                if tint >= 0 { colour = mc_item_icon.tint_of((*src).icons, item, n, tint) }
+                var q: quad_list.Quad = baked_quad(&b, i, sheet.sheet_get((*src).sheet, at), colour)
+                if at >= 0 { quad_list.list_add(&(*m).quads, &q) }
+            }
+            i = i + 1
+        }
+        mc_model.baked_free(&b)
+    }
+}
+
+// ShieldModel under the renderer's scale(1, -1, -1): plate and handle.
+fn add_shield(m: *mut Mesh, src: *mut Source) {
+    unsafe {
+        let name: str = "entity/shield_base_nopattern"
+        let at: i32 = load_sprite(src, name.p as u64, name.length())
+        if at < 0 { return }
+        var sk: box_model.Skin = box_model.Skin { sprite: sheet.sheet_get((*src).sheet, at), tex_w: SHIELD_TEX, tex_h: SHIELD_TEX, light: 1.0 }
+        var f: xform.Xf = xform.xf_identity()
+        xform.xf_scale(&f, 1.0, 0.0 - 1.0, 0.0 - 1.0)
+        var plate: box_model.Box = box_model.Box { x: 0.0 - 6.0, y: 0.0 - 11.0, z: 0.0 - 2.0, w: 12.0, h: 22.0, d: 1.0, u: 0.0, v: 0.0 }
+        var grip: box_model.Box = box_model.Box { x: 0.0 - 1.0, y: 0.0 - 3.0, z: 0.0 - 1.0, w: 2.0, h: 6.0, d: 6.0, u: 26.0, v: 0.0 }
+        box_model.box_emit(&(*m).quads, &sk, &plate, &f)
+        box_model.box_emit(&(*m).quads, &sk, &grip, &f)
+        quad_list.list_set_colour(&(*m).quads, 0, 255, 255, 255)
+    }
+}
+
+// Other code drawn items (chests, heads ...): a small cube of their particle texture.
+fn add_cube(m: *mut Mesh, src: *mut Source, tex: *mut rt.Buf) {
+    unsafe {
+        if rt.buf_len(tex) == 0 { return }
+        let at: i32 = load_sprite(src, rt.buf_ptr(tex), rt.buf_len(tex))
+        if at < 0 { return }
+        let s: sheet.Sprite = sheet.sheet_get((*src).sheet, at)
+        var sk: box_model.Skin = box_model.Skin { sprite: s, tex_w: 64.0, tex_h: 32.0, light: 1.0 }
+        var f: xform.Xf = xform.xf_identity()
+        var cube: box_model.Box = box_model.Box { x: 1.0, y: 1.0, z: 1.0, w: 14.0, h: 14.0, d: 14.0, u: 0.0, v: 0.0 }
+        box_model.box_emit(&(*m).quads, &sk, &cube, &f)
+        quad_list.list_set_colour(&(*m).quads, 0, 255, 255, 255)
+    }
+}
+
+// Fills `m` from the model "item/<...>" `model` of the item called `item`.
+fn mesh_build(m: *mut Mesh, src: *mut Source, model: str, item: u64, n: usize) {
+    unsafe {
+        quad_list.list_clear(&(*m).quads)
+        var info: mc_item_model.ItemModel = mc_item_model.item_model_new()
+        mc_item_model.item_model_read(mc_item_icon.icons_src((*src).icons), model.p as u64, model.length(), &info)
+        (*m).hand = info.hand
+        if info.kind == mc_item_model.KIND_FLAT {
+            add_layer(m, src, &info.layer0, mc_item_icon.tint_of((*src).icons, item, n, 0), 0)
+            add_layer(m, src, &info.layer1, mc_item_icon.tint_of((*src).icons, item, n, 1), 1)
+        }
+        if info.kind == mc_item_model.KIND_MODEL { add_blocks(m, src, model, item, n) }
+        if info.kind == mc_item_model.KIND_ENTITY {
+            if mc_item_name.name_is(item, n, "shield") { add_shield(m, src) } else { add_cube(m, src, &info.particle) }
+        }
+        mc_item_model.item_model_free(&info)
+    }
+}

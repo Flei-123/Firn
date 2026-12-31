@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/hand/emit.fi -- puts model quads into the world: the pose transform, the camera frame of the view space and the
+// game's two directional entity lights.
+
+import std.math
+import mc.quad.xform
+import mc.quad.quad_list
+
+export { View, view_new, emit, emit_quad }
+
+// tan of half the hand's own 70 degree field of view
+const HAND_TAN: f64 = 0.7002075382097097
+// Lighting.DIFFUSE_LIGHT_0 / _1, normalised
+const LIGHT_X: f64 = 0.16169
+const LIGHT_Y: f64 = 0.80845
+const LIGHT_Z: f64 = 0.56592
+
+struct View {
+    base: xform.Xf, // view space -> world
+    eye: [f64; 3],
+    light: f64, // world brightness at the player, 0..1
+}
+
+// Camera basis (right, up, forward) at `eye`. The hand is always seen with 70 degrees: instead of a second projection
+// its x and y are stretched by the ratio of the two fields of view (`tan_y` = that of the world camera).
+fn view_new(right: [f64; 3], up: [f64; 3], fwd: [f64; 3], eye: [f64; 3], tan_y: f64, light: f64) -> View {
+    let k: f64 = tan_y / HAND_TAN
+    var b: xform.Xf = xform.xf_identity()
+    var i: usize = 0
+    while i < 3 {
+        b.m[i * 3] = right[i] * k
+        b.m[i * 3 + 1] = up[i] * k
+        b.m[i * 3 + 2] = 0.0 - fwd[i]
+        b.t[i] = eye[i]
+        i = i + 1
+    }
+    return View { base: b, eye: eye, light: light }
+}
+
+fn diffuse(n: [f64; 3]) -> f64 {
+    let a: f64 = math.fmax(n[0] * LIGHT_X + n[1] * LIGHT_Y - n[2] * LIGHT_Z, 0.0)
+    let b: f64 = math.fmax(n[1] * LIGHT_Y - n[0] * LIGHT_X + n[2] * LIGHT_Z, 0.0)
+    return math.fmin((a + b) * 0.6 + 0.4, 1.0)
+}
+
+// Unit normal of the quad on the side the eye sees.
+fn normal_to_eye(q: *mut quad_list.Quad, eye: [f64; 3]) -> [f64; 3] {
+    unsafe {
+        var n: [f64; 3] = [(*q).uy * (*q).vz - (*q).uz * (*q).vy, (*q).uz * (*q).vx - (*q).ux * (*q).vz, (*q).ux * (*q).vy - (*q).uy * (*q).vx]
+        var len: f64 = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if len <= 0.0 { return [0.0, 1.0, 0.0] }
+        if n[0] * (eye[0] - (*q).ox) + n[1] * (eye[1] - (*q).oy) + n[2] * (eye[2] - (*q).oz) < 0.0 { len = 0.0 - len }
+        return [n[0] / len, n[1] / len, n[2] / len]
+    }
+}
+
+fn move_vector(f: *mut xform.Xf, x: f64, y: f64, z: f64) -> [f64; 3] {
+    unsafe {
+        return [(*f).m[0] * x + (*f).m[1] * y + (*f).m[2] * z, (*f).m[3] * x + (*f).m[4] * y + (*f).m[5] * z,
+            (*f).m[6] * x + (*f).m[7] * y + (*f).m[8] * z]
+    }
+}
+
+// The pose applied after the view frame: model space -> world.
+fn compose(v: *mut View, pose: *mut xform.Xf) -> xform.Xf {
+    var out: xform.Xf = xform.xf_identity()
+    unsafe {
+        var r: usize = 0
+        while r < 3 {
+            var c: usize = 0
+            while c < 3 {
+                out.m[r * 3 + c] = (*v).base.m[r * 3] * (*pose).m[c] + (*v).base.m[r * 3 + 1] * (*pose).m[3 + c] + (*v).base.m[r * 3 + 2] * (*pose).m[6 + c]
+                c = c + 1
+            }
+            r = r + 1
+        }
+        var t: [f64; 3] = [0.0; 3]
+        xform.xf_point(&(*v).base, (*pose).t[0], (*pose).t[1], (*pose).t[2], &t)
+        out.t = t
+    }
+    return out
+}
+
+// One quad of model space through `m`, lit, into `out`; its colour is taken as the tint.
+fn put_quad(out: *mut quad_list.QuadList, v: *mut View, m: *mut xform.Xf, src: quad_list.Quad) {
+    var q: quad_list.Quad = src
+    var o: [f64; 3] = [0.0; 3]
+    xform.xf_point(m, src.ox, src.oy, src.oz, &o)
+    let u: [f64; 3] = move_vector(m, src.ux, src.uy, src.uz)
+    let w: [f64; 3] = move_vector(m, src.vx, src.vy, src.vz)
+    q.ox = o[0]
+    q.oy = o[1]
+    q.oz = o[2]
+    q.ux = u[0]
+    q.uy = u[1]
+    q.uz = u[2]
+    q.vx = w[0]
+    q.vy = w[1]
+    q.vz = w[2]
+    unsafe {
+        let k: f64 = diffuse(normal_to_eye(&q, (*v).eye)) * (*v).light
+        q.r = ((q.r as f64) * k) as i32
+        q.g = ((q.g as f64) * k) as i32
+        q.b = ((q.b as f64) * k) as i32
+    }
+    q.flags = quad_list.F_FOGLESS
+    quad_list.list_add(out, &q)
+}
+
+fn emit_quad(out: *mut quad_list.QuadList, v: *mut View, pose: *mut xform.Xf, q: quad_list.Quad) {
+    var m: xform.Xf = compose(v, pose)
+    put_quad(out, v, &m, q)
+}
+
+fn emit(out: *mut quad_list.QuadList, v: *mut View, pose: *mut xform.Xf, model: *mut quad_list.QuadList) {
+    var m: xform.Xf = compose(v, pose)
+    var i: usize = 0
+    let n: usize = quad_list.list_count(model)
+    while i < n {
+        put_quad(out, v, &m, quad_list.list_get(model, i))
+        i = i + 1
+    }
+}
