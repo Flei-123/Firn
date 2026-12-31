@@ -78,7 +78,8 @@ impl<'a> Types<'a> {
         self.holds_view_at(t, 0, &mut Vec::new())
     }
 
-    /// `objects`: the classes on the way here; a cycle adds nothing new.
+    /// `objects`: the classes looked at already. The question is whether any view
+    /// is reachable, so each class is walked once, however often it is named.
     fn holds_view_at(&self, t: &Type, depth: u32, objects: &mut Vec<usize>) -> bool {
         match t {
             // The collector keeps the object alive, not the buffers its fields look
@@ -90,9 +91,7 @@ impl<'a> Types<'a> {
                     return false;
                 }
                 objects.push(*i);
-                let found = self.holds_view_at(inner, depth, objects);
-                objects.pop();
-                found
+                self.holds_view_at(inner, depth, objects)
             }
             Type::Ptr { .. } | Type::Fn { .. } => true,
             Type::Array(e, _) => self.holds_view_at(e, depth, objects),
