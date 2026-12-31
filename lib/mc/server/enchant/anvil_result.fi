@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/enchant/anvil_result.fi -- repairing, combining and renaming on an anvil (vanilla AnvilMenu.createResult).
+
+import std.rt
+import mc.server.sv_state
+import mc.server.item.equip
+import mc.server.item.durability
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.enchant.data
+import mc.server.enchant.list
+import mc.server.enchant.registry
+
+export { Forged, forge, increased_cost, max_damage_of, REPAIR_COST }
+
+const REPAIR_COST: str = "RepairCost"
+const TOO_EXPENSIVE: i32 = 40
+
+struct Forged {
+    out: stack.Stack,
+    cost: i32,
+    // materials used up from the second slot, 0 = the whole slot
+    used: i32,
+}
+
+struct Work {
+    out: stack.Stack,
+    // levels for the work, without the accumulated repair penalty; renaming alone is `rename`
+    cost: i32,
+    rename: i32,
+    used: i32,
+    enchants: list.List,
+    failed: bool,
+}
+
+fn increased_cost(cost: i32) -> i32 { return cost * 2 + 1 }
+
+fn max_damage_of(srv: *mut sv_state.Server, item: i32) -> i32 {
+    var n: usize = 0
+    let p: u64 = equip.name_of(srv, item, &n)
+    if p == 0 as u64 { return 0 }
+    return durability.max_damage(p, n)
+}
+
+fn with_materials(srv: *mut sv_state.Server, w: inout Work, have: i32) {
+    let quarter: i32 = max_damage_of(srv, w.out.item) / 4
+    var fix: i32 = w.out.damage
+    if quarter < fix { fix = quarter }
+    if fix <= 0 {
+        w.failed = true
+        return
+    }
+    var n: i32 = 0
+    while fix > 0 && n < have {
+        w.out.damage = w.out.damage - fix
+        w.cost = w.cost + 1
+        fix = w.out.damage
+        if quarter < fix { fix = quarter }
+        n = n + 1
+    }
+    w.used = n
+}
+
+// Two of the same kind add their remaining uses, plus 12 percent.
+fn merge_durability(srv: *mut sv_state.Server, w: inout Work, left: stack.Stack, right: stack.Stack) {
+    let max: i32 = max_damage_of(srv, left.item)
+    let total: i32 = (max - left.damage) + (max - right.damage) + max * 12 / 100
+    var damage: i32 = max - total
+    if damage < 0 { damage = 0 }
+    if damage < w.out.damage {
+        w.out.damage = damage
+        w.cost = w.cost + 2
+    }
+}
+
+fn anvil_price(id: i32, book: bool) -> i32 {
+    // rarity weights 10, 5, 2, 1 cost 1, 2, 4, 8 levels
+    let w: i32 = data.weight(id)
+    var price: i32 = 8
+    if w == 10 { price = 1 } else if w == 5 { price = 2 } else if w == 2 { price = 4 }
+    if book { price = price / 2 }
+    if price < 1 { return 1 }
+    return price
+}
+
+fn fits_anvil(srv: *mut sv_state.Server, item: i32, id: i32) -> bool {
+    if equip.item_is(srv, item, "enchanted_book") { return true }
+    return (data.facts_of(srv, item).anvil & ((1 as u64) << (id as u32))) != 0 as u64
+}
+
+fn merge_enchants(srv: *mut sv_state.Server, w: inout Work, left: stack.Stack, right: stack.Stack, book: bool, creative: bool) {
+    let incoming: list.List = list.read(srv, right)
+    var any_fit: bool = false
+    var any_refused: bool = false
+    for i in 0..incoming.n as usize {
+        let id: i32 = incoming.id[i]
+        let have: i32 = list.level_of(&w.enchants, id)
+        var level: i32 = incoming.level[i]
+        if have == level { level = level + 1 } else if have > level { level = have }
+        var ok: bool = creative || fits_anvil(srv, left.item, id)
+        for k in 0..w.enchants.n as usize {
+            let other: i32 = w.enchants.id[k]
+            if other != id && !data.compatible(id, other) {
+                ok = false
+                w.cost = w.cost + 1
+            }
+        }
+        if !ok {
+            any_refused = true
+        } else {
+            any_fit = true
+            if level > registry.max_level(id) { level = registry.max_level(id) }
+            list.set(inout w.enchants, id, level)
+            w.cost = w.cost + anvil_price(id, book) * level
+            if left.count > 1 { w.cost = TOO_EXPENSIVE }
+        }
+    }
+    if any_refused && !any_fit { w.failed = true }
+}
+
+fn combine(srv: *mut sv_state.Server, w: inout Work, left: stack.Stack, right: stack.Stack, creative: bool) {
+    let book: bool = list.is_book(srv, right) && list.read(srv, right).n > 0
+    let wears: bool = max_damage_of(srv, left.item) > 0
+    if wears && data.repairs(srv, left.item, right.item) {
+        with_materials(srv, inout w, right.count)
+        return
+    }
+    if !book && (left.item != right.item || !wears) {
+        w.failed = true
+        return
+    }
+    if wears && !book { merge_durability(srv, inout w, left, right) }
+    merge_enchants(srv, inout w, left, right, book, creative)
+}
+
+// `name` is the JSON of the typed name, n = 0 for none or blank.
+fn rename(srv: *mut sv_state.Server, w: inout Work, left: stack.Stack, name: u64, n: usize) {
+    var current: rt.Buf = rt.buf_new()
+    let named: bool = tag_edit.name_json(srv, left, &current)
+    let same: bool = named && current.len == n && rt.mem_eq(current.ptr, name, n)
+    if (n > 0 && !same) || (n == 0 && named) {
+        w.rename = 1
+        w.cost = w.cost + 1
+        w.out = tag_edit.with_name_json(srv, w.out, name, n)
+    }
+    rt.buf_free(&current)
+}
+
+fn finish(srv: *mut sv_state.Server, w: inout Work, left: stack.Stack, right: stack.Stack, creative: bool) -> Forged {
+    var penalty: i32 = tag_edit.int_of(srv, left, REPAIR_COST)
+    var carried: i32 = penalty
+    if !stack.is_none(right) {
+        let other: i32 = tag_edit.int_of(srv, right, REPAIR_COST)
+        penalty = penalty + other
+        if other > carried { carried = other }
+    }
+    var total: i32 = penalty + w.cost
+    if w.rename == w.cost && w.rename > 0 && total >= TOO_EXPENSIVE { total = TOO_EXPENSIVE - 1 }
+    if w.cost <= 0 || (total >= TOO_EXPENSIVE && !creative) { return Forged { out: stack.none(), cost: total, used: w.used } }
+    if w.rename != w.cost || w.rename == 0 { carried = increased_cost(carried) }
+    var out: stack.Stack = tag_edit.with_int(srv, w.out, REPAIR_COST, carried)
+    out = list.write(srv, out, &w.enchants)
+    return Forged { out: out, cost: total, used: w.used }
+}
+
+fn forge(srv: *mut sv_state.Server, left: stack.Stack, right: stack.Stack, name: u64, n: usize, creative: bool) -> Forged {
+    let nothing: Forged = Forged { out: stack.none(), cost: 0, used: 0 }
+    if stack.is_none(left) { return nothing }
+    var w: Work = Work { out: left, cost: 0, rename: 0, used: 0, enchants: list.read(srv, left), failed: false }
+    if !stack.is_none(right) { combine(srv, inout w, left, right, creative) }
+    if w.failed { return nothing }
+    rename(srv, inout w, left, name, n)
+    return finish(srv, inout w, left, right, creative)
+}
