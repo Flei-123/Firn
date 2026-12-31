@@ -59,6 +59,15 @@ def parse_structs(files):
     return structs, gc_classes
 
 
+def definitions(t, structs, path):
+    """The (path, fields) of the type `t` names in `path`: same file first, then the module it is qualified with."""
+    module, _, base = t.rpartition(".")
+    every = structs.get(base, [])
+    own = [d for d in every if d[0] == path] if not module else []
+    named = [d for d in every if module and os.path.basename(d[0]) == module.split(".")[-1] + ".fi"]
+    return own or named or every
+
+
 def type_holds_gc(t, structs, gc_classes, seen, path=None):
     t = t.strip()
     if t == "str" or t.startswith("Gc[") or t.startswith("fn(") or t.startswith("fn "):
@@ -68,17 +77,14 @@ def type_holds_gc(t, structs, gc_classes, seen, path=None):
         return type_holds_gc(inner, structs, gc_classes, seen, path)
     if t.startswith("*") or t.startswith("Weak["):
         return False
-    base = re.sub(r"\[.*$", "", t.split(".")[-1]).strip()
-    own = [d for p, d in structs.get(base, []) if p == path]
-    if own:
-        if (path, base) in gc_classes:
-            return True
-    elif any(n == base for _, n in gc_classes):
+    t = re.sub(r"\[.*$", "", t).strip()
+    base = t.split(".")[-1]
+    defs = definitions(t, structs, path)
+    if any((p, base) in gc_classes for p, _ in defs):
         return True
-    if base in structs and base not in seen:
-        defs = [d for p, d in structs[base] if p == path] or [d for p, d in structs[base]]
-        return all(any(type_holds_gc(f, structs, gc_classes, seen | {base}, path) for f in d) for d in defs)
-    return False
+    if not defs or base in seen:
+        return False
+    return all(any(type_holds_gc(f, structs, gc_classes, seen | {base}, p) for f in d) for p, d in defs)
 
 
 def functions(lines):
