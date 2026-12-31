@@ -21,12 +21,14 @@ until_state() {
 # `grep -c` reads to the end: `grep -q` would fail the writer with SIGPIPE under pipefail and hide the match
 app_focused() { $ADB shell dumpsys window 2>/dev/null | grep >/dev/null -c "mCurrentFocus=.* $1/"; }
 
-# Input only reaches the app while its window has the focus; a system dialog of a loaded emulator takes it away.
-wait_focus() { until_state "app_focused $1 || { dismiss_anr; false; }"; }
+# Seen on a loaded emulator: the window has the focus and still no size (a stuck start transition), so every touch
+# misses it. The input system's own window list tells.
+app_touchable() { $ADB shell dumpsys input 2>/dev/null | grep >/dev/null -c "name=[0-9a-f]* $1/.*touchableRegion=\["; }
 
 # A fresh start has the focus while the splash screen still covers it and swallows touches.
 splash_up() { $ADB shell dumpsys window windows 2>/dev/null | grep >/dev/null -c "Splash Screen $1"; }
-app_shown() { app_focused "$1" && ! splash_up "$1"; }
+app_shown() { app_focused "$1" && app_touchable "$1" && ! splash_up "$1"; }
+# Input only reaches a shown app; a system dialog of a loaded emulator takes its place.
 wait_shown() { until_state "app_shown $1 || { dismiss_anr; false; }"; }
 
 # start_app <package> <activity> <ready condition>
@@ -36,6 +38,7 @@ start_app() {
         $ADB shell am start -n "$1/$2" >/dev/null 2>&1 || true
         wait_shown "$1" && until_state "$3" && return 0
         echo "  (the app is not ready yet, attempt $try)"
+        $ADB shell am force-stop "$1" || true
     done
     return 1
 }

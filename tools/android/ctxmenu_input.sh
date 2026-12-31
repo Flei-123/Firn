@@ -59,7 +59,7 @@ gesture() {
     local shape=$1 try downs
     shift
     for try in $(seq $ATTEMPTS); do
-        wait_focus $PKG || return 1
+        wait_shown $PKG || return 1
         ${PREPARE:-true} || return 1
         # an app still busy with the last step takes the down late and the gesture comes out distorted
         settled report || return 1
@@ -114,7 +114,7 @@ until_arrived() {
     local expected=$1 try before
     shift
     for try in $(seq $ATTEMPTS); do
-        wait_focus $PKG || return 1
+        wait_shown $PKG || return 1
         before=$(report)
         "$@"
         until_state "$expected" && return 0

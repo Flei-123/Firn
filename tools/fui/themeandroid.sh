@@ -45,7 +45,7 @@ launch() {
 press() {
     local keys=() before shot=$2
     for _ in $(seq "$1"); do keys+=(KEYCODE_TAB); done
-    wait_focus $PKG || return 1
+    wait_shown $PKG || return 1
     before=$(ground $shot)
     $ADB shell input keyevent "${keys[@]}" KEYCODE_ENTER
     until_state '[ "$(ground $shot)" != "$before" ]' && settled ground $shot
