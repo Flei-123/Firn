@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_view_fx.fi -- step bobbing, hurt tilt and the field of view of flying, sprinting, bow and spyglass.
+
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.mc_camera
+import mc.mc_camera3p
+import mc.mc_combat_fx
+import mc.mc_inv
+import mc.mc_item_name
+import mc.mc_registry
+import mc.view.view_fx
+
+export { install, ViewFx, view_fx_new, fov_of, sway_now, apply_camera, holding }
+
+struct ViewFx {
+    bob: view_fx.Bob,
+    last_x: f64,
+    last_z: f64,
+    fov: f64, // smoothed factor on the field of view
+    bow_ticks: i32,
+    tick_ms: u64,
+}
+
+fn view_fx_new() -> ViewFx {
+    return ViewFx { bob: view_fx.bob_new(), last_x: 0.0, last_z: 0.0, fov: 1.0, bow_ticks: 0 - 1, tick_ms: 0 as u64 }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.tick = on_tick
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
+
+// Is the selected hotbar item `name`?
+fn holding(c: *mut cl_ctx.Ctx, name: str) -> bool {
+    unsafe {
+        let item: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+        if item < 0 { return false }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&(*c).reg, item, &n)
+        return mc_item_name.name_is(p, n, name)
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let v: *mut ViewFx = &(*c).st.view
+        var dx: f64 = (*c).pl.x - (*v).last_x
+        var dz: f64 = (*c).pl.z - (*v).last_z
+        // a jump of more than a few blocks is a teleport, not a step
+        if dx * dx + dz * dz > 16.0 { dx = 0.0; dz = 0.0 }
+        (*v).last_x = (*c).pl.x
+        (*v).last_z = (*c).pl.z
+        view_fx.bob_step(&(*v).bob, dx, dz, (*c).pl.on_ground && !(*c).health.dead)
+        let using_item: bool = (*c).combat.using_item
+        if using_item && holding(c, "bow") { (*v).bow_ticks = (*v).bow_ticks + 1 } else { (*v).bow_ticks = 0 - 1 }
+        let want: f64 = view_fx.fov_factor((*c).pl.flying, (*c).pl.sprinting, (*v).bow_ticks, using_item && holding(c, "spyglass"))
+        (*v).fov = (*v).fov + (want - (*v).fov) * 0.5
+        (*v).tick_ms = cl_env.now_ms()
+    }
+}
+
+fn fov_of(c: *mut cl_ctx.Ctx) -> f64 { unsafe { return (*c).st.view.fov } }
+
+fn sway_now(c: *mut cl_ctx.Ctx) -> view_fx.Sway {
+    unsafe {
+        let v: *mut ViewFx = &(*c).st.view
+        var partial: f64 = ((cl_env.now_ms() - (*v).tick_ms) as f64) / (cl_ctx.TICK_MS as f64)
+        if partial > 1.0 { partial = 1.0 }
+        return view_fx.sway_of(&(*v).bob, partial, mc_combat_fx.cfx_hurt_age(&(*c).cfx, cl_env.now_ms()))
+    }
+}
+
+// After the camera of this frame is placed (the next frame places it anew, nothing accumulates).
+fn apply_camera(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).have_pos || mc_camera3p.mode_is_third((*c).cam3_mode) { return }
+        let s: view_fx.Sway = sway_now(c)
+        if s.tx == 0.0 && s.ty == 0.0 && s.roll == 0.0 && s.pitch == 0.0 { return }
+        let cam: *mut mc_camera.Camera = &(*c).cam
+        mc_camera.camera_set_pos(cam, (*cam).x - (*cam).rx * s.tx - (*cam).ux * s.ty, (*cam).y - (*cam).ry * s.tx - (*cam).uy * s.ty,
+            (*cam).z - (*cam).rz * s.tx - (*cam).uz * s.ty)
+        mc_camera.camera_set_angles(cam, (*cam).yaw, (*cam).pitch + s.pitch)
+        (*cam).roll = s.roll
+        mc_camera.camera_update(cam)
+    }
+}

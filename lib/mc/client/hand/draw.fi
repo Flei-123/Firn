@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/hand/draw.fi -- renderHandsWithItems: builds this frame's quads of both hands and draws them over the world
+// (its own depth pass), on every back end through draw_quads.
+
+import std.rt
+import mc.client.cl_view_fx
+import mc.view.view_fx
+import mc.client.cl_abilities
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_quads
+import mc.client.world_env
+import mc.client.hand.state
+import mc.client.hand.feature
+import mc.mc_backend
+import mc.mc_camera3p
+import mc.mc_player_draw
+import mc.mc_pskin
+import mc.mc_registry
+import mc.mc_item_name
+import mc.quad.quad_list
+import mc.quad.sheet
+import mc.quad.xform
+import mc.hand.pose
+import mc.hand.emit
+import mc.hand.arm
+import mc.hand.mesh
+import mc.hand.item_use
+
+export { hand_draw_pass }
+
+const TICK_MS: f64 = 50.0
+const FULL_FOOD: i32 = 20
+const NEVER: u64 = 18446744073709551615
+const MAP_EDGE: f64 = 7.0
+const MAP_SIZE: f64 = 128.0
+
+// One frame: what every hand shares.
+struct Frame {
+    c: *mut cl_ctx.Ctx,
+    view: emit.View,
+    lag: xform.Xf,
+    partial: f64,
+}
+
+// The item of one hand.
+struct Held {
+    item: i32,
+    name: u64,
+    n: usize,
+}
+
+fn visible(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        return (*c).ents_on && (*c).have_pos && (*c).hand_on && (*c).st.quads.ready && !mc_camera3p.mode_is_third((*c).cam3_mode) && !cl_abilities.spectator(c) && (*c).st.abilities.camera < 0
+    }
+}
+
+fn frame_of(c: *mut cl_ctx.Ctx) -> Frame {
+    unsafe {
+        let h: *mut state.HandState = &(*c).st.hand
+        var partial: f64 = ((cl_env.now_ms() - (*h).tick_ms) as f64) / TICK_MS
+        if partial > 1.0 { partial = 1.0 }
+        var env: world_env.Env = world_env.env_new(c, 0)
+        let light: f64 = world_env.env_brightness(&env, (*c).cam.x, (*c).cam.y, (*c).cam.z)
+        let view: emit.View = emit.view_new([(*c).cam.rx, (*c).cam.ry, (*c).cam.rz], [(*c).cam.ux, (*c).cam.uy, (*c).cam.uz],
+            [(*c).cam.fx, (*c).cam.fy, (*c).cam.fz], [(*c).cam.x, (*c).cam.y, (*c).cam.z], (*c).cam.tan_y, light)
+        var lag: xform.Xf = xform.xf_identity()
+        // the hand moves with the steps and tilts when hurt, like the view
+        let sway: view_fx.Sway = cl_view_fx.sway_now(c)
+        xform.xf_translate(&lag, sway.tx, sway.ty, 0.0)
+        xform.xf_rot_z(&lag, sway.roll)
+        xform.xf_rot_x(&lag, sway.pitch)
+        xform.xf_rot_x(&lag, ((*c).pl.pitch - ((*h).pitch_prev + ((*h).pitch_lag - (*h).pitch_prev) * partial)) * 0.1)
+        var turn: f64 = (*c).pl.yaw - ((*h).yaw_prev + ((*h).yaw_lag - (*h).yaw_prev) * partial)
+        while turn > 180.0 { turn = turn - 360.0 }
+        while turn < 0.0 - 180.0 { turn = turn + 360.0 }
+        xform.xf_rot_y(&lag, turn * 0.1)
+        return Frame { c: c, view: view, lag: lag, partial: partial }
+    }
+}
+
+fn held_of(c: *mut cl_ctx.Ctx, item: i32) -> Held {
+    var h: Held = Held { item: item, name: 0 as u64, n: 0 }
+    unsafe { if item >= 0 { h.name = mc_registry.reg_item_name(&(*c).reg, item, &h.n) } }
+    return h
+}
+
+fn is_(h: *mut Held, s: str) -> bool { unsafe { return (*h).item >= 0 && mc_item_name.name_is((*h).name, (*h).n, s) } }
+
+// Swing, lowering and use state of one hand. Only the main hand can use an item (the client sends no off hand use).
+fn action_of(f: *mut Frame, which: usize, h: *mut Held) -> pose.Action {
+    var a: pose.Action = pose.action_new()
+    unsafe {
+        let c: *mut cl_ctx.Ctx = (*f).c
+        let s: *mut state.Slot = &(*c).st.hand.slot[which]
+        a.lower = 1.0 - ((*s).prev + ((*s).height - (*s).prev) * (*f).partial)
+        if which == state.OFF {
+            a.side = 0.0 - 1.0
+            return a
+        }
+        let swing: f64 = mc_player_draw.pd_swing_progress(&(*c).pdraw, cl_env.now_ms())
+        if swing > 0.0 { a.swing = swing }
+        let start: u64 = (*c).cfx.use_start_ms
+        if !(*c).combat.using_item || start == NEVER || (*h).item < 0 { return a }
+        a.anim = item_use.use_anim((*h).name, (*h).n)
+        a.used = ((cl_env.now_ms() - start) as f64) / TICK_MS
+        a.duration = item_use.use_ticks((*h).name, (*h).n)
+        let ends: bool = a.anim == pose.ANIM_EAT || a.anim == pose.ANIM_DRINK
+        if ends && a.used >= a.duration { a.anim = pose.ANIM_NONE }
+        // the game does not start to eat with a full food bar
+        let full: bool = (*c).health.food >= FULL_FOOD && !item_use.always_edible((*h).name, (*h).n)
+        if a.anim == pose.ANIM_EAT && full { a.anim = pose.ANIM_NONE }
+    }
+    return a
+}
+
+fn skin_sprite(c: *mut cl_ctx.Ctx) -> sheet.Sprite {
+    unsafe { return sheet.sheet_get(&(*c).st.quads.sheet, (*c).st.hand.skin_sprite) }
+}
+
+fn arm_model(c: *mut cl_ctx.Ctx, left: bool, out: *mut quad_list.QuadList) {
+    unsafe { arm.arm_build(out, skin_sprite(c), left, mc_pskin.skin_is_slim(&(*c).st.hand.skin)) }
+}
+
+// The arm model under `at` (the lag transform is already in it).
+fn put_arm(f: *mut Frame, at: *mut xform.Xf, left: bool) {
+    var model: quad_list.QuadList = quad_list.list_new(128)
+    unsafe {
+        let c: *mut cl_ctx.Ctx = (*f).c
+        if (*c).st.hand.skin_sprite >= 0 {
+            arm_model(c, left, &model)
+            emit.emit(&(*c).st.hand.out, &(*f).view, at, &model)
+            (*c).st.hand.drawn_arms = (*c).st.hand.drawn_arms + 1 as u64
+        }
+    }
+    quad_list.list_free(&model)
+}
+
+fn empty_arm(f: *mut Frame, a: *mut pose.Action) {
+    var x: xform.Xf = xform.xf_identity()
+    unsafe { x = (*f).lag }
+    pose.pose_arm(&x, a)
+    put_arm(f, &x, false)
+}
+
+// The model the item of this hand shows right now, rebuilt only when it changes.
+fn mesh_of(f: *mut Frame, which: usize, h: *mut Held, a: *mut pose.Action) -> *mut mesh.Mesh {
+    unsafe {
+        let c: *mut cl_ctx.Ctx = (*f).c
+        let s: *mut state.Slot = &(*c).st.hand.slot[which]
+        var model: str = ""
+        if (*a).anim != pose.ANIM_NONE { model = item_use.using_model((*h).name, (*h).n, (*a).used) }
+        let tag: u64 = (model.p as u64) * (model.length() > 0) as u64
+        if (*s).mesh_item == (*h).item && (*s).mesh_model == tag { return &(*s).mesh }
+        var path: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&path, "item/".p as u64, 5)
+        rt.buf_push_bytes(&path, (*h).name, (*h).n)
+        if model.length() == 0 { model = rt.buf_str(&path) }
+        var src: mesh.Source = mesh.Source { icons: &(*c).icons, pk: &(*c).st.quads.pk, sheet: &(*c).st.quads.sheet }
+        mesh.mesh_build(&(*s).mesh, &src, model, (*h).name, (*h).n)
+        rt.buf_free(&path)
+        (*s).mesh_item = (*h).item
+        (*s).mesh_model = tag
+        return &(*s).mesh
+    }
+}
+
+fn item_hand(f: *mut Frame, which: usize, h: *mut Held, a: *mut pose.Action) {
+    unsafe {
+        let c: *mut cl_ctx.Ctx = (*f).c
+        let left: bool = which == state.OFF
+        var x: xform.Xf = (*f).lag
+        pose.pose_item(&x, a)
+        let m: *mut mesh.Mesh = mesh_of(f, which, h, a)
+        var side: usize = 0
+        if left { side = 1 }
+        pose.pose_display(&x, &(*m).hand[side], left)
+        emit.emit(&(*c).st.hand.out, &(*f).view, &x, &(*m).quads)
+        (*c).st.hand.drawn_items = (*c).st.hand.drawn_items + 1 as u64
+    }
+}
+
+// The paper of a map (its pixels are not tracked by the client yet).
+fn map_page(f: *mut Frame, at: *mut xform.Xf) {
+    unsafe {
+        let c: *mut cl_ctx.Ctx = (*f).c
+        let i: i32 = sheet.sheet_load(&(*c).st.quads.sheet, &(*c).st.quads.pk, "assets/minecraft/textures/map/map_background.png")
+        if i < 0 { return }
+        let s: sheet.Sprite = sheet.sheet_get(&(*c).st.quads.sheet, i)
+        var q: quad_list.Quad = quad_list.quad_new()
+        q.ox = 0.0 - MAP_EDGE
+        q.oy = 0.0 - MAP_EDGE
+        q.ux = MAP_SIZE + MAP_EDGE * 2.0
+        q.vy = MAP_SIZE + MAP_EDGE * 2.0
+        q.u0 = s.x as f64
+        q.v0 = s.y as f64
+        q.u1 = (s.x + s.w) as f64
+        q.v1 = (s.y + s.h) as f64
+        emit.emit_quad(&(*c).st.hand.out, &(*f).view, at, q)
+    }
+}
+
+fn two_handed_map(f: *mut Frame, a: *mut pose.Action) {
+    var x: xform.Xf = xform.xf_identity()
+    unsafe {
+        x = (*f).lag
+        pose.pose_map_two(&x, a, (*(*f).c).pl.pitch)
+    }
+    var arms: xform.Xf = x
+    xform.xf_rot_y(&arms, 90.0)
+    var right: xform.Xf = arms
+    pose.pose_map_hand(&right, 1.0)
+    put_arm(f, &right, false)
+    var left: xform.Xf = arms
+    pose.pose_map_hand(&left, 0.0 - 1.0)
+    put_arm(f, &left, true)
+    unsafe { pose.pose_map_two_page(&x, (*a).swing) }
+    map_page(f, &x)
+}
+
+fn one_handed_map(f: *mut Frame, a: *mut pose.Action) {
+    var x: xform.Xf = xform.xf_identity()
+    var side: f64 = 1.0
+    unsafe {
+        x = (*f).lag
+        side = (*a).side
+    }
+    xform.xf_translate(&x, side * 0.125, 0.0 - 0.125, 0.0)
+    var arm_at: xform.Xf = x
+    xform.xf_rot_z(&arm_at, side * 10.0)
+    pose.pose_arm(&arm_at, a)
+    put_arm(f, &arm_at, side < 0.0)
+    pose.pose_map_one(&x, a)
+    pose.pose_map_page(&x)
+    map_page(f, &x)
+}
+
+fn one_hand(f: *mut Frame, which: usize, h: *mut Held, off_empty: bool) {
+    var a: pose.Action = action_of(f, which, h)
+    unsafe {
+        if (*h).item < 0 {
+            if which == state.MAIN { empty_arm(f, &a) }
+            return
+        }
+    }
+    if is_(h, "filled_map") {
+        if which == state.MAIN && off_empty { two_handed_map(f, &a) } else { one_handed_map(f, &a) }
+        return
+    }
+    item_hand(f, which, h, &a)
+}
+
+// evaluateWhichHandsToRender: a drawn bow or crossbow takes the whole view.
+fn off_hidden(c: *mut cl_ctx.Ctx, main: *mut Held, off: *mut Held) -> bool {
+    let bows: bool = is_(main, "bow") || is_(off, "bow") || is_(main, "crossbow") || is_(off, "crossbow")
+    unsafe { return bows && (*c).combat.using_item }
+}
+
+fn build(f: *mut Frame) {
+    unsafe {
+        let c: *mut cl_ctx.Ctx = (*f).c
+        var main: Held = held_of(c, (*c).st.hand.slot[state.MAIN].shown)
+        var off: Held = held_of(c, (*c).st.hand.slot[state.OFF].shown)
+        one_hand(f, state.MAIN, &main, off.item < 0)
+        if off.item >= 0 && !off_hidden(c, &main, &off) { one_hand(f, state.OFF, &off, false) }
+    }
+}
+
+// True when something was drawn.
+fn hand_draw_pass(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) -> bool {
+    if !visible(c) { return false }
+    var f: Frame = frame_of(c)
+    unsafe {
+        quad_list.list_clear(&(*c).st.hand.out)
+        build(&f)
+        let n: usize = quad_list.list_count(&(*c).st.hand.out)
+        if n == 0 { return false }
+        cl_quads.sheet_sync(c, b)
+        (*b).clear_depth((*b).ent_obj)
+        return (*b).draw_quads((*b).ent_obj, quad_list.list_ptr(&(*c).st.hand.out), n, false) > 0 as u64
+    }
+}

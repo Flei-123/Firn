@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_border.fi -- the world border of the server: its six packets, the walls around the player, the force
+// field (LevelRenderer.renderWorldBorder) and the red edge of the screen near it.
+
+import std.math
+import std.bytes
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.mc_client
+import mc.mc_sem
+import mc.mc_pkt_field
+import mc.mc_raster
+import mc.mc_hud
+import mc.mc_backend
+import mc.mc_gui_tex
+import mc.mc_gui_pack
+import mc.quad.sheet
+import mc.quad.quad_list
+import mc.border.border
+
+export { install, BorderState, border_state_new }
+
+const HALF_WIDTH: f64 = 0.3
+// one quad covers this many blocks: four repeats of the two block wide texture
+const CELL: f64 = 8.0
+const TILE: i32 = 16
+const TILES: i32 = 5
+const REACH_Y: f64 = 64.0
+const SCROLL_MS: u64 = 3000 as u64
+const RED_CELL: i32 = 4
+const RED: u32 = 0x40 // 0xAABBGGRR without alpha
+
+struct BorderState {
+    b: border.Border,
+    // where the player was after the last tick
+    last_x: f64, last_z: f64,
+    has_last: bool,
+    sprite: i32,
+    vignette: mc_gui_tex.GuiTex,
+    vignette_tried: bool,
+    quads: u64,
+    held: u64, // ticks in which a wall stopped the player
+}
+
+fn border_state_new() -> BorderState {
+    return BorderState { b: border.border_new(), last_x: 0.0, last_z: 0.0, has_last: false, sprite: 0 - 1,
+        vignette: mc_gui_tex.gtex_empty(), vignette_tried: false, quads: 0 as u64, held: 0 as u64 }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.moved = on_moved
+    f.reset = on_reset
+    f.world = on_world
+    f.hud = on_hud
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
+
+fn number(cl: *mut mc_client.Client, id: i32, name: str) -> f64 {
+    var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !mc_pkt_field.pkt_view(cl, id, name, &v) || v.len != 8 { return 0.0 }
+    var out: f64 = 0.0
+    unsafe { out = bytes.get_f64(&v) catch (0.0) }
+    return out
+}
+
+fn millis(cl: *mut mc_client.Client, id: i32) -> i64 {
+    var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !mc_pkt_field.pkt_view(cl, id, "speed", &v) { return 0 }
+    var out: i64 = 0
+    unsafe { out = bytes.get_varlong(&v) catch (0) }
+    return out
+}
+
+fn small(cl: *mut mc_client.Client, id: i32, name: str, keep: f64) -> f64 {
+    var v: i32 = 0 - 1
+    if !mc_pkt_field.pkt_varint(cl, id, name, &v) || v < 0 { return keep }
+    return v as f64
+}
+
+fn read_size(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        let b: *mut border.Border = &(*c).st.border.b
+        border.border_lerp(b, number(cl, id, "oldDiameter"), number(cl, id, "newDiameter"), millis(cl, id), cl_env.now_ms())
+    }
+}
+
+fn read_warnings(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let b: *mut border.Border = &(*c).st.border.b
+        (*b).warn_blocks = small(&(*c).cl, id, "warningBlocks", (*b).warn_blocks)
+        (*b).warn_seconds = small(&(*c).cl, id, "warningTime", (*b).warn_seconds)
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        let b: *mut border.Border = &(*c).st.border.b
+        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_INIT_WORLD_BORDER) {
+            border.border_set_center(b, number(cl, id, "x"), number(cl, id, "z"))
+            read_size(c, id)
+            read_warnings(c, id)
+        } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_BORDER_CENTER) {
+            border.border_set_center(b, number(cl, id, "x"), number(cl, id, "z"))
+        } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_BORDER_LERP_SIZE) {
+            read_size(c, id)
+        } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_BORDER_SIZE) {
+            border.border_set_size(b, number(cl, id, "diameter"))
+        } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_BORDER_WARNING_DELAY) || mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_BORDER_WARNING_REACH) {
+            read_warnings(c, id)
+        } else {
+            return
+        }
+        report(c)
+    }
+}
+
+fn report(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let b: *mut border.Border = &(*c).st.border.b
+        let now: u64 = cl_env.now_ms()
+        cl_env.say(f"mcplay: border size={border.border_size(b, now) as i64} to={(*b).to as i64} x={(*b).cx as i64} z={(*b).cz as i64} warn={(*b).warn_blocks as i64}\n")
+    }
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe { (*c).st.border.has_last = false }
+}
+
+// Before the position goes to the server: the border is a wall.
+fn on_moved(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if cl_env.env_flag("MCPLAY_BORDER_OFF", false) { return }
+        let s: *mut BorderState = &(*c).st.border
+        var x: f64 = (*c).pl.x
+        var z: f64 = (*c).pl.z
+        // a jump of more than a few blocks is a teleport, not a step
+        let walked: bool = (*s).has_last && math.fabs(x - (*s).last_x) < CELL && math.fabs(z - (*s).last_z) < CELL
+        if walked {
+            border.border_clamp(&(*s).b, (*s).last_x, (*s).last_z, &x, &z, HALF_WIDTH, cl_env.now_ms())
+            if x != (*c).pl.x || z != (*c).pl.z { (*s).held = (*s).held + 1 as u64 }
+            (*c).pl.x = x
+            (*c).pl.z = z
+        }
+        (*s).last_x = x
+        (*s).last_z = z
+        (*s).has_last = true
+    }
+}
+
+// The force field texture repeated TILES times each way, so that a scrolled rectangle never leaves it.
+fn load_sprite(c: *mut cl_ctx.Ctx) -> i32 {
+    unsafe {
+        var one: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+        var out: i32 = 0 - 1
+        var all: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+        if mc_gui_pack.gpack_tex(&(*c).st.quads.pk, "assets/minecraft/textures/misc/forcefield.png", &one) && mc_gui_tex.gtex_blank(&all, TILE * TILES, TILE * TILES) {
+            var y: i32 = 0
+            while y < TILE * TILES {
+                var x: i32 = 0
+                while x < TILE * TILES {
+                    mc_gui_tex.gtex_set(&all, x, y, mc_gui_tex.gtex_get(&one, x % TILE, y % TILE))
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            out = sheet.sheet_add(&(*c).st.quads.sheet, "forcefield_tiled", &all)
+        }
+        mc_gui_tex.gtex_free(&one)
+        mc_gui_tex.gtex_free(&all)
+        return out
+    }
+}
+
+fn frac(v: f64) -> f64 { return v - math.floor(v) }
+
+// One side of the force field: the plane at `at`, running along x or z from `lo` to `hi`. `turn` is the direction the
+// texture runs along it.
+struct Side {
+    at: f64,
+    along_x: bool,
+    turn: f64,
+    lo: f64, hi: f64,
+}
+
+fn side_quads(c: *mut cl_ctx.Ctx, s: *mut Side, proto: *mut quad_list.Quad, scroll: f64) {
+    unsafe {
+        let sp: sheet.Sprite = sheet.sheet_get(&(*c).st.quads.sheet, (*c).st.border.sprite)
+        let y1: f64 = math.floor(((*c).cam.y + REACH_Y) / CELL) * CELL
+        var a: f64 = (*s).lo
+        while a < (*s).hi {
+            let b: f64 = math.fmin(math.floor(a / CELL) * CELL + CELL, (*s).hi)
+            // u grows along the side for turn +1 and against it for turn -1: the quad starts at the smallest u
+            var from: f64 = a
+            if (*s).turn < 0.0 { from = b }
+            let u: f64 = frac(scroll + (*s).turn * from * 0.5) * (TILE as f64)
+            var y: f64 = y1
+            while y > (*c).cam.y - REACH_Y {
+                var q: quad_list.Quad = *proto
+                q.oy = y
+                q.vy = 0.0 - CELL
+                if (*s).along_x {
+                    q.ox = from
+                    q.oz = (*s).at
+                    q.ux = (*s).turn * (b - a)
+                } else {
+                    q.ox = (*s).at
+                    q.oz = from
+                    q.uz = (*s).turn * (b - a)
+                }
+                q.u0 = (sp.x as f64) + u
+                q.u1 = q.u0 + (b - a) * 0.5 * (TILE as f64)
+                q.v0 = (sp.y as f64) + frac(scroll - y * 0.5) * (TILE as f64)
+                q.v1 = q.v0 + CELL * 0.5 * (TILE as f64)
+                quad_list.list_add(&(*c).st.quads.blend, &q)
+                (*c).st.border.quads = (*c).st.border.quads + 1 as u64
+                y = y - CELL
+            }
+            a = b
+        }
+    }
+}
+
+// The quad's colour and how strongly the field shows from here; false = too far to be drawn.
+fn field_look(c: *mut cl_ctx.Ctx, reach: f64, q: *mut quad_list.Quad) -> bool {
+    unsafe {
+        let b: *mut border.Border = &(*c).st.border.b
+        let now: u64 = cl_env.now_ms()
+        let d: f64 = border.border_distance(b, (*c).cam.x, (*c).cam.z, now)
+        var k: f64 = 1.0 - d / reach
+        if k <= 0.0 { return false }
+        k = math.fmin(k * k * k * k, 1.0)
+        let colour: u32 = border.border_colour(b, now)
+        (*q).r = ((colour >> 16 as u32) & 255 as u32) as i32
+        (*q).g = ((colour >> 8 as u32) & 255 as u32) as i32
+        (*q).b = (colour & 255 as u32) as i32
+        (*q).a = (k * 255.0) as i32
+        (*q).flags = quad_list.F_FOGLESS
+        return (*q).a > 0
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, be: *mut mc_backend.Backend) {
+    unsafe {
+        if !(*c).st.quads.ready || !(*c).have_pos { return }
+        let reach: f64 = ((*c).view * 16) as f64
+        var q: quad_list.Quad = quad_list.quad_new()
+        if !field_look(c, reach, &q) { return }
+        if (*c).st.border.sprite < 0 { (*c).st.border.sprite = load_sprite(c) }
+        if (*c).st.border.sprite < 0 { return }
+        let b: *mut border.Border = &(*c).st.border.b
+        let now: u64 = cl_env.now_ms()
+        let scroll: f64 = ((now % SCROLL_MS) as f64) / (SCROLL_MS as f64)
+        let x0: f64 = border.border_min_x(b, now)
+        let x1: f64 = border.border_max_x(b, now)
+        let z0: f64 = border.border_min_z(b, now)
+        let z1: f64 = border.border_max_z(b, now)
+        let zlo: f64 = math.fmax(math.floor((*c).cam.z - reach), z0)
+        let zhi: f64 = math.fmin(math.ceil((*c).cam.z + reach), z1)
+        let xlo: f64 = math.fmax(math.floor((*c).cam.x - reach), x0)
+        let xhi: f64 = math.fmin(math.ceil((*c).cam.x + reach), x1)
+        var east: Side = Side { at: x1, along_x: false, turn: 0.0 - 1.0, lo: zlo, hi: zhi }
+        var west: Side = Side { at: x0, along_x: false, turn: 1.0, lo: zlo, hi: zhi }
+        var south: Side = Side { at: z1, along_x: true, turn: 1.0, lo: xlo, hi: xhi }
+        var north: Side = Side { at: z0, along_x: true, turn: 0.0 - 1.0, lo: xlo, hi: xhi }
+        if (*c).cam.x > x1 - reach { side_quads(c, &east, &q, scroll) }
+        if (*c).cam.x < x0 + reach { side_quads(c, &west, &q, scroll) }
+        if (*c).cam.z > z1 - reach { side_quads(c, &south, &q, scroll) }
+        if (*c).cam.z < z0 + reach { side_quads(c, &north, &q, scroll) }
+    }
+}
+
+// The red edge: the game multiplies green and blue away under the vignette picture; a dark red laid over it in small
+// squares looks the same on every back end (the picture is smooth, so squares of RED_CELL pixels are enough).
+fn tint_red(r: *mut mc_raster.Raster, v: *mut mc_gui_tex.GuiTex, k: f64) {
+    unsafe {
+        var y: i32 = 0
+        while y < (*r).h {
+            var x: i32 = 0
+            while x < (*r).w {
+                let t: u32 = mc_gui_tex.gtex_get(v, x * (*v).w / (*r).w, y * (*v).h / (*r).h)
+                let a: u32 = (k * ((t & 255 as u32) as f64)) as u32
+                if a > 0 as u32 { mc_hud.hud_rect(r, x, y, RED_CELL, RED_CELL, (a << 24 as u32) | RED) }
+                x = x + RED_CELL
+            }
+            y = y + RED_CELL
+        }
+    }
+}
+
+fn on_hud(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        if !(*c).have_pos { return }
+        let s: *mut BorderState = &(*c).st.border
+        let k: f64 = border.border_warning(&(*s).b, (*c).pl.x, (*c).pl.z, cl_env.now_ms())
+        if k <= 0.0 || !(*c).st.quads.ready { return }
+        if !(*s).vignette_tried {
+            (*s).vignette_tried = true
+            let _ = mc_gui_pack.gpack_tex(&(*c).st.quads.pk, "assets/minecraft/textures/misc/vignette.png", &(*s).vignette)
+        }
+        if (*s).vignette.w > 0 { tint_red(r, &(*s).vignette, k) }
+    }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_env.say(f"mcplay: border quads={(*c).st.border.quads} held={(*c).st.border.held}\n")
+        mc_gui_tex.gtex_free(&(*c).st.border.vignette)
+    }
+}
