@@ -21,7 +21,7 @@ client.on('packet', (d, meta) => {
     if (!res.pos) res.pos = { x: d.x, y: d.y, z: d.z }
     client.write('teleport_confirm', { teleportId: d.teleportId })
     client.write('position_look', { x: d.x, y: d.y, z: d.z, yaw: 0, pitch: 0, onGround: true })
-    if (!res.started) { res.started = true; if (mode === 'build') setTimeout(build, 2500); else setTimeout(() => finish(), 4000) }
+    if (!res.started) { res.started = true; if (mode === 'build') setTimeout(build, 2500) }
   } else if (meta.name === 'block_change') {
     res.changes.push({ x: d.location.x, y: d.location.y, z: d.location.z, type: d.type })
   } else if (meta.name === 'acknowledge_player_digging') {
@@ -29,6 +29,8 @@ client.on('packet', (d, meta) => {
   } else if (meta.name === 'window_items' && d.windowId === 0) {
     d.items.forEach((it, i) => { if (it.present && i >= 36 && i <= 44) res.window[i] = it.itemId })
   }
+  // A loaded server may take seconds between the two; the 20 s limit below ends a rejoin that never gets both.
+  if (mode === 'rejoin' && res.pos && Object.keys(res.window).length > 0) finish()
 })
 
 function dig(x, y, z) {
