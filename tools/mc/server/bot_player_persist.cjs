@@ -7,6 +7,9 @@ const { startBot } = require('./box_wire763.cjs')
 const tool = { damage: 7, enchantments: [['efficiency', 3], ['unbreaking', 2]] }
 const RULES = { keepInventory: 'true', randomTickSpeed: '7', doFireTick: 'false' }
 
+// Only the value: vanilla sends a translation key, the Firn server the finished English sentence.
+const queried = (chat) => (chat.match(/(true|false|\d+)"?\]?\}?\s*$/) || [null, chat])[1]
+
 async function write(a) {
   await a.command('experience add @s 7 levels')
   await a.command('experience add @s 5 points')
@@ -37,7 +40,7 @@ async function main() {
     for (const rule of Object.keys(RULES)) {
       seen.chat.length = 0
       await a.command(`gamerule ${rule}`)
-      out[rule] = seen.chat.join(' ')
+      out[rule] = queried(seen.chat.join(' '))
     }
   }
   out.errors = bot.w.errors

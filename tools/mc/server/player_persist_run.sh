@@ -42,12 +42,18 @@ life vanilla read vanilla
 life firn read firn
 life firn read firn_again
 life vanilla read vanilla_after
+# Negative control: without the player file the join has to look different.
+rm -rf "$W/world/playerdata"
+life firn read without_file
 [ -n "${PERSIST_KEEP:-}" ] && mkdir -p "$PERSIST_KEEP" && cp "$W"/*.json "$W"/*.log "$PERSIST_KEEP"/
 
 python3 -I - "$W" <<'PY' && echo "RESULT mc-server-player-persist: ok" || fail "the runs differ"
 import json, sys
 runs = {n: json.load(open(f"{sys.argv[1]}/{n}.json")) for n in ("vanilla", "firn", "firn_again", "vanilla_after")}
 ref = runs.pop("vanilla")
+fresh = json.load(open(f"{sys.argv[1]}/without_file.json"))
+assert fresh["experience"] != ref["experience"] and fresh["slots"] != ref["slots"], f"negative control not detected: {fresh}"
+print("  ok    negative control: a join without the player file differs")
 assert "Damage" in ref["slots"] and ref["experience"][0] == 7 and "7" in ref["randomTickSpeed"], ref
 bad = 0
 for name, run in runs.items():
