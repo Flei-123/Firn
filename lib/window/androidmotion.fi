@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/window/androidmotion.fi -- one AMotionEvent -> the records of window.pointers: every finger, and the samples Android batched
+// into the event while the app was busy.
+
+import android.ndk
+import window.pointers
+
+export { feed }
+
+// The newest batched samples that are passed on. Enough for the fling speed (the last 100 ms of them) and small enough that a
+// ten finger event cannot push a DOWN out of the ring.
+const HISTORY_MAX: usize = 8
+const NS_PER_MS: i64 = 1000000
+
+struct Points {
+    n: usize,
+    ids: [i32; 10],
+    xs: [f64; 10],
+    ys: [f64; 10],
+    types: [u32; 10],
+    prs: [f64; 10],
+}
+
+fn not_negative(v: f64) -> f64 {
+    if v < 0.0 {
+        return 0.0
+    }
+    return v
+}
+
+// (ox, oy) is where the surface starts inside the window
+fn read_current(p: *mut Points, ev: u64, ox: f64, oy: f64) {
+    unsafe {
+        var k: usize = 0
+        while k < (*p).n {
+            (*p).ids[k] = ndk.AMotionEvent_getPointerId(ev, k)
+            (*p).types[k] = pointers.pointers_tool_type(ndk.AMotionEvent_getToolType(ev, k))
+            (*p).xs[k] = not_negative(ndk.AMotionEvent_getX(ev, k) as f64 - ox)
+            (*p).ys[k] = not_negative(ndk.AMotionEvent_getY(ev, k) as f64 - oy)
+            (*p).prs[k] = ndk.AMotionEvent_getPressure(ev, k) as f64
+            k = k + 1
+        }
+    }
+}
+
+fn read_historical(p: *mut Points, ev: u64, h: usize, ox: f64, oy: f64) {
+    unsafe {
+        var k: usize = 0
+        while k < (*p).n {
+            (*p).xs[k] = not_negative(ndk.AMotionEvent_getHistoricalX(ev, k, h) as f64 - ox)
+            (*p).ys[k] = not_negative(ndk.AMotionEvent_getHistoricalY(ev, k, h) as f64 - oy)
+            (*p).prs[k] = ndk.AMotionEvent_getHistoricalPressure(ev, k, h) as f64
+            k = k + 1
+        }
+    }
+}
+
+fn push(q: *mut pointers.Pointers, p: *mut Points, act: u32, idx: usize, t: i64) {
+    unsafe {
+        pointers.pointers_motion_p(q, act, idx, (*p).n, &(*p).ids, &(*p).xs, &(*p).ys, &(*p).prs, &(*p).types, t)
+    }
+}
+
+// Only a move carries history; it is older than the event's own position and goes first.
+fn feed_history(q: *mut pointers.Pointers, p: *mut Points, ev: u64, ox: f64, oy: f64) {
+    unsafe {
+        let total: usize = ndk.AMotionEvent_getHistorySize(ev)
+        var h: usize = 0
+        if total > HISTORY_MAX {
+            h = total - HISTORY_MAX
+        }
+        while h < total {
+            read_historical(p, ev, h, ox, oy)
+            push(q, p, ndk.ACTION_MOVE as u32, 0, ndk.AMotionEvent_getHistoricalEventTime(ev, h) / NS_PER_MS)
+            h = h + 1
+        }
+    }
+}
+
+// `held` = the event's button state (the context button of a mouse or stylus)
+fn feed(q: *mut pointers.Pointers, ev: u64, raw: i32, ox: f64, oy: f64, held: i32) {
+    unsafe {
+        if !pointers.pointers_enabled(q) {
+            return
+        }
+        var p: Points = Points { n: ndk.AMotionEvent_getPointerCount(ev), ids: [0; 10], xs: [0.0; 10], ys: [0.0; 10],
+            types: [2; 10], prs: [0.0; 10] }
+        if p.n > pointers.POINTERS_MAX {
+            p.n = pointers.POINTERS_MAX
+        }
+        read_current(&p, ev, ox, oy)
+        pointers.pointers_set_context_button(q,
+            (held & (ndk.AMOTION_EVENT_BUTTON_SECONDARY | ndk.AMOTION_EVENT_BUTTON_STYLUS_PRIMARY)) != 0)
+        let act: u32 = (raw & ndk.ACTION_MASK) as u32
+        if act == ndk.ACTION_MOVE as u32 {
+            feed_history(q, &p, ev, ox, oy)
+            read_current(&p, ev, ox, oy)
+        }
+        let idx: usize = ((raw & ndk.ACTION_POINTER_INDEX_MASK) >> ndk.ACTION_POINTER_INDEX_SHIFT) as usize
+        push(q, &p, act, idx, ndk.AMotionEvent_getEventTime(ev) / NS_PER_MS)
+    }
+}

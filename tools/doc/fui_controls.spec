@@ -107,7 +107,7 @@ app.list | A list of rows; add them with list_item, close with end. chosen retur
 app.vlist_new | A virtual list: only visible rows are built, for thousands of rows. | app.vlist_new(a, "Rows", 300, 200, 1000, fill_row, 0 as u64)
 + app.vlist_model app.vlist_set_count app.vlist_changed app.vlist_selected app.vlist_select app.vlist_set_row_pt
 + app.vlist_set_bar_pt app.vlist_tap_rel_x app.vlist_on_pick app.vlist_on_activate app.vlist_on_long app.vlist_on_sort
-+ app.vlist_moving app.vlist_forget_click
++ app.vlist_moving app.tick_flings app.vlist_forget_click
 appctl.table | A table with sorting and cell editing. | let tb: usize = appctl.table(a, "Files", 400, 200, 2, changed); appctl.table_col(a, tb, 0, "Name", 200, true); appctl.table_add_row(a, tb)
 + appctl.table_col appctl.table_add_row appctl.table_set appctl.table_cell appctl.table_rows appctl.table_cursor_row
 + appctl.table_cursor_col appctl.table_set_cursor appctl.table_event appctl.table_event_row appctl.table_event_col
