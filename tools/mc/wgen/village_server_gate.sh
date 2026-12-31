@@ -34,7 +34,7 @@ blocks_match() {
 # properties <dir> <port> <level-type>. The watchdog is off: a loaded machine takes over a minute to generate the village.
 properties() {
     mkdir -p "$1"
-    printf 'online-mode=false\nserver-port=%s\nlevel-type=%s\nlevel-seed=%s\nlevel-name=gw\nview-distance=4\nsimulation-distance=3\nspawn-protection=0\nenforce-secure-profile=false\nwhite-list=false\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=false\ndifficulty=peaceful\ngamemode=creative\ngenerate-structures=true\nmax-tick-time=-1\n' "$2" "$3" "$SEED" >"$1/server.properties"
+    printf 'online-mode=false\nserver-port=%s\nlevel-type=%s\nlevel-seed=%s\nlevel-name=gw\nview-distance=4\nsimulation-distance=3\nspawn-protection=0\nenforce-secure-profile=false\nwhite-list=false\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=true\ndifficulty=peaceful\ngamemode=creative\ngenerate-structures=true\nmax-tick-time=-1\n' "$2" "$3" "$SEED" >"$1/server.properties"
     python3 -I -c 'import hashlib,uuid,json
 b=bytearray(hashlib.md5(b"OfflinePlayer:BoxBot").digest());b[6]=(b[6]&15)|0x30;b[8]=(b[8]&0x3f)|0x80
 print(json.dumps([{"uuid":str(uuid.UUID(bytes=bytes(b))),"name":"BoxBot","level":4,"bypassesPlayerLimit":False}]))' >"$1/ops.json"
