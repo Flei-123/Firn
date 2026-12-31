@@ -5,3 +5,4 @@ Checks and generators of the server's work windows.
 - `../stations_run.sh`: the same bot (`../bot_stations.cjs`, cases in the `.cjs` files here) on vanilla 1.20.1 and Firn.
 - `offers_run.sh`: enchanting table offers, `offers_probe.fi` against `OfferDump.java`.
 - `gen_enchant_data.sh` + `EnchantDump.java`: writes `lib/mc/server/enchant/enchant_table.fi` from the user's jar.
+- `gen_potion_data.sh` + `PotionDump.java`: writes `lib/mc/server/recipes/potion_table.fi` from the user's jar.

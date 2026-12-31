@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipes/brewing.fi -- potions and what a brewing stand turns them into (vanilla PotionBrewing), from the generated
+// table.
+
+import std.rt
+import std.text
+import std.bytes
+import std.nbt
+import mc.mc_nbt
+import mc.server.sv_state
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.recipes.potion_table
+
+export { is_ingredient, is_bottle, has_mix, mix, effects_of }
+
+const NEWLINE: u8 = 10 as u8
+const PREFIX: str = "minecraft:"
+const POTION_KEY: str = "Potion"
+const UNKNOWN: str = "empty"
+
+struct Name {
+    p: u64,
+    n: usize,
+}
+
+fn name_of(srv: *mut sv_state.Server, item: i32) -> Name {
+    var n: usize = 0
+    let p: u64 = equip.name_of(srv, item, &n)
+    return Name { p: p, n: n }
+}
+
+// Calls of this walk the whole table; it is a hundred short rows.
+fn row_at(at: inout usize) -> str {
+    let all: str = potion_table.POTION_DATA
+    let start: usize = *at
+    var i: usize = start
+    while i < all.n && rt.ld8(all.p as u64, i) != NEWLINE { i = i + 1 }
+    *at = i + 1
+    unsafe { return str { p: all.p + start, n: i - start } }
+}
+
+fn same(word: str, name: Name) -> bool {
+    return word.n == name.n && rt.mem_eq(word.p as u64, name.p, name.n)
+}
+
+fn as_name(word: str) -> Name {
+    return Name { p: word.p as u64, n: word.n }
+}
+
+// The result column of the first `kind` row for (from, ingredient), "" when there is none.
+fn result_of(kind: str, from: Name, ingredient: Name) -> str {
+    var at: usize = 0
+    while at < potion_table.POTION_DATA.n {
+        let row: str = row_at(inout at)
+        if text.field(row, " ", 0) == kind && same(text.field(row, " ", 1), from) && same(text.field(row, " ", 2), ingredient) {
+            return text.field(row, " ", 3)
+        }
+    }
+    return ""
+}
+
+fn is_ingredient(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    let item: Name = name_of(srv, st.item)
+    var at: usize = 0
+    while item.p != 0 as u64 && at < potion_table.POTION_DATA.n {
+        let row: str = row_at(inout at)
+        if text.field(row, " ", 0) != "P" && same(text.field(row, " ", 2), item) { return true }
+    }
+    return false
+}
+
+fn is_potion(srv: *mut sv_state.Server, item: i32) -> bool {
+    return equip.item_is(srv, item, "potion") || equip.item_is(srv, item, "splash_potion") || equip.item_is(srv, item, "lingering_potion")
+}
+
+// What the three lower slots take.
+fn is_bottle(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    return is_potion(srv, st.item) || equip.item_is(srv, st.item, "glass_bottle")
+}
+
+// The potion id of the stack without namespace, copied into `out`.
+fn potion_of(srv: *mut sv_state.Server, st: stack.Stack, out: *mut rt.Buf) {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var p: u64 = UNKNOWN.p as u64
+    var n: usize = UNKNOWN.n
+    if tag_edit.open_tag(srv, st, &d) {
+        let node: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), POTION_KEY.p as u64, POTION_KEY.n)
+        if node != 0 as u32 { p = mc_nbt.nbt_str(&d, node, &n) }
+    }
+    if n > PREFIX.n && rt.mem_eq(p, PREFIX.p as u64, PREFIX.n) {
+        p = p + PREFIX.n as u64
+        n = n - PREFIX.n
+    }
+    rt.buf_push_bytes(out, p, n)
+    mc_nbt.doc_free(&d)
+}
+
+fn with_potion(srv: *mut sv_state.Server, st: stack.Stack, potion: str) -> stack.Stack {
+    let full: str = PREFIX + potion
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_string(&extra, POTION_KEY.p as u64, POTION_KEY.n, full.p as u64, full.n)
+    let out: stack.Stack = tag_edit.rewrite(srv, st, POTION_KEY, &extra)
+    bytes.bytes_free(&extra)
+    return out
+}
+
+// The bottle after brewing with the ingredient, the bottle itself when nothing happens.
+fn mix(srv: *mut sv_state.Server, ingredient: stack.Stack, bottle: stack.Stack) -> stack.Stack {
+    if stack.is_none(bottle) || !is_potion(srv, bottle.item) { return bottle }
+    let with: Name = name_of(srv, ingredient.item)
+    var potion: rt.Buf = rt.buf_new()
+    potion_of(srv, bottle, &potion)
+    var out: stack.Stack = bottle
+    let item: str = result_of("C", name_of(srv, bottle.item), with)
+    if item.n > 0 {
+        out.item = equip.item_named(srv, item)
+    } else {
+        let next: str = result_of("M", Name { p: potion.ptr, n: potion.len }, with)
+        if next.n > 0 { out = with_potion(srv, bottle, next) }
+    }
+    rt.buf_free(&potion)
+    return out
+}
+
+fn has_mix(srv: *mut sv_state.Server, bottle: stack.Stack, ingredient: stack.Stack) -> bool {
+    return !stack.same(mix(srv, ingredient, bottle), bottle)
+}
+
+// The effect list of the potion as "id:ticks:amplifier" words; `k` counts from 0, "" past the end.
+fn effects_of(srv: *mut sv_state.Server, st: stack.Stack, k: usize) -> str {
+    var potion: rt.Buf = rt.buf_new()
+    potion_of(srv, st, &potion)
+    var found: str = ""
+    var at: usize = 0
+    while at < potion_table.POTION_DATA.n {
+        let row: str = row_at(inout at)
+        if text.field(row, " ", 0) == "P" && same(text.field(row, " ", 1), Name { p: potion.ptr, n: potion.len }) {
+            found = text.field(row, " ", k + 2)
+        }
+    }
+    rt.buf_free(&potion)
+    return found
+}

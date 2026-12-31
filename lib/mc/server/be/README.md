@@ -7,7 +7,7 @@ Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_s
 - `record_nbt.fi`: 1.20.1 block entity compound, used by `be_persist.fi` and by saved world chunks.
 - `be_persist.fi`: `<world dir>/firn_be.nbt`, written with the world save.
 - `drops.fi`: contents spill when the block goes away.
-- `be_tick.fi`, `furnace.fi`: the per tick work.
+- `be_tick.fi`, `furnace.fi`, `brewing.fi`: the per tick work.
 - `transfer.fi` (slot rules between containers), `hopper.fi`, `dispense.fi`, `machine_blocks.fi` (redstone of hopper,
   dispenser, dropper). A hopper of a saved vanilla world only starts ticking once something accessed it.
 - `fill_level.fi`: comparator output of a container; read by the comparators of `rs/`.

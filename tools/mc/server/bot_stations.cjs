@@ -6,8 +6,9 @@ const { startBot } = require('./box_wire763.cjs')
 const { stonecutter, grindstone, smithing } = require('./stations/crafting_stations.cjs')
 const { anvil } = require('./stations/anvil.cjs')
 const { enchanting } = require('./stations/enchanting.cjs')
+const { brewing } = require('./stations/brewing.cjs')
 
-const cases = { stonecutter, grindstone, smithing, anvil, enchanting }
+const cases = { stonecutter, grindstone, smithing, anvil, enchanting, brewing }
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : Object.keys(cases)
 
 async function main() {

@@ -3,7 +3,7 @@
 'use strict'
 
 // Every case stands on its own spot, two blocks north of the bot.
-const SPOTS = { stonecutter: -3, grindstone: -2, smithing_table: -1, anvil: 0, enchanting_table: 2 }
+const SPOTS = { stonecutter: -3, grindstone: -2, smithing_table: -1, anvil: 0, enchanting_table: 2, brewing_stand: 3 }
 const HELD = 36
 
 // Empties the inventory, puts the block down and fills window 0 slots with [slot, item, count, tag].
