@@ -43,6 +43,31 @@ function uses(b) {
   b.act('U6', 'stick', 2, 0, 1)
 }
 
+// Pistons facing east in rows of their own; the redstone block behind each one is set later.
+function pistonScene(b) {
+  const row = (z, piston, ...blocks) => {
+    set(b, -5, 1, z, `${piston}[facing=east]`)
+    blocks.forEach((s, i) => set(b, -4 + i, 1, z, s))
+  }
+  row(-6, 'piston', 'stone', 'cobblestone')
+  row(-8, 'sticky_piston', 'stone')
+  row(-10, 'sticky_piston', 'slime_block', 'dirt')
+  set(b, -4, 2, -10, 'glass')
+  row(-12, 'piston', ...Array(13).fill('stone'))
+  row(-14, 'piston', 'stone', 'torch')
+  row(-16, 'sticky_piston', 'slime_block')
+  set(b, -4, 2, -16, 'honey_block')
+  row(-18, 'piston', 'obsidian')
+}
+
+const PISTON_ROWS = [-6, -8, -10, -12, -14, -16, -18]
+const BACK_ROWS = [-8, -10, -16]
+
+function pistons(b) {
+  for (const z of PISTON_ROWS) b.actCommand(`P${z}`, `setblock ~-6 ~1 ~${z} redstone_block`)
+  for (const z of BACK_ROWS) b.actCommand(`Q${z}`, `setblock ~-6 ~1 ~${z} air`)
+}
+
 function tickScene(b) {
   set(b, 3, -1, 6, 'water')
   set(b, 2, -1, 6, 'farmland')
@@ -84,6 +109,7 @@ startBot((b) => {
   b.command('time set noon')
   toolScene(b)
   useScene(b)
+  pistonScene(b)
   b.look(0, 60)
   b.wait(1000)
   b.act('T0', 'wooden_hoe', 1, -1, 2)
@@ -97,6 +123,7 @@ startBot((b) => {
   b.act('T8', 'bone_meal', 2, 0, -3)
   b.act('T9', 'bone_meal', -2, 0, -3)
   uses(b)
+  pistons(b)
   tickScene(b)
   b.actCommand('TICK', 'gamerule randomTickSpeed 300')
 }, { gap: 800, tail: 90000 })
