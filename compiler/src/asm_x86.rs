@@ -1769,11 +1769,13 @@ fn elf_index(sec: usize) -> usize {
 
 /// The whole way: assembler text -> octets of an ELF object file.
 pub fn assemble_to_object(text: &str) -> Result<Vec<u8>, String> {
-    let a = assemble(text)?;
+    let mut a = assemble(text)?;
+    // The bytes move into the object: a kernel has tens of megabytes of them.
+    let text_len = a.sections[SEC_TEXT].bytes.len() as u64;
     let mut secs = crate::elfobj::standard_sections_bss(
-        a.sections[SEC_TEXT].bytes.clone(),
-        a.sections[SEC_DATA].bytes.clone(),
-        a.sections[SEC_RODATA].bytes.clone(),
+        std::mem::take(&mut a.sections[SEC_TEXT].bytes),
+        std::mem::take(&mut a.sections[SEC_DATA].bytes),
+        std::mem::take(&mut a.sections[SEC_RODATA].bytes),
         a.sections[SEC_BSS].bytes.len(),
         [
             a.sections[SEC_TEXT].align,
@@ -1787,7 +1789,7 @@ pub fn assemble_to_object(text: &str) -> Result<Vec<u8>, String> {
         for sec in [SEC_DEBUG_ABBREV, SEC_DEBUG_INFO] {
             secs.push(asm_dwarf::plain_section(
                 a.sections[sec].name,
-                a.sections[sec].bytes.clone(),
+                std::mem::take(&mut a.sections[sec].bytes),
             ));
         }
     }
@@ -1804,9 +1806,9 @@ pub fn assemble_to_object(text: &str) -> Result<Vec<u8>, String> {
     }
     let mut syms: Vec<crate::elfobj::OutSym> = a
         .symbols
-        .iter()
+        .iter_mut()
         .map(|s| crate::elfobj::OutSym {
-            name: s.name.clone(),
+            name: std::mem::take(&mut s.name),
             section: s.section.map(elf_index),
             value: s.value,
             global: s.global,
@@ -1825,7 +1827,7 @@ pub fn assemble_to_object(text: &str) -> Result<Vec<u8>, String> {
         let params = DebugParams {
             files: &a.files,
             entries: &a.lines,
-            text_len: a.sections[SEC_TEXT].bytes.len() as u64,
+            text_len,
             comp_dir: ".",
             producer: "firnc integrated assembler",
             syms: DebugSyms { text: 0, line: line_sym, info: 0, abbrev: 0, strings: 0 },
@@ -1854,7 +1856,7 @@ pub fn assemble_to_object(text: &str) -> Result<Vec<u8>, String> {
         let params = DebugParams {
             files: &a.files,
             entries: &a.lines,
-            text_len: a.sections[SEC_TEXT].bytes.len() as u64,
+            text_len,
             comp_dir: ".",
             producer: "firnc integrated assembler",
             syms: debug_syms,

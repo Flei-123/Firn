@@ -48,10 +48,15 @@ pub fn install(m: &Module) {
     set((!off).then(|| Arc::new(solve(m))));
 }
 
-/// Does `f` pass the address of a local to a parameter that is not kept? Only
-/// such a function reads more out of the table than it could without it.
-pub fn sharpens(f: &Func) -> bool {
+/// Per function: does it pass the address of a local to a parameter that is not
+/// kept? Only such a function reads more out of the table than it could without it.
+pub fn sharpened(funcs: &[Func]) -> Vec<bool> {
+    // The table is thread local: the workers get it by reference.
     let captures = get();
+    crate::parfn::map_slice(funcs, |f| sharpens(f, &captures))
+}
+
+fn sharpens(f: &Func, captures: &Option<Captures>) -> bool {
     let mut local = vec![false; f.val_types.len()];
     // Block order is definition order for the address chains that matter; a miss
     // only costs speed.
@@ -60,7 +65,7 @@ pub fn sharpens(f: &Func) -> bool {
             Op::Alloca { .. } => true,
             Op::PtrAdd { base, .. } => local[*base as usize],
             Op::Call { name, args } => {
-                if args.iter().enumerate().any(|(arg, v)| local[*v as usize] && !keeps(&captures, name, arg)) {
+                if args.iter().enumerate().any(|(arg, v)| local[*v as usize] && !keeps(captures, name, arg)) {
                     return true;
                 }
                 false
@@ -74,44 +79,51 @@ pub fn sharpens(f: &Func) -> bool {
     false
 }
 
-/// `params` of the caller are argument number `arg` of `callee`.
-struct Passed<'m> {
-    callee: &'m str,
+/// `params` of the caller are argument number `arg` of the function with id
+/// `callee`; `None` is a name outside the module, which captures.
+struct Passed {
+    callee: Option<usize>,
     arg: usize,
     params: Params,
 }
 
-struct Summary<'m> {
+struct Summary {
     captured: Params,
-    passed: Vec<Passed<'m>>,
+    passed: Vec<Passed>,
 }
 
-/// The masks only grow, so the least fixed point is reached.
+/// The masks only grow, so the least fixed point is reached. Every build solves
+/// the whole program: the bodies are read on several threads, and the fixed
+/// point works on ids so that it never touches a name.
 fn solve(m: &Module) -> HashMap<String, Params> {
-    let summaries: Vec<Summary> = m.funcs.iter().map(summarize).collect();
-    let mut captured: HashMap<String, Params> = HashMap::default();
-    for (f, s) in m.funcs.iter().zip(&summaries) {
-        *captured.entry(f.name.clone()).or_default() |= s.captured;
+    let mut ids: HashMap<&str, usize> = HashMap::default();
+    for f in &m.funcs {
+        let next = ids.len();
+        ids.entry(&f.name).or_insert(next);
+    }
+    let summaries = crate::parfn::map_slice(&m.funcs, |f| (ids[f.name.as_str()], summarize(f, &ids)));
+    let mut captured: Vec<Params> = vec![0; ids.len()];
+    for (id, s) in &summaries {
+        captured[*id] |= s.captured;
     }
     loop {
         let mut grew = false;
-        for (f, s) in m.funcs.iter().zip(&summaries) {
+        for (id, s) in &summaries {
             for p in &s.passed {
-                let kept = p.arg >= MAX_PARAMS || captured.get(p.callee).map_or(true, |mask| mask & (1 << p.arg) != 0);
-                let mask = captured.entry(f.name.clone()).or_default();
-                if kept && *mask | p.params != *mask {
-                    *mask |= p.params;
+                let kept = p.arg >= MAX_PARAMS || p.callee.map_or(true, |c| captured[c] & (1 << p.arg) != 0);
+                if kept && captured[*id] | p.params != captured[*id] {
+                    captured[*id] |= p.params;
                     grew = true;
                 }
             }
         }
         if !grew {
-            return captured;
+            return ids.into_iter().map(|(name, id)| (name.to_string(), captured[id])).collect();
         }
     }
 }
 
-fn summarize(f: &Func) -> Summary<'_> {
+fn summarize(f: &Func, ids: &HashMap<&str, usize>) -> Summary {
     let from = derived(f);
     let of = |v: Val| from.get(v as usize).copied().unwrap_or(0);
     let mut s = Summary { captured: 0, passed: Vec::new() };
@@ -124,7 +136,7 @@ fn summarize(f: &Func) -> Summary<'_> {
                 Op::Store { val, .. } => s.captured |= of(*val),
                 Op::Call { name, args } => {
                     for (arg, v) in args.iter().enumerate().filter(|(_, v)| of(**v) != 0) {
-                        s.passed.push(Passed { callee: name, arg, params: of(*v) });
+                        s.passed.push(Passed { callee: ids.get(name.as_str()).copied(), arg, params: of(*v) });
                     }
                 }
                 op if carries(op) => {}
@@ -179,3 +191,7 @@ fn derived(f: &Func) -> Vec<Params> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "nocapture_tests.rs"]
+mod tests;

@@ -129,6 +129,13 @@ kernel objects. `FIRN_REBUILD=0` switches it off.
 Names must not depend on what stands around a function: string constants are called after their content
 (`text#<hash>`, `statics.rs`), no longer by a running number.
 
+### Cost of the whole program steps
+
+Some steps look at every function on every build, whatever changed. They either run on several threads or are
+linear walks without copies; the stage times (`FIRN_STAGE_TIMINGS=1`) show them one by one. 31.12.2026, OrientOS
+kernel, one changed line, 64 cores at load 25: 4.2 s in all, of which recheck 0.27 s, merge of the kept program 0.22 s,
+`nocapture` table 0.06 s (0.25 s before it left the names alone), joining the text 0.04 s (0.16 s before).
+
 ### Measured (28.12.2026, release-safe, seconds)
 
 One-line change, shared 64 core host at load 70 to 95, so read the values as rough; "before" is the table above.
