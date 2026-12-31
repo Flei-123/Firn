@@ -10,6 +10,9 @@ ticks; `rt_bind.random_bind` fills the registry from `sv_block_kinds.fi`.
 | `rt_sapling.fi` | saplings, mangrove propagules (the tree comes from the `Rs.grow_tree` hook, `server/grow`) |
 | `rt_spread.fi`, `rt_vine.fi` | grass, mycelium, mushrooms, vines |
 | `rt_plant.fi` | sugar cane, cactus |
+| `rt_shoot.fi` | kelp, cave, weeping and twisting vines (also their bone meal) |
+| `rt_bamboo.fi` | bamboo (also its bone meal) |
+| `rt_mineral.fi` | budding amethyst, copper oxidation |
 | `rt_melt.fi` | ice, snow layers, leaf decay |
 | `rt_light.fi` | the light readings of the growth rules (approximated, there is no light engine) |
 
