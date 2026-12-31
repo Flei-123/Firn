@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_restore_player.fi -- reads playerdata/<uuid>.dat of a saved world (1.20.1) into a joining session.
+
+import std.rt
+import std.bytes
+import mc.mc_nbt
+import mc.save.save_world
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.sv_persist_player
+import mc.server.inv.sv_inv
+import mc.server.item.disk
+import mc.server.item.stack
+
+export { restore_player }
+
+const MAX_HEALTH: f32 = 20.0f
+const HOTBAR_SIZE: i32 = 9
+
+struct Source {
+    doc: *mut mc_nbt.Doc,
+    root: u32,
+}
+
+fn tag(src: *mut Source, name: str) -> u32 {
+    unsafe { return mc_nbt.nbt_get((*src).doc, (*src).root, name.p as u64, name.n) }
+}
+
+fn int_or(src: *mut Source, name: str, fallback: i32) -> i32 {
+    let n: u32 = tag(src, name)
+    if n == 0 as u32 { return fallback }
+    unsafe { return mc_nbt.nbt_i64((*src).doc, n) as i32 }
+}
+
+fn float_or(src: *mut Source, name: str, fallback: f32) -> f32 {
+    let n: u32 = tag(src, name)
+    if n == 0 as u32 { return fallback }
+    var bits: u32 = 0
+    unsafe { bits = mc_nbt.nbt_f32((*src).doc, n) }
+    unsafe { return *((&bits) as u64 as *mut f32) }
+}
+
+fn double_at(src: *mut Source, list: u32, i: u32) -> f64 {
+    var bits: u64 = 0
+    unsafe { bits = mc_nbt.nbt_f64((*src).doc, mc_nbt.nbt_at((*src).doc, list, i)) }
+    unsafe { return *((&bits) as u64 as *mut f64) }
+}
+
+fn read_position(src: *mut Source, s: *mut sv_state.Session) {
+    let pos: u32 = tag(src, "Pos")
+    unsafe {
+        if pos != 0 as u32 && mc_nbt.nbt_count((*src).doc, pos) == 3 as u32 {
+            (*s).x = double_at(src, pos, 0 as u32)
+            (*s).y = double_at(src, pos, 1 as u32)
+            (*s).z = double_at(src, pos, 2 as u32)
+        }
+        let turn: u32 = tag(src, "Rotation")
+        if turn != 0 as u32 && mc_nbt.nbt_count((*src).doc, turn) == 2 as u32 {
+            var yaw: u32 = mc_nbt.nbt_f32((*src).doc, mc_nbt.nbt_at((*src).doc, turn, 0 as u32))
+            var pitch: u32 = mc_nbt.nbt_f32((*src).doc, mc_nbt.nbt_at((*src).doc, turn, 1 as u32))
+            (*s).yaw = *((&yaw) as u64 as *mut f32)
+            (*s).pitch = *((&pitch) as u64 as *mut f32)
+        }
+    }
+}
+
+// A dimension other than the joining one is entered by the caller through pending_dim.
+fn read_dimension(srv: *mut sv_state.Server, src: *mut Source, s: *mut sv_state.Session) {
+    let n: u32 = tag(src, "Dimension")
+    if n == 0 as u32 { return }
+    var len: usize = 0
+    var p: u64 = 0
+    unsafe { p = mc_nbt.nbt_str((*src).doc, n, &len) }
+    for kind in 0..3 {
+        let name: str = sv_dim.dim_name(kind as i32)
+        unsafe {
+            if name.n == len && rt.mem_eq(p, name.p as u64, len) && kind as i32 != (*srv).dim_kind { (*s).pending_dim = kind as i32 }
+        }
+    }
+}
+
+fn read_vitals(src: *mut Source, s: *mut sv_state.Session) {
+    unsafe {
+        (*s).health = float_or(src, "Health", MAX_HEALTH)
+        if (*s).health <= 0.0f { (*s).health = MAX_HEALTH }
+        (*s).food = int_or(src, "foodLevel", (*s).food)
+        (*s).saturation = float_or(src, "foodSaturationLevel", (*s).saturation)
+        (*s).vit.xp_level = int_or(src, "XpLevel", 0)
+        (*s).vit.xp_progress = float_or(src, "XpP", 0.0f)
+        (*s).vit.xp_total = int_or(src, "XpTotal", 0)
+        (*s).portal_cd = int_or(src, "PortalCooldown", 0)
+        (*s).gamemode = int_or(src, "playerGameType", (*s).gamemode)
+        let held: i32 = int_or(src, "SelectedItemSlot", 0)
+        if held >= 0 && held < HOTBAR_SIZE { (*s).held = held }
+    }
+}
+
+// The window slot which the save format numbers `nbt_slot`, -1 for none.
+fn window_slot(nbt_slot: i32) -> i32 {
+    for k in 0..sv_inv.SLOTS {
+        if sv_persist_player.nbt_slot_of(k as i32) == nbt_slot { return k as i32 }
+    }
+    return 0 - 1
+}
+
+fn read_inventory(srv: *mut sv_state.Server, src: *mut Source, s: *mut sv_state.Session) {
+    let list: u32 = tag(src, "Inventory")
+    if list == 0 as u32 { return }
+    unsafe {
+        var e: u32 = mc_nbt.nbt_first((*src).doc, list)
+        while e != 0 as u32 {
+            var index: i32 = 0
+            let it: stack.Stack = disk.read_item(srv, (*src).doc, e, &index)
+            let k: i32 = window_slot(index)
+            if k >= 0 && !stack.is_none(it) { sv_inv.slot_put(s, k, it) }
+            e = mc_nbt.nbt_next((*src).doc, e)
+        }
+    }
+}
+
+fn read_ender(srv: *mut sv_state.Server, src: *mut Source, s: *mut sv_state.Session) {
+    let list: u32 = tag(src, "EnderItems")
+    if list == 0 as u32 { return }
+    unsafe {
+        var e: u32 = mc_nbt.nbt_first((*src).doc, list)
+        while e != 0 as u32 {
+            var index: i32 = 0
+            let it: stack.Stack = disk.read_item(srv, (*src).doc, e, &index)
+            if index >= 0 && index < 27 && !stack.is_none(it) { (*s).ender[index as usize] = it }
+            e = mc_nbt.nbt_next((*src).doc, e)
+        }
+    }
+}
+
+fn apply(srv: *mut sv_state.Server, src: *mut Source, s: *mut sv_state.Session) {
+    read_position(src, s)
+    read_dimension(srv, src, s)
+    read_vitals(src, s)
+    read_inventory(srv, src, s)
+    read_ender(srv, src, s)
+}
+
+// False when the player has no readable file; the session then keeps the spawn defaults.
+fn restore_player(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    sv_persist_player.player_file(srv, s, false, &path)
+    var raw: rt.Buf = rt.buf_new()
+    let got: usize = save_world.read_nbt_file(path.ptr, &raw) catch 99999999999
+    rt.buf_free(&path)
+    if got == 99999999999 {
+        rt.buf_free(&raw)
+        return false
+    }
+    var doc: mc_nbt.Doc = mc_nbt.doc_new()
+    var view: bytes.Bytes = bytes.Bytes { data: raw.ptr, cap: got, len: got, pos: 0, bad: false }
+    let ok: bool = mc_nbt.doc_parse(&doc, &view, false, false) catch false
+    if ok {
+        var src: Source = Source { doc: &doc, root: mc_nbt.doc_root(&doc) }
+        apply(srv, &src, s)
+    }
+    mc_nbt.doc_free(&doc)
+    rt.buf_free(&raw)
+    return ok
+}

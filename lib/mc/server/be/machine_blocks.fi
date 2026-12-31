@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/machine_blocks.fi -- redstone behaviour of hopper (locked while powered), dispenser and dropper (fire on the
+// rising edge, four ticks later). Added on top of the placement behaviour their block family already registered.
+
+import mc.server.sv_state
+import mc.server.rs.rs_core
+import mc.server.rs.rs_power
+import mc.server.rs.rs_state
+import mc.server.be.be_access
+import mc.server.be.dispense
+
+export { machines_bind }
+
+const FIRE_DELAY: i32 = 4
+const FLAG_SEND: i32 = 2
+const FLAG_QUIET: i32 = 4
+
+fn srv_of(rs: *mut rs_core.Rs) -> *mut sv_state.Server {
+    unsafe { return (*rs).ctx as *mut sv_state.Server }
+}
+
+// A hopper has to own a record from the start: only records tick.
+fn keep_record(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    be_access.record_at(srv_of(rs), x, y, z)
+}
+
+fn hopper_neighbor(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    keep_record(rs, x, y, z, state)
+    let free: bool = !rs_power.rs_has_neighbor_signal(rs, x, y, z)
+    unsafe {
+        if free != rs_state.sbool(&(*rs).reg, state, "enabled") {
+            rs_core.rs_set(rs, x, y, z, rs_state.sset_bool(&(*rs).reg, state, "enabled", free), FLAG_SEND)
+        }
+    }
+}
+
+fn hopper_placed(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    hopper_neighbor(rs, x, y, z, state)
+}
+
+// Power reaches these two also through the block above them.
+fn powered(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    return rs_power.rs_has_neighbor_signal(rs, x, y, z) || rs_power.rs_has_neighbor_signal(rs, x, y + 1, z)
+}
+
+fn trigger_neighbor(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let now: bool = powered(rs, x, y, z)
+    unsafe {
+        let was: bool = rs_state.sbool(&(*rs).reg, state, "triggered")
+        if now == was { return }
+        if now { rs_core.rs_schedule(rs, x, y, z, rs_core.rs_kind_of_state(rs, state), FIRE_DELAY, rs_core.PRIO_NORMAL) }
+        rs_core.rs_set(rs, x, y, z, rs_state.sset_bool(&(*rs).reg, state, "triggered", now), FLAG_QUIET)
+    }
+}
+
+fn dropper_tick(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    dispense.dispense(srv_of(rs), x, y, z, state, true)
+}
+
+fn dispenser_tick(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    dispense.dispense(srv_of(rs), x, y, z, state, false)
+}
+
+// The comp of the block's family, to be extended and registered for this block alone.
+fn current(rs: *mut rs_core.Rs, name: str, out: *mut rs_core.Comp) -> bool {
+    unsafe {
+        let block: i32 = rs_state.block_named(&(*rs).reg, name)
+        if block < 0 { return false }
+        let kind: i32 = rs_core.rs_kind_of_state(rs, rs_core.block_default_state(rs, block))
+        if kind < 0 { return false }
+        *out = *rs_core.rs_comp_at(rs, kind)
+        return true
+    }
+}
+
+fn machines_bind(rs: *mut rs_core.Rs) {
+    var c: rs_core.Comp = rs_core.comp_default(0)
+    if current(rs, "hopper", &c) {
+        c.neighbor_changed = hopper_neighbor
+        c.placed = hopper_placed
+        rs_core.rs_register(rs, "hopper", c)
+    }
+    if current(rs, "dropper", &c) {
+        // A full cube: it passes power on and keeps a chest below shut.
+        c.conductor = true
+        c.neighbor_changed = trigger_neighbor
+        c.tick = dropper_tick
+        rs_core.rs_register(rs, "dropper", c)
+    }
+    if current(rs, "dispenser", &c) {
+        // A full cube: it passes power on and keeps a chest below shut.
+        c.conductor = true
+        c.neighbor_changed = trigger_neighbor
+        c.tick = dispenser_tick
+        rs_core.rs_register(rs, "dispenser", c)
+    }
+}
