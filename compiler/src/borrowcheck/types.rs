@@ -56,6 +56,11 @@ impl<'a> Types<'a> {
             && matches!(&source.kind, ExprKind::Field(b, f, _) if f == "ptr" && self.owns_buffer(b))
     }
 
+    /// A `Gc[C]` value: its fields are tracked like those of a struct value.
+    pub fn is_gc_handle(&self, e: &Expr) -> bool {
+        self.of(e).is_some_and(crate::gc::is_gc_ptr)
+    }
+
     pub fn is_str(&self, e: &Expr) -> bool {
         self.of(e).is_some_and(crate::strtype::is_str_like)
     }
@@ -70,15 +75,20 @@ impl<'a> Types<'a> {
 
     /// Can a value of this type hold a pointer: a view, a reference, a closure?
     pub fn holds_view(&self, t: &Type) -> bool {
-        self.holds_view_at(t, 0)
+        self.holds_view_at(t, 0, false)
     }
 
-    fn holds_view_at(&self, t: &Type, depth: u32) -> bool {
+    /// `in_object`: `t` is part of a collector object already.
+    fn holds_view_at(&self, t: &Type, depth: u32, in_object: bool) -> bool {
         match t {
-            // The collector keeps what a handle points at alive (docs/SAFETY.md, N8).
-            _ if crate::gc::is_gc_ptr(t) => false,
+            // The collector keeps the object alive, not the buffers its fields look
+            // into (docs/SAFETY.md, N8). One level: class graphs are cyclic.
+            _ if crate::gc::is_gc_ptr(t) => match t {
+                Type::Ptr { inner, .. } => !in_object && self.holds_view_at(inner, depth, true),
+                _ => false,
+            },
             Type::Ptr { .. } | Type::Fn { .. } => true,
-            Type::Array(e, _) => self.holds_view_at(e, depth),
+            Type::Array(e, _) => self.holds_view_at(e, depth, in_object),
             Type::Struct(i) => {
                 let Some(s) = self.tcx.structs.get(*i) else { return true };
                 // `Vec`, `rt.Buf` and `str` keep their address in an integer or
@@ -86,7 +96,7 @@ impl<'a> Types<'a> {
                 depth >= MAX_DEPTH
                     || is_buffer_struct(&s.name)
                     || crate::strtype::is_str_like(t)
-                    || s.fields.iter().any(|f| self.holds_view_at(&f.ty, depth + 1))
+                    || s.fields.iter().any(|f| self.holds_view_at(&f.ty, depth + 1, in_object))
             }
             _ => false,
         }
