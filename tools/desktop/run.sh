@@ -32,6 +32,7 @@ step() { echo; echo "== $* =="; }
 run() { "$@" || rc=1; }
 
 if [ "$WHICH" = all ] || [ "$WHICH" = linux ]; then
+    run tools/check_xvfb_starts.sh
     step "1. build the Linux drivers in three stages (release-fast, --no-opt, dev-fast)"
     for SRC in dbus_main tray_main notify_main winnotify_main autostart_main audio_main sink_main drop_main clip_main clipboard_main; do
         for STAGE in "opt:--opt-level=release-fast" "noopt:--no-opt" "dev:--opt-level=dev-fast"; do

@@ -88,7 +88,7 @@ const seesDigger = () => res.obs.named.some((n) => n.eid === res.dig.eid) && res
 waitFor(() => res.obs.pos && res.dig.pos && res.dig.eid !== null && seesDigger(), 20000, () => {
   setTimeout(() => {
     const p = res.dig.pos
-    // Out of pickup range, so the item always gets to rest first.
+    // 3 blocks away: next to the hole the digger can catch a high spawn in mid-air (pickup box reaches ~1.4 blocks), so it never rests
     const bx = Math.floor(p.x) + 3
     const by = Math.floor(p.y) - 1
     const bz = Math.floor(p.z)

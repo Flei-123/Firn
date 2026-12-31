@@ -33,6 +33,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 import numpy as np
 from PIL import Image
@@ -42,32 +44,13 @@ PAIRS = [("hello", "Test Window", "app-hello.png"),
          ("form", "Sign up", "app-form-empty.png")]
 
 
-def free_display():
-    for n in range(300, 400):
-        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and \
-           not os.path.exists("/tmp/.X%d-lock" % n):
-            return n
-    raise SystemExit("no free display number")
-
-
 class Server:
     """Own Xvfb at 96 dpi. Only this pid is ever terminated."""
 
     def __init__(self):
-        self.n = free_display()
+        self.p, self.n = xserver.start(1024, 768, options=("-dpi", "96", "-noreset"))
         self.env = dict(os.environ, DISPLAY=":%d" % self.n)
         self.env.pop("XAUTHORITY", None)
-        self.p = subprocess.Popen(
-            ["Xvfb", ":%d" % self.n, "-screen", "0", "1024x768x24", "-dpi",
-             "96", "-nolisten", "tcp", "-noreset"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            if os.path.exists("/tmp/.X11-unix/X%d" % self.n):
-                break
-            time.sleep(0.05)
-        time.sleep(0.3)
-        if self.p.poll() is not None:
-            raise SystemExit("Xvfb :%d did not start" % self.n)
 
     def run(self, *a, **kw):
         return subprocess.run(list(a), env=self.env, capture_output=True, **kw)

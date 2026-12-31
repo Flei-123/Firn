@@ -8,7 +8,9 @@
 # and the program reads it. With `wine` the program is the Windows build (CF_UNICODETEXT, CF_HDROP and a
 # registered format) and Wine's clipboard bridge to the X selections stands between it and GTK.
 import os, shutil, subprocess, sys, tempfile, time, urllib.parse
-from tscale import T, scratch_dir, free_display as _free_display
+from tscale import T, scratch_dir
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 FAILED = []
 def check(name, cond, extra=""):
@@ -25,20 +27,11 @@ WINE = len(sys.argv) > 2 and sys.argv[2] == "wine"
 here = os.path.dirname(os.path.abspath(__file__))
 td = scratch_dir("clip-check-")
 
-def free_display(lo=250, hi=300, _f=_free_display):
-    return _f(lo, hi) or sys.exit("no free display")
-
-n = free_display()
-xvfb = subprocess.Popen(["Xvfb", ":%d" % n, "-screen", "0", "800x600x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+xvfb, n = xserver.start(800, 600)
 env = dict(os.environ, DISPLAY=":%d" % n)
 if WINE:
     env["WINEPREFIX"] = os.environ.get("WINEPREFIX", os.path.expanduser("~/.wine-firn"))
     env["WINEDEBUG"] = "-all"
-for _ in range(int(T(100))):
-    if os.path.exists("/tmp/.X11-unix/X%d" % n):
-        break
-    time.sleep(0.1)
-time.sleep(0.3)
 procs = [xvfb]
 
 def prog(*args, out):

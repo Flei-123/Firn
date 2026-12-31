@@ -7,6 +7,8 @@ from tscale import T, scratch_dir
 import dbus, dbus.service, dbus.bus
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 FAILED = []
 def check(name, cond, extra=""):
@@ -18,9 +20,8 @@ binary = sys.argv[1]
 DBusGMainLoop(set_as_default=True)
 daemon = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"], stdout=subprocess.PIPE, text=True)
 address = daemon.stdout.readline().strip()
-xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "400x300x24"], stderr=subprocess.DEVNULL)
-time.sleep(1.0)
-env = dict(os.environ, DISPLAY=":97", DBUS_SESSION_BUS_ADDRESS=address)
+xvfb, n = xserver.start(400, 300)
+env = dict(os.environ, DISPLAY=":%d" % n, DBUS_SESSION_BUS_ADDRESS=address)
 calls = []
 
 class Server(dbus.service.Object):

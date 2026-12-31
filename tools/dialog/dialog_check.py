@@ -13,6 +13,8 @@ dialog -> line protocol -> std.dialog. The look and every interaction of each di
 Without Xvfb / xdotool / xwd / python-xlib / PIL the checks SKIP.
 """
 import os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 if len(sys.argv) < 3:
     print("usage: dialog_check.py <dialog_main> <dialogd> [pngdir]")
@@ -47,13 +49,8 @@ def check(name, cond, extra=""):
 td = tempfile.mkdtemp(prefix="dlgcheck-")
 if PNGDIR:
     os.makedirs(PNGDIR, exist_ok=True)
-NUM = 300 + (os.getpid() % 500)
+xvfb, NUM = xserver.start(1280, 900)
 DISP = ":%d" % NUM
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1280x900x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(50):
-    if os.path.exists("/tmp/.X11-unix/X%d" % NUM):
-        break
-    time.sleep(0.1)
 ENV = dict(os.environ, DISPLAY=DISP, FIRN_DIALOG="service", FIRN_DIALOG_SERVICE=DIALOGD,
            HOME=td, XDG_CONFIG_HOME=os.path.join(td, "cfg"))
 ENV.pop("WAYLAND_DISPLAY", None)

@@ -23,14 +23,13 @@
 #
 # It is a TOOL for generating test data, not part of the product; it
 # is re-run only if the captures are to change.
-#     python3 tools/fui/x11_capture.py [target=testdata/x11] [display=61]
+#     python3 tools/fui/x11_capture.py [target=testdata/x11]
 import os, socket, struct, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "testdata/x11"
-ANZ = sys.argv[2] if len(sys.argv) > 2 else "61"
 os.makedirs(TARGET, exist_ok=True)
-env = dict(os.environ, DISPLAY=":" + ANZ)
-env.pop("XAUTHORITY", None)
 
 
 def emit(name, data):
@@ -38,25 +37,12 @@ def emit(name, data):
         f.write(data)
 
 
-# AN OWN DISPLAY, NEVER A FOREIGN ONE. On the first run a foreign Xvfb was already
-# running on the chosen number; the own Xvfb failed silently,
-# and the captures (including `setxkbmap`/`xrdb`) went to the foreign server.
-# So: if the display is occupied, it aborts, and after starting
-# our own process must still be alive.
-if os.path.exists("/tmp/.X11-unix/X" + ANZ) or os.path.exists("/tmp/.X%s-lock" % ANZ):
-    raise SystemExit("Anzeige :%s ist belegt -- nimm eine andere" % ANZ)
-xvfb = subprocess.Popen(["Xvfb", ":" + ANZ, "-screen", "0", "1400x900x24",
-                         "-dpi", "96", "-nolisten", "tcp"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# AN OWN DISPLAY, NEVER A FOREIGN ONE: captures run `setxkbmap`/`xrdb` against this server.
+xvfb, number = xserver.start(1400, 900, options=("-dpi", "96"))
+env = dict(os.environ, DISPLAY=":%d" % number)
+env.pop("XAUTHORITY", None)
 try:
-    fpath = "/tmp/.X11-unix/X" + ANZ
-    for _ in range(100):
-        if os.path.exists(fpath):
-            break
-        time.sleep(0.05)
-    time.sleep(0.3)
-    if xvfb.poll() is not None:
-        raise SystemExit("Xvfb :%s ist nicht gestartet" % ANZ)
+    fpath = "/tmp/.X11-unix/X%d" % number
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(fpath)
 

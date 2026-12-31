@@ -7,6 +7,8 @@
 # still goes out), stay_alive(false) takes it away; with no shell the answers agree (notify == stay_alive).
 import os, shutil, subprocess, sys, tempfile, time
 from tscale import T, scratch_dir
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 FAILED = []
 def check(name, cond, extra=""):
@@ -20,13 +22,8 @@ for tool in ("wine", "Xvfb"):
         sys.exit(0)
 exe = os.path.abspath(sys.argv[1])
 n = next(i for i in range(300, 400) if not os.path.exists("/tmp/.X11-unix/X%d" % i) and not os.path.exists("/tmp/.X%d-lock" % i))
-xvfb = subprocess.Popen(["Xvfb", ":%d" % n, "-screen", "0", "800x600x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+xvfb, n = xserver.start(800, 600)
 env = dict(os.environ, DISPLAY=":%d" % n, WINEPREFIX=os.environ.get("WINEPREFIX", os.path.expanduser("~/.wine-firn")), WINEDEBUG="-all")
-for _ in range(100):
-    if os.path.exists("/tmp/.X11-unix/X%d" % n):
-        break
-    time.sleep(0.1)
-time.sleep(0.3)
 
 def run(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=T(90))

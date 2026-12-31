@@ -13,8 +13,10 @@
 #     not produce: other types than files, a type list in the XdndTypeList property, remote
 #     hosts, percent escapes, comments, a drag that leaves again.
 import os, shutil, subprocess, sys, time, signal
-from tscale import T, scratch_dir, free_display as _free_display
+from tscale import T, scratch_dir
 from Xlib import X, display, protocol, Xatom
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 FAILED = []
 def check(name, cond, extra=""):
@@ -31,18 +33,9 @@ binary = sys.argv[1]
 WINE = len(sys.argv) > 2 and sys.argv[2] == "wine"
 here = os.path.dirname(os.path.abspath(__file__))
 
-def free_display(lo=150, hi=250, _f=_free_display):
-    return _f(lo, hi) or sys.exit("no free display")
-
-n = free_display()
-xvfb = subprocess.Popen(["Xvfb", ":%d" % n, "-screen", "0", "800x600x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+xvfb, n = xserver.start(800, 600)
 env = dict(os.environ, DISPLAY=":%d" % n)
 os.environ["DISPLAY"] = ":%d" % n
-for _ in range(int(T(100))):
-    if os.path.exists("/tmp/.X11-unix/X%d" % n):
-        break
-    time.sleep(0.1)
-time.sleep(0.3)
 
 procs = [xvfb]
 try:

@@ -2,7 +2,10 @@
 import os
 import struct
 import subprocess
+import sys
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 from PIL import Image, ImageChops
 
@@ -10,30 +13,9 @@ SCREEN_W = 1100
 SCREEN_H = 720
 
 
-def start_xvfb(screen=(SCREEN_W, SCREEN_H), ready_timeout=30.0):
-    base = 100 + os.getpid() % 800
-    for step in range(60):
-        number = 100 + (base - 100 + step * 7) % 800
-        if os.path.exists("/tmp/.X%d-lock" % number):
-            continue
-        disp = ":%d" % number
-        proc = subprocess.Popen(
-            ["Xvfb", disp, "-screen", "0", "%dx%dx24" % screen],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        env = dict(os.environ, DISPLAY=disp)
-        deadline = time.time() + ready_timeout
-        while time.time() < deadline and proc.poll() is None:
-            probe = subprocess.run(["xdotool", "getdisplaygeometry"], env=env,
-                                   capture_output=True, text=True)
-            if probe.returncode == 0 and probe.stdout.split() == [str(screen[0]), str(screen[1])]:
-                return proc, disp
-            time.sleep(0.1)
-        proc.terminate()
-        try:
-            proc.wait(3)
-        except Exception:
-            proc.kill()
-    raise RuntimeError("no X display could be started")
+def start_xvfb(screen=(SCREEN_W, SCREEN_H)):
+    proc, number = xserver.start(*screen)
+    return proc, ":%d" % number
 
 
 def decode_xwd(data):

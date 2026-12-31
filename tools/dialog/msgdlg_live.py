@@ -19,6 +19,8 @@ The driver (tools/dialog/msgdlg_live_main.fi) shows ONE message box per run and 
 Without Xvfb / xdotool / xwd / PIL / python-xlib the checks SKIP.
 """
 import os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 if len(sys.argv) < 2:
     print("usage: msgdlg_live.py <msgdlg_live binary> [picture directory]")
@@ -54,13 +56,8 @@ def check(name, cond, extra=""):
 
 
 td = tempfile.mkdtemp(prefix="msgdlg-live-")
-NUM = 300 + (os.getpid() % 600)
+xvfb, NUM = xserver.start(1280, 800)
 DISP = ":%d" % NUM
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1280x800x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(50):
-    if os.path.exists("/tmp/.X11-unix/X%d" % NUM):
-        break
-    time.sleep(0.1)
 ENV_LIGHT = dict(os.environ, DISPLAY=DISP)
 for k in ("WAYLAND_DISPLAY", "GTK_THEME", "FUI_AUDIT", "FIRN_CLIPBOARD"):
     ENV_LIGHT.pop(k, None)
