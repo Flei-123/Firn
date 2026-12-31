@@ -250,7 +250,9 @@ public class WgStructureBlockOracle {
 
     static void compareBlock(Dump dump, WgFeatures.Region region, ProtoChunk chunk, BlockPos pos, String name,
             Totals totals) {
-        BlockState want = chunk.getBlockState(pos);
+        // The stored state: ProtoChunk.getBlockState answers air for a section of nothing but cave_air.
+        BlockState want = chunk.getSection(chunk.getSectionIndex(pos.getY()))
+                .getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
         boolean structure = region.structureCells.contains(pos);
         totals.blocks++;
         if (structure) totals.structureBlocks++;
