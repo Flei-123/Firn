@@ -33,15 +33,28 @@ shot particles
 M0=$(count before "$MAGENTA"); M1=$(count particles "$MAGENTA")
 echo "  dust pixels before=$M0 during=$M1"
 [ "$M1" -gt $((M0 + 500)) ] || bad "no magenta dust pixels"
-# break a torch from the server side: world event 2001 is sent to everyone but the breaker
-cmd "execute at WorldA run setblock ~ ~1 ~3 minecraft:redstone_block"
-sleep 3
+# destroy a block from the server side: world event 2001 is sent to everyone but the breaker
 RED='r > 50 and g < r // 4 and b < r // 4'
-cmd "execute at WorldA run setblock ~ ~1 ~3 minecraft:air destroy"
-sleep 0.7
-shot broken
-R1=$(count broken "$RED")
-echo "  crumb pixels after destroy=$R1"
+# A carpet: its crumbs are not hidden by it while a loaded host still draws the old chunk mesh. The carpet's own red
+# pixels are the baseline; crumbs live only a few ticks, so a burst of shots catches them.
+cmd "execute at WorldA run setblock ~ ~ ~3 minecraft:red_carpet"
+sleep 3
+RED='r > 50 and g < r // 3 and b < r // 3'
+shot carpet
+R0=$(count carpet "$RED")
+R1=0
+for i in 1 2 3; do
+    cmd "execute at WorldA run setblock ~ ~ ~3 minecraft:red_carpet"
+    sleep 1.5
+    cmd "execute at WorldA run setblock ~ ~ ~3 minecraft:air destroy"
+    for f in 1 2 3 4 5 6 7 8; do xwd -root -silent -out "$W/burst$f.xwd"; sleep 0.08; done
+    for f in 1 2 3 4 5 6 7 8; do
+        python3 -I tools/mc/play/xwd2png.py "$W/burst$f.xwd" "$W/burst.png" 640 360
+        n=$(count burst "$RED")
+        [ $((n - R0)) -gt "$R1" ] && { R1=$((n - R0)); cp "$W/burst.png" "$W/broken.png"; }
+    done
+done
+echo "  crumb pixels after destroy=$R1 (carpet itself $R0)"
 [ "$R1" -gt 150 ] || bad "no crumbs after the block was destroyed"
 sleep 2
 grep 'mcplay: particles' "$W/a.out" | sed -n '1p;$p'

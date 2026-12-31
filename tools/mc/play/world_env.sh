@@ -63,6 +63,17 @@ client_up() {
     sleep 3
     cmd "tp WorldA 0.5 -60 0.5 0 10"
     sleep 2
+    world_shown
+}
+
+# A loaded host takes long for the first meshes: wait until the grass of the flat world is on the screen.
+world_shown() {
+    local i
+    for i in $(seq 1 30); do
+        shot ground && [ "$(count ground 'g > r and g > b and b < 120')" -gt 20000 ] && return 0
+        sleep 1
+    done
+    die "the world never appeared on the screen"
 }
 
 finish() {

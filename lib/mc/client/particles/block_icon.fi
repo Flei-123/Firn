@@ -12,7 +12,7 @@ import mc.quad.sheet
 
 export { icon_of_state, TINT_NONE }
 
-const MAX_PARENTS: i32 = 8
+const MAX_PARENTS: usize = 8
 const TINT_NONE: i32 = 0xFFFFFF
 
 fn put(b: *mut rt.Buf, s: str) { rt.buf_push_bytes(b, s.p as u64, s.length()) }
@@ -93,49 +93,76 @@ fn has_tint(doc: *mut json.Json, node: u32) -> bool {
     return false
 }
 
-// Walks the parents until the "particle" key (and a "#ref" it points to) is resolved. Children override parents.
-fn resolve(pk: *mut mc_gui_pack.GuiPack, model: *mut rt.Buf, out: *mut Texture) {
-    var want: rt.Buf = rt.buf_new()
-    put(&want, "particle")
+// A model and its parents, the child first. Texture maps merge: a child's entry wins, also for a "#ref" in a parent.
+struct Chain {
+    docs: [json.Json; 8],
+    n: usize,
+}
+
+fn chain_load(ch: *mut Chain, pk: *mut mc_gui_pack.GuiPack, model: *mut rt.Buf, out: *mut Texture) {
     var path: rt.Buf = rt.buf_new()
     unsafe { asset_path(&path, "models/", str.Span { p: rt.buf_ptr(model) as *mut u8, n: (*model).len }, ".json") }
-    var depth: i32 = 0
-    var more: bool = true
-    while more && depth < MAX_PARENTS {
-        more = false
-        var doc: json.Json = json.json_new()
-        if read_doc(pk, &path, &doc) {
-            let root: u32 = json.json_root(&doc)
-            unsafe { if has_tint(&doc, root) { (*out).tinted = true } }
-            let textures: u32 = member(&doc, root, "textures")
-            var hops: i32 = 0
-            while textures != json.JSON_NONE && hops < MAX_PARENTS {
-                let v: u32 = json.json_get(&doc, textures, rt.buf_ptr(&want), want.len)
-                if v == json.JSON_NONE { hops = MAX_PARENTS }
-                else {
-                    let s: str.Span = json.json_string(&doc, v)
-                    if s.n > 0 && rt.ld8(s.p as u64, 0) == 35 as u8 {
-                        want.len = 0
-                        rt.buf_push_bytes(&want, (s.p as u64) + 1 as u64, s.n - 1)
-                        hops = hops + 1
-                    } else {
-                        unsafe { if (*out).name.len == 0 { rt.buf_push_bytes(&(*out).name, s.p as u64, s.n) } }
-                        hops = MAX_PARENTS
-                    }
-                }
-            }
-            let parent: u32 = member(&doc, root, "parent")
-            if parent != json.JSON_NONE {
-                path.len = 0
-                asset_path(&path, "models/", json.json_string(&doc, parent), ".json")
-                more = true
-            }
+    unsafe {
+        while (*ch).n < MAX_PARENTS {
+            let doc: *mut json.Json = &(*ch).docs[(*ch).n]
+            *doc = json.json_new()
+            (*ch).n = (*ch).n + 1
+            if !read_doc(pk, &path, doc) { break }
+            let root: u32 = json.json_root(doc)
+            if has_tint(doc, root) { (*out).tinted = true }
+            let parent: u32 = member(doc, root, "parent")
+            if parent == json.JSON_NONE { break }
+            path.len = 0
+            asset_path(&path, "models/", json.json_string(doc, parent), ".json")
         }
-        json.json_free(&doc)
-        depth = depth + 1
     }
     rt.buf_free(&path)
+}
+
+// The texture entry `key` of the merged map; false when no model of the chain has it.
+fn chain_texture(ch: *mut Chain, key: *mut rt.Buf, value: *mut str.Span) -> bool {
+    var i: usize = 0
+    unsafe {
+        while i < (*ch).n {
+            let doc: *mut json.Json = &(*ch).docs[i]
+            let textures: u32 = member(doc, json.json_root(doc), "textures")
+            if textures != json.JSON_NONE {
+                let v: u32 = json.json_get(doc, textures, rt.buf_ptr(key), (*key).len)
+                if v != json.JSON_NONE {
+                    *value = json.json_string(doc, v)
+                    return true
+                }
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// Follows the "particle" key through its "#ref"s.
+fn resolve(pk: *mut mc_gui_pack.GuiPack, model: *mut rt.Buf, out: *mut Texture) {
+    var chain: Chain = Chain { docs: [json.json_new(); 8], n: 0 }
+    chain_load(&chain, pk, model, out)
+    var want: rt.Buf = rt.buf_new()
+    put(&want, "particle")
+    var s: str.Span = str.Span { p: 0 as *mut u8, n: 0 }
+    var hops: usize = 0
+    while hops < MAX_PARENTS && chain_texture(&chain, &want, &s) {
+        if s.n > 0 && rt.ld8(s.p as u64, 0) == 35 as u8 {
+            want.len = 0
+            rt.buf_push_bytes(&want, (s.p as u64) + 1 as u64, s.n - 1)
+            hops = hops + 1
+        } else {
+            unsafe { rt.buf_push_bytes(&(*out).name, s.p as u64, s.n) }
+            break
+        }
+    }
     rt.buf_free(&want)
+    var i: usize = 0
+    while i < chain.n {
+        json.json_free(&chain.docs[i])
+        i = i + 1
+    }
 }
 
 fn block_texture(pk: *mut mc_gui_pack.GuiPack, name: str.Span, out: *mut Texture) {
