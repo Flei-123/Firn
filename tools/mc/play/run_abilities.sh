@@ -82,4 +82,5 @@ PY
 wait $MC_PID; MC_PID=""
 grep -qE "mcplay: cooldown item=[0-9]+ ticks=20" "$W/run.out" || bad "no cooldown packet"
 grep -q "mcplay: abilities mayfly=true" "$W/run.out" || bad "no abilities packet"
+grep -q "mcplay: camera entity=[0-9]" "$W/run.out" || bad "no set_camera packet"
 finish
