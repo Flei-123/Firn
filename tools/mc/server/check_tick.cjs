@@ -1,7 +1,6 @@
 'use strict'
 // usage: check_tick.cjs <run.json> [vanilla.json|- [wrong]]
 const fs = require('fs')
-const { lastState } = require('./rs_check_common.cjs')
 
 const [aFile, bFile, wrong] = process.argv.slice(2)
 const load = (f) => JSON.parse(fs.readFileSync(f, 'utf8'))
@@ -12,6 +11,12 @@ const fail = (m) => { console.log('  FAIL  ' + m); bad++ }
 const ok = (m) => console.log('  ok    ' + m)
 
 if (a.errors.length || a.kicked) fail('errors ' + JSON.stringify(a.errors) + ' kicked ' + a.kicked)
+
+// Ground blocks count here, which the circuit checks leave out.
+function lastState(run, key) {
+  const hits = run.events.filter((e) => `${e.x},${e.y},${e.z}` === key)
+  return hits.length ? hits[hits.length - 1].state : null
+}
 
 // Tool results are read before random ticks can change them again.
 const before = (run) => {
@@ -39,7 +44,7 @@ const TICKS = {
   'wheat ripens': '2,0,6', 'beetroot ripens': '4,0,6', 'carrots ripen': '3,0,7', 'wet farmland': '3,-1,5', 'dry farmland': '-9,-1,0',
   'cane second': '10,1,0', 'cane third': '10,2,0', 'cactus second': '-6,1,6', 'cactus third': '-6,2,6', 'nether wart': '-6,0,-6',
   'berries': '-3,0,-7', 'leaves decay': '-3,3,9', 'placed leaves stay': '0,3,9', 'grass spreads': '7,-1,7', 'covered grass dies': '7,-1,-7',
-  'mycelium spreads': '11,-1,-6', 'ice melts': '0,0,11', 'snow melts': '6,0,11', 'stem fruits': '-11,0,-3', 'vine grows down': '-10,0,11',
+  'mycelium spreads': '11,-1,-6', 'ice melts': '0,0,20', 'snow melts': '6,0,11', 'stem fruits': '-11,0,-3', 'vine grows down': '-10,0,11',
 }
 // The side the pumpkin lands on is a dice roll.
 const plain = (s) => (s && s.startsWith('attached_pumpkin_stem') ? 'attached_pumpkin_stem' : s)

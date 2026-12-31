@@ -91,8 +91,9 @@ function tickScene(b) {
   set(b, 7, 0, -7, 'stone')
   b.command('fill ~10 ~-1 ~-7 ~12 ~-1 ~-5 mycelium')
   set(b, 11, -1, -6, 'dirt')
-  set(b, 0, 0, 11, 'ice')
-  set(b, 1, 0, 11, 'glowstone')
+  // Far enough that the melted water reaches nothing else.
+  set(b, 0, 0, 20, 'ice')
+  set(b, 1, 0, 20, 'glowstone')
   set(b, 6, 0, 11, 'snow')
   set(b, 7, 0, 11, 'glowstone')
   set(b, -11, -1, -3, 'farmland')
