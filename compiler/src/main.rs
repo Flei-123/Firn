@@ -58,6 +58,7 @@ mod thread;
 mod thread_closure;
 mod race;
 mod guard;
+mod testcache;
 mod testrun;
 mod textloop;
 mod attrs;
@@ -500,6 +501,7 @@ fn usage() -> String {
          --test-seed=<n>    seed of the made up inputs (default 1)\n  \
          --test-cases=<n>   inputs per property (default 100)\n  \
          --test-replay=<name>:<choices>  run one failing input again, as printed by the report\n  \
+         --test-all         with the tests, also run those unchanged since their last green run\n  \
          --no-run           with --test: only build, do not run\n  \
          --keep-asm         keep the generated .s file\n  \
          --asm-intern       assemble with the built-in encoder (default for x86_64-linux)\n  \
@@ -748,6 +750,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 deps_out = Some(a["--deps-out=".len()..].to_string());
             }
             "--test" => test_mode = true,
+            "--test-all" => {
+                test_mode = true;
+                testcache::run_all();
+            }
             _ if property.parse_flag(a)? => test_mode |= a == "--test-contracts",
             "--no-run" => no_run = true,
             "--no-cache" => no_cache = true,
@@ -1164,6 +1170,9 @@ fn run(opts: &Options) -> i32 {
     }
     let cache_key = program_id.as_deref().map(|id| buildcache::program_key(id, &disk::seen()));
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
+        if opts.test_mode {
+            testcache::arm(dir, key);
+        }
         if let Some(code) = cache_hit(opts, path, &target_out_manifest, dir, key) {
             if let Some(rkey) = &resolve_key {
                 cachemanifest::store(dir, rkey, key);
@@ -1533,6 +1542,11 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
         return Some(0);
     }
     let head = buildcache::lookup_head(dir, key)?;
+    let is_run = opts.test_mode && !opts.no_run && opts.output.is_none() && opts.emit == Emit::Exe;
+    if is_run && testcache::replay_build(dir, key) {
+        head.extras.replay();
+        return Some(0);
+    }
     let slot = buildcache::Slot { dir: dir.clone(), key: key.to_string(), objects: head.object_key.clone() };
     let object = if opts.emit == Emit::Exe && !opts.keep_asm {
         objcache::load(&slot)
@@ -1801,8 +1815,8 @@ fn finish(
         } else {
             std::path::PathBuf::from(".").join(&out)
         };
-        match Command::new(&exe).status() {
-            Ok(s) => return s.code().unwrap_or(70),
+        match testcache::run(&exe) {
+            Ok(code) => return code,
             Err(e) => {
                 driver_error!("cannot start '{}': {}", exe.display(), e);
                 return 2;

@@ -76,6 +76,9 @@ pub(crate) fn run(input: &Input, dg: &mut Diags, tm: &mut Timings) -> Step<Lower
     }
     let module = lower(input.opts, &prog, &info, dg)?;
     crate::effects::check(&module, dg);
+    if input.opts.test_mode && crate::effects::watched_are_pure(&module) {
+        crate::testcache::set_pure();
+    }
     stop_on_errors(dg)?;
     Ok(Lowered { prog, info, module })
 }
@@ -183,6 +186,8 @@ fn add_test_runner(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()
     let mut text = crate::testrun::harness(&plan.cases, &names, format, input.opts.test_limit, &plan.setup);
     text.push_str(&plan.source);
     append(prog, dg, "<test runner>", &text);
+    crate::recheck::want_full("test purity needs the bodies of all functions");
+    crate::effects::watch_tests(plan.cases.iter().map(|c| c.function.clone()).collect());
     if input.opts.stats {
         eprintln!("test: {} cases", plan.cases.len());
     }

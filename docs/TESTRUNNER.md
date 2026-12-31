@@ -26,6 +26,18 @@ testrunner [--root DIR] [--compiler PATH] [--format text|json|jsonl|junit] [--ou
 Exit code: 0 all passed, 1 at least one failure, 2 usage or environment error (also: nothing selected, so an empty run is
 never green). Skips do not fail the run.
 
+## `firnc --test` / `firn test`: unchanged tests are not run again
+
+A green run is remembered with what it printed. The next build of the same test binary prints that
+again and runs nothing (note on stderr); a changed source that gives another binary runs it. This
+holds only for test files whose tests reach no outside resource but the console
+([EFFECTS.md](EFFECTS.md)): with `fs`, `net`, `clock`, `random`, `process`, `env`, `ffi`, a call
+through a function value or `dyn`, or inline `asm`, the file runs every time. Standard input counts
+as console: a test that reads it needs `--test-all` to see other input.
+
+`--test-all` (`firn test --all`) runs everything. No records without the build cache
+(`FIRN_NO_CACHE`). Gate: `bash tools/testcache/run.sh`.
+
 ## Rules (identical to `test.sh`)
 
 - line 1 `// expect_exit: N` or `// expect_out: TEXT` (trailing newlines of the output are ignored, exit code must be 0)
