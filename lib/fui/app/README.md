@@ -31,7 +31,7 @@ tools/doc/fui_controls.spec.
 | app_entry_draw | painting a text field |
 | app_text | reading and writing the text of nodes |
 | app_keys | keys and characters from the host |
-| app_pointer | pointer and wheel from the host |
+| app_pointer | pointer and wheel from the host. A finger focuses a field only on a tap or a long press (`lib/plat/fingertap.fi`, `control.finger_down` / `finger_tap`; test `tools/fui/touchfocus_main.fi`) |
 | app_ime | phone keyboard and input method |
 | app_input_hooks | hooks for dialogs, own controls and appctl |
 | app_shortcuts | unused keys run an action |
@@ -40,7 +40,8 @@ tools/doc/fui_controls.spec.
 | app_menu_select | row selection and long press for menus |
 | app_vlist | virtual list nodes and their program-facing API |
 | app_vlist_input | keys, pointer and wheel of virtual lists |
-| app_vlist_touch | finger velocity tracker and panning |
+| app_vlist_touch | finger pan and fling of virtual lists (the router gesture) |
+| app_clock | monotonic microsecond clock (fixable in tests) |
 | app_wake | window timer: flings and the extra program timer |
 | app_frame | painting one frame |
 | app_repaint | frames of a damaged rectangle (hover, press, spinner) |

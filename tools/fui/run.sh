@@ -763,6 +763,8 @@ echo "== 18o2. REAL POINTERS FROM THE WINDOW LAYER (r111) =="
 build pointers
 "$W/pointers"
 # the Android side of it (lib/plat/android/winpointer.fi): taps are timed by the event, not by when a stalled app handles it
+build touchfocus
+"$W/touchfocus"
 build androidtap
 "$W/androidtap"
 build ptrsink

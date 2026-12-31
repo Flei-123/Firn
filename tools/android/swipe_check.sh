@@ -128,6 +128,17 @@ HH=$(field h)
 check "a sideways swipe scrolls the horizontal area (h=$HH > 150)" "[ \"${HH:-0}\" -gt 150 ]"
 check "the vertical area did not move" "[ \"$(field v)\" = 0 ]"
 
+echo "== 5b. on-screen keyboard =="
+# without this an emulator with a hardware keyboard never shows the on-screen one
+$ADB shell settings put secure show_ime_with_hard_keyboard 1 >/dev/null 2>&1
+keyboard_shown() { $ADB shell dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; }
+arrived_swipe restart 500 920 500 850 300
+settled last
+sleep 2
+check "a swipe over a text field does not open the keyboard" "! keyboard_shown"
+$ADB shell input tap $((500 * W / 1000)) $((920 * H / 1000))
+check "a tap on the text field opens it" "until_state keyboard_shown"
+
 echo "== 6. text area =="
 arrived_swipe restart 500 920 500 850 300
 settled last

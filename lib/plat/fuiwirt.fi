@@ -62,6 +62,7 @@ import fui.viewport
 import fui.anim
 import fui.theme
 import fui.event
+import plat.fingertap
 import fui.action
 import fui.a11y
 import fui.ctxmenu
@@ -74,7 +75,7 @@ export {
     host_pointer_move, host_pointer_down, host_pointer_up,
     host_pointer_leave, host_key, host_char, host_alt_char, host_mn_bind,
     // r111: real pointers (id, type, primary, time) into the router
-    host_set_router, host_router, host_pointer, host_pointer_p, host_pointer_cancel,
+    host_set_router, host_router, host_pointer, host_pointer_p, host_pointer_cancel, host_finger_tapped, host_drop_tap, host_take_tap, host_pointer_time,
     host_set_pointer_sink, host_has_pointer_sink,
     PE_DOWN, PE_MOVE, PE_UP, PE_CANCEL, PE_LEAVE, PE_MIDDLE_DOWN, PE_MIDDLE_UP, BTN_MIDDLE,
     host_resize, host_expose, host_set_scale, host_touch, host_touch_content, host_content_pending, host_noted_rects,
@@ -188,6 +189,11 @@ struct Host {
     // the type (event.PT_*) of the pointer that went down last: the hook
     // tells a finger from a mouse by it (host_pointer_type)
     ptype: u32,
+    // the finger press that may still be a tap; `tapped`: a mouse press or a finger tap the platform has not asked about
+    ftap: fingertap.Tap,
+    tapped: bool,
+    // the event time of the last pointer record (ms)
+    ptime: i64,
     // ---- r161: context menus
     // the modifier bits of the event being handled (host_set_mods)
     mods: u32,
@@ -526,7 +532,7 @@ fn host_new(sc: *mut scene.Scene, c: *mut render.Ctx) -> Host {
             px: 0.0, py: 0.0, inside: false,
             bar_node: scene.SCENE_NONE, kbd_node: scene.SCENE_NONE,
             act: scene.SCENE_NONE, chars: 0,
-            hook: hook_none, hook_ud: 0, has_hook: 0 as u32, ps_f: ps_none, ps_ud: 0, has_ps: 0 as u32, rt: 0, tr: 0, ptype: 1 as u32,
+            hook: hook_none, hook_ud: 0, has_hook: 0 as u32, ps_f: ps_none, ps_ud: 0, has_ps: 0 as u32, rt: 0, tr: 0, ptype: 1 as u32, ftap: fingertap.tap_none(), tapped: false, ptime: 0,
             mods: 0 as u32, now: 0, cx_f: cx_none, cx_ud: 0, has_cx: 0 as u32,
             pop_ud: 0, pop_open: pop_open_none, pop_keys: pop_open_none, pop_ptr: pop_ptr_none,
             pop_key: pop_key_none, pop_chr: pop_key_none, pop_tick: pop_tick_none,
@@ -783,6 +789,7 @@ fn shield_peek(w: *mut Host, kind: u32, x: f64, y: f64) -> bool {
 
 fn host_pointer_move(w: *mut Host, x: f64, y: f64) -> u32 {
     unsafe {
+        fingertap.tap_moved(&(*w).ftap, x, y)
         if (*w).now == (*w).mv_turn {
             (*w).mv_n = (*w).mv_n + 1
             if (*w).mv_n > MOVE_BURST {
@@ -967,6 +974,7 @@ fn host_pointer_down(w: *mut Host, x: f64, y: f64, btn: u32) -> u32 {
         if btn == BTN_LEFT {
             (*w).sh_press = 2 as u32
             if (*w).sh_now { (*w).sh_press = 1 as u32 }
+            note_press(w, x, y)
         }
         if (*w).sh_now {
             if btn == BTN_LEFT { return call_hook(w, HOOK_DOWN, x, y) }
@@ -1009,8 +1017,58 @@ fn host_pointer_down(w: *mut Host, x: f64, y: f64, btn: u32) -> u32 {
                 return control.CH_REPAINT | control.CH_VALUE
             }
         }
-        let ch: u32 = schmutzig(w, control.mouse_down(&(*w).pn, x, y))
+        let ch: u32 = schmutzig(w, press_panel(w, x, y))
         return ch | call_hook(w, HOOK_DOWN, x, y)
+    }
+}
+
+// A mouse press counts at once, a finger only when the touch ends as a tap (note_tap).
+fn note_press(w: *mut Host, x: f64, y: f64) {
+    unsafe {
+        if (*w).ptype == event.PT_MOUSE {
+            fingertap.tap_drop(&(*w).ftap)
+            (*w).tapped = true
+            return
+        }
+        fingertap.tap_begin(&(*w).ftap, x, y)
+    }
+}
+
+fn note_tap(w: *mut Host, x: f64, y: f64) {
+    unsafe {
+        fingertap.tap_moved(&(*w).ftap, x, y)
+        if fingertap.tap_live(&(*w).ftap) { (*w).tapped = true }
+    }
+}
+
+fn press_panel(w: *mut Host, x: f64, y: f64) -> u32 {
+    unsafe {
+        if (*w).ptype == event.PT_MOUSE { return control.mouse_down(&(*w).pn, x, y) }
+        return control.finger_down(&(*w).pn, x, y)
+    }
+}
+
+// A finger moves the focus on the lift, before the release is told to anyone.
+fn release_panel(w: *mut Host, x: f64, y: f64) -> u32 {
+    unsafe {
+        var ch: u32 = control.CH_NONE
+        if fingertap.tap_live(&(*w).ftap) { ch = control.finger_tap(&(*w).pn, x, y) }
+        return ch | control.mouse_up(&(*w).pn, x, y)
+    }
+}
+
+// Inside the HOOK_UP hook: did the finger tap (no swipe, no long press)?
+fn host_finger_tapped(w: *mut Host) -> bool { unsafe { return fingertap.tap_live(&(*w).ftap) } }
+
+// A long press or a menu took the finger: its lift is no tap.
+fn host_drop_tap(w: *mut Host) { unsafe { fingertap.tap_drop(&(*w).ftap) } }
+
+// Was there a mouse press or a finger tap since the last call? A phone asks for its keyboard again then, never for a swipe.
+fn host_take_tap(w: *mut Host) -> bool {
+    unsafe {
+        let t: bool = (*w).tapped
+        (*w).tapped = false
+        return t
     }
 }
 
@@ -1031,6 +1089,7 @@ fn host_pointer_up(w: *mut Host, x: f64, y: f64, btn: u32) -> u32 {
         if btn != BTN_LEFT {
             return control.CH_NONE
         }
+        note_tap(w, x, y)
         (*w).sh_now = shield_peek(w, HOOK_UP, x, y)
         (*w).sh_press = 0 as u32
         if (*w).sh_now {
@@ -1046,7 +1105,7 @@ fn host_pointer_up(w: *mut Host, x: f64, y: f64, btn: u32) -> u32 {
         }
         // Whoever was pressed stands in the panel ONLY before the release.
         let war: usize = control.panel_pressed(&(*w).pn)
-        let ch: u32 = control.mouse_up(&(*w).pn, x, y)
+        let ch: u32 = release_panel(w, x, y)
         if (ch & control.CH_ACTIVATE) != 0 as u32 {
             (*w).act = war
         }
@@ -1115,6 +1174,8 @@ fn host_router(w: *mut Host) -> *mut event.Router {
 
 // The primary pointer was taken away (pointercancel, ACTION_CANCEL): the
 // press ends WITHOUT a click, a dragged scroll bar is let go.
+fn host_pointer_time(w: *mut Host) -> i64 { unsafe { return (*w).ptime } }
+
 fn host_pointer_cancel(w: *mut Host) -> u32 {
     unsafe {
         var ch: u32 = control.CH_NONE
@@ -1125,6 +1186,7 @@ fn host_pointer_cancel(w: *mut Host) -> u32 {
             (*w).bar_node = scene.SCENE_NONE
             ch = ch | control.CH_REPAINT
         }
+        fingertap.tap_drop(&(*w).ftap)
         ch = ch | control.mouse_cancel(&(*w).pn)
         return schmutzig(w, ch)
     }
@@ -1139,6 +1201,7 @@ fn host_pointer(w: *mut Host, kind: u32, pid: u32, ptype: u32,
 fn host_pointer_p(w: *mut Host, kind: u32, pid: u32, ptype: u32,
     primary: bool, x: f64, y: f64, pressure: f64, t: i64) -> u32 {
     unsafe {
+        (*w).ptime = t
         if (*w).has_ps != 0 as u32 && kind != PE_LEAVE {
             if ((*w).ps_f)((*w).ps_ud, kind, pid, ptype, x, y, pressure) {
                 return schmutzig(w, control.CH_REPAINT)
@@ -1167,6 +1230,7 @@ fn host_pointer_p(w: *mut Host, kind: u32, pid: u32, ptype: u32,
                 if (*w).rt != 0 {
                     let known: bool = event.ev_pointer_cancel(host_router(w), wsc(w), pid, t)
                 }
+                host_drop_tap(w)
                 return host_pointer_up(w, x, y, BTN_LEFT)
             }
         }

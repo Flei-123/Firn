@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/ds_pangesture.fi -- one finger's pan over raw pointer records (screen templates have no scene of their own): the
+// event router recognises it, so slop, release speed and fling threshold are those of every other scroll area. On top:
+// the axis lock. Times are those of the EVENTS, never of the paint. Callers: ds_touchpan, ds_tpl_touch, ds_vgrid_touch.
+// Test: tools/fui/ds_tpl_touch_main.fi.
+
+import std.rt
+import fui.event
+import fui.scene
+
+export {
+    Track, track_new, track_down, track_move, track_up, track_cancel, track_on, track_moved, track_axis, track_x0, track_y0,
+    AXIS_NONE, AXIS_X, AXIS_Y,
+}
+
+const AXIS_NONE: u32 = 0
+const AXIS_X: u32 = 1
+const AXIS_Y: u32 = 2
+const PID: u32 = 1
+// the one node of the private scene covers every coordinate a window can have
+const FAR: f64 = 1000000000.0
+
+// Heap-held, the router keeps its address as the handler's ud.
+struct Rec {
+    rt: event.Router,
+    sc: scene.Scene,
+    dx: f64,
+    dy: f64,
+    vx: f64,
+    vy: f64,
+}
+
+struct Track {
+    rec: u64,
+    on: bool,
+    moved: bool,
+    axis: u32,
+    x0: f64,
+    y0: f64,
+    lx: f64,
+    ly: f64,
+}
+
+fn track_new() -> Track {
+    return Track { rec: 0, on: false, moved: false, axis: AXIS_NONE, x0: 0.0, y0: 0.0, lx: 0.0, ly: 0.0 }
+}
+
+fn track_on(t: *mut Track) -> bool { unsafe { return (*t).on } }
+fn track_moved(t: *mut Track) -> bool { unsafe { return (*t).moved } }
+fn track_axis(t: *mut Track) -> u32 { unsafe { return (*t).axis } }
+fn track_x0(t: *mut Track) -> f64 { unsafe { return (*t).x0 } }
+fn track_y0(t: *mut Track) -> f64 { unsafe { return (*t).y0 } }
+
+fn heard(ud: u64, e: *mut event.Ev) -> u32 {
+    unsafe {
+        let r: *mut Rec = ud as *mut Rec
+        let kind: u32 = event.ev_kind(e)
+        if kind == event.EV_PAN_START || kind == event.EV_PAN_MOVE {
+            (*r).dx = (*r).dx + event.ev_dx(e)
+            (*r).dy = (*r).dy + event.ev_dy(e)
+        } else if kind == event.EV_PAN_END && event.ev_fling(e) {
+            (*r).vx = event.ev_vx(e)
+            (*r).vy = event.ev_vy(e)
+        }
+        return event.H_GO
+    }
+}
+
+fn rec_new() -> *mut Rec {
+    unsafe {
+        let r: *mut Rec = rt.heap_alloc(size_of[Rec]()) as *mut Rec
+        if r as u64 == 0 { return r }
+        (*r).rt = event.router_new()
+        (*r).sc = scene.scene_new()
+        let n: usize = scene.scene_add(&(*r).sc, scene.SCENE_NONE, scene.N_WIDGET)
+        let node: *mut scene.Node = scene.scene_node(&(*r).sc, n)
+        (*node).x = 0.0 - FAR
+        (*node).y = 0.0 - FAR
+        (*node).w = 2.0 * FAR
+        (*node).h = 2.0 * FAR
+        scene.node_set_id(&(*r).sc, n, PID)
+        let ok: bool = event.ev_on(&(*r).rt, PID, event.EV_PAN_ALL, false, heard, r as u64)
+        return r
+    }
+}
+
+fn track_down(t: *mut Track, x: f64, y: f64, us: i64) {
+    unsafe {
+        if (*t).rec == 0 { (*t).rec = rec_new() as u64 }
+        if (*t).rec == 0 { return }
+        let r: *mut Rec = (*t).rec as *mut Rec
+        (*t).on = true
+        (*t).moved = false
+        (*t).axis = AXIS_NONE
+        (*t).x0 = x
+        (*t).y0 = y
+        (*t).lx = x
+        (*t).ly = y
+        (*r).vx = 0.0
+        (*r).vy = 0.0
+        let ok: bool = event.ev_pointer_down(&(*r).rt, &(*r).sc, PID, event.PT_TOUCH, x, y, us / 1000 as i64)
+    }
+}
+
+// The locked axis (AXIS_NONE while the finger is within the slop); `out` = how far it went along it since the last call.
+fn track_move(t: *mut Track, x: f64, y: f64, us: i64, out: *mut [f64; 2]) -> u32 {
+    unsafe {
+        (*out)[0] = 0.0
+        (*out)[1] = 0.0
+        if !(*t).on { return AXIS_NONE }
+        let r: *mut Rec = (*t).rec as *mut Rec
+        (*t).lx = x
+        (*t).ly = y
+        (*r).dx = 0.0
+        (*r).dy = 0.0
+        let ok: bool = event.ev_pointer_move(&(*r).rt, &(*r).sc, PID, x, y, us / 1000 as i64)
+        if !(*t).moved {
+            if event.ev_winner(&(*r).rt) != event.G_PAN { return AXIS_NONE }
+            (*t).moved = true
+            let dx: f64 = (*r).dx
+            let dy: f64 = (*r).dy
+            (*t).axis = AXIS_Y
+            if dx * dx > dy * dy { (*t).axis = AXIS_X }
+        }
+        if (*t).axis == AXIS_X { (*out)[0] = (*r).dx } else { (*out)[1] = (*r).dy }
+        return (*t).axis
+    }
+}
+
+// false = it was a tap. `out` = the release speed in px per ms, 0 when it is no fling.
+fn track_up(t: *mut Track, us: i64, out: *mut [f64; 2]) -> bool {
+    unsafe {
+        (*out)[0] = 0.0
+        (*out)[1] = 0.0
+        if !(*t).on { return false }
+        (*t).on = false
+        let r: *mut Rec = (*t).rec as *mut Rec
+        let ok: bool = event.ev_pointer_up(&(*r).rt, &(*r).sc, PID, (*t).lx, (*t).ly, us / 1000 as i64)
+        (*out)[0] = (*r).vx / 1000.0
+        (*out)[1] = (*r).vy / 1000.0
+        return (*t).moved
+    }
+}
+
+fn track_cancel(t: *mut Track) {
+    unsafe {
+        if !(*t).on { return }
+        (*t).on = false
+        let r: *mut Rec = (*t).rec as *mut Rec
+        let ok: bool = event.ev_pointer_cancel(&(*r).rt, &(*r).sc, PID, 0 as i64)
+    }
+}
