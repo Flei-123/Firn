@@ -18,6 +18,10 @@ struct Boxes {
     at: [Aabb; 256],
 }
 
+// One buffer for all queries: zeroing 12 KB per call dominated the cost of a move. Entities move on the server thread only,
+// and a `collect` callback must not start a query of its own.
+static mut scratch: Boxes = Boxes { n: 0, at: [Aabb { lo: [0.0; 3], hi: [0.0; 3] }; 256] }
+
 // `collect` adds the collision boxes of one block, in world coordinates.
 struct MoveWorld {
     ctx: u64,
@@ -56,12 +60,18 @@ fn high(v: f64, d: f64) -> i32 { return math.floor(math.fmax(v, v + d) + EPS) as
 fn gather(w: *mut MoveWorld, b: *mut Aabb, d: [f64; 3], up: f64, out: *mut Boxes) {
     unsafe {
         let collect: fn(u64, i32, i32, i32, *mut Boxes) = (*w).collect
+        (*out).n = 0
+        let x0: i32 = low((*b).lo[0], d[0])
+        let x1: i32 = high((*b).hi[0], d[0])
+        let z0: i32 = low((*b).lo[2], d[2])
+        let z1: i32 = high((*b).hi[2], d[2])
+        let top: i32 = high((*b).hi[1] + up, d[1])
         var y: i32 = low((*b).lo[1], d[1]) - 1
-        while y <= high((*b).hi[1] + up, d[1]) {
-            var x: i32 = low((*b).lo[0], d[0])
-            while x <= high((*b).hi[0], d[0]) {
-                var z: i32 = low((*b).lo[2], d[2])
-                while z <= high((*b).hi[2], d[2]) {
+        while y <= top {
+            var x: i32 = x0
+            while x <= x1 {
+                var z: i32 = z0
+                while z <= z1 {
                     collect((*w).ctx, x, y, z, out)
                     z = z + 1
                 }
@@ -135,26 +145,30 @@ fn climb(boxes: *mut Boxes, b: Aabb, want: [f64; 3], plain: [f64; 3], step: f64)
 }
 
 fn move_box(w: *mut MoveWorld, b: Aabb, want: [f64; 3], step: f64, on_ground: bool) -> Motion {
-    var boxes: Boxes = Boxes { n: 0, at: [Aabb { lo: [0.0; 3], hi: [0.0; 3] }; 256] }
-    var start: Aabb = b
-    gather(w, &start, want, step, &boxes)
-    var d: [f64; 3] = slide(&boxes, b, want)
-    let landed: bool = want[1] < 0.0 && d[1] != want[1]
-    let blocked: bool = d[0] != want[0] || d[2] != want[2]
-    if step > 0.0 && blocked && (on_ground || landed) { d = climb(&boxes, b, want, d, step) }
-    return Motion { d: d, landed: want[1] < 0.0 && d[1] != want[1], blocked: d[0] != want[0] || d[2] != want[2] }
+    unsafe {
+        let boxes: *mut Boxes = &scratch
+        var start: Aabb = b
+        gather(w, &start, want, step, boxes)
+        var d: [f64; 3] = slide(boxes, b, want)
+        let landed: bool = want[1] < 0.0 && d[1] != want[1]
+        let blocked: bool = d[0] != want[0] || d[2] != want[2]
+        if step > 0.0 && blocked && (on_ground || landed) { d = climb(boxes, b, want, d, step) }
+        return Motion { d: d, landed: want[1] < 0.0 && d[1] != want[1], blocked: d[0] != want[0] || d[2] != want[2] }
+    }
 }
 
 // No block collision shape reaches into the box.
 fn box_free(w: *mut MoveWorld, b: Aabb) -> bool {
-    var boxes: Boxes = Boxes { n: 0, at: [Aabb { lo: [0.0; 3], hi: [0.0; 3] }; 256] }
-    var start: Aabb = b
-    gather(w, &start, [0.0; 3], 0.0, &boxes)
-    var i: usize = 0
-    while i < boxes.n {
-        var o: Aabb = boxes.at[i]
-        if overlaps(&start, &o, 0) && overlaps(&start, &o, 1) && overlaps(&start, &o, 2) { return false }
-        i = i + 1
+    unsafe {
+        let boxes: *mut Boxes = &scratch
+        var start: Aabb = b
+        gather(w, &start, [0.0; 3], 0.0, boxes)
+        var i: usize = 0
+        while i < (*boxes).n {
+            let o: *mut Aabb = &(*boxes).at[i]
+            if overlaps(&start, o, 0) && overlaps(&start, o, 1) && overlaps(&start, o, 2) { return false }
+            i = i + 1
+        }
+        return true
     }
-    return true
 }
