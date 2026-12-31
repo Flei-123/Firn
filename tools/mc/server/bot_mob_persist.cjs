@@ -20,6 +20,16 @@ async function beside(bot, mob) {
   await bot.stand(mob.x - 1.5, Y + 2, mob.z, -90)
 }
 
+// One zombie in twenty comes as a baby; the check wants the same set on both servers.
+async function summonGrown(bot, species, x) {
+  for (;;) {
+    const mob = await bot.summon(species, x + 0.5, Y, 0.5)
+    await bot.ticks(5)
+    if (!mob.baby) return mob
+    await bot.cmd(`kill @e[type=${species}]`, 1500)
+  }
+}
+
 async function build(bot) {
   await bot.cmd('gamerule doMobSpawning false')
   await bot.cmd('gamerule doDaylightCycle false')
@@ -29,7 +39,7 @@ async function build(bot) {
   const mobs = {}
   for (const [species, x] of Object.entries(PENS)) {
     await pen(bot, x)
-    mobs[species] = await bot.summon(species, x + 0.5, Y, 0.5)
+    mobs[species] = await summonGrown(bot, species, x)
   }
   await pen(bot, DOOMED_AT)
   const doomed = await bot.summon('pig', DOOMED_AT + 0.5, Y, 0.5)
