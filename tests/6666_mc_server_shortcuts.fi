@@ -1,0 +1,148 @@
+// expect_exit: 0
+// SPDX-License-Identifier: MPL-2.0
+// The server's shortcuts must answer like the plain way: the used-slot walk of the entity table, the block indexes of a
+// registry, skipping random numbers and the section notes of the column cache.
+
+import std.io
+import std.rt
+import mc.mc_registry
+import mc.mc_version
+import mc.mc_versions
+import mc.server.ent.ent_table
+import mc.server.rs.rs_core
+import mc.server.world.blk_cache
+
+const COL_BYTES: usize = 16384
+
+fn expect(ok: bool, name: str) -> i32 {
+    if ok { return 0 }
+    io.print("FAIL ")
+    io.print_line(name)
+    return 1
+}
+
+// The next used slot by looking at every slot.
+fn scan_next(t: *mut ent_table.Table, from: usize) -> usize {
+    var i: usize = from
+    while i < ent_table.TABLE_CAP {
+        unsafe { if (*ent_table.table_at(t, i)).used { return i } }
+        i = i + 1
+    }
+    return i
+}
+
+fn scan_prev(t: *mut ent_table.Table, before: usize) -> usize {
+    var i: usize = before
+    while i > 0 {
+        i = i - 1
+        unsafe { if (*ent_table.table_at(t, i)).used { return i } }
+    }
+    return ent_table.TABLE_CAP
+}
+
+fn walk_agrees(t: *mut ent_table.Table) -> bool {
+    var i: usize = 0
+    while i <= ent_table.TABLE_CAP {
+        if ent_table.table_next(t, i) != scan_next(t, i) || ent_table.table_prev(t, i) != scan_prev(t, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn slot_checks(t: *mut ent_table.Table) -> i32 {
+    var bad: i32 = expect(walk_agrees(t), "empty table")
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP {
+        let e: *mut ent_table.Entity = ent_table.table_alloc(t)
+        i = i + 1
+    }
+    unsafe { bad = bad + expect(walk_agrees(t) && ent_table.table_alloc(t) as u64 == 0 as u64, "full table") }
+    i = 0
+    while i < ent_table.TABLE_CAP {
+        if i % 7 != 3 && i != 0 && i != 64 && i != 63 { ent_table.table_release(t, ent_table.table_at(t, i)) }
+        i = i + 1
+    }
+    bad = bad + expect(walk_agrees(t), "sparse table")
+    let again: *mut ent_table.Entity = ent_table.table_alloc(t)
+    unsafe { bad = bad + expect(again as u64 == ent_table.table_at(t, 1) as u64, "lowest free slot first") }
+    return bad
+}
+
+// Without the index the registry searches: both have to give the same block for every name and state.
+fn registry_checks(reg: *mut mc_registry.Registry) -> i32 {
+    let states: i32 = mc_registry.reg_state_count(reg)
+    let owners: u64 = rt.heap_alloc(states as usize * 4)
+    var s: i32 = 0
+    while s < states {
+        rt.st32(owners, s as usize, mc_registry.reg_block_of_state(reg, s) as u32)
+        s = s + 1
+    }
+    mc_registry.registry_index(reg)
+    var same: bool = true
+    s = 0
+    while s < states {
+        if mc_registry.reg_block_of_state(reg, s) != rt.ld32(owners, s as usize) as i32 { same = false }
+        s = s + 1
+    }
+    var b: i32 = 0
+    while b < mc_registry.reg_block_count(reg) {
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_block_name(reg, b, &n)
+        if mc_registry.reg_block_by_name(reg, p, n) != b { same = false }
+        b = b + 1
+    }
+    let none: str = "no_such_block"
+    unsafe { if mc_registry.reg_block_by_name(reg, none.p as u64, none.n) != 0 - 1 || mc_registry.reg_block_of_state(reg, states) != 0 - 1 { same = false } }
+    rt.heap_free(owners, states as usize * 4)
+    return expect(same, "registry index")
+}
+
+fn skip_checks(reg: mc_registry.Registry) -> i32 {
+    var a: rs_core.Rs = rs_core.rs_new(reg)
+    var b: rs_core.Rs = rs_core.rs_new(reg)
+    var same: bool = true
+    var draws: u64 = 0
+    while draws < 40 as u64 {
+        var i: u64 = 0
+        while i < draws {
+            let used: i32 = rs_core.rs_random(&a, 16)
+            i = i + 1
+        }
+        rs_core.rs_skip(&b, draws)
+        if a.seed != b.seed { same = false }
+        draws = draws + 1
+    }
+    rs_core.rs_free(&a)
+    rs_core.rs_free(&b)
+    return expect(same, "skipping random numbers")
+}
+
+// A note survives writes of state 0 and is forgotten by any other write into its section.
+fn note_checks() -> i32 {
+    var c: blk_cache.BlockCache = blk_cache.cache_new(COL_BYTES)
+    let blocks: u64 = rt.heap_alloc(COL_BYTES)
+    let biomes: u64 = rt.heap_alloc(COL_BYTES / 64)
+    rt.mem_set(blocks, 0 as u8, COL_BYTES)
+    let col: u64 = blk_cache.cache_store(&c, 0, 0, blocks, biomes)
+    var bad: i32 = expect(blk_cache.cache_note(&c, col, 0) == 0 && blk_cache.cache_note(&c, col, 1) == 0, "nothing known after a store")
+    blk_cache.cache_set_note(&c, col, 0, 1)
+    blk_cache.cache_set_note(&c, col, 1, 1)
+    blk_cache.cache_raise(&c, col, 4096 + 5)
+    bad = bad + expect(blk_cache.cache_note(&c, col, 0) == 1 && blk_cache.cache_note(&c, col, 1) == 0, "a write forgets its section only")
+    let back: u64 = blk_cache.cache_store(&c, 0, 0, blocks, biomes)
+    bad = bad + expect(blk_cache.cache_note(&c, back, 0) == 0, "a reload forgets")
+    rt.heap_free(blocks, COL_BYTES)
+    rt.heap_free(biomes, COL_BYTES / 64)
+    blk_cache.cache_free(&c)
+    return bad
+}
+
+fn main() -> i32 {
+    var ver: mc_version.Version = mc_version.version_empty()
+    if !mc_versions.version_by_protocol(763, &ver) { return 2 }
+    var t: ent_table.Table = ent_table.table_new(ver.registry_of())
+    var reg: mc_registry.Registry = ver.registry_of()
+    let bad: i32 = slot_checks(&t) + registry_checks(&reg) + skip_checks(reg) + note_checks()
+    ent_table.table_free(&t)
+    return bad
+}

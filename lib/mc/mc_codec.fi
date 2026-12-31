@@ -39,7 +39,7 @@ import std.crypto.aes
 export {
     WireError, Wire,
     wire_open, wire_close, wire_set_threshold, wire_read_packet,
-    wire_send_packet, wire_timeout, wire_poll_gate, wire_stat_in, wire_stat_inflated,
+    wire_send_packet, wire_cork, wire_flush, wire_timeout, wire_poll_gate, wire_stat_in, wire_stat_inflated,
     wire_stat_packets, wire_stat_compressed, wire_enable_encryption,
     wire_encrypted, wire_view_rest,
     MAX_PACKET, MAX_INFLATED,
@@ -51,6 +51,8 @@ export {
 const MAX_PACKET: usize = 2097152
 const MAX_INFLATED: usize = 8388608
 const RBUF_START: usize = 262144
+// A corked wire writes early once this much is waiting, so that a burst of chunks does not pile up.
+const CORK_LIMIT: usize = 65536
 
 // EAGAIN as stored in Conn.err (negated errno)
 const ERR_AGAIN: i32 = 0 - 11
@@ -85,6 +87,8 @@ struct Wire {
     iv_rx: [u8; 16], // the CFB8 shift registers, one per direction, for the life of the connection
     iv_tx: [u8; 16],
     gate: bool, // r277: fill() asks poll(0) before every read (never blocks, never waits for a timer tick)
+    cork: bool, // packets wait in `pending` until wire_flush: one system call for many packets
+    pending: bytes.Bytes,
 }
 
 fn wire_open(c: net.Conn) -> Wire {
@@ -92,13 +96,15 @@ fn wire_open(c: net.Conn) -> Wire {
         var zero16: [u8; 16] = [0; 16]
         return Wire { conn: c, rbuf: 0, rcap: 0, rstart: 0, rend: 0,
             threshold: 0 - 1, zin: rt.buf_new(), zout: rt.buf_new(),
-            frame: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
+            frame: bytes.bytes_new(), cork: false, pending: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
             n_compressed: 0, crypt: false, aes: aes.aes128_new((&zero16[0]) as u64),
             iv_rx: [0; 16], iv_tx: [0; 16], gate: false }
     }
 }
 
 fn wire_close(w: *mut Wire) {
+    // A kick written just before the close still has to reach the client.
+    let last: usize = wire_flush(w) catch 0
     unsafe {
         net.close(&(*w).conn)
         if (*w).rbuf != 0 {
@@ -109,6 +115,7 @@ fn wire_close(w: *mut Wire) {
         rt.buf_free(&(*w).zin)
         rt.buf_free(&(*w).zout)
         bytes.bytes_free(&(*w).frame)
+        bytes.bytes_free(&(*w).pending)
     }
 }
 
@@ -381,10 +388,36 @@ fn wire_send_packet(w: *mut Wire, id: i32, body: *mut bytes.Bytes) -> WireError!
             aes.aes_cfb8_encrypt(&(*w).aes, (&(*w).iv_tx[0]) as u64, bytes.bytes_ptr(f),
                 bytes.bytes_len(f), bytes.bytes_ptr(f))
         }
-        let sent: usize = net.write_all_wait(&(*w).conn, bytes.bytes_ptr(f), bytes.bytes_len(f), 3000) catch 0
-        if sent != bytes.bytes_len(f) {
-            return WireError::Broken
+        if (*w).cork {
+            bytes.put_bytes(&(*w).pending, f)
+            if bytes.bytes_len(&(*w).pending) >= CORK_LIMIT { let written: usize = try wire_flush(w) }
+            return bytes.bytes_len(f)
         }
+        return try write_out(w, bytes.bytes_ptr(f), bytes.bytes_len(f))
+    }
+}
+
+fn write_out(w: *mut Wire, p: u64, n: usize) -> WireError!usize {
+    unsafe {
+        let sent: usize = net.write_all_wait(&(*w).conn, p, n, 3000) catch 0
+        if sent != n { return WireError::Broken }
         return sent
+    }
+}
+
+// From now on wire_send_packet only collects; the owner calls wire_flush. The octets and their order are the same.
+fn wire_cork(w: *mut Wire, on: bool) {
+    unsafe { (*w).cork = on }
+}
+
+// Writes what wire_send_packet collected; 0 when nothing waits.
+fn wire_flush(w: *mut Wire) -> WireError!usize {
+    unsafe {
+        let n: usize = bytes.bytes_len(&(*w).pending)
+        if n == 0 { return 0 as usize }
+        let written: usize = write_out(w, bytes.bytes_ptr(&(*w).pending), n) catch 0
+        bytes.bytes_clear(&(*w).pending)
+        if written != n { return WireError::Broken }
+        return written
     }
 }
