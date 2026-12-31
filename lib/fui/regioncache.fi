@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
 import paint.canvas
+import paint.pixelpack
 
-export { begin, end, abort, clear, hits, misses }
+export { begin, end, abort, clear, hits, misses, held }
 
 const SLOTS: usize = 48
 const NONE: usize = 48
@@ -22,7 +23,8 @@ static mut C_W: [usize; 48] = [0; 48]
 static mut C_H: [usize; 48] = [0; 48]
 static mut B_BEFORE: [u64; 48] = [0; 48]
 static mut B_AFTER: [u64; 48] = [0; 48]
-static mut B_CAP: [usize; 48] = [0; 48]
+static mut CAP_BEFORE: [usize; 48] = [0; 48]
+static mut CAP_AFTER: [usize; 48] = [0; 48]
 static mut B_USED: [u64; 48] = [0; 48]
 static mut B_FULL: [bool; 48] = [false; 48]
 static mut TICK: u64 = 0
@@ -30,9 +32,16 @@ static mut HELD: usize = 0
 static mut PENDING: usize = 8
 static mut HITS: u64 = 0
 static mut MISSES: u64 = 0
+// Packing target, shared by all slots: a slot then keeps only the bytes its region really needs.
+static mut SCRATCH: u64 = 0
+static mut SCRATCH_CAP: usize = 0
+// A reused slot buffer may be at most this much larger than twice its content.
+const SLACK: usize = 8192
 
 fn hits() -> u64 { return HITS }
 fn misses() -> u64 { return MISSES }
+// Bytes of packed pixels the slots hold.
+fn held() -> usize { return HELD }
 
 fn clear() {
     var i: usize = 0
@@ -65,73 +74,43 @@ fn same_key(i: usize, kind: u64, aux: u64, mode: u64, nums: *mut [f64; 8]) -> bo
     return true
 }
 
-fn words_equal(a: u64, b: u64, n: usize) -> bool {
-    unsafe {
-        var x: u64 = a
-        var y: u64 = b
-        var left: usize = n
-        while left >= 32 {
-            let d: u64 = (*(x as *mut u64) ^ *(y as *mut u64)) | (*((x + 8) as *mut u64) ^ *((y + 8) as *mut u64)) |
-            (*((x + 16) as *mut u64) ^ *((y + 16) as *mut u64)) | (*((x + 24) as *mut u64) ^ *((y + 24) as *mut u64))
-            if d != 0 { return false }
-            x = x + 32
-            y = y + 32
-            left = left - 32
-        }
-        return rt.mem_eq(x, y, left)
-    }
+// First pixel of slot `i`'s rectangle on the canvas.
+fn region_start(cv: *mut canvas.Canvas, i: usize) -> u64 {
+    return (canvas.canvas_pixels(cv) as u64) + ((R_Y0[i] * canvas.canvas_width(cv) + R_X0[i]) * 4) as u64
 }
 
-fn rows_equal(cv: *mut canvas.Canvas, i: usize, stored: u64) -> bool {
-    unsafe {
-        let stride: usize = canvas.canvas_width(cv) * 4
-        let rb: usize = (R_X1[i] - R_X0[i]) * 4
-        var y: usize = R_Y0[i]
-        var q: u64 = stored
-        while y < R_Y1[i] {
-            let p: u64 = (canvas.canvas_pixels(cv) as u64) + (y * stride + R_X0[i] * 4) as u64
-            if !words_equal(p, q, rb) { return false }
-            q = q + rb as u64
-            y = y + 1
-        }
-        return true
-    }
+fn before_matches(cv: *mut canvas.Canvas, i: usize) -> bool {
+    return pixelpack.matches(B_BEFORE[i], region_start(cv, i), canvas.canvas_width(cv) * 4, R_X1[i] - R_X0[i], R_Y1[i] - R_Y0[i])
 }
 
-fn copy_rows(cv: *mut canvas.Canvas, i: usize, buf: u64, to_canvas: bool) {
-    unsafe {
-        let stride: usize = canvas.canvas_width(cv) * 4
-        let rb: usize = (R_X1[i] - R_X0[i]) * 4
-        var y: usize = R_Y0[i]
-        var q: u64 = buf
-        while y < R_Y1[i] {
-            let p: u64 = (canvas.canvas_pixels(cv) as u64) + (y * stride + R_X0[i] * 4) as u64
-            if to_canvas { rt.mem_copy(p, q, rb) } else { rt.mem_copy(q, p, rb) }
-            q = q + rb as u64
-            y = y + 1
-        }
-    }
+fn restore_after(cv: *mut canvas.Canvas, i: usize) {
+    pixelpack.unpack(B_AFTER[i], region_start(cv, i), canvas.canvas_width(cv) * 4, R_X1[i] - R_X0[i], R_Y1[i] - R_Y0[i])
+}
+
+fn drop_buffer(at: u64, cap: usize) {
+    if at == 0 { return }
+    rt.heap_free(at, cap)
+    HELD = HELD - cap
 }
 
 fn release(i: usize) {
-    if B_BEFORE[i] != 0 {
-        rt.heap_free(B_BEFORE[i], B_CAP[i])
-        rt.heap_free(B_AFTER[i], B_CAP[i])
-        HELD = HELD - 2 * B_CAP[i]
-    }
+    drop_buffer(B_BEFORE[i], CAP_BEFORE[i])
+    drop_buffer(B_AFTER[i], CAP_AFTER[i])
     B_BEFORE[i] = 0
     B_AFTER[i] = 0
-    B_CAP[i] = 0
+    CAP_BEFORE[i] = 0
+    CAP_AFTER[i] = 0
     B_FULL[i] = false
 }
 
-fn evict_for(i: usize, n: usize) {
-    while HELD + 2 * n > BUDGET {
+// Frees least recently used slots (never slot `keep`) until `n` more bytes fit the budget.
+fn evict_for(keep: usize, n: usize) {
+    while HELD + n > BUDGET {
         var pick: usize = NONE
         var best: u64 = 18446744073709551615
         var j: usize = 0
         while j < SLOTS {
-            if j != i && B_BEFORE[j] != 0 && B_USED[j] < best {
+            if j != keep && B_BEFORE[j] != 0 && B_USED[j] < best {
                 best = B_USED[j]
                 pick = j
             }
@@ -142,14 +121,35 @@ fn evict_for(i: usize, n: usize) {
     }
 }
 
-fn ensure(i: usize, n: usize) {
-    if B_CAP[i] >= n && B_BEFORE[i] != 0 { return }
-    release(i)
-    evict_for(i, n)
-    B_BEFORE[i] = rt.heap_alloc(n)
-    B_AFTER[i] = rt.heap_alloc(n)
-    B_CAP[i] = n
-    HELD = HELD + 2 * n
+fn scratch_for(n: usize) -> bool {
+    if SCRATCH_CAP >= n { return true }
+    if SCRATCH != 0 { rt.heap_free(SCRATCH, SCRATCH_CAP) }
+    SCRATCH = rt.heap_alloc(n)
+    SCRATCH_CAP = 0
+    if SCRATCH != 0 { SCRATCH_CAP = n }
+    return SCRATCH != 0
+}
+
+// Packs slot `i`'s rectangle into a buffer of fitting size; `at`/`cap` is the slot's buffer to reuse.
+fn store(cv: *mut canvas.Canvas, i: usize, at: *mut u64, cap: *mut usize) -> bool {
+    let w: usize = R_X1[i] - R_X0[i]
+    let h: usize = R_Y1[i] - R_Y0[i]
+    if !scratch_for(pixelpack.bound(w, h)) { return false }
+    let n: usize = pixelpack.pack(region_start(cv, i), canvas.canvas_width(cv) * 4, w, h, SCRATCH)
+    unsafe {
+        if *cap < n || *cap > 2 * n + SLACK {
+            drop_buffer(*at, *cap)
+            *at = 0
+            *cap = 0
+            evict_for(i, n)
+            *at = rt.heap_alloc(n)
+            if *at == 0 { return false }
+            *cap = n
+            HELD = HELD + n
+        }
+        rt.mem_copy(*at, SCRATCH, n)
+    }
+    return true
 }
 
 fn pick_slot(kind: u64, aux: u64, mode: u64, nums: *mut [f64; 8], x0: usize, y0: usize, x1: usize, y1: usize, cw: usize, ch: usize) -> usize {
@@ -193,15 +193,14 @@ fn begin(cv: *mut canvas.Canvas, kind: u64, aux: u64, nums: *mut [f64; 8], bx0: 
     TICK = TICK + 1
     B_USED[i] = TICK
     if same_key(i, kind, aux, mode, nums) && R_X0[i] == x0 && R_Y0[i] == y0 && R_X1[i] == x1 && R_Y1[i] == y1 && C_W[i] == cw && C_H[i] == ch {
-        if rows_equal(cv, i, B_BEFORE[i]) {
-            copy_rows(cv, i, B_AFTER[i], true)
+        if before_matches(cv, i) {
+            restore_after(cv, i)
             HITS = HITS + 1
             return true
         }
     }
     MISSES = MISSES + 1
     B_FULL[i] = false
-    ensure(i, n)
     K_KIND[i] = kind
     K_AUX[i] = aux
     K_MODE[i] = mode
@@ -216,8 +215,7 @@ fn begin(cv: *mut canvas.Canvas, kind: u64, aux: u64, nums: *mut [f64; 8], bx0: 
     R_Y1[i] = y1
     C_W[i] = cw
     C_H[i] = ch
-    copy_rows(cv, i, B_BEFORE[i], false)
-    PENDING = i
+    if store(cv, i, &B_BEFORE[i], &CAP_BEFORE[i]) { PENDING = i }
     return false
 }
 
@@ -229,6 +227,5 @@ fn end(cv: *mut canvas.Canvas) {
     let i: usize = PENDING
     if i >= SLOTS { return }
     PENDING = NONE
-    copy_rows(cv, i, B_AFTER[i], false)
-    B_FULL[i] = true
+    B_FULL[i] = store(cv, i, &B_AFTER[i], &CAP_AFTER[i])
 }
