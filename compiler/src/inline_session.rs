@@ -7,7 +7,7 @@
 //! blocks stay at the end and only `order` knows their place. `close` puts
 //! them there once, with the same result.
 
-use crate::fir::{Func, Module};
+use crate::fir::Func;
 use crate::inline::{apply_block_order, embed_blocks};
 
 pub(crate) struct Session {
@@ -37,10 +37,9 @@ impl Session {
         self.insts
     }
 
-    /// Embeds the call at instruction `ii` of the block at position `at`.
-    /// Returns how many blocks follow it now that were not there before.
-    pub fn embed(&mut self, m: &mut Module, caller: usize, at: usize, ii: usize, callee: usize) -> usize {
-        let Ok([f, body]) = m.funcs.get_disjoint_mut([caller, callee]) else { return 0 };
+    /// Embeds `body` at the call at instruction `ii` of the block at position
+    /// `at`. Returns how many blocks follow it now that were not there before.
+    pub fn embed(&mut self, f: &mut Func, body: &Func, at: usize, ii: usize) -> usize {
         let bi = self.order[at] as usize;
         let blocks = f.blocks.len();
         // the slots of the body go into the entry block, the rest behind the call
@@ -57,6 +56,15 @@ impl Session {
         added
     }
 
+    /// The caller as it would be if the session ended here.
+    pub fn snapshot(&self, f: &Func) -> Func {
+        let mut copy = f.clone();
+        if self.changed {
+            apply_block_order(&mut copy, &self.order);
+        }
+        copy
+    }
+
     /// Brings the blocks into their order. Returns whether something was embedded.
     pub fn close(self, f: &mut Func) -> bool {
         if self.changed {
@@ -69,7 +77,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fir::{BinOp, FTy, Op, Term};
+    use crate::fir::{BinOp, FTy, Module, Op, Term};
     use crate::inline::inline_one;
 
     /// `fn pick(c) { if c { return 1 } return 2 }`
@@ -108,9 +116,10 @@ mod tests {
         inline_one(&mut one_by_one, 0, 0, 0, 1);
         inline_one(&mut one_by_one, 0, 5, 0, 1);
 
+        let body = together.funcs[1].clone();
         let mut session = Session::open(&together.funcs[0]).unwrap();
-        assert_eq!(session.embed(&mut together, 0, 0, 0, 1), 4);
-        assert_eq!(session.embed(&mut together, 0, 5, 0, 1), 4);
+        assert_eq!(session.embed(&mut together.funcs[0], &body, 0, 0), 4);
+        assert_eq!(session.embed(&mut together.funcs[0], &body, 5, 0), 4);
         assert_eq!(session.insts(), one_by_one.funcs[0].inst_count());
         assert!(session.close(&mut together.funcs[0]));
         assert_eq!(together.to_text(), one_by_one.to_text());

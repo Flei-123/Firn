@@ -9,7 +9,6 @@ use crate::fir::{Module, Op};
 use crate::fx::HashMap;
 
 pub(crate) struct CallGraph {
-    callees: Vec<Vec<usize>>,
     /// Functions with the same number reach each other.
     circle: Vec<u32>,
     recursive: Vec<bool>,
@@ -30,12 +29,7 @@ impl CallGraph {
             found
         });
         let (circle, recursive) = circles(&callees);
-        CallGraph { callees, circle, recursive }
-    }
-
-    /// Per function, what it calls directly.
-    pub(crate) fn callees(&self) -> &[Vec<usize>] {
-        &self.callees
+        CallGraph { circle, recursive }
     }
 
     /// Does `callee` call its caller again, directly or through others? The
@@ -47,14 +41,6 @@ impl CallGraph {
     /// Can `g` reach itself through at least one call?
     pub(crate) fn self_recursive(&self, g: usize) -> bool {
         self.recursive[g]
-    }
-
-    pub(crate) fn callers(&self) -> Vec<Vec<usize>> {
-        let mut callers: Vec<Vec<usize>> = vec![Vec::new(); self.callees.len()];
-        for (c, called) in self.callees.iter().enumerate() {
-            called.iter().for_each(|&g| callers[g].push(c));
-        }
-        callers
     }
 }
 
