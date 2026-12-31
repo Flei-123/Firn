@@ -32,7 +32,7 @@ WallBlock IronBarsBlock DoorBlock BedBlock RotatedPillarBlock InfestedRotatedPil
 """.split()
 
 # How an item puts its block into the world; the first matching class of the item's hierarchy wins, plain otherwise.
-ITEM_KINDS = ["PLAIN", "DOUBLE_HIGH", "BED", "WALL_DOWN", "WALL_UP", "SCAFFOLD", "ON_WATER", "GAME_MASTER"]
+ITEM_KINDS = ["PLAIN", "DOUBLE_HIGH", "BED", "WALL_DOWN", "WALL_UP", "SCAFFOLD", "ON_WATER", "GAME_MASTER", "HOE", "AXE", "SHOVEL", "BONE_MEAL"]
 ITEM_CLASSES = {
     "DoubleHighBlockItem": "DOUBLE_HIGH",
     "BedItem": "BED",
@@ -41,6 +41,10 @@ ITEM_CLASSES = {
     "ScaffoldingBlockItem": "SCAFFOLD",
     "PlaceOnWaterBlockItem": "ON_WATER",
     "GameMasterBlockItem": "GAME_MASTER",
+    "HoeItem": "HOE",
+    "AxeItem": "AXE",
+    "ShovelItem": "SHOVEL",
+    "BoneMealItem": "BONE_MEAL",
 }
 
 # Two words of 28 bits each.

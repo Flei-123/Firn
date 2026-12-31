@@ -97,6 +97,9 @@ function startBot(scenario, opts) {
         step(() => place(x, y, z, face))
       },
       look(yaw, pitch) { step(() => look(yaw, pitch)) },
+      // Commands are relative (~) to the bot, so both servers build the same scene.
+      command(text) { step(() => client.chat('/' + text), 100) },
+      actCommand(markName, text) { actions.push(() => { res.marks.push({ name: markName, t: now() }); client.chat('/' + text) }) },
       wait(ms) { step(() => {}, ms) },
       mark(name) { step(() => res.marks.push({ name, t: now() }), 1) },
       // Vanilla refuses more than ten blocks per movement packet.
@@ -136,7 +139,7 @@ function startBot(scenario, opts) {
     for (const { f, after } of steps) { f(); await wait(after) }
     await wait(1000)
     for (const f of actions) { f(); await wait(gap) }
-    await wait(500)
+    await wait((opts && opts.tail) || 500)
     finish()
   }
 
