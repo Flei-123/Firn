@@ -4,10 +4,12 @@ import mc.mc_hostname
 
 export {
     ServerList, sl_new, sl_free, sl_clear, sl_copy, sl_count, sl_ptr, sl_len, sl_find, sl_add, sl_remove, sl_host, sl_port,
-    sl_load, sl_text, SERVERS_MAX,
+    sl_load, sl_text, sl_update, sl_move, sl_name_ptr, sl_name_len, sl_set_name, SERVERS_MAX,
 }
 
-const SERVERS_MAX: i32 = 8
+const SERVERS_MAX: i32 = 64
+const NAME_MAX: usize = 64
+const SEP: u8 = 9 // address and name share a line: "host:port<TAB>name"
 const ENTRY_MAX: usize = 259
 
 struct ServerList {
@@ -59,9 +61,109 @@ fn sl_len(l: *mut ServerList, i: i32) -> usize {
         let n: usize = rt.buf_len(&(*l).lines)
         let s: usize = entry_start(l, i)
         var e: usize = s
+        while e < n && rt.ld8(p, e) != 10 as u8 && rt.ld8(p, e) != SEP { e = e + 1 }
+        return e - s
+    }
+}
+
+// Bytes of line i without its newline.
+fn line_len(l: *mut ServerList, i: i32) -> usize {
+    unsafe {
+        let p: u64 = rt.buf_ptr(&(*l).lines)
+        let n: usize = rt.buf_len(&(*l).lines)
+        let s: usize = entry_start(l, i)
+        var e: usize = s
         while e < n && rt.ld8(p, e) != 10 as u8 { e = e + 1 }
         return e - s
     }
+}
+
+fn sl_name_len(l: *mut ServerList, i: i32) -> usize {
+    if i < 0 || i >= sl_count(l) { return 0 }
+    let addr: usize = sl_len(l, i)
+    let all: usize = line_len(l, i)
+    if all <= addr { return 0 }
+    return all - addr - 1
+}
+
+fn sl_name_ptr(l: *mut ServerList, i: i32) -> u64 {
+    return sl_ptr(l, i) + (sl_len(l, i) + 1) as u64
+}
+
+// Rewrites the list with lines a and b exchanged.
+fn swap_lines(l: *mut ServerList, a: i32, b: i32) {
+    var next: rt.Buf = rt.buf_new()
+    var i: i32 = 0
+    while i < sl_count(l) {
+        var from: i32 = i
+        if i == a { from = b } else if i == b { from = a }
+        rt.buf_push_bytes(&next, sl_ptr(l, from), line_len(l, from))
+        rt.buf_push(&next, 10 as u8)
+        i = i + 1
+    }
+    unsafe {
+        rt.buf_clear(&(*l).lines)
+        rt.buf_push_bytes(&(*l).lines, rt.buf_ptr(&next), rt.buf_len(&next))
+    }
+    rt.buf_free(&next)
+}
+
+fn sl_move(l: *mut ServerList, i: i32, by: i32) -> bool {
+    let to: i32 = i + by
+    if i < 0 || i >= sl_count(l) || to < 0 || to >= sl_count(l) { return false }
+    swap_lines(l, i, to)
+    return true
+}
+
+// Replaces line i with `line` (no newline in it).
+fn put_line(l: *mut ServerList, i: i32, line: *mut rt.Buf) {
+    var next: rt.Buf = rt.buf_new()
+    var k: i32 = 0
+    while k < sl_count(l) {
+        if k == i { rt.buf_push_bytes(&next, rt.buf_ptr(line), rt.buf_len(line)) } else { rt.buf_push_bytes(&next, sl_ptr(l, k), line_len(l, k)) }
+        rt.buf_push(&next, 10 as u8)
+        k = k + 1
+    }
+    unsafe {
+        rt.buf_clear(&(*l).lines)
+        rt.buf_push_bytes(&(*l).lines, rt.buf_ptr(&next), rt.buf_len(&next))
+    }
+    rt.buf_free(&next)
+}
+
+fn push_name(line: *mut rt.Buf, p: u64, n: usize) {
+    var k: usize = n
+    if k > NAME_MAX { k = NAME_MAX }
+    if k == 0 { return }
+    rt.buf_push(line, SEP)
+    var i: usize = 0
+    while i < k {
+        var c: u8 = rt.ld8(p, i)
+        if c == SEP || c == 10 as u8 || c == 13 as u8 { c = 32 as u8 }
+        rt.buf_push(line, c)
+        i = i + 1
+    }
+}
+
+fn sl_set_name(l: *mut ServerList, i: i32, p: u64, n: usize) {
+    if i < 0 || i >= sl_count(l) { return }
+    var line: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&line, sl_ptr(l, i), sl_len(l, i))
+    push_name(&line, p, n)
+    put_line(l, i, &line)
+    rt.buf_free(&line)
+}
+
+// A new address for entry i; position and name stay.
+fn sl_update(l: *mut ServerList, i: i32, hp: u64, hn: usize, port: i32) -> bool {
+    if i < 0 || i >= sl_count(l) || hn == 0 || port <= 0 || port > 65535 { return false }
+    var line: rt.Buf = rt.buf_new()
+    push_key(&line, hp, hn, port)
+    let name_n: usize = sl_name_len(l, i)
+    if name_n > 0 { push_name(&line, sl_name_ptr(l, i), name_n) }
+    put_line(l, i, &line)
+    rt.buf_free(&line)
+    return true
 }
 
 fn sl_ptr(l: *mut ServerList, i: i32) -> u64 {
@@ -106,7 +208,7 @@ fn sl_remove(l: *mut ServerList, idx: i32) -> bool {
         let op: u64 = rt.buf_ptr(&old)
         let on: usize = rt.buf_len(&old)
         let s: usize = entry_start(l, idx)
-        let e: usize = s + sl_len(l, idx) + 1
+        let e: usize = s + line_len(l, idx) + 1
         rt.buf_clear(&(*l).lines)
         rt.buf_push_bytes(&(*l).lines, op, s)
         if e < on { rt.buf_push_bytes(&(*l).lines, op + e as u64, on - e) }
@@ -189,7 +291,8 @@ fn sl_load(p: u64, n: usize, l: *mut ServerList) {
             if end > i && rt.ld8(p, end - 1) == 13 as u8 { end = end - 1 }
             if end - i > 7 && rt.ld8(p, i) == 115 as u8 && rt.ld8(p, i + 1) == 101 as u8 && rt.ld8(p, i + 2) == 114 as u8 && rt.ld8(p, i + 3) == 118 as u8 && rt.ld8(p, i + 4) == 101 as u8 && rt.ld8(p, i + 5) == 114 as u8 && rt.ld8(p, i + 6) == 61 as u8 {
                 let vp: u64 = p + (i + 7) as u64
-                let vn: usize = end - i - 7
+                var vn: usize = 0
+                while i + 7 + vn < end && rt.ld8(vp, vn) != SEP { vn = vn + 1 }
                 if entry_ok(vp, vn) && (*l).count < SERVERS_MAX {
                     var dup: bool = false
                     var k: i32 = 0
@@ -199,6 +302,7 @@ fn sl_load(p: u64, n: usize, l: *mut ServerList) {
                     }
                     if !dup {
                         rt.buf_push_bytes(&(*l).lines, vp, vn)
+                        if i + 7 + vn < end { push_name(&(*l).lines, vp + (vn + 1) as u64, end - i - 8 - vn) }
                         rt.buf_push(&(*l).lines, 10 as u8)
                         (*l).count = (*l).count + 1
                     }
@@ -215,7 +319,7 @@ fn sl_text(l: *mut ServerList, out: *mut rt.Buf) {
         while i < (*l).count {
             let tag: str = "server="
             rt.buf_push_bytes(out, tag.p as u64, tag.n)
-            rt.buf_push_bytes(out, sl_ptr(l, i), sl_len(l, i))
+            rt.buf_push_bytes(out, sl_ptr(l, i), line_len(l, i))
             rt.buf_push(out, 10 as u8)
             i = i + 1
         }

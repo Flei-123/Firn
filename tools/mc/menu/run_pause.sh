@@ -69,11 +69,13 @@ if [ -n "$WP" ]; then
   check "$WP" options
   click "$WP" 408 76
   click "$WP" 586 172
+  click "$WP" 586 76
   check "$WP" controls
   click "$WP" 440 132
   xdotool key --window "$WP" j; sleep 1
   check "$WP" controls
   click "$WP" 586 442
+  click "$WP" 426 436
   click "$WP" 426 436
   click "$WP" 426 156
   sleep 2
@@ -102,7 +104,7 @@ if wait_joins 1 120; then
   WR=$(win) || WR=""
   if [ -n "$WR" ]; then
     xdotool windowfocus "$WR" 2>/dev/null; xdotool mousemove --window "$WR" 5 5; sleep 1.5
-    click "$WR" 426 284; click "$WR" 634 396
+    click "$WR" 426 284; click "$WR" 634 396; click "$WR" 426 232
     xdotool type --delay 80 "127.0.0.1:$PORT"; sleep 0.5
     click "$WR" 426 356; click "$WR" 426 92; click "$WR" 218 396
   fi

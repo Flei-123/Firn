@@ -20,8 +20,10 @@ import mc.mc_menu_info
 import mc.mc_menu_disc
 import mc.mc_menu_addr
 import mc.mc_menu_ping
-import mc.mc_menu_opts
+import mc.options.ui.optui
+import mc.options.ui.optui_pages
 import mc.mc_opts
+import mc.options.opt_defs
 import mc.mc_keybinds
 import mc.mc_launch_cfg
 
@@ -53,9 +55,10 @@ struct Menu {
     title: mc_menu_title.TitleState,
     multi: mc_menu_multi.MultiState,
     field: rt.Buf,
+    name_field: rt.Buf,
     pings: mc_menu_ping.PingBoard,
     lan: lan_discover.LanBoard,
-    ou: mc_menu_opts.OptsUi,
+    ou: optui.OptsUi,
     kb: mc_keybinds.Keybinds,
     worlds: wldui_state.WorldUi,
     play_world: bool,
@@ -116,12 +119,76 @@ fn apply_address(m: *mut Menu, f: *mut mc_startscreen.StartForm, replace: i32, j
         var pt: i32 = 0
         let p: u64 = rt.buf_ptr(&(*m).field)
         if !mc_menu_addr.addr_parse(p, rt.buf_len(&(*m).field), &hn, &pt) { return }
-        if replace >= 0 { mc_serverlist.sl_remove(&(*f).servers, replace) }
         if join {
             join_selected(f, p, hn, pt)
-        } else {
-            mc_serverlist.sl_add(&(*f).servers, p, hn, pt)
+            return
         }
+        var at: i32 = replace
+        if at >= 0 {
+            mc_serverlist.sl_update(&(*f).servers, at, p, hn, pt)
+        } else if mc_serverlist.sl_add(&(*f).servers, p, hn, pt) {
+            at = 0 // new entries go on top
+        }
+        mc_serverlist.sl_set_name(&(*f).servers, at, rt.buf_ptr(&(*m).name_field), rt.buf_len(&(*m).name_field))
+    }
+}
+
+fn save_servers(f: *mut mc_startscreen.StartForm, cfg: *mut mc_launch_cfg.LaunchCfg, path: str, have_path: bool) {
+    if !have_path { return }
+    unsafe {
+        mc_serverlist.sl_copy(&(*cfg).servers, &(*f).servers)
+        mc_launch_cfg.cfg_save(path, cfg)
+    }
+}
+
+// Add (index -1) and edit share one screen; true when the player is done with it.
+fn server_screen(m: *mut Menu, u: *mut mc_gui_ui.Ui, f: *mut mc_startscreen.StartForm, index: i32, title: str, cfg: *mut mc_launch_cfg.LaunchCfg, path: str, have_path: bool) {
+    unsafe {
+        let a: i32 = mc_menu_multi.server_frame(u, title, &(*m).name_field, &(*m).field)
+        if a == mc_menu_multi.AD_NONE { return }
+        if a == mc_menu_multi.AD_OK {
+            apply_address(m, f, index, false)
+            save_servers(f, cfg, path, have_path)
+            mc_menu_ping.board_mark_dirty(&(*m).pings)
+        }
+        goto_screen(m, SCR_MULTI)
+    }
+}
+
+// Delete and reorder.
+fn change_list(m: *mut Menu, f: *mut mc_startscreen.StartForm, a: i32) -> bool {
+    unsafe {
+        let i: i32 = (*m).multi.sel
+        if i < 0 { return false }
+        if a == mc_menu_multi.MA_DELETE {
+            mc_serverlist.sl_remove(&(*f).servers, i)
+            (*m).multi.sel = 0 - 1
+        } else if a == mc_menu_multi.MA_UP && mc_serverlist.sl_move(&(*f).servers, i, 0 - 1) {
+            (*m).multi.sel = i - 1
+        } else if a == mc_menu_multi.MA_DOWN && mc_serverlist.sl_move(&(*f).servers, i, 1) {
+            (*m).multi.sel = i + 1
+        } else {
+            return false
+        }
+        mc_menu_ping.board_mark_dirty(&(*m).pings)
+        return true
+    }
+}
+
+fn open_server_screen(m: *mut Menu, u: *mut mc_gui_ui.Ui, f: *mut mc_startscreen.StartForm, screen: i32) {
+    unsafe {
+        rt.buf_clear(&(*m).name_field)
+        if screen == SCR_EDIT {
+            let i: i32 = (*m).multi.sel
+            selected_text(m, f)
+            rt.buf_push_bytes(&(*m).name_field, mc_serverlist.sl_name_ptr(&(*f).servers, i), mc_serverlist.sl_name_len(&(*f).servers, i))
+        } else {
+            open_field(m, u, 0 as u64, 0)
+            let preset: str = mc_gui_ui.ui_lang(u, "selectServer.defaultName", "Minecraft Server")
+            rt.buf_push_bytes(&(*m).name_field, preset.p as u64, preset.n)
+        }
+        (*u).focus = 0
+        goto_screen(m, screen)
     }
 }
 
@@ -135,7 +202,7 @@ fn selected_text(m: *mut Menu, f: *mut mc_startscreen.StartForm) {
 }
 
 fn open_options(m: *mut Menu, page: i32) {
-    unsafe { mc_menu_opts.optui_reset(&(*m).ou) }
+    unsafe { optui.optui_reset(&(*m).ou) }
     unsafe { (*m).ou.page = page }
     goto_screen(m, SCR_OPTIONS)
 }
@@ -185,12 +252,14 @@ fn frame_screen(m: *mut Menu, u: *mut mc_gui_ui.Ui, notice: *mut mc_menu_disc.No
                 goto_screen(m, SCR_MULTI)
             }
         } else if (*m).screen == SCR_TITLE {
+            (*m).title.hide_splash = mc_opts.opts_get(&(*cfg).opts, opt_defs.O_HIDE_SPLASH) != 0
             let a: i32 = mc_menu_title.title_frame(u, &(*m).title, pan, spin)
             if a == mc_menu_title.ACT_SINGLE { goto_screen(m, SCR_SINGLE) }
             if a == mc_menu_title.ACT_REALMS { goto_screen(m, SCR_REALMS) }
             if a == mc_menu_title.ACT_MULTI { goto_screen(m, SCR_MULTI) }
-            if a == mc_menu_title.ACT_OPTIONS { open_options(m, mc_menu_opts.PAGE_ROOT) }
-            if a == mc_menu_title.ACT_ACCESS { open_options(m, mc_menu_opts.PAGE_ACCESS) }
+            if a == mc_menu_title.ACT_OPTIONS { open_options(m, optui_pages.PAGE_ROOT) }
+            if a == mc_menu_title.ACT_ACCESS { open_options(m, optui_pages.PAGE_ACCESS) }
+            if a == mc_menu_title.ACT_LANGUAGE { open_options(m, optui_pages.PAGE_LANGUAGE) }
             if a == mc_menu_title.ACT_QUIT { quit = true }
         } else if (*m).screen == SCR_MULTI {
             let a: i32 = mc_menu_multi.multi_frame(u, &(*m).multi, &(*f).servers, &(*m).pings, &(*m).lan)
@@ -202,37 +271,14 @@ fn frame_screen(m: *mut Menu, u: *mut mc_gui_ui.Ui, notice: *mut mc_menu_disc.No
                 open_field(m, u, 0 as u64, 0)
                 goto_screen(m, SCR_DIRECT)
             }
-            if a == mc_menu_multi.MA_ADD {
-                open_field(m, u, 0 as u64, 0)
-                goto_screen(m, SCR_ADD)
-            }
-            if a == mc_menu_multi.MA_EDIT && (*m).multi.sel >= 0 {
-                selected_text(m, f)
-                (*u).focus = 0
-                goto_screen(m, SCR_EDIT)
-            }
-            if a == mc_menu_multi.MA_DELETE && (*m).multi.sel >= 0 {
-                mc_serverlist.sl_remove(&(*f).servers, (*m).multi.sel)
-                (*m).multi.sel = 0 - 1
-                mc_menu_ping.board_mark_dirty(&(*m).pings)
-            }
+            if a == mc_menu_multi.MA_ADD { open_server_screen(m, u, f, SCR_ADD) }
+            if a == mc_menu_multi.MA_EDIT && (*m).multi.sel >= 0 { open_server_screen(m, u, f, SCR_EDIT) }
+            if change_list(m, f, a) { save_servers(f, cfg, path, have_path) }
             if a == mc_menu_multi.MA_REFRESH { mc_menu_ping.board_mark_dirty(&(*m).pings) }
         } else if (*m).screen == SCR_ADD {
-            let a: i32 = mc_menu_multi.address_frame(u, mc_gui_ui.ui_lang(u, "manageServer.add.title", "Add Server"), mc_gui_ui.ui_lang(u, "addServer.enterIp", "Server Address"), mc_gui_ui.ui_lang(u, "addServer.add", "Done"), &(*m).field, 100, 116, (*u).uh / 4 + 108)
-            if a == mc_menu_multi.AD_OK {
-                apply_address(m, f, 0 - 1, false)
-                mc_menu_ping.board_mark_dirty(&(*m).pings)
-                goto_screen(m, SCR_MULTI)
-            }
-            if a == mc_menu_multi.AD_CANCEL { goto_screen(m, SCR_MULTI) }
+            server_screen(m, u, f, 0 - 1, mc_gui_ui.ui_lang(u, "addServer.title", "Edit Server Info"), cfg, path, have_path)
         } else if (*m).screen == SCR_EDIT {
-            let a: i32 = mc_menu_multi.address_frame(u, mc_gui_ui.ui_lang(u, "manageServer.edit.title", "Edit Server Info"), mc_gui_ui.ui_lang(u, "addServer.enterIp", "Server Address"), mc_gui_ui.ui_lang(u, "addServer.add", "Done"), &(*m).field, 100, 116, (*u).uh / 4 + 108)
-            if a == mc_menu_multi.AD_OK {
-                apply_address(m, f, (*m).multi.sel, false)
-                mc_menu_ping.board_mark_dirty(&(*m).pings)
-                goto_screen(m, SCR_MULTI)
-            }
-            if a == mc_menu_multi.AD_CANCEL { goto_screen(m, SCR_MULTI) }
+            server_screen(m, u, f, (*m).multi.sel, mc_gui_ui.ui_lang(u, "addServer.title", "Edit Server Info"), cfg, path, have_path)
         } else if (*m).screen == SCR_DIRECT {
             let a: i32 = mc_menu_multi.address_frame(u, mc_gui_ui.ui_lang(u, "selectServer.direct", "Direct Connection"), mc_gui_ui.ui_lang(u, "addServer.enterIp", "Server Address"), mc_gui_ui.ui_lang(u, "selectServer.select", "Join Server"), &(*m).field, 100, 116, (*u).uh / 4 + 108)
             if a == mc_menu_multi.AD_OK { apply_address(m, f, 0 - 1, true) }
@@ -242,7 +288,7 @@ fn frame_screen(m: *mut Menu, u: *mut mc_gui_ui.Ui, notice: *mut mc_menu_disc.No
         } else if (*m).screen == SCR_REALMS {
             if mc_menu_info.info_frame(u, mc_gui_ui.ui_lang(u, "menu.online", "Minecraft Realms"), "Realms is not available in mcplay.", "Use Multiplayer to join a server.") || (*u).key_esc { goto_screen(m, SCR_TITLE) }
         } else if (*m).screen == SCR_OPTIONS {
-            if mc_menu_opts.optui_frame(u, &(*m).ou, &(*cfg).opts, &(*m).kb) {
+            if optui.optui_frame(u, &(*m).ou, &(*cfg).opts, &(*m).kb) {
                 persist_options(m, f, cfg, path, have_path)
                 goto_screen(m, SCR_TITLE)
             }
@@ -280,11 +326,12 @@ fn menu_run(f: *mut mc_startscreen.StartForm, protocol: i32, cfg: *mut mc_launch
         let bgrx: u64 = rt.heap_alloc((ww as usize) * (wh as usize) * 4)
         var pan: mc_panorama.Panorama = mc_panorama.pan_new()
         mc_panorama.pan_load(&pan, &pk)
-        var m: Menu = Menu { screen: SCR_TITLE, title: mc_menu_title.title_new(), multi: mc_menu_multi.multi_new(), field: rt.buf_new(), pings: mc_menu_ping.board_new(), lan: lan_discover.lan_new(), ou: mc_menu_opts.optui_new(), kb: mc_keybinds.kb_new(), worlds: wldui_state.wldui_new(), play_world: false }
+        var m: Menu = Menu { screen: SCR_TITLE, title: mc_menu_title.title_new(), multi: mc_menu_multi.multi_new(), field: rt.buf_new(), name_field: rt.buf_new(), pings: mc_menu_ping.board_new(), lan: lan_discover.lan_new(), ou: optui.optui_new(), kb: mc_keybinds.kb_new(), worlds: wldui_state.wldui_new(), play_world: false }
         mc_keybinds.kb_load_default(&m.kb)
         lan_discover.lan_open(&m.lan)
         mc_hud.hud_set_gui_scale((*cfg).opts.gui_scale)
         if mc_menu_disc.notice_active(notice) { m.screen = SCR_DISC }
+        mc_gui_pack.gpack_set_language(&pk, mc_opts.opts_language(&(*cfg).opts).p as u64, mc_opts.opts_language(&(*cfg).opts).n)
         let t0: u64 = now_ms()
         mc_menu_title.title_pick_splash(&m.title, &pk, t0)
         var u: mc_gui_ui.Ui = mc_gui_ui.ui_new()
@@ -329,6 +376,7 @@ fn menu_run(f: *mut mc_startscreen.StartForm, protocol: i32, cfg: *mut mc_launch
         rt.heap_free(bgrx, (ww as usize) * (wh as usize) * 4)
         mc_gui_ui.ui_free(&u)
         rt.buf_free(&m.field)
+        rt.buf_free(&m.name_field)
         mc_menu_ping.board_free(&m.pings)
         lan_discover.lan_free(&m.lan)
         mc_menu_title.title_free(&m.title)

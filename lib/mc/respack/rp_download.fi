@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/respack/rp_download.fi -- fetches a server's resource pack on a worker thread and checks its SHA-1.
+
+import std.rt
+import std.fs
+import std.crypto.sha1
+import jobs.jobs
+import net.http
+
+export { Download, download_new, download_start, download_poll, download_free, sha1_hex, DL_IDLE, DL_BUSY, DL_OK, DL_FAILED }
+
+const DL_IDLE: i32 = 0
+const DL_BUSY: i32 = 1
+const DL_OK: i32 = 2
+const DL_FAILED: i32 = 3
+const HEX_LEN: usize = 40
+const TIMEOUT_MS: u64 = 30000
+const MAX_PACK_BYTES: usize = 262144000 // vanilla refuses packs above 250 MiB
+const HTTP_OK: u32 = 200
+
+// Owned by the download while it is busy; the caller reads it only after download_poll left DL_BUSY.
+struct Job {
+    url: rt.Buf,
+    hash: rt.Buf,
+    path: rt.Buf,
+    ok: bool,
+}
+
+struct Download {
+    pool: jobs.Jobs,
+    task: u64,
+    job: *mut Job,
+    state: i32,
+}
+
+fn download_new() -> Download {
+    return Download { pool: jobs.Jobs { blk: 0 }, task: 0, job: 0 as *mut Job, state: DL_IDLE }
+}
+
+fn sha1_hex(p: u64, n: usize, out: *mut rt.Buf) {
+    var sum: [u8; 20] = [0 as u8; 20]
+    unsafe { sha1.sha1(p, n, (&sum[0]) as u64) }
+    let digits: str = "0123456789abcdef"
+    var i: usize = 0
+    while i < 20 {
+        rt.buf_push(out, digits.chars((sum[i] >> 4 as u8) as usize))
+        rt.buf_push(out, digits.chars((sum[i] & 15 as u8) as usize))
+        i = i + 1
+    }
+}
+
+fn hash_matches(data: *mut rt.Buf, want: *mut rt.Buf) -> bool {
+    // a server may announce no hash at all
+    if rt.buf_len(want) != HEX_LEN { return true }
+    var got: rt.Buf = rt.buf_new()
+    sha1_hex(rt.buf_ptr(data), rt.buf_len(data), &got)
+    var same: bool = true
+    var i: usize = 0
+    while i < HEX_LEN {
+        // the server may send upper case digits
+        if rt.buf_at(&got, i) != (rt.buf_at(want, i) | 32 as u8) { same = false }
+        i = i + 1
+    }
+    rt.buf_free(&got)
+    return same
+}
+
+fn cached(job: *mut Job) -> bool {
+    unsafe {
+        if rt.buf_len(&(*job).hash) != HEX_LEN { return false }
+        var data: rt.Buf = rt.buf_new()
+        fs.read_file(rt.buf_str(&(*job).path), &data) catch 0 as usize
+        let hit: bool = rt.buf_len(&data) > 0 && hash_matches(&data, &(*job).hash)
+        rt.buf_free(&data)
+        return hit
+    }
+}
+
+fn store(job: *mut Job, body: u64, n: usize) -> bool {
+    unsafe {
+        var data: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&data, body, n)
+        var ok: bool = n > 0 && n <= MAX_PACK_BYTES && hash_matches(&data, &(*job).hash)
+        if ok { ok = fs.write_atomic(rt.buf_str(&(*job).path), body, n) catch false }
+        rt.buf_free(&data)
+        return ok
+    }
+}
+
+fn fetch(job: *mut Job) -> bool {
+    unsafe {
+        var client: http.Client = http.client_new()
+        if !http.client_init(&client) { return false }
+        http.client_set_timeout(&client, TIMEOUT_MS)
+        var response: http.Response = http.resp_new()
+        let failure: u32 = http.http_get_num(&client, rt.buf_ptr(&(*job).url), rt.buf_len(&(*job).url), &response)
+        var ok: bool = failure == 0 as u32 && http.resp_status(&response) == HTTP_OK
+        if ok { ok = store(job, http.resp_body_ptr(&response), http.resp_body_len(&response)) }
+        http.resp_free(&response)
+        http.client_free(&client)
+        return ok
+    }
+}
+
+fn run(arg: u64) -> u64 {
+    let job: *mut Job = arg as *mut Job
+    var ok: bool = cached(job)
+    if !ok { ok = fetch(job) }
+    unsafe { (*job).ok = ok }
+    return 0
+}
+
+fn download_start(d: *mut Download, url_p: u64, url_n: usize, hash_p: u64, hash_n: usize, path: str) {
+    unsafe {
+        download_free(d)
+        let job: *mut Job = rt.heap_alloc(512) as *mut Job
+        *job = Job { url: rt.buf_new(), hash: rt.buf_new(), path: rt.buf_new(), ok: false }
+        rt.buf_push_bytes(&(*job).url, url_p, url_n)
+        rt.buf_push_bytes(&(*job).hash, hash_p, hash_n)
+        rt.buf_push_bytes(&(*job).path, path.p as u64, path.n)
+        (*d).job = job
+        (*d).pool = jobs.create(1)
+        if (*d).pool.blk != 0 { (*d).task = jobs.spawn(&(*d).pool, run, job as u64) }
+        (*d).state = DL_BUSY
+        if (*d).task == 0 { (*d).state = DL_FAILED }
+    }
+}
+
+fn download_poll(d: *mut Download) -> i32 {
+    unsafe {
+        if (*d).state == DL_BUSY && jobs.task_done((*d).task) {
+            jobs.join(&(*d).pool, (*d).task)
+            (*d).task = 0
+            (*d).state = DL_FAILED
+            if (*(*d).job).ok { (*d).state = DL_OK }
+        }
+        return (*d).state
+    }
+}
+
+// Waits for a running fetch (bounded by the client's time-out).
+fn download_free(d: *mut Download) {
+    unsafe {
+        if (*d).task != 0 {
+            jobs.join(&(*d).pool, (*d).task)
+            (*d).task = 0
+        }
+        if (*d).pool.blk != 0 { jobs.destroy(&(*d).pool) }
+        if (*d).job != 0 as *mut Job {
+            rt.buf_free(&(*(*d).job).url)
+            rt.buf_free(&(*(*d).job).hash)
+            rt.buf_free(&(*(*d).job).path)
+            rt.heap_free((*d).job as u64, 512)
+            (*d).job = 0 as *mut Job
+        }
+        (*d).pool = jobs.Jobs { blk: 0 }
+        (*d).state = DL_IDLE
+    }
+}

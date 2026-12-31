@@ -12,7 +12,7 @@ import mc.mc_gui_font
 import mc.mc_gui_lang
 
 export {
-    GuiPack, gpack_new, gpack_free, gpack_open, gpack_ok, gpack_entry, gpack_asset, gpack_tex, gpack_text, gpack_version, VERSION_DEFAULT,
+    GuiPack, gpack_new, gpack_free, gpack_open, gpack_ok, gpack_set_language, gpack_language, gpack_languages, gpack_entry, gpack_asset, gpack_tex, gpack_text, gpack_version, VERSION_DEFAULT,
 }
 
 const VERSION_DEFAULT: i32 = 763
@@ -48,6 +48,8 @@ struct GuiPack {
     font: mc_gui_font.GuiFont,
     lang_raw: rt.Buf,
     lang: mc_gui_lang.GuiLang,
+    lang_code: [u8; 16], // code_n == 0: the en_us table from the jar
+    code_n: usize,
     splashes: rt.Buf,
 }
 
@@ -57,7 +59,7 @@ fn gpack_new() -> GuiPack {
         aidx: mc_assetindex.aidx_new(), have_index: false, version: rt.buf_new(),
         widgets: mc_gui_tex.gtex_empty(), logo: mc_gui_tex.gtex_empty(), edition: mc_gui_tex.gtex_empty(), options_bg: mc_gui_tex.gtex_empty(), server_icon: mc_gui_tex.gtex_empty(),
         accessibility: mc_gui_tex.gtex_empty(), icons: mc_gui_tex.gtex_empty(), overlay: mc_gui_tex.gtex_empty(),
-        font: mc_gui_font.gfont_empty(), lang_raw: rt.buf_new(), lang: mc_gui_lang.glang_empty(), splashes: rt.buf_new(),
+        font: mc_gui_font.gfont_empty(), lang_raw: rt.buf_new(), lang: mc_gui_lang.glang_empty(), lang_code: [0 as u8; 16], code_n: 0, splashes: rt.buf_new(),
     }
 }
 
@@ -186,4 +188,119 @@ fn gpack_open(p: *mut GuiPack, protocol: i32) -> bool {
         rt.buf_free(&jar)
         return gpack_ok(p)
     }
+}
+
+const LANG_PREFIX: str = "minecraft/lang/"
+const LANG_SUFFIX: str = ".json"
+const DEFAULT_LANG: str = "en_us"
+
+fn gpack_language(p: *mut GuiPack) -> str {
+    unsafe {
+        if (*p).code_n == 0 { return DEFAULT_LANG }
+        return str { p: (&(*p).lang_code[0]) as *u8, n: (*p).code_n }
+    }
+}
+
+// Switches the translation table. en_us comes from the jar, every other language from the asset index; an unreadable one
+// keeps the current table and returns false. Cheap to call every frame.
+fn gpack_set_language(p: *mut GuiPack, want_p: u64, want_n: usize) -> bool {
+    // an own copy: the caller's string lives inside its options
+    var copy: [u8; 16] = [0 as u8; 16]
+    if want_n == 0 || want_n > 16 { return false }
+    var at: usize = 0
+    while at < want_n {
+        copy[at] = rt.ld8(want_p, at)
+        at = at + 1
+    }
+    let code: str = str { p: (&copy[0]) as *u8, n: want_n }
+    if same_text(gpack_language(p), code) { return true }
+    unsafe {
+        var next: rt.Buf = rt.buf_new()
+        var ok: bool = false
+        if same_text(code, DEFAULT_LANG) {
+            ok = gpack_entry(p, LANG, &next)
+        } else {
+            var name: rt.Buf = rt.buf_new()
+            push_s(&name, LANG_PREFIX)
+            push_s(&name, code)
+            push_s(&name, LANG_SUFFIX)
+            ok = gpack_asset(p, rt.buf_str(&name), &next)
+            rt.buf_free(&name)
+        }
+        if ok {
+            rt.buf_clear(&(*p).lang_raw)
+            rt.buf_push_bytes(&(*p).lang_raw, rt.buf_ptr(&next), rt.buf_len(&next))
+            plain_ellipses(rt.buf_ptr(&(*p).lang_raw), rt.buf_len(&(*p).lang_raw))
+            ok = mc_gui_lang.glang_load(&(*p).lang, rt.buf_ptr(&(*p).lang_raw), rt.buf_len(&(*p).lang_raw))
+        }
+        if ok { remember_code(p, want_p, want_n, same_text(code, DEFAULT_LANG)) }
+        rt.buf_free(&next)
+        return ok
+    }
+}
+
+// The ascii atlas has no U+2026; its three UTF-8 bytes become three dots in place.
+fn plain_ellipses(p: u64, n: usize) {
+    var i: usize = 0
+    while i + 2 < n {
+        if rt.ld8(p, i) == 0xE2 as u8 && rt.ld8(p, i + 1) == 0x80 as u8 && rt.ld8(p, i + 2) == 0xA6 as u8 {
+            rt.st8(p, i, 46 as u8)
+            rt.st8(p, i + 1, 46 as u8)
+            rt.st8(p, i + 2, 46 as u8)
+        }
+        i = i + 1
+    }
+}
+
+// Copied byte by byte: the caller's string lives in its own options.
+fn remember_code(p: *mut GuiPack, from: u64, n: usize, is_default: bool) {
+    unsafe {
+        (*p).code_n = 0
+        if is_default { return }
+        var i: usize = 0
+        while i < n {
+            (*p).lang_code[i] = rt.ld8(from, i)
+            i = i + 1
+        }
+        (*p).code_n = n
+    }
+}
+
+// All selectable codes, "\n" separated: en_us first, then the languages of the asset index.
+fn gpack_languages(p: *mut GuiPack, out: *mut rt.Buf) -> i32 {
+    push_s(out, DEFAULT_LANG)
+    var count: i32 = 1
+    unsafe {
+        if !(*p).have_index { return count }
+        var e: u32 = mc_assetindex.aidx_first(&(*p).aidx)
+        while e != 0xFFFFFFFF as u32 {
+            let name: str.Span = mc_assetindex.aidx_name(&(*p).aidx, e)
+            let frame: usize = LANG_PREFIX.n + LANG_SUFFIX.n
+            if name.n > frame && starts_with(name.p as u64, LANG_PREFIX) {
+                rt.buf_push(out, 10 as u8)
+                rt.buf_push_bytes(out, name.p as u64 + LANG_PREFIX.n as u64, name.n - frame)
+                count = count + 1
+            }
+            e = mc_assetindex.aidx_next(&(*p).aidx, e)
+        }
+    }
+    return count
+}
+
+fn push_s(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn starts_with(p: u64, prefix: str) -> bool {
+    var i: usize = 0
+    while i < prefix.n {
+        if rt.ld8(p, i) != prefix.chars(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn same_text(a: str, b: str) -> bool {
+    if a.n != b.n { return false }
+    return starts_with(a.p as u64, b)
 }

@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_respack.fi -- the server's resource pack offer: ask, download, check, apply, report.
+// MCPLAY_SERVER_PACKS=enabled|disabled answers without asking (vanilla's per server setting).
+
+import std.rt
+import std.fs
+import std.env
+import std.bytes
+import input.raw
+import mc.client.cl_ctx
+import mc.client.cl_feature
+import mc.client.cl_screen
+import mc.client.cl_env
+import mc.client.cl_gfx
+import mc.client.cl_audio_setup
+import mc.mc_client
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_pkt_field
+import mc.mc_pause
+import mc.mc_packs
+import mc.mc_raster
+import mc.mc_gui_ui
+import mc.worlds.wld_paths
+import mc.respack.rp_download
+
+export { ServerPack, server_pack_new, install }
+
+// ServerboundResourcePackPacket.Action
+const RESULT_LOADED: i32 = 0
+const RESULT_DECLINED: i32 = 1
+const RESULT_FAILED: i32 = 2
+const RESULT_ACCEPTED: i32 = 3
+const FOLDER: str = "/server-resource-packs"
+
+struct ServerPack {
+    url: rt.Buf,
+    hash: rt.Buf,
+    path: rt.Buf,
+    forced: bool,
+    answered: bool,
+    dl: rp_download.Download,
+}
+
+fn server_pack_new() -> ServerPack {
+    return ServerPack { url: rt.buf_new(), hash: rt.buf_new(), path: rt.buf_new(), forced: false, answered: true, dl: rp_download.download_new() }
+}
+
+fn reply(c: *mut cl_ctx.Ctx, result: i32) {
+    unsafe {
+        var v: rt.Buf = rt.buf_new()
+        mc_encode.vals_i64(&v, "result", result as i64)
+        mc_client.client_send_values(&(*c).cl, (*c).cl.state, mc_sem.SEM_PLAY_C2S_RESOURCE_PACK_RECEIVE, &v)
+        rt.buf_free(&v)
+    }
+    cl_env.say(f"mcplay: server resource pack result={result}\n")
+}
+
+fn read_field(c: *mut cl_ctx.Ctx, id: i32, name: str, out: *mut rt.Buf) -> bool {
+    var b: bytes.Bytes = bytes.bytes_new()
+    rt.buf_clear(out)
+    unsafe {
+        if !mc_pkt_field.pkt_view(&(*c).cl, id, name, &b) { return false }
+        rt.buf_push_bytes(out, b.data, b.len)
+    }
+    return true
+}
+
+// <game dir>/server-resource-packs/<sha1 of the address>.zip
+fn cache_path(s: *mut ServerPack) -> bool {
+    unsafe {
+        let out: *mut rt.Buf = &(*s).path
+        if !wld_paths.worlds_root(out) { return false }
+        rt.buf_push_bytes(out, FOLDER.p as u64, FOLDER.n)
+        fs.mkdir_all(rt.buf_str(out)) catch false
+        rt.buf_push(out, 47 as u8)
+        rp_download.sha1_hex(rt.buf_ptr(&(*s).url), rt.buf_len(&(*s).url), out)
+        rt.buf_push_bytes(out, ".zip".p as u64, 4)
+        return true
+    }
+}
+
+fn accept(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let s: *mut ServerPack = &(*c).st.pack
+        (*s).answered = true
+        // without vanilla resources there is nothing a pack could override
+        if !(*c).g.use_res || !cache_path(s) {
+            reply(c, RESULT_FAILED)
+            return
+        }
+        reply(c, RESULT_ACCEPTED)
+        rp_download.download_start(&(*s).dl, rt.buf_ptr(&(*s).url), rt.buf_len(&(*s).url), rt.buf_ptr(&(*s).hash), rt.buf_len(&(*s).hash), rt.buf_str(&(*s).path))
+    }
+}
+
+fn decline(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).st.pack.answered = true
+        reply(c, RESULT_DECLINED)
+        if (*c).st.pack.forced { (*c).closed = true }
+    }
+}
+
+fn policy_is(word: str) -> bool {
+    if !env.has("MCPLAY_SERVER_PACKS") { return false }
+    let v: str = env.get("MCPLAY_SERVER_PACKS")
+    return v.n == word.n && v.chars(0) == word.chars(0)
+}
+
+fn on_offer(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let s: *mut ServerPack = &(*c).st.pack
+        if !read_field(c, id, "url", &(*s).url) { return }
+        read_field(c, id, "hash", &(*s).hash)
+        var flag: rt.Buf = rt.buf_new()
+        (*s).forced = read_field(c, id, "forced", &flag) && rt.buf_len(&flag) == 1 && rt.buf_at(&flag, 0) != 0 as u8
+        rt.buf_free(&flag)
+        (*s).answered = false
+        cl_env.say(f"mcplay: server offers a resource pack forced={(*s).forced}\n")
+    }
+    if policy_is("enabled") { accept(c) }
+    else if policy_is("disabled") { decline(c) }
+    else { cl_screen.screen_open(c, cl_screen.SCR_PACK_OFFER) }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_RESOURCE_PACK_SEND) { on_offer(c, id) }
+    }
+}
+
+fn apply(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        mc_packs.res_add_top(&(*c).g.res, rt.buf_str(&(*c).st.pack.path))
+        let loaded: i32 = cl_gfx.gfx_packs_reload(&(*c).g)
+        if loaded >= 0 {
+            cl_audio_setup.audio_packs_reload(c)
+            cl_gfx.models_reload(c)
+        }
+        cl_env.say(f"mcplay: resource packs loaded count={mc_packs.res_pack_count(&(*c).g.res)}\n")
+        if loaded >= 0 { reply(c, RESULT_LOADED) } else { reply(c, RESULT_FAILED) }
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let d: *mut rp_download.Download = &(*c).st.pack.dl
+        let state: i32 = rp_download.download_poll(d)
+        if state != rp_download.DL_OK && state != rp_download.DL_FAILED { return }
+        rp_download.download_free(d)
+        if state == rp_download.DL_OK { apply(c) } else { reply(c, RESULT_FAILED) }
+    }
+}
+
+fn on_frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        let u: *mut mc_gui_ui.Ui = mc_pause.pause_dialog_begin((*c).cl.ver.protocol, r, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, raw.mouse_pressed(&(*c).rw, raw.MB_LEFT), cl_env.now_ms())
+        if u == 0 as *mut mc_gui_ui.Ui { return }
+        let mid: i32 = (*u).uw / 2
+        let top: i32 = (*u).uh / 2 - 40
+        mc_gui_ui.ui_dirt(u, 0x404040)
+        mc_gui_ui.ui_label_c(u, mid, top, mc_gui_ui.COLOR_WHITE, mc_gui_ui.ui_lang(u, "multiplayer.texturePrompt.line1", "This server recommends the use of a custom resource pack."))
+        mc_gui_ui.ui_label_c(u, mid, top + 12, mc_gui_ui.COLOR_WHITE, mc_gui_ui.ui_lang(u, "multiplayer.texturePrompt.line2", "Would you like to download and install it?"))
+        var no: str = mc_gui_ui.ui_lang(u, "gui.no", "No")
+        if (*c).st.pack.forced { no = mc_gui_ui.ui_lang(u, "menu.disconnect", "Disconnect") }
+        let yes: bool = mc_gui_ui.ui_button(u, mid - 155, top + 40, 150, mc_gui_ui.ui_lang(u, "gui.yes", "Yes"), true)
+        let refused: bool = mc_gui_ui.ui_button(u, mid + 5, top + 40, 150, no, true)
+        mc_pause.pause_dialog_end()
+        if yes { accept(c) }
+        if refused { decline(c) }
+        if yes || refused { cl_screen.screen_close(c) }
+    }
+}
+
+fn on_char(c: *mut cl_ctx.Ctx, code: u32) {}
+
+// Esc counts as "no".
+fn on_closed(c: *mut cl_ctx.Ctx) {
+    unsafe { if !(*c).st.pack.answered { decline(c) } }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        rp_download.download_free(&(*c).st.pack.dl)
+        rt.buf_free(&(*c).st.pack.url)
+        rt.buf_free(&(*c).st.pack.hash)
+        rt.buf_free(&(*c).st.pack.path)
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.tick = on_tick
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+    cl_screen.screen_register(c, cl_screen.SCR_PACK_OFFER, cl_screen.Screen { frame: on_frame, char: on_char, closed: on_closed })
+}

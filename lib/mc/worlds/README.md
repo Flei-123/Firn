@@ -9,6 +9,7 @@ World folders of mcplay: list, create, rename, delete, back up, and run one on t
 | `wld_leveldat` | writes the vanilla `level.dat` and the server's rules file |
 | `wld_info` | reads a world for the list; rename, last played |
 | `wld_store` | list, create, delete, backup |
+| `wld_filter` | the search of the world list |
 | `wld_play` | starts / stops the integrated server (`lib/mc/server/sv_host`) for a world |
 | `wld_icon` | the `icon.png` preview, written when a session ends |
 | `ui/` | the menu screens |
