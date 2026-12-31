@@ -7,9 +7,8 @@ import mc.mc_quad_sort
 import gpu.gl33
 import gpu.gl_mc
 import gpu.gl_mc_pool
-import gpu.gl_mc_list
 export {
-    draw_model, flush_models, model_run_end, queue_model, upload_models,
+    draw_model, model_draw_single, model_pool_on, model_pooled, model_run_begin, model_run_end, model_sort_translucent, upload_models,
 }
 
 fn model_pooled(gb: *mut gl_mc.GlBackend, b: usize) -> bool {
@@ -67,7 +66,7 @@ fn upload_models(gb: *mut gl_mc.GlBackend, s: usize, q: u64, nq: usize, cls: i32
             }
             i = i + 1
         }
-        if cls == 2 && (*gb).mode >= gl_mc.MODE_MULTI && gl_mc_pool.place_model_slot(gb, s, nq * 4, nq * 6) {
+        if (*gb).mode >= gl_mc.MODE_MULTI && gl_mc_pool.place_model_slot(gb, s, nq * 4, nq * 6, if cls == 3 { gl_mc.KIND_MODEL_T } else { gl_mc.KIND_MODEL }) {
             rt.st64((*gb).slots, b + gl_mc.S_NIDX, (nq * 6) as u64)
             gl_mc_pool.upload_model_block(gb, s, cv, ci)
             rt.heap_free(cv, vbytes)
@@ -75,6 +74,7 @@ fn upload_models(gb: *mut gl_mc.GlBackend, s: usize, q: u64, nq: usize, cls: i32
             rt.st64((*gb).slots, b + gl_mc.S_MODEL, cls as u64)
             rt.st64((*gb).slots, b + gl_mc.S_MNQ, nq as u64)
             rt.st64((*gb).slots, b + gl_mc.S_USED, 1 as u64)
+            if cls == 3 { rt.st64((*gb).slots, b + gl_mc.S_ORD, mc_quad_sort.qs_add_quads(&(*gb).sorts, q, nq, gl_mc.MQW)) }
             return
         }
         let vao: u32 = gl33.gl_gen_vao(g)
@@ -114,6 +114,7 @@ fn qd(p: u64, i: usize) -> f64 {
 }
 
 // MESH_MODEL_T: sends the far to near index list again when the camera moved far enough to change it.
+// Far-to-near quad order of one translucent mesh; the indices are uploaded only when the order changed.
 fn model_sort_translucent(gb: *mut gl_mc.GlBackend, b: usize, ox: f64, oy: f64, oz: f64) {
     unsafe {
         let id: u64 = rt.ld64((*gb).slots, b + gl_mc.S_ORD)
@@ -123,9 +124,17 @@ fn model_sort_translucent(gb: *mut gl_mc.GlBackend, b: usize, ox: f64, oy: f64, 
         let ix: u64 = rt.heap_alloc(bytes)
         if ix == 0 { return }
         mc_quad_sort.qs_write_indices(&(*gb).sorts, id, ix)
-        gl33.gl_bind_vao(g, rt.ld64((*gb).slots, b + gl_mc.S_VAO) as u32)
-        gl33.gl_bind_buffer(g, gl33.GL_ELEMENT_ARRAY_BUFFER, rt.ld64((*gb).slots, b + gl_mc.S_IBO) as u32)
-        gl33.gl_buffer_sub_data(g, gl33.GL_ELEMENT_ARRAY_BUFFER, 0, bytes, ix)
+        if model_pooled(gb, b) {
+            let p: usize = rt.ld64((*gb).slots, b + gl_mc.S_PAGE) as usize
+            gl33.gl_bind_buffer(g, gl33.GL_COPY_WRITE_BUFFER, gl_mc_pool.pw(gb, p, gl_mc.P_IBO) as u32)
+            gl33.gl_buffer_sub_data(g, gl33.GL_COPY_WRITE_BUFFER, (rt.ld64((*gb).slots, b + gl_mc.S_IOFF) as usize) * 4, bytes, ix)
+        } else {
+            gl33.gl_bind_vao(g, rt.ld64((*gb).slots, b + gl_mc.S_VAO) as u32)
+            (*gb).cur_vao = rt.ld64((*gb).slots, b + gl_mc.S_VAO) as u32
+            gl33.gl_bind_buffer(g, gl33.GL_ELEMENT_ARRAY_BUFFER, rt.ld64((*gb).slots, b + gl_mc.S_IBO) as u32)
+            gl33.gl_buffer_sub_data(g, gl33.GL_ELEMENT_ARRAY_BUFFER, 0, bytes, ix)
+        }
+        (*gb).frame_list_bytes = (*gb).frame_list_bytes + bytes as u64
         rt.heap_free(ix, bytes)
     }
 }
@@ -245,134 +254,28 @@ fn model_end(gb: *mut gl_mc.GlBackend) {
     }
 }
 
-fn ensure_mpend(gb: *mut gl_mc.GlBackend) {
-    unsafe {
-        if (*gb).mpend_n < (*gb).mpend_cap {
-            return
-        }
-        grow_mpend(gb)
-        if (*gb).pend_cap < (*gb).mpend_cap {
-            gl_mc_list.grow_pend(gb, (*gb).mpend_cap)
-        }
-    }
-}
-
-fn grow_mpend(gb: *mut gl_mc.GlBackend) {
-    unsafe {
-        let ncap: usize = (*gb).mpend_cap * 2 + 256
-        let np: u64 = rt.heap_alloc(ncap * 32)
-        if (*gb).mpend != 0 {
-            rt.mem_copy(np, (*gb).mpend, (*gb).mpend_n * 32)
-            rt.heap_free((*gb).mpend, (*gb).mpend_cap * 32)
-        }
-        (*gb).mpend = np
-        (*gb).mpend_cap = ncap
-    }
-}
-
-fn queue_model(gb: *mut gl_mc.GlBackend, h: usize, ox: f64, oy: f64, oz: f64) {
-    unsafe {
-        let sb: usize = (h - 1) * gl_mc.SLOT_WORDS
-        if model_pooled(gb, sb) {
-            if rt.ld64((*gb).slots, sb + gl_mc.S_STAMP) == (*gb).batch {
-                gl_mc_list.flush_batch(gb)
-            }
-            rt.st64((*gb).slots, sb + gl_mc.S_STAMP, (*gb).batch)
-            gl_mc_list.ensure_org(gb)
-            let oq: u64 = (*gb).org_cpu + ((h - 1) * 16) as u64
-            *(oq as *mut f32) = (ox - (*gb).cx) as f32
-            *((oq + 4 as u64) as *mut f32) = (oy - (*gb).cy) as f32
-            *((oq + 8 as u64) as *mut f32) = (oz - (*gb).cz) as f32
-            if h > (*gb).org_max {
-                (*gb).org_max = h
-            }
-        }
-        ensure_mpend(gb)
-        let q: u64 = (*gb).mpend + ((*gb).mpend_n * 32) as u64
-        rt.st64(q, 0, h as u64)
-        *((q + 8 as u64) as *mut f32) = (ox - (*gb).cx) as f32
-        *((q + 12 as u64) as *mut f32) = (oy - (*gb).cy) as f32
-        *((q + 16 as u64) as *mut f32) = (oz - (*gb).cz) as f32
-        (*gb).mpend_n = (*gb).mpend_n + 1
-    }
-}
-
-fn flush_model_page(gb: *mut gl_mc.GlBackend, p: usize) {
-    unsafe {
-        let g: *mut gl33.Gl = &(*gb).g
-        var n: usize = 0
-        var k: usize = 0
-        while k < (*gb).mpend_n {
-            let h: usize = rt.ld64((*gb).mpend + (k * 32) as u64, 0) as usize
-            let b: usize = (h - 1) * gl_mc.SLOT_WORDS
-            if model_pooled(gb, b) && rt.ld64((*gb).slots, b + gl_mc.S_PAGE) == p as u64 {
-                rt.st32((*gb).sc_counts, n, (rt.ld64((*gb).slots, b + gl_mc.S_MNQ) * 6 as u64) as u32)
-                rt.st64((*gb).sc_offs, n, rt.ld64((*gb).slots, b + gl_mc.S_IOFF) * 4 as u64)
-                rt.st32((*gb).sc_bv, n, rt.ld64((*gb).slots, b + gl_mc.S_VOFF) as u32)
-                n = n + 1
-            }
-            k = k + 1
-        }
-        if n == 0 {
-            return
-        }
-        gl33.gl_bind_vao(g, gl_mc_pool.pw(gb, p, gl_mc.P_VAO) as u32)
-        gl33.gl_bind_tex_target(g, 1 as u32, gl33.GL_TEXTURE_BUFFER, gl_mc_pool.pw(gb, p, gl_mc.P_GTEX) as u32)
-        gl33.gl_multi_draw_elements_bv(g, gl33.GL_TRIANGLES, (*gb).sc_counts, gl33.GL_UNSIGNED_INT, (*gb).sc_offs, n as i32, (*gb).sc_bv)
-        (*gb).calls = (*gb).calls + 1 as u64
-    }
-}
-
-fn flush_models(gb: *mut gl_mc.GlBackend) {
-    unsafe {
-        if (*gb).mpend_n == 0 {
-            return
-        }
-        let g: *mut gl33.Gl = &(*gb).g
-        let tms: u64 = mc_prof.prof_active_now()
-        model_setup(gb)
-        mc_prof.prof_add(mc_prof.PH_FLMS, mc_prof.prof_active_now() - tms)
-        model_set_pool(gb, 1)
-        var p: usize = 0
-        while p < (*gb).npages {
-            if gl_mc_pool.pw(gb, p, gl_mc.P_KIND) == gl_mc.KIND_MODEL {
-                flush_model_page(gb, p)
-            }
-            p = p + 1
-        }
-        model_set_pool(gb, 0)
-        var i: usize = 0
-        while i < (*gb).mpend_n {
-            let q: u64 = (*gb).mpend + (i * 32) as u64
-            let h: usize = rt.ld64(q, 0) as usize
-            let b: usize = (h - 1) * gl_mc.SLOT_WORDS
-            if !model_pooled(gb, b) {
-                let nq: usize = rt.ld64((*gb).slots, b + gl_mc.S_MNQ) as usize
-                gl33.gl_u3f(g, (*gb).ml[gl_mc.MLOC_ORIGIN], (*((q + 8 as u64) as *mut f32)) as f64, (*((q + 12 as u64) as *mut f32)) as f64, (*((q + 16 as u64) as *mut f32)) as f64)
-                gl33.gl_bind_vao(g, rt.ld64((*gb).slots, b + gl_mc.S_VAO) as u32)
-                gl33.gl_draw_elements(g, gl33.GL_TRIANGLES, (nq * 6) as i32, gl33.GL_UNSIGNED_INT, 0)
-                (*gb).calls = (*gb).calls + 1 as u64
-            }
-            i = i + 1
-        }
-        (*gb).mpend_n = 0
-        model_end(gb)
-    }
-}
-
-fn draw_model(gb: *mut gl_mc.GlBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
+// MODE_LEGACY / MODE_POOL: a model mesh on its own draw call.
+fn draw_model(gb: *mut gl_mc.GlBackend, h: usize, ox: f64, oy: f64, oz: f64) {
     unsafe {
         let b: usize = (h - 1) * gl_mc.SLOT_WORDS
-        let nq: usize = rt.ld64((*gb).slots, b + gl_mc.S_MNQ) as usize
-        if nq == 0 || (*gb).mprog == 0 as u32 { return 0 as u64 }
-        if (*gb).mode >= gl_mc.MODE_MULTI && ((*gb).pend_n > 0 || (*gb).mpend_n > 0) {
-            gl_mc_list.flush_batch(gb)
-        }
         if rt.ld64((*gb).slots, b + gl_mc.S_ORD) != mc_quad_sort.QS_NONE {
             model_sort_translucent(gb, b, ox, oy, oz)
         }
         model_run_begin(gb)
-        let t: u64 = model_emit(gb, h, ox, oy, oz)
-        return t
+        model_emit(gb, h, ox, oy, oz)
     }
+}
+
+// Command list runs: pooled model pages take the origins from the table ...
+fn model_pool_on(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        model_set_pool(gb, 1)
+        gl33.gl_u3f(&(*gb).g, (*gb).ml[gl_mc.MLOC_ORIGIN], (*gb).org.ax - (*gb).cx, (*gb).org.ay - (*gb).cy, (*gb).org.az - (*gb).cz)
+    }
+}
+
+// ... a model mesh without a page place is drawn on its own.
+fn model_draw_single(gb: *mut gl_mc.GlBackend, slot: usize, ox: f64, oy: f64, oz: f64) {
+    model_set_pool(gb, 0)
+    model_emit(gb, slot + 1, ox, oy, oz)
 }

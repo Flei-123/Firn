@@ -3,10 +3,11 @@
 // lib/gpu/mc_vs.glsl -- vertex shader of the voxel back end (lib/gpu/gl_mc.fi).
 // Input: the 8 byte mc_mesh vertex as two uints (lib/mc/mc_mesh.fi):
 //   word0 = x | y<<8 | z<<16 | face<<24 | ao<<27      word1 = tile(14) | u<<14 | v<<19 | sky<<24 | block<<28
-// Section origin minus camera position (computed in f64 on the CPU, so the f32 values stay small):
-//   u_pool == 0 : u_origin (one draw call per section)
+// Section origin minus camera position (small f32 values, no jitter far from the world origin):
+//   u_pool == 0 : u_origin = origin - camera, one draw call per section (computed in f64 on the CPU)
 //   u_pool == 1 : the section is found from gl_VertexID (= index + base vertex = vertex number in the pool page):
-//                 u_gran[vertex / 64] = slot number, u_org[slot] = origin (docs/mc/gpu-world.md). This is what lets ONE
+//                 u_gran[vertex / 64] = slot number, u_org[slot] = origin - anchor, u_origin = anchor - camera. The table
+//                 only changes when a section or the anchor changes, never because the camera moved. This lets ONE
 //                 glMultiDrawElementsBaseVertex / Indirect call draw many sections without gl_DrawID (GL 4.6).
 // u_rv = projection * view rotation (no translation), column-major.
 layout(location = 0) in uvec2 a_w;
@@ -28,7 +29,7 @@ void main() {
     vec3 org = u_origin;
     if (u_pool != 0) {
         int slot = int(texelFetch(u_gran, gl_VertexID >> 6).r);
-        org = texelFetch(u_org, slot).xyz;
+        org = texelFetch(u_org, slot).xyz + u_origin;
     }
     vec3 p = vec3(float(w0 & 255u), float((w0 >> 8) & 255u), float((w0 >> 16) & 255u)) + org;
     gl_Position = u_rv * vec4(p, 1.0);
