@@ -33,6 +33,7 @@ sleep 4
 shot stonecutter_picked
 gui_click $PW $PH 151 41   # take the result
 gui_click $PW $PH 34 150   # into hotbar slot 2
+sleep 3 # the server handles the clicks a few ticks later when loaded
 server_data "stonecutter made stone brick stairs" "data get entity $NAME Inventory" 'minecraft:stone_brick_stairs'
 key Escape
 
@@ -49,6 +50,7 @@ sleep 4 # the result slot follows the click by a server round trip
 shot loom_picked
 gui_click $PW $PH 151 65   # take the banner
 gui_click $PW $PH 52 150   # into hotbar slot 3
+sleep 4
 server_data "loom made a red top stripe" "data get entity $NAME Inventory" 'Pattern: "ts", Color: 14|Color: 14, Pattern: "ts"'
 grep -E 'mcplay: (recipes|stonecutter|loom)' "$W/client.out" | head -12
 finish
