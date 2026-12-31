@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/enchant/grind_result.fi -- the grindstone (vanilla GrindstoneMenu.createResult): merges two of a kind and strips
+// every enchantment but the curses.
+
+import std.rt
+import mc.server.sv_state
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.enchant.data
+import mc.server.enchant.list
+import mc.server.enchant.anvil_result
+
+export { accepts, grind, experience_of }
+
+fn accepts(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    if anvil_result.max_damage_of(srv, st.item) > 0 { return true }
+    return list.is_book(srv, st) || list.read(srv, st).n > 0
+}
+
+fn plain(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    return !stack.is_none(st) && !list.is_book(srv, st) && list.read(srv, st).n == 0
+}
+
+// Drops all enchantments that are not curses and resets the anvil penalty.
+fn strip(srv: *mut sv_state.Server, st: stack.Stack, count: i32) -> stack.Stack {
+    var curses: list.List = list.empty()
+    let all: list.List = list.read(srv, st)
+    for i in 0..all.n as usize {
+        if data.is_curse(all.id[i]) { list.add(inout curses, all.id[i], all.level[i]) }
+    }
+    if list.is_book(srv, st) && curses.n == 0 { return plain_book(srv, st) }
+    let out: stack.Stack = list.write(srv, stack.with_count(st, count), &curses)
+    var penalty: i32 = 0
+    for i in 0..curses.n as usize { penalty = anvil_result.increased_cost(penalty) }
+    return tag_edit.with_int(srv, out, anvil_result.REPAIR_COST, penalty)
+}
+
+// An emptied enchanted book is a new book that keeps nothing but its name.
+fn plain_book(srv: *mut sv_state.Server, st: stack.Stack) -> stack.Stack {
+    var name: rt.Buf = rt.buf_new()
+    tag_edit.name_json(srv, st, &name)
+    let book: stack.Stack = stack.of(equip.item_named(srv, "book"), 1)
+    let out: stack.Stack = tag_edit.with_name_json(srv, book, name.ptr, name.len)
+    rt.buf_free(&name)
+    return out
+}
+
+fn with_curses_of(srv: *mut sv_state.Server, keep: stack.Stack, other: stack.Stack) -> stack.Stack {
+    var merged: list.List = list.read(srv, keep)
+    let add: list.List = list.read(srv, other)
+    for i in 0..add.n as usize {
+        if !data.is_curse(add.id[i]) || list.level_of(&merged, add.id[i]) == 0 { list.set(inout merged, add.id[i], add.level[i]) }
+    }
+    return list.write(srv, keep, &merged)
+}
+
+fn grind(srv: *mut sv_state.Server, a: stack.Stack, b: stack.Stack) -> stack.Stack {
+    let both: bool = !stack.is_none(a) && !stack.is_none(b)
+    if stack.is_none(a) && stack.is_none(b) { return stack.none() }
+    if a.count > 1 || b.count > 1 || (!both && (plain(srv, a) || plain(srv, b))) { return stack.none() }
+    if !both {
+        var one: stack.Stack = a
+        if stack.is_none(a) { one = b }
+        return strip(srv, one, 1)
+    }
+    if a.item != b.item { return stack.none() }
+    let max: i32 = anvil_result.max_damage_of(srv, a.item)
+    var damage: i32 = max - ((max - a.damage) + (max - b.damage) + max * 5 / 100)
+    if damage < 0 { damage = 0 }
+    var merged: stack.Stack = with_curses_of(srv, a, b)
+    var count: i32 = 1
+    if max == 0 {
+        if !stack.same(a, b) { return stack.none() }
+        count = 2
+    }
+    merged.damage = damage
+    return strip(srv, merged, count)
+}
+
+fn worth(srv: *mut sv_state.Server, st: stack.Stack) -> i32 {
+    var sum: i32 = 0
+    let all: list.List = list.read(srv, st)
+    for i in 0..all.n as usize {
+        if !data.is_curse(all.id[i]) { sum = sum + data.min_cost(all.id[i], all.level[i]) }
+    }
+    return sum
+}
+
+// Upper half of the experience for taking the result; the other half is random.
+fn experience_of(srv: *mut sv_state.Server, a: stack.Stack, b: stack.Stack) -> i32 {
+    return (worth(srv, a) + worth(srv, b) + 1) / 2
+}

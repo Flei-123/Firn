@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/item/tag_edit.fi -- changes single entries of an item tag. Tags are immutable pool blobs, so every change builds a
+// new compound and interns it.
+
+import std.rt
+import std.bytes
+import std.nbt
+import mc.mc_nbt
+import mc.server.sv_state
+import mc.server.item.nbt_tag
+import mc.server.item.stack
+import mc.server.item.tag_pool
+
+export { open_tag, copy_children, rewrite, int_of, with_int, name_json, with_name_json }
+
+const REPAIR_NAME: str = "Name"
+const DISPLAY: str = "display"
+const SPACE: u8 = 32 as u8
+
+fn pool_of(srv: *mut sv_state.Server) -> *mut tag_pool.Pool {
+    unsafe { return &(*sv_state.srv_root(srv)).tags }
+}
+
+// Parses the stack's tag into `d`; false when there is none.
+fn open_tag(srv: *mut sv_state.Server, st: stack.Stack, d: *mut mc_nbt.Doc) -> bool {
+    var n: usize = 0
+    let blob: u64 = tag_pool.pool_blob(pool_of(srv), st.tag, &n)
+    if n == 0 { return false }
+    var b: bytes.Bytes = bytes.Bytes { data: blob, cap: n, len: n, pos: 0, bad: false }
+    return mc_nbt.doc_parse(d, &b, false, false) catch false
+}
+
+fn put_head(out: *mut bytes.Bytes, kind: u8, name: u64, n: usize) {
+    bytes.put_u8(out, kind)
+    bytes.put_u16(out, n as u16)
+    bytes.put_raw(out, name, n)
+}
+
+// Is `name` one of the space separated words of `list`.
+fn listed(list: str, name: u64, n: usize) -> bool {
+    let p: u64 = list.p as u64
+    var start: usize = 0
+    var i: usize = 0
+    while i <= list.n {
+        if i == list.n || rt.ld8(p, i) == SPACE {
+            if i - start == n && n > 0 && rt.mem_eq(p + start as u64, name, n) { return true }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Copies the children of compound `node` whose names are not in `drop`.
+fn copy_children(d: *mut mc_nbt.Doc, node: u32, drop: str, out: *mut bytes.Bytes) {
+    var c: u32 = mc_nbt.nbt_first(d, node)
+    while c != 0 as u32 {
+        var n: usize = 0
+        let name: u64 = mc_nbt.nbt_name(d, c, &n)
+        if !listed(drop, name, n) {
+            put_head(out, mc_nbt.nbt_kind(d, c), name, n)
+            mc_nbt.doc_write_node(d, c, out)
+        }
+        c = mc_nbt.nbt_next(d, c)
+    }
+}
+
+// The stack without the entries named in `drop`, plus the encoded entries of `extra`.
+fn rewrite(srv: *mut sv_state.Server, st: stack.Stack, drop: str, extra: *mut bytes.Bytes) -> stack.Stack {
+    var wire: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_root_begin(&wire, "".p as u64, 0)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if open_tag(srv, st, &d) { copy_children(&d, mc_nbt.doc_root(&d), drop, &wire) }
+    mc_nbt.doc_free(&d)
+    if extra as u64 != 0 as u64 { bytes.put_raw(&wire, bytes.bytes_ptr(extra), bytes.bytes_len(extra)) }
+    nbt.nbt_end(&wire)
+    var out: stack.Stack = st
+    var damage: i32 = 0
+    out.tag = nbt_tag.tag_split(pool_of(srv), &wire, &damage)
+    bytes.bytes_free(&wire)
+    return out
+}
+
+fn int_of(srv: *mut sv_state.Server, st: stack.Stack, name: str) -> i32 {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var v: i32 = 0
+    if open_tag(srv, st, &d) {
+        let n: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), name.p as u64, name.n)
+        if n != 0 as u32 { v = mc_nbt.nbt_i64(&d, n) as i32 }
+    }
+    mc_nbt.doc_free(&d)
+    return v
+}
+
+fn with_int(srv: *mut sv_state.Server, st: stack.Stack, name: str, value: i32) -> stack.Stack {
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_int(&extra, name.p as u64, name.n, value)
+    let out: stack.Stack = rewrite(srv, st, name, &extra)
+    bytes.bytes_free(&extra)
+    return out
+}
+
+// Appends the JSON of the custom name (display.Name) to `out`; false when the stack has none.
+fn name_json(srv: *mut sv_state.Server, st: stack.Stack, out: *mut rt.Buf) -> bool {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var found: bool = false
+    if open_tag(srv, st, &d) {
+        let display: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), DISPLAY.p as u64, DISPLAY.n)
+        var name: u32 = 0 as u32
+        if display != 0 as u32 { name = mc_nbt.nbt_get(&d, display, REPAIR_NAME.p as u64, REPAIR_NAME.n) }
+        if name != 0 as u32 {
+            var n: usize = 0
+            let p: u64 = mc_nbt.nbt_str(&d, name, &n)
+            rt.buf_push_bytes(out, p, n)
+            found = true
+        }
+    }
+    mc_nbt.doc_free(&d)
+    return found
+}
+
+// Sets display.Name, or removes it when `n` is 0; an empty display compound goes away with it.
+fn with_name_json(srv: *mut sv_state.Server, st: stack.Stack, p: u64, n: usize) -> stack.Stack {
+    var inner: bytes.Bytes = bytes.bytes_new()
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if open_tag(srv, st, &d) {
+        let display: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), DISPLAY.p as u64, DISPLAY.n)
+        if display != 0 as u32 { copy_children(&d, display, REPAIR_NAME, &inner) }
+    }
+    mc_nbt.doc_free(&d)
+    if n > 0 { nbt.nbt_string(&inner, REPAIR_NAME.p as u64, REPAIR_NAME.n, p, n) }
+    var extra: bytes.Bytes = bytes.bytes_new()
+    if bytes.bytes_len(&inner) > 0 {
+        put_head(&extra, nbt.TAG_COMPOUND, DISPLAY.p as u64, DISPLAY.n)
+        bytes.put_raw(&extra, bytes.bytes_ptr(&inner), bytes.bytes_len(&inner))
+        bytes.put_u8(&extra, nbt.TAG_END)
+    }
+    let out: stack.Stack = rewrite(srv, st, DISPLAY, &extra)
+    bytes.bytes_free(&inner)
+    bytes.bytes_free(&extra)
+    return out
+}

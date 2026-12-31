@@ -5,6 +5,11 @@ The one place that knows what an enchantment does (1.20.1). Callers ask here ins
 - `registry.fi`: registry order, max levels, which ones loot can roll.
 - `levels.fi`: the level on a stack, in a hand or summed over the armor.
 - `effects.fi`: protection, weapon damage, sweeping, fortune-free numbers as pure functions.
+- `data.fi` + generated `enchant_table.fi` (`tools/mc/server/stations/gen_enchant_data.sh`): rarity, cost windows,
+  compatibility, what an item takes and what repairs it.
+- `list.fi`: the enchantments of a stack as a list, and writing one back.
+- `table_offers.fi`, `anvil_result.fi`, `grind_result.fi`: enchanting table, anvil and grindstone as the jar computes them.
+  Gate: `tools/mc/server/stations/offers_run.sh`.
 - `attach.fi`: writes an enchantment or a goat horn instrument onto a stack (1.20.1 NBT; a 777 process keeps the stack plain).
 
 Callers: `vitals/damage.fi`, `vitals/dig/`, `mob/combat/player_attack.fi`, `mob/mob_loot.fi`, `item/wear.fi`, `ent/ent_drop.fi`,

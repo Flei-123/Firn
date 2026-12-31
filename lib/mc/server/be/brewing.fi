@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/brewing.fi -- the brewing stand's work per tick (vanilla BrewingStandBlockEntity.serverTick): slots 0..2 bottles,
+// 3 ingredient, 4 blaze powder.
+
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.be.be_access
+import mc.server.be.be_store
+import mc.server.rs.rs_core
+import mc.server.rs.rs_state
+import mc.server.recipes.brewing
+import mc.server.ent.ent_drop
+import mc.server.sv_effects
+
+export { brew_tick, INGREDIENT, FUEL, BREW_TIME, FUEL_LEFT }
+
+const INGREDIENT: usize = 3
+const FUEL: usize = 4
+// data slots; the first two are also the window properties
+const BREW_TIME: usize = 0
+const FUEL_LEFT: usize = 1
+const BREWING_ITEM: usize = 2
+const FUEL_PER_POWDER: i32 = 20
+const BREW_TICKS: i32 = 400
+const BREWED_EVENT: i32 = 1035
+const FLAG_CLIENTS: i32 = 2
+
+fn shrink(st: stack.Stack) -> stack.Stack {
+    return stack.with_count(st, st.count - 1)
+}
+
+fn brewable(srv: *mut sv_state.Server, r: *mut be_store.Record) -> bool {
+    var ingredient: stack.Stack = stack.none()
+    unsafe { ingredient = (*r).items[INGREDIENT] }
+    if stack.is_none(ingredient) || !brewing.is_ingredient(srv, ingredient) { return false }
+    for i in 0..3 {
+        var bottle: stack.Stack = stack.none()
+        unsafe { bottle = (*r).items[i] }
+        if !stack.is_none(bottle) && brewing.has_mix(srv, bottle, ingredient) { return true }
+    }
+    return false
+}
+
+fn refuel(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let powder: stack.Stack = (*r).items[FUEL]
+        if (*r).data[FUEL_LEFT] > 0 || !equip.item_is(srv, powder.item, "blaze_powder") || stack.is_none(powder) { return }
+        (*r).data[FUEL_LEFT] = FUEL_PER_POWDER
+        (*r).items[FUEL] = shrink(powder)
+        be_access.touch(r)
+    }
+}
+
+fn brew(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let ingredient: stack.Stack = (*r).items[INGREDIENT]
+        for i in 0..3 { (*r).items[i] = brewing.mix(srv, ingredient, (*r).items[i]) }
+        var left: stack.Stack = shrink(ingredient)
+        // dragon breath leaves its bottle behind
+        if equip.item_is(srv, ingredient.item, "dragon_breath") {
+            let bottle: stack.Stack = stack.of(equip.item_named(srv, "glass_bottle"), 1)
+            if stack.is_none(left) { left = bottle } else { ent_drop.spawn_at(srv, (*r).x, (*r).y, (*r).z, bottle) }
+        }
+        (*r).items[INGREDIENT] = left
+        sv_effects.effect_event(srv, BREWED_EVENT, (*r).x, (*r).y, (*r).z, 0)
+    }
+}
+
+fn step(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    let ready: bool = brewable(srv, r)
+    unsafe {
+        if (*r).data[BREW_TIME] > 0 {
+            (*r).data[BREW_TIME] = (*r).data[BREW_TIME] - 1
+            if (*r).data[BREW_TIME] == 0 && ready {
+                brew(srv, r)
+                be_access.touch(r)
+            } else if !ready || (*r).items[INGREDIENT].item != (*r).data[BREWING_ITEM] {
+                (*r).data[BREW_TIME] = 0
+            }
+        } else if ready && (*r).data[FUEL_LEFT] > 0 {
+            (*r).data[FUEL_LEFT] = (*r).data[FUEL_LEFT] - 1
+            (*r).data[BREW_TIME] = BREW_TICKS
+            (*r).data[BREWING_ITEM] = (*r).items[INGREDIENT].item
+            be_access.touch(r)
+        }
+    }
+}
+
+// The block shows which of the three places hold a bottle.
+fn show_bottles(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    let names: [str; 3] = ["has_bottle_0", "has_bottle_1", "has_bottle_2"]
+    unsafe {
+        if !(*srv).rs.enabled { return }
+        let before: i32 = sv_blocks.block_get(srv, (*r).x, (*r).y, (*r).z)
+        var state: i32 = before
+        for i in 0..3 { state = rs_state.sset_bool(&(*srv).rs.reg, state, names[i], !stack.is_none((*r).items[i])) }
+        if state != before { rs_core.rs_set(&(*srv).rs, (*r).x, (*r).y, (*r).z, state, FLAG_CLIENTS) }
+    }
+}
+
+fn brew_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    refuel(srv, r)
+    step(srv, r)
+    show_bottles(srv, r)
+}

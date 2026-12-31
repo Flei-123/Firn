@@ -22,6 +22,8 @@ function plainNbt(tag) {
   return JSON.stringify(walk(tag))
 }
 
+const enchantments = (pairs) => pairs.map(([id, lvl]) => ({ id: { type: 'string', value: `minecraft:${id}` }, lvl: { type: 'short', value: lvl } }))
+
 const label = (it) => (it && it.present ? `${data.items[it.itemId].name}*${it.itemCount}${plainNbt(it.nbtData)}` : null)
 
 // listen(client) runs before the first packet: what arrives during login is gone once startBot has resolved.
@@ -61,6 +63,15 @@ function onPacket(bot, d, name) {
   } else if (name === 'set_slot') {
     if (d.windowId === -1 && d.slot === -1) w.cursor = label(d.item)
     else if (d.windowId === w.id) { w.stateId = d.stateId; w.slots[d.slot] = label(d.item) }
+  } else if (name === 'entity_effect') {
+    w.effects = [...(w.effects || []), [d.effectId, d.amplifier, d.duration]]
+  } else if (name === 'experience') {
+    w.level = d.level
+    w.xpTotal = d.totalExperience
+  } else if (name === 'update_health') {
+    w.health = d.health
+  } else if (name === 'world_event') {
+    w.worldEvents = [...(w.worldEvents || []), d.effectId]
   } else if (name === 'craft_progress_bar' && d.windowId === w.id) {
     w.props[d.property] = d.value
   } else if (name === 'block_change') {
@@ -109,9 +120,11 @@ const nbtOf = (tag) => {
   const value = {}
   if (tag.damage !== undefined) value.Damage = { type: 'int', value: tag.damage }
   if (tag.enchantments) {
-    const list = tag.enchantments.map(([id, lvl]) => ({ id: { type: 'string', value: `minecraft:${id}` }, lvl: { type: 'short', value: lvl } }))
-    value.Enchantments = { type: 'list', value: { type: 'compound', value: list } }
+    value.Enchantments = { type: 'list', value: { type: 'compound', value: enchantments(tag.enchantments) } }
   }
+  if (tag.stored) value.StoredEnchantments = { type: 'list', value: { type: 'compound', value: enchantments(tag.stored) } }
+  if (tag.potion) value.Potion = { type: 'string', value: `minecraft:${tag.potion}` }
+  if (tag.repairCost) value.RepairCost = { type: 'int', value: tag.repairCost }
   return { type: 'compound', name: '', value }
 }
 
@@ -126,6 +139,10 @@ function wireOf(c) {
     dig: (location, sequence, status) => c.write('block_dig', { status, location, face: 1, sequence }),
     command: (command) => c.write('chat_command', { command, timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) }),
     closeWindow: (windowId) => c.write('close_window', { windowId }),
+    button: (windowId, id) => c.write('enchant_item', { windowId, enchantment: id }),
+    rename: (name) => c.write('name_item', { name }),
+    beacon: (primary, secondary) => c.write('set_beacon_effect', { primary_effect: primary, secondary_effect: secondary }),
+    useItem: (sequence) => c.write('use_item', { hand: 0, sequence }),
   }
 }
 

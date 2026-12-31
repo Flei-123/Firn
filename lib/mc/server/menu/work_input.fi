@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/work_input.fi -- the client packets only the work windows send: window button, anvil rename, beacon effects.
+
+import std.rt
+import std.bytes
+import mc.mc_sem
+import mc.mc_version
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.item.tag_pool
+import mc.server.menu.menu
+import mc.server.menu.menu_state
+import mc.server.menu.registry
+import mc.server.menu.sync
+import mc.server.menu.types.anvil_menu
+import mc.server.menu.types.beacon_menu
+
+export { button_handle, rename_handle, beacon_handle }
+
+const MAX_NAME_UNITS: i32 = 50
+const JSON_HEAD: str = "{\"text\":\""
+const JSON_TAIL: str = "\"}"
+const HEX: str = "0123456789abcdef"
+
+fn number_field(srv: *mut sv_state.Server, id: i32, name: str, body: *mut bytes.Bytes) -> i32 {
+    var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !sv_send.field_view(srv, mc_version.ST_PLAY, id, name, body, &v) { return 0 - 1 }
+    // one octet in 763, a varint in 777; both are the value itself below 128
+    if v.len == 1 { return rt.ld8(v.data, 0) as i32 }
+    return bytes.get_varint(&v) catch (0 - 1)
+}
+
+fn button_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_ENCHANT_ITEM) { return false }
+    let window: i32 = number_field(srv, id, "windowId", body)
+    let button: i32 = number_field(srv, id, "enchantment", body)
+    unsafe { if window != (*s).win.id { return true } }
+    var m: menu.Menu = menu.menu_empty()
+    registry.build_current(srv, s, &m)
+    let press: fn(*mut sv_state.Server, *mut sv_state.Session, *mut menu.Menu, i32) = m.kind.button
+    press(srv, s, &m, button)
+    sync.push_all(srv, s)
+    return true
+}
+
+fn escaped(out: *mut rt.Buf, c: u8) {
+    if c == 34 as u8 || c == 92 as u8 { rt.buf_push(out, 92 as u8) }
+    rt.buf_push(out, c)
+}
+
+// Vanilla filterText drops control characters, DEL and the section sign (c2 a7); the JSON is what display.Name holds. False when
+// the name is longer than the anvil allows.
+fn name_json(p: u64, n: usize, out: *mut rt.Buf) -> bool {
+    rt.buf_push_bytes(out, JSON_HEAD.p as u64, JSON_HEAD.n)
+    var units: i32 = 0
+    var blank: bool = true
+    var i: usize = 0
+    while i < n {
+        let c: u8 = rt.ld8(p, i)
+        if c == 0xc2 as u8 && i + 1 < n && rt.ld8(p, i + 1) == 0xa7 as u8 {
+            i = i + 2
+        } else {
+            if c >= 32 as u8 && c != 127 as u8 {
+                escaped(out, c)
+                if c != 32 as u8 { blank = false }
+                // UTF-16 units: one per character, two beyond the basic plane
+                if c >= 0xf0 as u8 { units = units + 2 } else if c < 0x80 as u8 || c >= 0xc0 as u8 { units = units + 1 }
+            }
+            i = i + 1
+        }
+    }
+    rt.buf_push_bytes(out, JSON_TAIL.p as u64, JSON_TAIL.n)
+    if blank { out.len = 0 }
+    return units <= MAX_NAME_UNITS
+}
+
+fn rename_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_NAME_ITEM) { return false }
+    unsafe { if (*s).win.kind != menu_state.KIND_ANVIL { return true } }
+    var json: rt.Buf = rt.buf_new()
+    var p: u64 = 0 as u64
+    var n: usize = 0
+    if sv_send.field_text(srv, mc_version.ST_PLAY, id, "name", body, &p, &n) && name_json(p, n, &json) {
+        unsafe { (*s).win.typed = tag_pool.pool_intern(&(*sv_state.srv_root(srv)).tags, json.ptr, json.len) }
+        var m: menu.Menu = menu.menu_empty()
+        registry.build_current(srv, s, &m)
+        let changed: fn(*mut sv_state.Server, *mut sv_state.Session, *mut menu.Menu, i32) = m.kind.changed
+        changed(srv, s, &m, 0)
+        sync.push_all(srv, s)
+    }
+    rt.buf_free(&json)
+    return true
+}
+
+// An absent effect is a false flag, a chosen one a true flag and its registry id.
+fn optional_effect(body: *mut bytes.Bytes) -> i32 {
+    let present: u8 = bytes.get_u8(body) catch 0 as u8
+    if present == 0 as u8 { return 0 }
+    return bytes.get_varint(body) catch 0
+}
+
+fn beacon_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_SET_BEACON_EFFECT) { return false }
+    unsafe { if (*s).win.kind != menu_state.KIND_BEACON { return true } }
+    let primary: i32 = optional_effect(body)
+    let secondary: i32 = optional_effect(body)
+    var m: menu.Menu = menu.menu_empty()
+    registry.build_current(srv, s, &m)
+    beacon_menu.choose(srv, s, &m, primary, secondary)
+    sync.push_all(srv, s)
+    return true
+}

@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipes/loom.fi -- which banner patterns the loom offers and what one application writes into the banner
+// (vanilla LoomMenu). The patterns come from loom_table.
+
+import std.rt
+import std.text
+import std.bytes
+import std.nbt
+import mc.mc_nbt
+import mc.server.sv_state
+import mc.server.item.stack
+import mc.server.item.equip
+import mc.server.item.tag_edit
+import mc.server.recipes.loom_table
+
+export { is_pattern_item, pattern_count, pattern_of, index_of, dye_color, layers, with_pattern }
+
+const NEWLINE: u8 = 10 as u8
+const ENTITY_TAG: str = "BlockEntityTag"
+const PATTERNS: str = "Patterns"
+const DYE_SUFFIX: str = "_dye"
+const BANNER_ID: str = "minecraft:banner"
+// vanilla DyeColor ids
+const DYES: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
+
+// Calls of this walk the whole table, which is seven short rows.
+fn row_at(at: inout usize) -> str {
+    let all: str = loom_table.LOOM_DATA
+    let start: usize = *at
+    var i: usize = start
+    while i < all.n && rt.ld8(all.p as u64, i) != NEWLINE { i = i + 1 }
+    *at = i + 1
+    unsafe { return str { p: all.p + start, n: i - start } }
+}
+
+// Row offered with `item` (0 = no pattern item) and the index of its first pattern word; "" when the item is no pattern item.
+fn row_of(srv: *mut sv_state.Server, item: i32, first: inout i32) -> str {
+    var at: usize = 0
+    while at < loom_table.LOOM_DATA.n {
+        let row: str = row_at(inout at)
+        if item <= 0 && text.field(row, " ", 0) == "N" {
+            *first = 1
+            return row
+        }
+        if item > 0 && text.field(row, " ", 0) == "I" && equip.item_is(srv, item, text.field(row, " ", 1)) {
+            *first = 2
+            return row
+        }
+    }
+    return ""
+}
+
+fn is_pattern_item(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    var first: i32 = 0
+    return !stack.is_none(st) && row_of(srv, st.item, inout first).n > 0
+}
+
+// The hash vanilla stores for choice `k`; empty when out of range.
+fn pattern_of(srv: *mut sv_state.Server, item: i32, k: i32) -> str {
+    var first: i32 = 0
+    let row: str = row_of(srv, item, inout first)
+    if k < 0 || row.n == 0 { return "" }
+    return text.field(row, " ", (first + k) as usize)
+}
+
+fn pattern_count(srv: *mut sv_state.Server, item: i32) -> i32 {
+    var n: i32 = 0
+    while pattern_of(srv, item, n).n > 0 { n = n + 1 }
+    return n
+}
+
+fn index_of(srv: *mut sv_state.Server, item: i32, hash: str) -> i32 {
+    var k: i32 = 0
+    while k < pattern_count(srv, item) {
+        if pattern_of(srv, item, k) == hash { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// -1 for anything that is no dye.
+fn dye_color(srv: *mut sv_state.Server, st: stack.Stack) -> i32 {
+    if stack.is_none(st) { return 0 - 1 }
+    var n: usize = 0
+    let p: u64 = equip.name_of(srv, st.item, &n)
+    if !equip.tail_is(p, n, DYE_SUFFIX) { return 0 - 1 }
+    var k: i32 = 0
+    var color: str = text.field(DYES, " ", 0)
+    while color.n > 0 {
+        if color.n + DYE_SUFFIX.n == n && rt.mem_eq(color.p as u64, p, color.n) { return k }
+        k = k + 1
+        color = text.field(DYES, " ", k as usize)
+    }
+    return 0 - 1
+}
+
+fn child(d: *mut mc_nbt.Doc, node: u32, name: str) -> u32 {
+    return mc_nbt.nbt_get(d, node, name.p as u64, name.n)
+}
+
+fn layers(srv: *mut sv_state.Server, banner: stack.Stack) -> i32 {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var n: i32 = 0
+    if tag_edit.open_tag(srv, banner, &d) {
+        let tag: u32 = child(&d, mc_nbt.doc_root(&d), ENTITY_TAG)
+        if tag != 0 as u32 {
+            let list: u32 = child(&d, tag, PATTERNS)
+            if list != 0 as u32 {
+                var c: u32 = mc_nbt.nbt_first(&d, list)
+                while c != 0 as u32 {
+                    n = n + 1
+                    c = mc_nbt.nbt_next(&d, c)
+                }
+            }
+        }
+    }
+    mc_nbt.doc_free(&d)
+    return n
+}
+
+fn head(out: *mut bytes.Bytes, kind: u8, name: str) {
+    bytes.put_u8(out, kind)
+    bytes.put_u16(out, name.n as u16)
+    bytes.put_raw(out, name.p as u64, name.n)
+}
+
+// The old layers of `tag` followed by the new one.
+fn put_layers(d: *mut mc_nbt.Doc, tag: u32, hash: str, color: i32, count: i32, out: *mut bytes.Bytes) {
+    head(out, nbt.TAG_LIST, PATTERNS)
+    bytes.put_u8(out, nbt.TAG_COMPOUND)
+    bytes.put_i32(out, count + 1)
+    if tag != 0 as u32 && child(d, tag, PATTERNS) != 0 as u32 {
+        var c: u32 = mc_nbt.nbt_first(d, child(d, tag, PATTERNS))
+        while c != 0 as u32 {
+            mc_nbt.doc_write_node(d, c, out)
+            c = mc_nbt.nbt_next(d, c)
+        }
+    }
+    nbt.nbt_string(out, "Pattern".p as u64, 7, hash.p as u64, hash.n)
+    nbt.nbt_int(out, "Color".p as u64, 5, color)
+    nbt.nbt_end(out)
+}
+
+// One banner of the stack with the layer added on top.
+fn with_pattern(srv: *mut sv_state.Server, banner: stack.Stack, hash: str, color: i32) -> stack.Stack {
+    let count: i32 = layers(srv, banner)
+    var extra: bytes.Bytes = bytes.bytes_new()
+    head(&extra, nbt.TAG_COMPOUND, ENTITY_TAG)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var tag: u32 = 0 as u32
+    if tag_edit.open_tag(srv, banner, &d) { tag = child(&d, mc_nbt.doc_root(&d), ENTITY_TAG) }
+    if tag != 0 as u32 { tag_edit.copy_children(&d, tag, "Patterns id", &extra) }
+    put_layers(&d, tag, hash, color, count, &extra)
+    mc_nbt.doc_free(&d)
+    // vanilla names the block entity the data belongs to
+    nbt.nbt_string(&extra, "id".p as u64, 2, BANNER_ID.p as u64, BANNER_ID.n)
+    nbt.nbt_end(&extra)
+    let out: stack.Stack = tag_edit.rewrite(srv, stack.with_count(banner, 1), ENTITY_TAG, &extra)
+    bytes.bytes_free(&extra)
+    return out
+}

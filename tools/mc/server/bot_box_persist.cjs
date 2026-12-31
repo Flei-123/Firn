@@ -6,6 +6,8 @@ const { startBot } = require('./box_wire763.cjs')
 
 // Above the player's head: free in any terrain. A click on air puts the block right there, as in vanilla.
 const CHEST = [2, 3, 0]
+const STAND = [-2, 3, 0]
+const BREW_STARTED_TICKS = 100
 const tool = { damage: 7, enchantments: [['efficiency', 3], ['unbreaking', 2]] }
 
 // Chest window: 0..26 chest, 27..53 main, 54..62 hotbar.
@@ -25,6 +27,27 @@ async function fill(a) {
   await a.sync()
 }
 
+// A running brew: what of it survives the restart.
+async function stations(a, bot, phase) {
+  if (phase === 'write') {
+    await a.give(37, 'brewing_stand', 1)
+    await a.hold(37)
+    await a.use(...STAND)
+    await a.give(37, null)
+    await a.give(13, 'potion', 1, { potion: 'water' })
+    await a.give(14, 'nether_wart', 1)
+    await a.give(15, 'blaze_powder', 1)
+  }
+  await a.use(...STAND)
+  await a.sync()
+  if (phase === 'write') for (const slot of [13, 14, 15]) await a.shift(5 + slot - 9)
+  await a.ticks(BREW_STARTED_TICKS)
+  await a.sync()
+  const brew = { brewing: bot.w.props[0] > 0, fuel: bot.w.props[1] }
+  await a.close()
+  return { brew }
+}
+
 async function main() {
   const phase = process.argv[4]
   const bot = await startBot('KeepBot')
@@ -34,7 +57,9 @@ async function main() {
     await a.use(...CHEST)
     await a.sync()
   }
-  const out = { window: a.window(), block: a.block(...CHEST), ...a.contents(), errors: bot.w.errors }
+  const chest = { window: a.window(), block: a.block(...CHEST), ...a.contents() }
+  await a.close()
+  const out = { ...chest, ...(await stations(a, bot, phase)), errors: bot.w.errors }
   console.log(JSON.stringify(out))
   process.exit(0)
 }

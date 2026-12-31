@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/beacon.fi -- the beacon (vanilla BeaconBlockEntity): pyramid levels, open sky and the effects it gives.
+
+import mc.mc_bdata
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.rs.rs_state
+import mc.server.be.be_store
+import mc.server.vitals.effects.effects
+import mc.server.vitals.effects.effect_state
+
+export { beacon_tick, valid_effect, LEVELS, PRIMARY, SECONDARY }
+
+// data slots, in the order of the window properties
+const LEVELS: usize = 0
+const PRIMARY: usize = 1
+const SECONDARY: usize = 2
+const INTERVAL_TICKS: i64 = 80
+const MAX_LEVELS: i32 = 4
+const RANGE_PER_LEVEL: i32 = 10
+const OPAQUE: i32 = 15
+// ambient, particles and icon, as vanilla's beacon effects
+const EFFECT_BITS: i32 = 7
+const TICKS_PER_SECOND: i32 = 20
+const HALF_PLAYER: f64 = 0.3
+
+// The effect itself when a beacon can give it, else 0 (none).
+fn valid_effect(e: i32) -> i32 {
+    if e == effect_state.SPEED || e == effect_state.HASTE || e == effect_state.RESISTANCE { return e }
+    if e == effect_state.JUMP_BOOST || e == effect_state.STRENGTH || e == effect_state.REGENERATION { return e }
+    return 0
+}
+
+fn base_block(srv: *mut sv_state.Server, state: i32) -> bool {
+    unsafe {
+        let block: i32 = mc_registry.reg_block_of_state(&(*srv).rs.reg, state)
+        let names: [str; 5] = ["iron_block", "gold_block", "diamond_block", "emerald_block", "netherite_block"]
+        for i in 0..5 {
+            if block == rs_state.block_named(&(*srv).rs.reg, names[i]) { return true }
+        }
+        return false
+    }
+}
+
+fn layer_complete(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, radius: i32) -> bool {
+    var dx: i32 = 0 - radius
+    while dx <= radius {
+        var dz: i32 = 0 - radius
+        while dz <= radius {
+            if !base_block(srv, sv_blocks.block_get(srv, x + dx, y, z + dz)) { return false }
+            dz = dz + 1
+        }
+        dx = dx + 1
+    }
+    return true
+}
+
+fn pyramid_levels(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    var levels: i32 = 0
+    while levels < MAX_LEVELS {
+        let below: i32 = y - levels - 1
+        if !sv_blocks.block_in_height(srv, below) || !layer_complete(srv, x, below, z, levels + 1) { break }
+        levels = levels + 1
+    }
+    return levels
+}
+
+// Nothing above may stop all light; bedrock is the one opaque block the beam passes.
+fn open_sky(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let top: i32 = sv_blocks.top_block_y(srv, x, z)
+        let bedrock: i32 = rs_state.block_named(&(*srv).rs.reg, "bedrock")
+        var at: i32 = y + 1
+        while at <= top {
+            let state: i32 = sv_blocks.block_get(srv, x, at, z)
+            if mc_bdata.bd_light_block(&(*srv).rs.facts, state) >= OPAQUE && mc_registry.reg_block_of_state(&(*srv).rs.reg, state) != bedrock {
+                return false
+            }
+            at = at + 1
+        }
+        return true
+    }
+}
+
+// The player's box touches the square of `range` blocks around the beacon, from `range` below it up to the sky.
+fn in_range(s: *mut sv_state.Session, x: i32, y: i32, z: i32, range: i32) -> bool {
+    unsafe {
+        let low_x: f64 = (x - range) as f64
+        let low_z: f64 = (z - range) as f64
+        let width: f64 = (2 * range + 1) as f64
+        return (*s).x + HALF_PLAYER > low_x && (*s).x - HALF_PLAYER < low_x + width
+            && (*s).z + HALF_PLAYER > low_z && (*s).z - HALF_PLAYER < low_z + width && (*s).y + 1.8 > (y - range) as f64
+    }
+}
+
+fn give(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    var levels: i32 = 0
+    var primary: i32 = 0
+    var secondary: i32 = 0
+    unsafe {
+        levels = (*r).data[LEVELS]
+        primary = (*r).data[PRIMARY]
+        secondary = (*r).data[SECONDARY]
+    }
+    if levels == 0 || primary == 0 { return }
+    let full: bool = levels >= MAX_LEVELS
+    var amplifier: i32 = 0
+    if full && primary == secondary { amplifier = 1 }
+    let ticks: i32 = (9 + levels * 2) * TICKS_PER_SECOND
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        i = i + 1
+        unsafe { if !sv_state.session_in(srv, s) || !in_range(s, (*r).x, (*r).y, (*r).z, levels * RANGE_PER_LEVEL + RANGE_PER_LEVEL) { continue } }
+        effects.apply(srv, s, primary, ticks, amplifier, EFFECT_BITS)
+        if full && secondary != 0 && secondary != primary { effects.apply(srv, s, secondary, ticks, 0, EFFECT_BITS) }
+    }
+}
+
+fn beacon_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        if (*srv).game_time % INTERVAL_TICKS != 0 || !(*srv).rs.enabled { return }
+        // as in vanilla a covered beacon keeps its last level but gives nothing
+        if !open_sky(srv, (*r).x, (*r).y, (*r).z) { return }
+        (*r).data[LEVELS] = pyramid_levels(srv, (*r).x, (*r).y, (*r).z)
+    }
+    give(srv, r)
+}
