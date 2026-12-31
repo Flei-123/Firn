@@ -27,6 +27,7 @@ tools/doc/fui_controls.spec.
 | `app_carry.fi` | `rebuild_begin` / `rebuild_end`: focus, hover, drag, fields, scroll position and open list survive a rebuild (`tools/fui/pagecarry_main.fi`) |
 | app_entry | creating text fields and text areas |
 | app_area | height of text areas, growing areas |
+| app_area_touch | finger pan and fling of text areas (the router gesture, `fui.panscroll`) |
 | app_entry_draw | painting a text field |
 | app_text | reading and writing the text of nodes |
 | app_keys | keys and characters from the host |

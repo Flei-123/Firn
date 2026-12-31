@@ -87,7 +87,8 @@ check "the band sprang back (ov = 0)" "[ \"$(field ov)\" = 0 ]"
 check "the offset stays 0" "[ \"$(field v)\" = 0 ]"
 
 echo "== 5. horizontal scroll area =="
-swipe_until h 150 800 757 200 757 300
+# the row of cells sits at 781..816 of 1000 on the gate screen (1080x2400): the vertical area above it ends there
+swipe_until h 150 800 800 200 800 300
 HH=$(field h)
 check "a sideways swipe scrolls the horizontal area (h=$HH > 150)" "[ \"${HH:-0}\" -gt 150 ]"
 check "the vertical area did not move" "[ \"$(field v)\" = 0 ]"
