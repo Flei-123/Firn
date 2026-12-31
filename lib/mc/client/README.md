@@ -1,0 +1,30 @@
+# lib/mc/client — the running game client
+
+Everything `demos/mcplay/main.fi` needs between "connected" and "session ended". `cl_session.run_session` owns the frame loop;
+`cl_ctx.Ctx` is the state of one session and is passed to every function.
+
+| Part | Files |
+|---|---|
+| State | `cl_ctx` (Ctx, end codes), `cl_state` (one field per feature), `cl_gfx` (textures, raster, back end choice) |
+| Session | `cl_session` (loop), `cl_login`, `cl_report` (end lines the gates read), `cl_log`, `cl_env` (settings by environment) |
+| Network | `cl_net` (one packet), `cl_world_net` (chunks, blocks), `cl_health`, `cl_net_reply` |
+| Tick (20 Hz) | `cl_tick`, `cl_dig`, `cl_use`, `cl_options` |
+| Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `cl_shot` |
+| Windows and input | `cl_window` (events, keys), `cl_chat`, `cl_inv_view`, `cl_cont_view`, `cl_trade`, `cl_creative`, `cl_ui_input`, `cl_screen` |
+| Sound | `cl_audio_setup`, `cl_audio` |
+| Scripted runs of the gates | `cl_scripts`, `cl_script_clicks`, `cl_script_cont` |
+
+## Adding a feature
+
+1. New file `cl_<feature>.fi` (more files or a sub folder when it grows) with its own state struct and
+   `fn install(c: *mut cl_ctx.Ctx)`, which calls `cl_feature.features_add` with the hooks it needs:
+   `open` (joined), `reset` (respawn or new dimension), `packet`, `tick`, `world` (3D, after the entities; the back end hides
+   CPU / GL / Vulkan), `hud` (2D, under the open panel), `close`.
+2. One field for its state in `cl_state.State`, one line in `cl_features.features_install`.
+3. A window of its own goes through `cl_screen`: `screen_register` in `install`, `screen_open` / `screen_close` to switch.
+   `cl_screen.panel_open` is the one question "does something take the keys?".
+
+Do not add branches to `cl_net`, `cl_tick` or the three frame files for a new feature; if a hook is missing, add the hook.
+Packets are named in `lib/mc/mc_sem.fi` (all play packets of 1.20.1 are there), fields are read with `mc_pkt_field`.
+
+Tests: `tools/mc/play/*.sh` (list: `play.list`), all build `demos/mcplay/main.fi`.
