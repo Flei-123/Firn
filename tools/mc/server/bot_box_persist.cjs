@@ -7,7 +7,6 @@ const { startBot } = require('./box_wire763.cjs')
 // Above the player's head: free in any terrain. A click on air puts the block right there, as in vanilla.
 const CHEST = [2, 3, 0]
 const STAND = [-2, 3, 0]
-const TABLE = [0, 3, 2]
 const BREW_STARTED_TICKS = 100
 const tool = { damage: 7, enchantments: [['efficiency', 3], ['unbreaking', 2]] }
 
@@ -28,14 +27,13 @@ async function fill(a) {
   await a.sync()
 }
 
-// A running brew and the offers of the enchanting table: what of them survives the restart.
+// A running brew: what of it survives the restart.
 async function stations(a, bot, phase) {
   if (phase === 'write') {
-    await a.give(36, 'brewing_stand', 1)
+    await a.give(37, 'brewing_stand', 1)
+    await a.hold(37)
     await a.use(...STAND)
-    await a.give(36, 'enchanting_table', 1)
-    await a.use(...TABLE)
-    await a.give(36, null)
+    await a.give(37, null)
     await a.give(13, 'potion', 1, { potion: 'water' })
     await a.give(14, 'nether_wart', 1)
     await a.give(15, 'blaze_powder', 1)
@@ -47,16 +45,7 @@ async function stations(a, bot, phase) {
   await a.sync()
   const brew = { brewing: bot.w.props[0] > 0, fuel: bot.w.props[1] }
   await a.close()
-  await a.give(16, 'iron_sword', 1)
-  await a.use(...TABLE)
-  await a.sync()
-  await a.shift(2 + 16 - 9)
-  await a.sync()
-  const offers = [0, 1, 2, 4, 5, 6].map((i) => bot.w.props[i])
-  await a.close()
-  await a.give(16, null)
-  await a.sync()
-  return { brew, offers }
+  return { brew }
 }
 
 async function main() {

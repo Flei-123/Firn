@@ -14,3 +14,4 @@ Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_s
 
 Callers: `menu/` (windows), `sv_block_kinds.fi` (block hooks), `sv_persist.fi` (save). Gates: `tools/mc/server/box_run.sh`,
 `tools/mc/server/box_persist_run.sh` (restart).
+- `beacon.fi`: pyramid levels, open sky and effects of the beacon (gate: `tools/mc/server/stations_run.sh`).

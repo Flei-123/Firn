@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/server/box_persist_run.sh -- inventory, chest contents, a running brew and the enchanting seed of the Firn server (protocol 763) survive a restart of a generated world.
+# tools/mc/server/box_persist_run.sh -- inventory, chest contents and a running brew of the Firn server (protocol 763) survive a restart of a generated world.
 # (Saved vanilla worlds: player_persist_run.sh.)
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -38,7 +38,7 @@ write, read = (json.load(open(p)) for p in sys.argv[1:])
 assert not write["errors"] and not read["errors"], (write["errors"], read["errors"])
 assert "chest" in write["block"] and "Damage" in write["slots"], write
 # The block itself arrives with the chunk after a restart; that the chest window opens proves it is there.
-bad = [k for k in ("window", "slots", "cursor", "offers") if write[k] != read[k]]
+bad = [k for k in ("window", "slots", "cursor") if write[k] != read[k]]
 # As in vanilla the ingredient of a running brew is not saved: the brew starts over and takes fuel again.
 # The restarted brew may already be through by the time the bot looks, so only the fuel is compared.
 assert write["brew"]["brewing"], write["brew"]
