@@ -7,12 +7,14 @@ Mobs that appear and vanish on their own, after vanilla 1.20.1 (`NaturalSpawner`
 - `despawn.fi`: who disappears and who stands still out of range. Caller: `mob_tick.fi`.
 - `spawn_state.fi` (mob caps), `spawn_place.fi` (biome list, room, creation), `spawn_players.fi`.
 - `spawn_rules.fi`: placement and light rules; a species names one in `Species.spawn_rule`.
+- `spawner.fi`: one spawner block per tick (`BaseSpawner`). Caller: `be/be_tick.fi`.
+- `slime_spawn.fi`: slimes on swamp surfaces (moon) and in slime chunks.
 - `spawn_data.fi`: biome lists from `mc_spawndata_vNNN` (`tools/mcgen/mobdata/gen_spawns.py`).
 
 A list entry whose species is not simulated spawns nothing, so the others keep their vanilla share.
 
-Gates: `tools/mc/server/mob_spawn_run.sh` (flat world: night, light, rules, animals, despawn), `mob_populate_run.sh`
+Gates: `tools/mc/server/mob_spawner_run.sh`, `tools/mc/server/mob_spawn_run.sh` (flat world: night, light, rules, animals, despawn), `mob_populate_run.sh`
 (generated world: first animals), `tests/6664_mc_spawndata.fi`.
 
-Missing: spawner block, structure spawn overrides (nether fortress, witch hut, monument, outpost), spawn charges
+Missing: structure spawn overrides (nether fortress, witch hut, monument, outpost), spawn charges
 (soul sand valley, warped forest), patrols, phantoms, wandering trader, unloading of mobs with their chunk.

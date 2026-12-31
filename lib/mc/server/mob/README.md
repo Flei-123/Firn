@@ -18,8 +18,8 @@ Living entities. A mob is an `ent_table.Entity` whose `data` points to a `mob_re
 - Projectiles live next door in `server/proj/`; `tools/mc/server/mob_arms_run.sh` covers them and the armed species.
 
 Species with their own rules: `slime.fi` (also the magma cube; hops with `ai/goal/hop.fi`), `cave_spider.fi`; scenario
-`mobai_run.sh species`.
+`mobai_run.sh species`. `husk.fi` and `stray.fi` derive from zombie and skeleton, `silverfish.fi` comes from spawners.
 
-Not simulated yet: enderman, witch, wolf, rabbit, horse, the other nether mobs; spawner blocks; slimes in swamps; swimming and flying path finding (fish, squid, bat); villager trading,
+Not simulated yet: enderman, witch, wolf, rabbit, horse, the other nether mobs; mob equipment and its drops; swimming and flying path finding (fish, squid, bat); villager trading,
 professions and beds; equipment packets (a skeleton's bow is not drawn by clients); mob sounds; swing animation, attribute packets,
 leads, riding, taming. Mobs are saved in worlds the server generates itself, not in worlds read from a vanilla save.
