@@ -11,6 +11,7 @@
 // 0x80000000 * fade, fade = (clamp((200 - age_ticks) / 200 * 10, 0, 1))^2, input box 2..w-2 x h-14..h-2, popup rows 12 px.
 
 import std.rt
+import mc.mc_chat_look
 import mc.mc_raster
 import mc.mc_hud
 import mc.mc_hud_vfont
@@ -23,7 +24,7 @@ import input.raw
 
 export {
     ChatUi, chatui_new, chatui_free, chat_ui_keys, chat_ui_char, chat_ui_draw, chat_ui_rows, chat_ui_fade, chat_ui_wrap_rows,
-    CK_CONSUMED, CK_SUBMIT, CK_REQUEST, CK_TAB, CHAT_W, ROWS_CLOSED, ROWS_OPEN, FADE_TICKS,
+    CK_CONSUMED, CK_SUBMIT, CK_REQUEST, CK_TAB, CHAT_W, FADE_TICKS,
 }
 
 const CK_CONSUMED: i32 = 1
@@ -31,8 +32,6 @@ const CK_SUBMIT: i32 = 2
 const CK_REQUEST: i32 = 4
 const CK_TAB: i32 = 8
 const CHAT_W: i32 = 320
-const ROWS_CLOSED: i32 = 10
-const ROWS_OPEN: i32 = 20
 const FADE_TICKS: u32 = 200
 const MAX_ROW_SPLITS: usize = 32
 const SC_BACKSPACE: u32 = 14
@@ -48,7 +47,6 @@ const SC_DOWN: u32 = 108
 const SC_PGDN: u32 = 109
 const SC_DELETE: u32 = 111
 const SC_RSHIFT: u32 = 54
-const COL_BG: u32 = 0x80000000
 const COL_POPUP_BG: u32 = 0xD0000000
 const COL_POPUP_SEL: u32 = 0xFF00FFFF
 const COL_POPUP_ITEM: u32 = 0xFFAAAAAA
@@ -64,10 +62,11 @@ struct ChatUi {
     wrap_w: i32,
     max_scroll: i32,
     last_req_ok: bool,
+    look: mc_chat_look.ChatLook,
 }
 
 fn chatui_new() -> ChatUi {
-    return ChatUi { hist: mc_chat_hist.hist_new(), sugg: mc_chat_suggest.sugg_new(), req_text: rt.buf_new(), glyphs: rt.buf_new(), cols: rt.buf_new(), wrap_w: CHAT_W, max_scroll: 0, last_req_ok: false }
+    return ChatUi { hist: mc_chat_hist.hist_new(), sugg: mc_chat_suggest.sugg_new(), req_text: rt.buf_new(), glyphs: rt.buf_new(), cols: rt.buf_new(), wrap_w: CHAT_W, max_scroll: 0, last_req_ok: false, look: mc_chat_look.look_default() }
 }
 
 fn chatui_free(ui: *mut ChatUi) {
@@ -120,6 +119,7 @@ fn history_step(ch: *mut mc_chat.Chat, ui: *mut ChatUi, dir: i32) {
 }
 
 fn wants_request(ch: *mut mc_chat.Chat, ui: *mut ChatUi) -> bool {
+    unsafe { if !(*ui).look.suggestions { return false } }
     let cur: usize = mc_chat.chat_input_cursor(ch)
     if cur == 0 || rt.ld8(mc_chat.chat_input_ptr(ch), 0) != 47 as u8 { return false }
     unsafe { if (*ui).last_req_ok && rt.buf_len(&(*ui).req_text) == cur && rt.mem_eq(rt.buf_ptr(&(*ui).req_text), mc_chat.chat_input_ptr(ch), cur) { return false } }
@@ -176,8 +176,8 @@ fn chat_ui_keys(ch: *mut mc_chat.Chat, ui: *mut ChatUi, kb: *mut mc_keybinds.Key
         if raw.key_pressed(rw, SC_DOWN) {
             if popup_visible(ui) { mc_chat_suggest.sugg_move(&(*ui).sugg, 1) } else { history_step(ch, ui, 1) }
         }
-        if raw.key_pressed(rw, SC_PGUP) { (*ch).scroll = (*ch).scroll + ROWS_OPEN - 1 }
-        if raw.key_pressed(rw, SC_PGDN) { (*ch).scroll = (*ch).scroll - (ROWS_OPEN - 1) }
+        if raw.key_pressed(rw, SC_PGUP) { (*ch).scroll = (*ch).scroll + mc_chat_look.look_rows(&(*ui).look, true) - 1 }
+        if raw.key_pressed(rw, SC_PGDN) { (*ch).scroll = (*ch).scroll - (mc_chat_look.look_rows(&(*ui).look, true) - 1) }
         var wheel: i64 = raw.wheel_y(rw)
         if wheel > 1 as i64 { wheel = 1 as i64 }
         if wheel < (0 - 1) as i64 { wheel = (0 - 1) as i64 }
@@ -257,8 +257,10 @@ fn chat_ui_rows(ch: *mut mc_chat.Chat, wrap_w: i32) -> i32 {
 
 fn draw_lines(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, s: i32, now: u64, ybot: i32) {
     unsafe {
-        var budget: i32 = ROWS_CLOSED
-        if (*ch).open { budget = ROWS_OPEN }
+        if (*ui).look.hidden { return }
+        var budget: i32 = mc_chat_look.look_rows(&(*ui).look, (*ch).open)
+        let row_h: i32 = 9 * (100 + (*ui).look.spacing) / 100
+        let background: u32 = mc_chat_look.look_background(&(*ui).look)
         let now32: u32 = (now & 4294967295 as u64) as u32
         let wrap_w: i32 = (*ui).wrap_w
         var starts: [u64; 32] = [0 as u64; 32]
@@ -280,9 +282,11 @@ fn draw_lines(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
                     let from: usize = rt.ld64((&starts[0]) as u64, row as usize) as usize
                     var to: usize = len
                     if (row as usize) + 1 < nrows { to = rt.ld64((&starts[0]) as u64, (row as usize) + 1) as usize }
-                    mc_hud.hud_rect(r, 0, (y - 9) * s, (wrap_w + 8) * s, 9 * s, mc_hud_vfont.vtext_colour_alpha(COL_BG, alpha))
-                    mc_hud_vfont.vtext_line(r, 4 * s, (y - 8) * s, s, alpha, mc_chat.chat_line_ptr(ch, k), mc_chat.chat_line_colors_ptr(ch, k), mc_chat.chat_line_flags_ptr(ch, k), from, to, true, now32 / 50 as u32)
-                    y = y - 9
+                    mc_hud.hud_rect(r, 0, (y - row_h) * s, (wrap_w + 8) * s, row_h * s, mc_hud_vfont.vtext_colour_alpha(background, alpha))
+                    var colors: u64 = 0 as u64
+                    if (*ui).look.colors { colors = mc_chat.chat_line_colors_ptr(ch, k) }
+                    mc_hud_vfont.vtext_line(r, 4 * s, (y - 8) * s, s, mc_chat_look.look_text_alpha(&(*ui).look, alpha), mc_chat.chat_line_ptr(ch, k), colors, mc_chat.chat_line_flags_ptr(ch, k), from, to, true, now32 / 50 as u32)
+                    y = y - row_h
                     budget = budget - 1
                 }
                 row = row - 1
@@ -294,7 +298,7 @@ fn draw_lines(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
 
 fn draw_input(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, s: i32, now: u64, sw: i32, sh: i32) {
     unsafe {
-        mc_hud.hud_rect(r, 2 * s, (sh - 14) * s, (sw - 4) * s, 12 * s, COL_BG)
+        mc_hud.hud_rect(r, 2 * s, (sh - 14) * s, (sw - 4) * s, 12 * s, mc_chat_look.look_background(&(*ui).look))
         rt.buf_clear(&(*ui).glyphs)
         var cur_g: usize = 0
         mc_fontmap.fontmap_utf8_to_glyphs(mc_chat.chat_input_ptr(ch), mc_chat.chat_input_len(ch), &(*ui).glyphs, mc_chat.chat_input_cursor(ch), &cur_g)
@@ -378,13 +382,13 @@ fn chat_ui_draw(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster
     unsafe {
         let sw: i32 = (*r).w / s
         let sh: i32 = (*r).h / s
-        var wrap_w: i32 = CHAT_W
+        var wrap_w: i32 = (*ui).look.width
         if wrap_w > sw - 8 { wrap_w = sw - 8 }
         if wrap_w < 40 { return }
         (*ui).wrap_w = wrap_w
         draw_action(ch, ui, r, s, now, sw, sh)
         if (*ch).open {
-            var ms: i32 = chat_ui_rows(ch, wrap_w) - ROWS_OPEN
+            var ms: i32 = chat_ui_rows(ch, wrap_w) - mc_chat_look.look_rows(&(*ui).look, true)
             if ms < 0 { ms = 0 }
             (*ui).max_scroll = ms
             if (*ch).scroll > ms { (*ch).scroll = ms }
