@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/plat/fontfile.fi -- the one way an installed font file becomes a font set. The file is mapped, not copied:
-// only the pages the text engine touches take memory (a colour emoji face is over 10 MB, most screens need none
-// of it). Callers: plat.fontpick, plat.sysfont, plat.uifallback, the Android plat.uifont.
-// A mapping relies on fonts being replaced by rename; truncating a mapped file in place would fault.
+// lib/plat/fontfile.fi -- the one way an installed font file becomes a font set. A system font is mapped, not
+// copied: only the pages the text engine touches take memory (a colour emoji face is over 10 MB, most screens need
+// none of it). Callers: plat.fontpick, plat.sysfont, plat.uifallback, the Android plat.uifont.
+// WHY the path decides: a mapped file that is later cut short in place faults the reader (SIGBUS). Package
+// managers replace system fonts by rename, which is safe; a user overwriting an own font with `cp` cuts it short,
+// so only fonts in system directories are mapped. Windows refuses to shorten a mapped file, so any drive path is.
+// No stat call: `statx` kills the process on Android 10 (seccomp), and `struct stat` differs per architecture.
 
 import std.rt
 import font.metrics
@@ -31,6 +34,24 @@ fn parse(addr: i64, len: i64, fs: *mut metrics.FontSet) -> bool {
     }
 }
 
+fn starts_with(path: u64, prefix: str) -> bool {
+    var i: usize = 0
+    unsafe {
+        while i < prefix.n {
+            if *((path + i as u64) as *mut u8) != *((prefix.p as u64 + i as u64) as *mut u8) { return false }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+// `/usr/local` is left out: its fonts are copied there by hand.
+fn safe_to_map(path: u64) -> bool {
+    if starts_with(path, "/system/") || starts_with(path, "/product/") { return true }
+    if starts_with(path, "/usr/") { return !starts_with(path, "/usr/local/") }
+    unsafe { return *(path as *mut u8) != 0 && *((path + 1) as *mut u8) == ':' as u8 }
+}
+
 // Hosts without file mappings answer with an error; the file is then read as a whole.
 fn read_copy(path: u64, fs: *mut metrics.FontSet) -> bool {
     var data: rt.Buf = rt.buf_new()
@@ -55,6 +76,7 @@ fn if_read(path: u64, data: *mut rt.Buf) -> usize {
 
 // Loads the TrueType file at the NUL-terminated `path` into `fs`. False = unreadable, too small/big, or not a font.
 fn load(path: u64, fs: *mut metrics.FontSet) -> bool {
+    if !safe_to_map(path) { return read_copy(path, fs) }
     let fd: i64 = syscall(SYS_OPEN, path as i64, 0, 0, 0, 0, 0)
     if fd < 0 { return false }
     let len: i64 = syscall(SYS_LSEEK, fd, 0, SEEK_END, 0, 0, 0)
