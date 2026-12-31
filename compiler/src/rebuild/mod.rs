@@ -37,11 +37,15 @@ pub(crate) fn can_follow(opts: &Options) -> bool {
 
 /// `None`: only a full build can follow the edit.
 pub(crate) fn follow(edited: &Edited) -> Option<Outcome> {
+    let mut stage = crate::timings::StageClock::new();
     let translated = edited.translate().and_then(|t| match t {
         Translation::Failed(code) => Ok(Outcome::Failed(code)),
         Translation::Done(mut renewed) => {
+            stage.mark("recheck changed functions");
             let kept = kept::load(&edited.slot).ok_or("there is no program of a full build")?;
+            stage.mark("load kept program");
             let module = merge::merge(kept, &mut renewed, edited.opts)?;
+            stage.mark("merge program");
             edited.accept(&renewed);
             Ok(Outcome::Done(module))
         }

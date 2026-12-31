@@ -36,33 +36,44 @@ fn jumps_out(part: &Asm, start: u64) -> Vec<(u64, &str)> {
     found
 }
 
-/// The parts that must not stay folded.
-pub(super) fn within_reach(parts: &[Asm]) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(parts.len());
+/// The text length of every part in the longest form, and where it then starts.
+fn starts(parts: &[Asm]) -> Vec<u64> {
+    let lengths = crate::parfn::map_slice(parts, |part| part.pieces[SEC_TEXT].iter().map(longest).sum::<u64>());
     let mut end = 0;
-    for part in parts {
-        starts.push(end);
-        end += part.pieces[SEC_TEXT].iter().map(longest).sum::<u64>();
-    }
-    let jumps: Vec<Vec<(u64, &str)>> = parts.iter().zip(&starts).map(|(p, s)| jumps_out(p, *s)).collect();
-    let wanted: HashSet<&str> = jumps.iter().flatten().map(|j| j.1).collect();
-    let mut places: HashMap<&str, u64> = HashMap::default();
-    for (part, start) in parts.iter().zip(&starts) {
-        let mut at = *start;
-        for p in &part.pieces[SEC_TEXT] {
-            match p {
-                Piece::Label { name } if wanted.contains(name.as_str()) => {
-                    places.insert(name, at);
-                }
-                Piece::Run(run) => {
-                    let labels = run.labels.iter().filter(|l| wanted.contains(l.0.as_str()));
-                    places.extend(labels.map(|(name, off)| (name.as_str(), at + *off as u64)));
-                }
-                _ => {}
+    let start = |length| {
+        let at = end;
+        end += length;
+        at
+    };
+    lengths.into_iter().map(start).collect()
+}
+
+/// Offset of every label of `part` that some jump asks for.
+fn places_in<'a>(part: &'a Asm, start: u64, wanted: &HashSet<&str>) -> Vec<(&'a str, u64)> {
+    let mut found = Vec::new();
+    let mut at = start;
+    for p in &part.pieces[SEC_TEXT] {
+        match p {
+            Piece::Label { name } if wanted.contains(name.as_str()) => found.push((name.as_str(), at)),
+            Piece::Run(run) => {
+                let labels = run.labels.iter().filter(|l| wanted.contains(l.0.as_str()));
+                found.extend(labels.map(|(name, off)| (name.as_str(), at + *off as u64)));
             }
-            at += longest(p);
+            _ => {}
         }
+        at += longest(p);
     }
+    found
+}
+
+/// The parts that must not stay folded. Every build looks at every function
+/// here, so the walks over the parts run on several threads.
+pub(super) fn within_reach(parts: &[Asm]) -> Vec<usize> {
+    let placed: Vec<(&Asm, u64)> = parts.iter().zip(starts(parts)).collect();
+    let jumps: Vec<Vec<(u64, &str)>> = crate::parfn::map_slice(&placed, |&(part, start)| jumps_out(part, start));
+    let wanted: HashSet<&str> = jumps.iter().flatten().map(|j| j.1).collect();
+    let labels = crate::parfn::map_slice(&placed, |&(part, start)| places_in(part, start, &wanted));
+    let places: HashMap<&str, u64> = labels.into_iter().flatten().collect();
     let near = |&(from, target): &(u64, &str)| places.get(target).is_some_and(|to| to.abs_diff(from) <= REACH);
     (0..parts.len()).filter(|&k| jumps[k].iter().any(near)).collect()
 }

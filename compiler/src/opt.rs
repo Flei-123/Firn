@@ -658,13 +658,14 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
     // works on bodies that are already simplified.
     optimize_batch(&mut m.funcs, None, &mut st, cfg, &mut clk);
     let mut settled = settled_after_full(&m.funcs);
+    stage.mark("first batch");
     // Only now: before the first batch every parameter is stored in its slot.
     crate::nocapture::install(m);
     // The first batch ran without the table: these go round once more.
-    for (s, f) in settled.iter_mut().zip(&m.funcs) {
-        *s = *s && !crate::nocapture::sharpens(f);
+    for (s, sharp) in settled.iter_mut().zip(crate::nocapture::sharpened(&m.funcs)) {
+        *s = *s && !sharp;
     }
-    stage.mark("first batch");
+    stage.mark("nocapture table");
     // Round EINBETTEN -- the explicit will first. It holds on every level;
     // the size rule below only on `release-*`. If both run, the second pass
     // finds the requested sites already done.
@@ -775,6 +776,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
     if cfg.runs("promote") && std::env::var_os("FIRN_NO_PROMOTE").is_none() {
         let t = std::time::Instant::now();
         let nounmap = crate::promote::nounmap_functions(m);
+        stage.mark("nounmap table");
         let trace = std::env::var_os("FIRN_PROMOTE_TRACE").is_some();
         if trace {
             eprintln!("promote: nounmap summary {:.1} ms, {} of {} functions", t.elapsed().as_secs_f64() * 1000.0, nounmap.len(), m.funcs.len());

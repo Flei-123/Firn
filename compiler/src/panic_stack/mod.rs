@@ -78,6 +78,8 @@ pub(crate) fn split<'a>(out: &mut String, start: usize, ends: &[usize], funcs: V
 /// Writes the functions (all of the object, in one section) to `out` and
 /// returns the table, or `None` when this program has no panic to trace.
 pub(crate) fn write(out: &mut String, code: &[Code], arch: Arch) -> Option<Stack> {
+    // Tens of megabytes go in: growing the buffer step by step would copy them again.
+    out.reserve(code.iter().map(|c| c.text.len()).sum());
     let stack = if wanted() { trace(out, code, arch) } else { None };
     if stack.is_none() {
         // COFF gets no line table: the positions were only meant for the stack table.
