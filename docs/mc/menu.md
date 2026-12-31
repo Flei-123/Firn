@@ -20,3 +20,10 @@
 - A: `menu_dump` renders the title at 854x480, 640x360, 1280x720; `layout_check.py` compares button borders and the language icon with `widgets.png` from the jar (counter probe: a 1 px shifted layout must fail).
 - B: Xvfb window: title layout, Multiplayer, Add Server, typed address, ping text drawn, select, Join Server against the official 1.20.1 server; cfg keeps the entry.
 - C: Quit Game exits 0 without connecting.
+
+## Options
+
+The pages of the title menu and the pause menu are built from one table (`lib/mc/options/`, see its README). Listed pages: video, music and
+sounds, controls (mouse, key binds), chat, accessibility, skin, online, language, telemetry, credits. Only options the client
+acts on are shown; vanilla options without a counterpart here (graphics mode, clouds, view bobbing, entity distance, ...) are absent.
+Gate: `tools/mc/menu/run_options.sh`.

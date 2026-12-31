@@ -69,11 +69,13 @@ if [ -n "$WP" ]; then
   check "$WP" options
   click "$WP" 408 76
   click "$WP" 586 172
+  click "$WP" 586 76
   check "$WP" controls
   click "$WP" 440 132
   xdotool key --window "$WP" j; sleep 1
   check "$WP" controls
   click "$WP" 586 442
+  click "$WP" 426 436
   click "$WP" 426 436
   click "$WP" 426 156
   sleep 2
