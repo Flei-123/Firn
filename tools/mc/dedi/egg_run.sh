@@ -4,8 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$REPO/lib"
 EGG=deploy/pterodactyl/egg-firn-minecraft-server.json
 W=$(mktemp -d)

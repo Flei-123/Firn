@@ -29,6 +29,8 @@ from PIL import Image, ImageFont, ImageDraw
 from fontTools.ttLib import TTFont
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
 LINE = "Hamburgefonstiv Quick fox AVATAR Tofu ry"
 X0, BASE = 40, 60
 SIZES = [13, 16, 24]
@@ -40,10 +42,8 @@ PAIRS = [((0, 0, 0), (255, 255, 255)),        # black on white
 def build(tmp):
     exe = os.path.join(tmp, "textbench")
     env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"))
-    firnc = os.environ.get("FIRNC", os.path.join(ROOT, "compiler/target/release/firnc"))
-    if not os.path.exists(firnc):  # a worktree shares the compiler of /root/firn
-        firnc = "/root/firn/compiler/target/release/firnc"
-    subprocess.check_call([firnc, "--opt-level=release-fast", "-o", exe,
+    compiler = firnc.firnc()
+    subprocess.check_call([compiler, "--opt-level=release-fast", "-o", exe,
                            os.path.join(ROOT, "tools/fui/textbench_main.fi")], env=env)
     return exe
 

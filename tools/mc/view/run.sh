@@ -8,8 +8,7 @@
 # Prints `RESULT mc-view: ok`. Env: MC_SEED (4242) MC_VIEW (7) MC_SETTLE (4000) MC_YAW (0) MC_PITCH (20) MCVIEW_PNG_OUT (copy target)
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 MODE=${1:-both}
 W=$(mktemp -d)

@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../../.."
 TOOLS=$(pwd)/tools/mc/server
 JAR=${JAR:-/root/.w5/jars/server-26.3.jar}
 JAVA=${JAVA:-/root/tools/jdk25/bin/java}
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 BREAD_ID=1067
 HOTBAR=36

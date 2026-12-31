@@ -3,7 +3,7 @@
 # Usage: FIRNLIB=<wt>/lib bash tools/vspy/check_sys.sh   (needs firnc built; timestamps masked for 18)
 set -u
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. tools/testkit/firnc.sh
 export FIRNLIB=${FIRNLIB:-$PWD/lib}
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT

@@ -14,8 +14,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$REPO/lib"
 CACHE=${SAVE_CACHE:-/root/.w5/savetest}
 JARS=${MC_JARS:-/root/.w5/jars}

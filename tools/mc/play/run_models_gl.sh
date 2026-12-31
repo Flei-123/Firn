@@ -10,8 +10,7 @@
 # Prints `RESULT mc-play-models-gl: ok|FAIL`. Env: FIRNC, MODELS_KEEP_DIR, MODELS_RUN_S (30), MODELS_GL_MIN_DB (34), MODELS_GL_ONLY=gl|vk. Start it via heavy (java server).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${MODELS_KEEP_DIR:-}" ] && { mkdir -p "$MODELS_KEEP_DIR"; cp "$W"/*.out "$W"/*.png "$W"/pack.zip "$W/server.log" "$MODELS_KEEP_DIR"/ 2>/dev/null; }; }

@@ -4,8 +4,8 @@
 # patterned tiles structurally; three build stages must write identical files. Prints build times.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${1:-${FIRNC:-compiler/target/release/firnc}}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+FIRNC=${1:-${FIRNC:-}}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 MCD=${MC_DATA:-/root/firn/tools/mcserver/node_modules/minecraft-data/minecraft-data/data}
 W=$(mktemp -d)

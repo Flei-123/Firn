@@ -4,8 +4,7 @@
 # Usage: bash tools/sounds/run.sh        (--update rewrites tools/sounds/ref/*.sha256 after an intended sound change)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 export FIRNLIB="$(pwd)/lib"

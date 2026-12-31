@@ -3,7 +3,7 @@
 # usage: [OPT=release-fast|release-safe|dev] pack.sh <out dir> [app ...]     default apps: flei settings notes dash chat form
 set -u
 R=$(cd "$(dirname "$0")/../../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$R/tools/testkit/firnc.sh"
 OPT=${OPT:-release-fast}
 OUT=${1:?out dir}
 shift

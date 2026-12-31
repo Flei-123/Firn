@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$R/tools/testkit/firnc.sh"
 D=$(mktemp -d)
 export WINEPREFIX=$D/wp WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=d"
 XPID=""

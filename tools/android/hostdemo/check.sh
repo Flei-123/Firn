@@ -24,8 +24,7 @@ SERVER_LOG=$WORK/server.log
 SERVER_PID=""
 EMU_OWNED=0
 export FIRNLIB=${FIRNLIB:-$ROOT/lib}
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNC
 
 cleanup() {

@@ -3,8 +3,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../../.."
 ROOT=$(pwd)
 PROTO=${DIM_PROTO:-763}
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB="$ROOT/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 JAVA=java

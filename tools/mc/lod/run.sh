@@ -4,8 +4,7 @@
 # `tools/mc/lod/run.sh --bench` also measures triangles / bytes for view distance 8 / 16 / 32 with and without LOD (RESULT lines).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 if [ "${1:-}" = "--bench" ]; then
     W=$(mktemp -d); trap 'rm -rf "$W"' EXIT

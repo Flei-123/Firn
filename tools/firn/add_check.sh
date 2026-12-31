@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 FIRN=$ROOT/tools/firn/firn
 export FIRN_ROOT=$ROOT FIRNLIB=$ROOT/lib
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNC
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT

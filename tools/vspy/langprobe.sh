@@ -3,7 +3,7 @@
 #   bash tools/vspy/langprobe.sh [--msg] file.fi|file.probe...
 # OK  = compiled and ran (first stdout line shown); ERR = firnc message (first 2 lines, --msg: all 6).
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB=${FIRNLIB:-$ROOT/lib}
 full=0; [ "$1" = "--msg" ] && { full=1; shift; }
 D=$(mktemp -d "${TMPDIR:-/tmp}/langprobe.XXXXXX"); trap 'rm -rf "$D"' EXIT

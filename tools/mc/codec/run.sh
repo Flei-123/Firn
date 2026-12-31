@@ -11,8 +11,7 @@
 #  * counter-check: a Firn build with a WRONG key must make the echo test fail.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT

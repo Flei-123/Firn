@@ -7,8 +7,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../../.."
 VER=${1:?version}
 PROTO=${2:?protocol}
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 VIEW=${MC_VIEW:-4}
 W=$(mktemp -d); SRV_PID=""; XV_PID=""

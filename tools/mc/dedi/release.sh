@@ -2,8 +2,7 @@
 # tools/mc/dedi/release.sh -- builds firnmc-server (Linux + Windows, release-fast) and publishes to /srv/store/firnmc-server/<id>/ and latest/.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 STORE=${STORE:-/srv/store/firnmc-server}
 ID=$(date +%Y%m%d-%H%M)-$(git rev-parse --short HEAD)

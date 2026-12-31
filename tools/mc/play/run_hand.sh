@@ -2,8 +2,7 @@
 # tools/mc/play/run_crack.sh -- player model: third person self + remote player, first person hand, screenshots.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""; PP=""
 cleanup() { exec 3>&- 2>/dev/null; [ -n "${BOT_PID:-}" ] && kill "$BOT_PID" 2>/dev/null; [ -n "${XV2_PID:-}" ] && kill "$XV2_PID" 2>/dev/null; [ "${HAND_WINE:-0}" = 1 ] && WINEPREFIX="$W/wp" wineserver -k 2>/dev/null; [ -n "${MCPLAY_KEEP_DIR:-}" ] && { mkdir -p "$MCPLAY_KEEP_DIR"; cp "$W"/*.out "$W"/*.png "$W"/server.log "$MCPLAY_KEEP_DIR"/ 2>/dev/null; }; [ -n "$PP" ] && kill "$PP" 2>/dev/null; [ -n "$XV_PID" ] && kill "$XV_PID" 2>/dev/null; [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null && sleep 1 && kill -9 "$SRV_PID" 2>/dev/null; rm -rf "$W"; }

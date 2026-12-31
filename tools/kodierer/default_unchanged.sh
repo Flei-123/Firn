@@ -10,7 +10,7 @@
 # Usage: bash tools/kodierer/default_unchanged.sh [old-firnc] [pattern]
 set -u
 cd "$(dirname "$0")/../.."
-OLD="${1:-/root/firn/compiler/target/release/firnc}"
+OLD=${1:?usage: default_unchanged.sh <old firnc> ...}
 NEW="compiler/target/release/firnc"
 PATTERN="${2:-tests/*.fi}"
 export FIRNLIB="$(pwd)/lib"

@@ -4,8 +4,7 @@
 # Prints `RESULT mc-play-startmouse: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); XV_PID=""; MP_PID=""
 cleanup() { [ -n "$MP_PID" ] && kill "$MP_PID" 2>/dev/null; [ -n "$XV_PID" ] && kill "$XV_PID" 2>/dev/null; rm -rf "$W"; }

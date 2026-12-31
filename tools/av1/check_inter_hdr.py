@@ -6,7 +6,9 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-FIRNC = os.environ.get("FIRNC", "/root/firn/compiler/target/release/firnc")
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
+FIRNC = firnc.firnc()
 
 VARIANTS = {
     "lag0": ("testsrc2=s=128x96:r=10", 6, "-lag-in-frames 0", ""),

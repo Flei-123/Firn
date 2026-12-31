@@ -6,8 +6,7 @@
 # Env: MC_VERSION, FIRNC, SLOW_HOLD_S (4), SLOW_RUN_S (22). Start it via heavy (java server).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${SLOW_KEEP_DIR:-}" ] && { mkdir -p "$SLOW_KEEP_DIR"; cp "$W"/*.out "$W"/*.pos "$W/server.log" "$SLOW_KEEP_DIR"/ 2>/dev/null; }; }

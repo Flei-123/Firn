@@ -17,8 +17,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 TOOL=${ORIENTSTORE_TOOL:-}
 if [ -z "$TOOL" ]; then
     for c in /root/orientstore-wt-apps/werkzeug/store /root/orientstore/werkzeug/store; do

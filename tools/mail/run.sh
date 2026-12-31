@@ -5,7 +5,7 @@
 # builder output read back by Python). All four build levels. Exit 0 = 0 differences, 0 crashes.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=compiler/target/release/firnc; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-mail.XXXXXX"); trap 'rm -rf "$W"' EXIT
 ERR=0

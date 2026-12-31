@@ -2,7 +2,9 @@
 import array, math, os, random, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-FIRNC = os.environ.get("FIRNC", "/root/firn/compiler/target/release/firnc")
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
+FIRNC = firnc.firnc()
 CASES = [
     ("wav", "pcm_s16le", "wav", 44100, 2, 0), ("wav", "pcm_u8", "wav", 8000, 1, 0), ("wav", "pcm_s24le", "wav", 48000, 2, 0),
     ("wav", "pcm_f32le", "wav", 32000, 1, 0), ("flac", "flac", "flac", 44100, 2, 0), ("flac", "flac", "flac", 22050, 1, 0),

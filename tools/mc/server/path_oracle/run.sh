@@ -8,7 +8,7 @@ CASES=${1:-600}
 SEED=${2:-1}
 JARS=${MC_JARS:-/root/.w5/jars}
 JDK25=${JDK25:-/root/tools/jdk25}
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 HERE=tools/mc/server/path_oracle
 W=$(mktemp -d)

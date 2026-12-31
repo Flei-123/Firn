@@ -2,7 +2,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB=$ROOT/lib
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
