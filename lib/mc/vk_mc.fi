@@ -40,6 +40,7 @@ import gpu.vk_desc
 import gpu.vk_frame
 import gpu.vk_shaders
 import gpu.vk_life
+import gpu.vk_quad
 
 export {
     VkBackend, vkbe_open, vkbe_open_cache, vkbe_on_rebuild, vkbe_close, vkbe_backend, vkbe_set_fog, vkbe_set_light, vkbe_resize, vkbe_device_name, vkbe_is_cpu,
@@ -126,6 +127,7 @@ struct VkBackend {
     pipe_clear: vk_desc.VPipe,
     pipe_hud: vk_desc.VPipe,
     pipe_ent: vk_desc.VPipe,
+    quads: vk_quad.VkQuad, // b.draw_quads (optional: a failed build only disables quads)
     pipe_mod_op: vk_desc.VPipe, // MESH_MODEL / MESH_MODEL_T pass (optional: a failed build only disables model quads)
     pipe_mod_tr: vk_desc.VPipe,
     mcls: i32, // class of the NEXT mesh_upload (mesh_class): 2 = MESH_MODEL, 3 = MESH_MODEL_T
@@ -205,7 +207,7 @@ fn blank() -> VkBackend {
     return VkBackend { ok: false, step: 0, v: vk.vk_new(), x: vk_mem.x_new(),
         fr: vk_frame.Frames { ok: false, pool: 0, n: 0, w: 0, icmd: 0, ifence: 0, serial: 0, done: 0, tpending: false },
         d: vk_desc.desc_none(), life: vk_life.life_new(), cache_path: "", base: 0, nslice: 0, slice_off: 0, ubo_over: 0, dirty: true,
-        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), orders: vk_mc_order.ord_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
+        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), quads: vk_quad.quad_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), orders: vk_mc_order.ord_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
         fs: [fslot_none(); 2], atlas: vk_mem.img_none(), ash: mc_atlas_shadow.shadow_new(), alayers: 0, atlas_tiles_sent: 0 as u64, tile: 0, layers_lost: 0, meshes: 0, mcap: 0, live: 0, dfr: 0, dcap: 0,
         dn: 0, cur: 0, next: 0, in_frame: false, has_last: false, last: 0, trec: false, readback: true, lost: false, inject_lost: false, trans: false,
         cx: 0.0, cy: 0.0, cz: 0.0, fade_a: 64.0, fade_inv: 0.0, day: 256.0, tr: 256.0, tg: 256.0, tb: 256.0, fog_on: false,
@@ -295,6 +297,7 @@ fn targets_make(b: *mut VkBackend) -> bool {
                     return false
                 }
                 vk_desc.desc_write_ubo(&(*b).x, &(*b).d, i, (*b).fs[i].ubo.buf, vk_shaders.FRAME_SIZE as u64)
+                vk_quad.quad_bind_ubo(&(*b).quads, &(*b).x, i, (*b).fs[i].ubo.buf)
             }
             (*b).fs[i].dyn = vk_mem.buf_make(&(*b).x, DYN_BYTES, vk_mem.U_VERTEX | vk_mem.U_INDEX, vk_mem.MEM_STAGING)
             if !(*b).fs[i].dyn.ok {
@@ -449,6 +452,7 @@ fn vkbe_open_win_v(b: *mut VkBackend, w: i32, h: i32, cache_path: str, xid: u64,
         msp.blend = vk_desc.BLEND_ALPHA
         msp.wmask = 7 as u32
         (*b).pipe_mod_tr = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &msp)
+        vk_quad.quad_open(&(*b).quads, &(*b).x, (*b).v.cache, (*b).rp, (*b).playout, NFR)
         (*b).cube = vk_mem.buf_make(&(*b).x, CUBE_BYTES, vk_mem.U_VERTEX | vk_mem.U_INDEX, vk_mem.MEM_STAGING)
         if (*b).cube.ok { cube_fill((*b).cube.ptr) }
         if !(*b).pipe_op.ok || !(*b).pipe_tr.ok || !(*b).pipe_sky.ok || !(*b).pipe_tint.ok || !(*b).pipe_hud.ok || !(*b).pipe_hud_inv.ok || !(*b).pipe_ent.ok || !(*b).cube.ok {
@@ -1621,6 +1625,37 @@ fn be_ents(o: u64, recs: u64, n: usize) -> u64 {
     }
 }
 
+// b.upload_sheet / b.draw_quads: see gpu.vk_quad.
+fn be_sheet(o: u64, px: u64, w: i32, h: i32) {
+    unsafe {
+        let b: *mut VkBackend = o as *mut VkBackend
+        if (*b).ok { vk_quad.quad_upload(&(*b).quads, &(*b).x, &(*b).fr, px, w, h) }
+    }
+}
+
+fn be_quads(o: u64, recs: u64, n: usize, mode: u32) -> u64 {
+    unsafe {
+        let b: *mut VkBackend = o as *mut VkBackend
+        if !(*b).ok || !(*b).in_frame || n == 0 || !vk_quad.quad_ready(&(*b).quads) { return 0 as u64 }
+        let off: u64 = dyn_alloc(b, (n * vk_quad.INST_BYTES) as u64)
+        if off == 0xFFFFFFFFFFFFFFFF as u64 { return 0 as u64 }
+        vk_quad.quad_pack((*b).fs[(*b).cur].dyn.ptr + off, recs, n, (*b).cx, (*b).cy, (*b).cz)
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        let trans: bool = (*b).trans
+        (*b).trans = mode != mc_backend.QUADS_CUT
+        bake(b, cmd)
+        let slice: u64 = (((*b).nslice - 1) * UBO_STRIDE) as u64
+        vk_quad.quad_record(&(*b).quads, &(*b).x, cmd, (*b).playout, (*b).cur, slice, (*b).fs[(*b).cur].dyn.buf, off, n, mode)
+        // the quad pipeline and set replaced the bound ones: the next voxel draw binds its own again
+        (*b).trans = trans
+        (*b).bound = 0 as u64
+        (*b).dirty = true
+        (*b).draws = (*b).draws + 1 as u64
+        (*b).tris = (*b).tris + (2 * n) as u64
+        return n as u64
+    }
+}
+
 // New target size (waits for all frames).
 fn vkbe_resize(b: *mut VkBackend, w: i32, h: i32) -> bool {
     unsafe {
@@ -1683,6 +1718,7 @@ fn vkbe_close(b: *mut VkBackend) {
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_clear)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_hud)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_ent)
+            vk_quad.quad_free(&(*b).quads, &(*b).x)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_mod_op)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_mod_tr)
             vk_mem.buf_free(&(*b).x, &(*b).cube)
@@ -1730,6 +1766,8 @@ fn vkbe_backend(b: *mut VkBackend) -> mc_backend.Backend {
     t.mesh_class = be_mesh_class
     unsafe { t.ent_obj = b as u64 }
     t.draw_entities = be_ents
+    t.draw_quads = be_quads
+    t.upload_sheet = be_sheet
     t.clear_depth = be_clear_depth
     return t
 }

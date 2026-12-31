@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# tools/mc/play/run_block_models.sh [off|gl] -- chests, beds and shulker boxes of the official 1.20.1 server drawn as models.
-# `off` is the negative control: MCPLAY_BLOCK_MODELS=0 must fail. `gl` runs the same on the OpenGL back end.
+# tools/mc/play/run_block_models.sh [off|gl|vk] -- chests, beds and shulker boxes of the official 1.20.1 server drawn as models.
+# `off` is the negative control: MCPLAY_BLOCK_MODELS=0 must fail. `gl` / `vk` run the same on the OpenGL / Vulkan back end.
 # Prints `RESULT mc-play-block-models: ok|FAIL`.
 set -uo pipefail
 GATE=mc-play-block-models
@@ -8,6 +8,7 @@ MODE=${1:-on}
 . "$(dirname "$0")/world_env.sh"
 [ "$MODE" = off ] && export MCPLAY_BLOCK_MODELS=0
 [ "$MODE" = gl ] && export MCPLAY_GL=1
+[ "$MODE" = vk ] && export MCPLAY_GFX=vk
 world_up
 client_up 45
 # the player looks towards +z, so things facing north show their front; east is on the left of the picture

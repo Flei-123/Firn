@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/clouds/cloud_shell.fi -- the cloud layer of the 1.20.1 client (LevelRenderer.renderClouds / buildClouds) as quads.
+// A 256x256 mask (clouds.png: opaque texel = cloud) of cells 12 x 4 x 12 blocks at height 192 that drifts towards -x.
+// Quads come out nearest ring first and only faces turned to the camera are made: drawn blended WITH depth write this shows
+// one layer per pixel, which is what vanilla gets from its depth-only pre-pass.
+
+import std.math
+import mc.quad.quad_list
+
+export { CloudMask, mask_new, mask_set, mask_at, cloud_colour, shell_emit, CloudView, Paint, MASK_SIDE, CELL, THICK, CLOUD_Y }
+
+const MASK_SIDE: i32 = 256
+const MASK_WORDS: usize = 1024 // 256 * 256 bits
+const CELL: f64 = 12.0
+const THICK: f64 = 4.0
+const CLOUD_Y: f64 = 192.33 // cloud level plus vanilla's 0.33 offset
+const Z_OFFSET: f64 = 0.33 // in cells
+const DRIFT: f64 = 0.03 // blocks per tick
+const FIRST: i32 = 0 - 24 // fancy: tiles -3..4 of 8 cells around the camera
+const LAST: i32 = 39
+const FAST_HALF: i32 = 32
+const ALPHA: i32 = 204 // 0.8
+
+struct CloudMask { bits: [u64; 1024] }
+
+struct CloudView {
+    x: f64, y: f64, z: f64, // camera, world
+    ticks: f64,
+    fancy: bool,
+}
+
+// Sheet point of a white texel and the cloud colour of this moment.
+struct Paint { u: f64, v: f64, r: i32, g: i32, b: i32 }
+
+fn mask_new() -> CloudMask { return CloudMask { bits: [0 as u64; 1024] } }
+
+fn bit_of(x: i32, z: i32) -> usize {
+    return (((z & 255) * MASK_SIDE) + (x & 255)) as usize
+}
+
+fn mask_set(m: *mut CloudMask, x: i32, z: i32) {
+    let i: usize = bit_of(x, z)
+    unsafe { (*m).bits[i / 64] = (*m).bits[i / 64] | ((1 as u64) << ((i % 64) as u64)) }
+}
+
+// Wraps both coordinates like the repeating texture.
+fn mask_at(m: *mut CloudMask, x: i32, z: i32) -> bool {
+    let i: usize = bit_of(x, z)
+    unsafe { return ((*m).bits[i / 64] >> ((i % 64) as u64)) & (1 as u64) != 0 as u64 }
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// DimensionType.timeOfDay: 0 = noon.
+fn time_of_day(day_time: i64) -> f64 {
+    var d: f64 = ((day_time % (24000 as i64)) as f64) / 24000.0 - 0.25
+    if d < 0.0 { d = d + 1.0 }
+    let e: f64 = 0.5 - math.cos(d * math.PI()) / 2.0
+    return (d * 2.0 + e) / 3.0
+}
+
+// One rain or thunder step of ClientLevel.getCloudColor: blend towards the grey of the colour.
+fn greyed(c: f64, grey: f64, level: f64) -> f64 {
+    let keep: f64 = 1.0 - level * 0.95
+    return c * keep + grey * (1.0 - keep)
+}
+
+// ClientLevel.getCloudColor; rain and thunder are 0..1. Returns R | G << 8 | B << 16.
+fn cloud_colour(day_time: i64, rain: f64, thunder: f64) -> u32 {
+    let day: f64 = clamp01(math.cos(time_of_day(day_time) * math.PI() * 2.0) * 2.0 + 0.5)
+    var r: f64 = 1.0
+    var g: f64 = 1.0
+    var b: f64 = 1.0
+    if rain > 0.0 {
+        let grey: f64 = (r * 0.3 + g * 0.59 + b * 0.11) * 0.6
+        r = greyed(r, grey, rain)
+        g = greyed(g, grey, rain)
+        b = greyed(b, grey, rain)
+    }
+    r = r * (day * 0.9 + 0.1)
+    g = g * (day * 0.9 + 0.1)
+    b = b * (day * 0.85 + 0.15)
+    if thunder > 0.0 {
+        let grey: f64 = (r * 0.3 + g * 0.59 + b * 0.11) * 0.2
+        r = greyed(r, grey, thunder)
+        g = greyed(g, grey, thunder)
+        b = greyed(b, grey, thunder)
+    }
+    return ((r * 255.0) as u32) | (((g * 255.0) as u32) << 8 as u32) | (((b * 255.0) as u32) << 16 as u32)
+}
+
+// The grid the camera stands in: cell of the camera and the world position of relative cell 0.
+struct Grid { cx: i32, cz: i32, ox: f64, oz: f64 }
+
+fn grid_of(view: &CloudView) -> Grid {
+    let gx: f64 = (view.x + view.ticks * DRIFT) / CELL
+    let gz: f64 = view.z / CELL + Z_OFFSET
+    let fx: f64 = math.floor(gx)
+    let fz: f64 = math.floor(gz)
+    return Grid { cx: fx as i32, cz: fz as i32, ox: view.x - (gx - fx) * CELL, oz: view.z - (gz - fz) * CELL }
+}
+
+fn face(l: *mut quad_list.QuadList, p: &Paint, shade: i32, ox: f64, oy: f64, oz: f64, ux: f64, uy: f64, uz: f64, vx: f64, vy: f64, vz: f64) {
+    var q: quad_list.Quad = quad_list.quad_new()
+    q.ox = ox
+    q.oy = oy
+    q.oz = oz
+    q.ux = ux
+    q.uy = uy
+    q.uz = uz
+    q.vx = vx
+    q.vy = vy
+    q.vz = vz
+    q.u0 = p.u
+    q.v0 = p.v
+    q.u1 = p.u
+    q.v1 = p.v
+    q.r = p.r * shade / 10
+    q.g = p.g * shade / 10
+    q.b = p.b * shade / 10
+    q.a = ALPHA
+    quad_list.list_add(l, &q)
+}
+
+// The faces of the cell at relative (i, k): vanilla shades bottom 0.7, x sides 0.9, z sides 0.8, top 1.0.
+fn cell_box(l: *mut quad_list.QuadList, m: *mut CloudMask, view: &CloudView, g: &Grid, p: &Paint, i: i32, k: i32) {
+    let tx: i32 = g.cx + i
+    let tz: i32 = g.cz + k
+    if !mask_at(m, tx, tz) { return }
+    let x0: f64 = g.ox + (i as f64) * CELL
+    let z0: f64 = g.oz + (k as f64) * CELL
+    let top: f64 = CLOUD_Y + THICK
+    if view.y < CLOUD_Y { face(l, p, 7, x0, CLOUD_Y, z0, CELL, 0.0, 0.0, 0.0, 0.0, CELL) }
+    if view.y > top { face(l, p, 10, x0, top, z0, CELL, 0.0, 0.0, 0.0, 0.0, CELL) }
+    // a side between two cloud cells is never seen from outside
+    if view.x < x0 && !mask_at(m, tx - 1, tz) { face(l, p, 9, x0, CLOUD_Y, z0, 0.0, 0.0, CELL, 0.0, THICK, 0.0) }
+    if view.x > x0 + CELL && !mask_at(m, tx + 1, tz) { face(l, p, 9, x0 + CELL, CLOUD_Y, z0, 0.0, 0.0, CELL, 0.0, THICK, 0.0) }
+    if view.z < z0 && !mask_at(m, tx, tz - 1) { face(l, p, 8, x0, CLOUD_Y, z0, CELL, 0.0, 0.0, 0.0, THICK, 0.0) }
+    if view.z > z0 + CELL && !mask_at(m, tx, tz + 1) { face(l, p, 8, x0, CLOUD_Y, z0 + CELL, CELL, 0.0, 0.0, 0.0, THICK, 0.0) }
+}
+
+fn put_cell(l: *mut quad_list.QuadList, m: *mut CloudMask, view: &CloudView, g: &Grid, p: &Paint, i: i32, k: i32) {
+    if i < FIRST || i > LAST || k < FIRST || k > LAST { return }
+    cell_box(l, m, view, g, p, i, k)
+}
+
+fn fancy_emit(l: *mut quad_list.QuadList, m: *mut CloudMask, view: &CloudView, g: &Grid, p: &Paint) {
+    put_cell(l, m, view, g, p, 0, 0)
+    var ring: i32 = 1
+    while ring <= LAST {
+        var s: i32 = 0 - ring
+        while s < ring {
+            put_cell(l, m, view, g, p, s, 0 - ring)
+            put_cell(l, m, view, g, p, ring, s)
+            put_cell(l, m, view, g, p, 0 - s, ring)
+            put_cell(l, m, view, g, p, 0 - ring, 0 - s)
+            s = s + 1
+        }
+        ring = ring + 1
+    }
+}
+
+// Fast clouds: one flat layer, unshaded.
+fn fast_emit(l: *mut quad_list.QuadList, m: *mut CloudMask, g: &Grid, p: &Paint) {
+    var k: i32 = 0 - FAST_HALF
+    while k < FAST_HALF {
+        var i: i32 = 0 - FAST_HALF
+        while i < FAST_HALF {
+            if mask_at(m, g.cx + i, g.cz + k) { face(l, p, 10, g.ox + (i as f64) * CELL, CLOUD_Y, g.oz + (k as f64) * CELL, CELL, 0.0, 0.0, 0.0, 0.0, CELL) }
+            i = i + 1
+        }
+        k = k + 1
+    }
+}
+
+fn shell_emit(l: *mut quad_list.QuadList, m: *mut CloudMask, view: &CloudView, p: &Paint) {
+    let g: Grid = grid_of(view)
+    if view.fancy { fancy_emit(l, m, view, &g, p) } else { fast_emit(l, m, &g, p) }
+}
