@@ -70,7 +70,7 @@ if [ -n "$SPIN" ]; then
     rc=1
 fi
 
-EARLY=$(grep -rl 'pipefail' tools test.sh --include='*.sh' |
+EARLY=$(git ls-files -z '*.sh' | xargs -0 grep -l 'pipefail' |
     xargs grep -nE '(^|[^|])\| *grep +(-[a-zA-Z]+ +)*-[a-zA-Z]*q')
 if [ -n "$EARLY" ]; then
     echo "HYGIENE: 'grep -q' behind a pipe under pipefail, write 'grep >/dev/null -c':"
