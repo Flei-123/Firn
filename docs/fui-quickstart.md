@@ -8,10 +8,24 @@ X11 window natively and a page in the browser with `--target=wasm32-browser`.
 
 ## From nothing to a running app
 
-You need Linux on x86-64, git, Rust (`cargo`), GNU binutils (`as`, `ld`) and an X11 display.
-For the browser build also python3 and the DejaVu fonts (Debian: `fonts-dejavu-core`).
+Install Firn ([README](../README.md#install)), open a new terminal, then:
 
 ```sh quickstart
+firn new desktop-app counter
+cd counter
+firn run
+```
+
+A window opens with a counter and two buttons. Close it to end `firn run`. No git, no Rust: the
+installed toolchain carries fUi. Linux needs an X11 display (Wayland desktops have XWayland).
+
+## Web, Android and live reload: `fui`
+
+The `fui` command (several targets, `fui dev`, screen comparison) is not part of the installed
+toolchain yet; it runs from a source checkout. Besides the above it needs git, Rust (`cargo`), and
+for the browser build python3 and the DejaVu fonts (Debian: `fonts-dejavu-core`).
+
+```sh
 git clone https://github.com/Flei-123/Firn.git
 cd Firn
 cargo build --release --manifest-path compiler/Cargo.toml
@@ -21,8 +35,6 @@ fui new hello
 cd hello
 fui run
 ```
-
-A window opens: a greeting from `data/greeting.json`, a button and a counter. Close it to end `fui run`.
 
 | Next | Command |
 |---|---|

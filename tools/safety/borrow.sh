@@ -70,5 +70,11 @@ FIRNC=$FIRNC SCOPE=modules ONLY='^(window|plat|android|appkit)/' bash "$ROOT/too
 if ! grep -qx 'findings: 0' "$W/platform"; then
     echo "FAIL platform modules:"; grep '^error' "$W/platform" | head -8; fail=$((fail + 1))
 fi
+# Random ownership programs with fixed seeds: whatever is accepted must not touch freed memory.
+total=$((total + 1))
+if ! python3 -B "$ROOT/tools/safety/borrow_fuzz/run.py" --firnc "$FIRNC" ${FIRNC1:+--firnc1 "$FIRNC1"} \
+    --lib "$ROOT/lib" --count 200 --out "$W/fuzz" > "$W/fuzz.log" 2>&1; then
+    echo "FAIL borrow_fuzz:"; grep -m8 ': \(crash\|mismatch\|builderror\)' "$W/fuzz.log"; fail=$((fail + 1))
+fi
 echo "borrow: $((total - fail))/$total"
 [ "$fail" = 0 ]

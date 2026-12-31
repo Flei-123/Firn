@@ -127,7 +127,7 @@ Tests: `bash tools/firn/test_registry.sh` (index, versions, yank, checksums, hos
 
 ## Templates, check, doc
 
-`firn new TEMPLATE NAME` copies `tools/firn/templates/TEMPLATE` (`__NAME__` is replaced by NAME): `cli` (std.args), `lib`, `web-api` (webfw), `game` (headless state/step/render loop), `desktop-app` (fUi via `fui new`). Each has `firn.package`, `src/`, `tests/` and a README; `bash tools/firn/test_templates.sh` creates every template and runs `firn build`, `firn test`, `firn fmt -c` and the program.
+`firn new TEMPLATE NAME` copies `tools/firn/templates/TEMPLATE` (`__NAME__` is replaced by NAME): `cli` (std.args), `lib`, `web-api` (webfw), `game` (headless state/step/render loop), `desktop-app` (fUi window). Each has `firn.package`, `src/`, `tests/` and a README; `bash tools/firn/test_templates.sh` creates every template and runs `firn build`, `firn test`, `firn fmt -c` and the program.
 
 `firn check [x.fi...|DIR]` type-checks only. `firn doc [DIR|x.fi|std.mod]` writes the API as Markdown (`--html` one searchable page, `--search TEXT`, `-o FILE`); it reuses the header and export scan of `tools/gen_libs_index.py`. `firn add std.json` says that bundled libs need no `add`.
 

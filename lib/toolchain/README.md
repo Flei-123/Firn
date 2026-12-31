@@ -8,7 +8,7 @@ makes it a proxy to the chosen compiler). `tccmd.fi` dispatches the commands.
   `tctools.fi` (which compiler, library, formatter and templates to use).
 - Dependencies and the package index: `pkg/` (its own README).
 - Installation: `tcinstall.fi`, `tcupgrade.fi`, `tcfetch.fi`, `tcmanifest.fi`,
-  `tcprune.fi`, `tcshim.fi`, `tcdoctor.fi`, `tcuninstall.fi`.
+  `tcprune.fi`, `tcshim.fi`, `tcdoctor.fi`, `tcuninstall.fi` (+ `tcshellrc.fi`: takes back the installer's PATH lines).
 - Platform differences live only in `tcplat.fi` / `tcplat.windows.fi`.
 
 Tests: `tools/toolchain/run.sh`, `tools/firn/test_firn.sh`, `tools/windows/smoke/`.
