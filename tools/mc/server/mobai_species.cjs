@@ -31,7 +31,9 @@ async function sizes(bot, species) {
   const big = mobs.find((e) => size(e) > 1)
   if (big) {
     const known = new Set(bot.of(species).map((e) => e.id))
-    await bot.kill(big)
+    // A sword needs many hits on the big ones while they hop about; the command ends exactly this one.
+    await bot.cmd(`tp MobBot ${big.x.toFixed(2)} ${y} ${big.z.toFixed(2)}`, 300)
+    await bot.cmd(`kill @e[type=${species},limit=1,sort=nearest]`, 300)
     await bot.ticks(40)
     const children = bot.of(species).filter((e) => !known.has(e.id))
     // A child can be hit by the sweep before it is counted, so dead ones count too.
