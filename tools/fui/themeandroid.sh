@@ -6,6 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/android/emulator.sh
 . tools/android/dismiss_anr.sh
+. tools/android/state.sh
 emu_available || { echo "THEME ANDROID: no emulator -- not testable"; exit 77; }
 PKG=org.firn.themefollow
 W=$(mktemp -d "${TMPDIR:-/tmp}/themeandroid.XXXXXX")
@@ -32,42 +33,33 @@ ground() {
     $ADB exec-out screencap -p >"$SHOTS/$1.png"
     python3 -I -c 'import sys; from PIL import Image; print("%02x%02x%02x" % Image.open(sys.argv[1]).convert("RGB").getpixel((1000, 1800)))' "$SHOTS/$1.png"
 }
-app_focused() { $ADB shell dumpsys window | grep -q "mCurrentFocus=.* $PKG/"; }
-painted() { app_focused && [ "$(ground starting)" != $SPLASH ]; }
-# a loaded emulator can drop a start: ask again, and never type into whatever else is on the screen
+painted() { [ "$(ground starting)" != $SPLASH ]; }
 launch() {
     $ADB shell am force-stop $PKG
-    local try poll
-    for try in 1 2 3; do
-        $ADB shell am start -n $PKG/org.firn.FirnMain >/dev/null 2>&1
-        for poll in $(seq 30); do
-            sleep 2
-            dismiss_anr || true
-            if painted; then
-                rm -f "$SHOTS/starting.png"
-                sleep 3
-                return 0
-            fi
-        done
-    done
-    echo "THEME ANDROID: the app never came to the front"
-    exit 1
+    start_app $PKG org.firn.FirnMain painted && settled ground starting \
+        || { echo "THEME ANDROID: the app never came to the front"; exit 1; }
+    rm -f "$SHOTS/starting.png"
 }
+# press <tabs> <shot>: activates that button, then waits until the window is repainted in another colour. A press
+# without effect stays one: the keys are not repeated, the check that follows reports the unchanged colour.
 press() {
-    for _ in $(seq "$1"); do $ADB shell input keyevent KEYCODE_TAB; done
-    $ADB shell input keyevent KEYCODE_ENTER
-    sleep 4
+    local keys=() before shot=$2
+    for _ in $(seq "$1"); do keys+=(KEYCODE_TAB); done
+    wait_focus $PKG || return 1
+    before=$(ground $shot)
+    $ADB shell input keyevent "${keys[@]}" KEYCODE_ENTER
+    until_state '[ "$(ground $shot)" != "$before" ]' && settled ground $shot
 }
 
 launch
 PLAIN=$(ground 1-plain)
-press 1
+press 1 2-nord || true
 THEMED=$(ground 2-nord)
 check "apply repaints the app:" "$([ "$THEMED" != "$PLAIN" ] && echo changed || echo same)" changed
 launch
 check "a restart keeps the theme:" "$(ground 3-nord-restart)" "$THEMED"
 # Tab order: Nord, Classic, Undo
-press 3
+press 3 4-undone || true
 check "undo restores the look:" "$(ground 4-undone)" "$PLAIN"
 FILES=/sdcard/Android/data/$PKG/files/fui
 check "the choice is stored in the app's own folder:" "$($ADB shell cat $FILES/previous | tr -d '\r')" nord

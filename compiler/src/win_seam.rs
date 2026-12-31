@@ -868,6 +868,19 @@ fn __win_close(fd: i64) -> i64 {
     return 0
 }
 
+// The only fixed anonymous request is the debug heap's free (PROT_NONE over its own block): give the memory back
+// but keep the range reserved, so a stale pointer faults and the address is never handed out again. Anything else
+// cannot be honoured by VirtualAlloc and is refused instead of being placed somewhere else.
+fn __win_map_fixed(addr: i64, len: i64, prot: i64) -> i64 {
+    if prot != 0 {
+        return 0 - 22
+    }
+    if VirtualFree(addr as u64, len as u64, 16384) == 0 {    // MEM_DECOMMIT
+        return __win_errno()
+    }
+    return addr
+}
+
 fn __win_prot(p: i64) -> i64 {
     if p == 0 { return 1 }
     if p == 1 { return 2 }
@@ -1579,6 +1592,9 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
     if nr == 9 {
         if (a4 & 32) == 0 && a5 >= 0 {    // no MAP_ANONYMOUS: a file
             return __win_map_file(a5, a2, a3, a4, a6)
+        }
+        if (a4 & 16) != 0 {    // MAP_FIXED
+            return __win_map_fixed(a1, a2, a3)
         }
         let p: u64 = VirtualAlloc(0, a2 as u64, 12288, __win_prot(a3))
         if p == 0 {

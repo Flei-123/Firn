@@ -13,6 +13,8 @@ ADBX="$SDK/platform-tools/adb -P $ADB_PORT"
 SER=emulator-$EMU_PORT
 ADB="$ADBX -s $SER"
 AVDHOME=$HOME/.android/avd
+EMU_LOCK=/tmp/firn-emulator-$EMU_PORT.lock
+EMU_LOCK_WAIT=3600
 EMU_WORK=""
 EMU_PID=""
 
@@ -30,14 +32,18 @@ emu_wait_boot() {
 }
 
 emu_start() {
+    # One AVD on one port for the whole machine: a second gate would install into, type into and finally kill the
+    # first one's emulator. The lock is held until this script exits; children must not inherit it (9>&-).
+    exec 9>"$EMU_LOCK"
+    flock -w $EMU_LOCK_WAIT 9 || return 1
     EMU_WORK=$(mktemp -d)
     mkdir -p "$AVDHOME/$AVD.avd"
     sed -e "s/$AVD_TEMPLATE/$AVD/g" "$AVDHOME/$AVD_TEMPLATE.avd/config.ini" >"$AVDHOME/$AVD.avd/config.ini"
     printf 'avd.ini.encoding=UTF-8\npath=%s/%s.avd\npath.rel=avd/%s.avd\ntarget=android-35\n' "$AVDHOME" "$AVD" "$AVD" >"$AVDHOME/$AVD.ini"
-    $ADBX start-server >/dev/null 2>&1
+    $ADBX start-server >/dev/null 2>&1 9>&-
     ANDROID_ADB_SERVER_PORT=$ADB_PORT ANDROID_SDK_ROOT=$SDK ANDROID_AVD_HOME=$AVDHOME \
         "$SDK/emulator/emulator" -avd $AVD -port $EMU_PORT -no-window -no-audio -no-boot-anim -no-snapshot \
-        -wipe-data -gpu swiftshader_indirect >"$EMU_WORK/emu.log" 2>&1 &
+        -wipe-data -gpu swiftshader_indirect >"$EMU_WORK/emu.log" 2>&1 9>&- &
     EMU_PID=$!
     emu_wait_boot
     $ADB shell wm size $SCREEN_SIZE >/dev/null
@@ -45,6 +51,8 @@ emu_start() {
 }
 
 emu_stop() {
+    # only the script that started the emulator may stop it: a failed start runs this trap too
+    [ -n "$EMU_PID" ] || return 0
     # callers run this from an EXIT trap under set -e: a process that is already gone must not fail the gate
     $ADB emu kill >/dev/null 2>&1 || true
     sleep 2
