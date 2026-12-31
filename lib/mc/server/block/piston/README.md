@@ -9,5 +9,6 @@ Pistons, sticky pistons, slime and honey. `pn_base.piston_bind` registers base a
 | `pn_resolve.fi` | vanilla `PistonStructureResolver`: what moves and what breaks |
 | `pn_moving.fi` | moving_piston cells until the carried block arrives |
 
-State between ticks: `rs/rs_piston_state.fi`. Missing: the block action packet (clients see no arm animation).
-Gate: `tools/mc/server/rs_run.sh tick`.
+State between ticks: `rs/rs_piston_state.fi`. Hosts see a stroke through two `Rs` hooks: `block_action` (packet and sound, `sv_effects.fi`) and `mover_step`
+(entities, `ent/ent_piston.fi`). Blocks on the move are saved by `be/piston_nbt.fi`.
+Gates: `tools/mc/server/rs_run.sh tick` (blocks), `rs_run.sh piston` (packets, entities), `tests/6667_mc_piston_persist.fi`.

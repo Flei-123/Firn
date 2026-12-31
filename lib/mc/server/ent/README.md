@@ -4,6 +4,7 @@ Entities of one dimension.
 - `ent_spawn.fi`: the only way to create an entity. `ent_phase.fi`: players, ticks, tracking, removal. `ent_track.fi`: vanilla `ServerEntity` rules.
 - `ent_slots.fi`: a bit per used slot. Every walk over the table uses `table_next`/`table_prev`, never every slot.
 - `ent_move.fi`: box against block shapes incl. step height; `ent_world.fi` feeds it the blocks; `ent_physics.fi` moves an entity; `ent_fluid.fi`: depth and current.
+- `ent_piston.fi`: pistons carry entities; `ent_moving.fi`: the boxes of blocks on the move (also seen by `ent_world.fi`). Gate: `tools/mc/server/rs_run.sh piston`.
 - `ent_persist.fi`: the entity file of a generated world (claimed chunks, crystals, records of mobs and arrows), words coded by `ent_codec.fi`.
 - `ent_record.fi`: what can be put away as a record. `ent_store.fi`: entities of unloaded chunks wait there until a player sees them again.
 - `ent_index.fi`: who is near, by chunk column; rebuilt every tick. Searches go through it, not through the whole table.

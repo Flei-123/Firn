@@ -100,8 +100,11 @@ function tickScene(b) {
   set(b, 8, 1, 20, 'glowstone')
   set(b, 6, 0, 11, 'snow')
   set(b, 7, 0, 11, 'glowstone')
-  set(b, -11, -1, -3, 'farmland')
-  set(b, -11, 0, -3, 'pumpkin_stem')
+  // Wet soil and a head start: on dry farmland vanilla itself misses the fruit in one run out of five.
+  // Six blocks away from the dry farmland, whose water reach is four.
+  set(b, -12, -1, -6, 'water')
+  set(b, -11, -1, -6, 'farmland[moisture=7]')
+  set(b, -11, 0, -6, 'pumpkin_stem[age=3]')
   b.command('fill ~-10 ~0 ~10 ~-10 ~3 ~10 stone')
   set(b, -10, 3, 11, 'vine[north=true]')
 }

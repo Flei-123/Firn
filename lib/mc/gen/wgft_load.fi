@@ -14,7 +14,7 @@ import mc.gen.wgft_surv
 import mc.gen.wgft_ldprov
 import mc.gen.wgft_ldflags
 
-export { ft_load }
+export { ft_load, ft_load_configured }
 
 #[allow_escape]
 fn load_feature(l: *mut wgft_ldctx.Ld, name: str, step: i32, index: i32) {
@@ -41,7 +41,7 @@ fn load_feature(l: *mut wgft_ldctx.Ld, name: str, step: i32, index: i32) {
     }
 }
 
-fn load_order(l: *mut wgft_ldctx.Ld, order: str) {
+fn reset_tables(l: *mut wgft_ldctx.Ld) {
     unsafe {
         let def: *mut wgft_def.FtDef = (*l).def
         (*def).n = 0
@@ -53,6 +53,13 @@ fn load_order(l: *mut wgft_ldctx.Ld, order: str) {
         let can: i32 = wgft_ldctx.alloc_mask(l)
         wgtag.tag_mask((*l).root, (*l).sdef, "snow_layer_cannot_survive_on", (&(*def).masks[cannot as usize][0]) as u64, (wgsr_def.CODE_SPACE as i32))
         wgtag.tag_mask((*l).root, (*l).sdef, "snow_layer_can_survive_on", (&(*def).masks[can as usize][0]) as u64, (wgsr_def.CODE_SPACE as i32))
+    }
+}
+
+fn load_order(l: *mut wgft_ldctx.Ld, order: str) {
+    reset_tables(l)
+    unsafe {
+        let def: *mut wgft_def.FtDef = (*l).def
         var raw: rt.Buf = rt.buf_new()
         var doc: json.Json = json.json_new()
         if !wgdf_load.read_doc((*l).root, "feature_order", order, &raw, &doc) {
@@ -244,9 +251,9 @@ fn load_extra(l: *mut wgft_ldctx.Ld, extra: *[str; 32], count: usize) {
     }
 }
 
-fn ft_load(root: str, dim: str, sd: *mut wgsr_def.SrDef, bio: *mut wgbio_source.BioSource, min_y: i32, height: i32, zoom_seed: i64, extra: *[str; 32], nextra: usize) -> *mut wgft_def.FtDef {
+// Empty tables with the codes every feature relies on.
+fn def_begin(root: str, sd: *mut wgsr_def.SrDef, min_y: i32, height: i32, zoom_seed: i64) -> wgft_ldctx.Ld {
     unsafe {
-        if bio == (0 as *mut wgbio_source.BioSource) { return 0 as *mut wgft_def.FtDef }
         let def: *mut wgft_def.FtDef = wgft_def.def_new(min_y, height)
         (*def).zoom_seed = zoom_seed
         (*def).sd = sd as u64
@@ -261,6 +268,52 @@ fn ft_load(root: str, dim: str, sd: *mut wgsr_def.SrDef, bio: *mut wgbio_source.
         (*def).lava_code = wgft_ldctx.reg_code(&l, "lava")
         (*def).sea_level = 63
         register_wet(&l)
+        return l
+    }
+}
+
+// Classifies every registered block; frees the tables and returns 0 when loading failed.
+fn def_finish(l: *mut wgft_ldctx.Ld) -> *mut wgft_def.FtDef {
+    unsafe {
+        let def: *mut wgft_def.FtDef = (*l).def
+        build_masks(def, (*l).sdef, (*l).root)
+        wgft_ldflags.apply_block_flags(def, (*l).sdef, (*l).root)
+        if !(*l).ok || (*def).n == 0 {
+            wgft_def.def_free(def)
+            return 0 as *mut wgft_def.FtDef
+        }
+        return def
+    }
+}
+
+// Configured features alone, without placement or biomes, for what a running world places by itself (saplings, bone meal).
+// Names the data directory lacks are left out.
+fn ft_load_configured(root: str, sd: *mut wgsr_def.SrDef, min_y: i32, height: i32, names: *[str; 32], count: usize) -> *mut wgft_def.FtDef {
+    unsafe {
+        var l: wgft_ldctx.Ld = def_begin(root, sd, min_y, height, 0)
+        let def: *mut wgft_def.FtDef = l.def
+        reset_tables(&l)
+        var i: usize = 0
+        while i < count && l.ok {
+            let name: str = (*names)[i]
+            let f: *mut wgft_def.Feat = &(*def).feats[(*def).n]
+            wgft_ldbody.reset_feat(f, 0, 0)
+            if name.n <= 40 && wgft_ldbody.load_configured(&l, f, name) {
+                rt.mem_copy((&(*def).fname[(*def).n][0]) as u64, name.p as u64, name.n)
+                (*def).flen[(*def).n] = name.n
+                (*def).n = (*def).n + 1
+            }
+            i = i + 1
+        }
+        return def_finish(&l)
+    }
+}
+
+fn ft_load(root: str, dim: str, sd: *mut wgsr_def.SrDef, bio: *mut wgbio_source.BioSource, min_y: i32, height: i32, zoom_seed: i64, extra: *[str; 32], nextra: usize) -> *mut wgft_def.FtDef {
+    unsafe {
+        if bio == (0 as *mut wgbio_source.BioSource) { return 0 as *mut wgft_def.FtDef }
+        var l: wgft_ldctx.Ld = def_begin(root, sd, min_y, height, zoom_seed)
+        let def: *mut wgft_def.FtDef = l.def
         var order: str = "overworld"
         if dim == "nether" {
             order = "nether"
@@ -280,12 +333,6 @@ fn ft_load(root: str, dim: str, sd: *mut wgsr_def.SrDef, bio: *mut wgbio_source.
             i = i + 1
         }
         load_extra(&l, extra, nextra)
-        build_masks(def, sd, root)
-        wgft_ldflags.apply_block_flags(def, sd, root)
-        if !l.ok || (*def).n == 0 {
-            wgft_def.def_free(def)
-            return 0 as *mut wgft_def.FtDef
-        }
-        return def
+        return def_finish(&l)
     }
 }

@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/wgft_grower.fi -- places single configured features into a live world (sapling trees, huge mushrooms, bone meal),
+// with the same code that decorates new terrain. The host supplies the blocks as generator codes through two callbacks.
+
+import std.rt
+import mc.mc_registry
+import mc.gen.mg_random
+import mc.gen.wgbio_source
+import mc.gen.wgdf_graph
+import mc.gen.wgdf_load
+import mc.gen.wgft_ctx
+import mc.gen.wgft_def
+import mc.gen.wgft_load
+import mc.gen.wgft_place
+import mc.gen.wgft_region
+import mc.gen.wgsr_def
+import mc.gen.wgsr_load
+import mc.gen.wgtag
+
+export { Grower, GrowSpace, grower_open, grower_has_tag_flower, grower_feature, grower_code_of_state, grower_state_of_code, grower_place }
+
+// The box around the origin a feature can read and write; the largest tree (mega spruce) stays well inside.
+const REACH: i32 = 14
+const BELOW: i32 = 6
+const ABOVE: i32 = 40
+const BOX_SIDE: i32 = 29
+const BOX_CELLS: usize = 38686
+const AIR: u16 = 65
+const UNMAPPED: u16 = 65535
+
+struct Grower {
+    ready: bool,
+    g: *mut wgdf_graph.WgGraph,
+    bio: *mut wgbio_source.BioSource,
+    sd: *mut wgsr_def.SrDef,
+    ft: *mut wgft_def.FtDef,
+    r: *mut wgft_region.Region,
+    reg: mc_registry.Registry,
+    // Generator code per block state of the server, filled on first sight.
+    codes: u64,
+    nstates: i32,
+    // What the box held before the feature ran.
+    before: u64,
+    // Zero terrain and biomes the region points at.
+    blank: u64,
+    // Members of the block tag "flowers": trees grown next to one carry bee nests.
+    flowers: [bool; wgsr_def.CODE_SPACE],
+}
+
+struct GrowSpace {
+    ctx: u64,
+    state_at: fn(u64, i32, i32, i32) -> i32,
+    set_state: fn(u64, i32, i32, i32, i32),
+}
+
+fn state_text(g: *mut Grower, state: i32, out: *mut rt.Buf) -> str {
+    unsafe {
+        rt.buf_clear(out)
+        if !mc_registry.reg_state_text(&(*g).reg, state, out) { return "air" }
+        let p: u64 = rt.buf_ptr(out)
+        let n: usize = rt.buf_len(out)
+        var from: usize = 0
+        if n > 10 && rt.mem_eq(p, "minecraft:".p as u64, 10) { from = 10 }
+        return str { p: (p + (from as u64)) as *mut u8, n: n - from }
+    }
+}
+
+fn name_of(text: str) -> str {
+    var n: usize = 0
+    while n < text.n && rt.ld8(text.p as u64, n) != 91 { n = n + 1 }
+    return str { p: text.p, n: n }
+}
+
+// Every block gets a code before the features load, so their tag and flag tables classify the world they will meet.
+fn register_blocks(g: *mut Grower) {
+    unsafe {
+        var b: i32 = 0
+        while b < mc_registry.reg_block_count(&(*g).reg) {
+            var buf: rt.Buf = rt.buf_new()
+            let name: str = name_of(state_text(g, mc_registry.reg_block_default_state(&(*g).reg, b), &buf))
+            wgsr_def.block_code((*g).sd, name.p as u64, name.n)
+            rt.buf_free(&buf)
+            b = b + 1
+        }
+    }
+}
+
+fn load_surface(g: *mut Grower, root: str) -> bool {
+    unsafe {
+        (*g).g = rt.heap_alloc(wgdf_graph.graph_bytes()) as *mut wgdf_graph.WgGraph
+        *(*g).g = wgdf_graph.graph_new()
+        if !wgdf_load.load_settings((*g).g, root, "overworld") { return false }
+        (*g).bio = wgbio_source.bio_open((*g).g, root, wgbio_source.bio_preset_of("overworld"))
+        (*g).sd = wgsr_def.def_new()
+        return wgsr_load.def_load((*g).sd, (*g).g, root, "overworld", (*g).bio)
+    }
+}
+
+fn region_alloc(g: *mut Grower, height: i32) {
+    unsafe {
+        let chunk: usize = (height as usize) * 256
+        let bio: usize = ((height / 16) as usize) * 64
+        (*g).r = wgft_region.region_new((*g).ft, chunk, bio)
+        (*g).blank = rt.heap_alloc(chunk)
+        rt.mem_set((*g).blank, 0 as u8, chunk)
+        var i: usize = 0
+        while i < chunk * 25 {
+            rt.st16((*(*g).r).blocks, i, AIR)
+            i = i + 1
+        }
+        i = 0
+        while i < 25 {
+            (*(*g).r).bios[i] = (*g).blank
+            (*(*g).r).terrain[i] = (*g).blank
+            i = i + 1
+        }
+    }
+}
+
+fn load_tables(g: *mut Grower, root: str, min_y: i32, height: i32, names: *[str; 32], count: usize) -> bool {
+    unsafe {
+        if !load_surface(g, root) { return false }
+        register_blocks(g)
+        (*g).ft = wgft_load.ft_load_configured(root, (*g).sd, min_y, height, names, count)
+        if (*g).ft == (0 as *mut wgft_def.FtDef) { return false }
+        wgtag.tag_mask(root, (*g).sd, "flowers", (&(*g).flowers[0]) as u64, (wgsr_def.CODE_SPACE as i32))
+        region_alloc(g, height)
+        (*g).nstates = mc_registry.reg_state_count(&(*g).reg)
+        (*g).codes = rt.heap_alloc(((*g).nstates as usize) * 2)
+        rt.mem_set((*g).codes, 255 as u8, ((*g).nstates as usize) * 2)
+        (*g).before = rt.heap_alloc(BOX_CELLS * 2)
+        return true
+    }
+}
+
+// Kept for the life of the server. An unreadable data directory gives a grower that places nothing.
+fn grower_open(root: str, reg: *mc_registry.Registry, min_y: i32, height: i32, names: *[str; 32], count: usize) -> *mut Grower {
+    unsafe {
+        let bytes: usize = wgdf_graph.wg_size_of[Grower]()
+        let g: *mut Grower = rt.heap_alloc(bytes) as *mut Grower
+        rt.mem_set(g as u64, 0 as u8, bytes)
+        (*g).reg = *reg
+        (*g).ready = load_tables(g, root, min_y, height, names, count)
+        return g
+    }
+}
+
+fn grower_has_tag_flower(g: *mut Grower, state: i32) -> bool {
+    unsafe {
+        if !(*g).ready { return false }
+        return (*g).flowers[grower_code_of_state(g, state) as usize]
+    }
+}
+
+// Index for grower_place, -1 when the feature is unknown.
+fn grower_feature(g: *Grower, name: str) -> i32 {
+    unsafe {
+        if !(*g).ready { return 0 - 1 }
+        return wgft_def.find_feat((*g).ft, name.p as u64, name.n)
+    }
+}
+
+// Exact states the generator knows keep their properties; all others act like their block's plain code.
+fn grower_code_of_state(g: *mut Grower, state: i32) -> u16 {
+    unsafe {
+        if state < 0 || state >= (*g).nstates { return AIR }
+        let known: u16 = rt.ld16((*g).codes, state as usize)
+        if known != UNMAPPED { return known }
+        var buf: rt.Buf = rt.buf_new()
+        let text: str = state_text(g, state, &buf)
+        var code: i32 = wgsr_def.block_find((*g).sd, text.p as u64, text.n)
+        if code < 0 {
+            let name: str = name_of(text)
+            code = wgsr_def.block_code((*g).sd, name.p as u64, name.n)
+        }
+        rt.buf_free(&buf)
+        if code < 0 { code = AIR as i32 }
+        rt.st16((*g).codes, state as usize, code as u16)
+        return code as u16
+    }
+}
+
+// -1 for a code whose name the server's version does not know.
+fn grower_state_of_code(g: *mut Grower, code: u16) -> i32 {
+    unsafe {
+        var name: str = wgsr_def.code_name_of((*g).sd, code as i32)
+        if code == AIR { name = "air" }
+        if code == 87 { name = "water" }
+        if code == 76 { name = "lava" }
+        return mc_registry.reg_state_by_text(&(*g).reg, name.p as u64, name.n)
+    }
+}
+
+fn box_index(dx: i32, dy: i32, dz: i32) -> usize {
+    return ((((dy + BELOW) * BOX_SIDE + (dz + REACH)) * BOX_SIDE) + (dx + REACH)) as usize
+}
+
+fn inside(g: *Grower, y: i32) -> bool {
+    unsafe { return y >= (*(*g).r).min_y && y < (*(*g).r).min_y + (*(*g).r).height }
+}
+
+fn box_fill(g: *mut Grower, space: *GrowSpace, x: i32, y: i32, z: i32) {
+    unsafe {
+        let read: fn(u64, i32, i32, i32) -> i32 = (*space).state_at
+        var dy: i32 = 0 - BELOW
+        while dy < ABOVE {
+            var dz: i32 = 0 - REACH
+            while dz <= REACH {
+                var dx: i32 = 0 - REACH
+                while dx <= REACH && inside(g, y + dy) {
+                    let code: u16 = grower_code_of_state(g, read((*space).ctx, x + dx, y + dy, z + dz))
+                    wgft_region.set_block((*g).r, x + dx, y + dy, z + dz, code)
+                    rt.st16((*g).before, box_index(dx, dy, dz), code)
+                    dx = dx + 1
+                }
+                dz = dz + 1
+            }
+            dy = dy + 1
+        }
+    }
+}
+
+// Writes what the feature changed (when it succeeded) and leaves the region empty again.
+fn box_drain(g: *mut Grower, space: *GrowSpace, x: i32, y: i32, z: i32, keep: bool) {
+    unsafe {
+        let write: fn(u64, i32, i32, i32, i32) = (*space).set_state
+        var dy: i32 = 0 - BELOW
+        while dy < ABOVE {
+            var dz: i32 = 0 - REACH
+            while dz <= REACH {
+                var dx: i32 = 0 - REACH
+                while dx <= REACH && inside(g, y + dy) {
+                    let code: u16 = wgft_region.block_at((*g).r, x + dx, y + dy, z + dz)
+                    if keep && code != rt.ld16((*g).before, box_index(dx, dy, dz)) {
+                        let state: i32 = grower_state_of_code(g, code)
+                        if state >= 0 { write((*space).ctx, x + dx, y + dy, z + dz, state) }
+                    }
+                    wgft_region.set_block((*g).r, x + dx, y + dy, z + dz, AIR)
+                    dx = dx + 1
+                }
+                dz = dz + 1
+            }
+            dy = dy + 1
+        }
+    }
+}
+
+fn aim(g: *mut Grower, x: i32, z: i32) {
+    unsafe {
+        let r: *mut wgft_region.Region = (*g).r
+        (*r).cx = x >> 4
+        (*r).cz = z >> 4
+        (*r).nx = x >> 4
+        (*r).nz = z >> 4
+        (*r).ox = (x >> 4) - 2
+        (*r).oz = (z >> 4) - 2
+        wgft_region.region_reset(r)
+    }
+}
+
+// Places feature `index` at the origin as vanilla's ConfiguredFeature.place. False: nothing was changed.
+fn grower_place(g: *mut Grower, space: *GrowSpace, index: i32, x: i32, y: i32, z: i32, seed: i64) -> bool {
+    unsafe {
+        if !(*g).ready || index < 0 { return false }
+        aim(g, x, z)
+        box_fill(g, space, x, y, z)
+        var rng: mg_random.Rng = mg_random.rng_legacy(seed)
+        var c: wgft_ctx.PlaceCtx = wgft_ctx.PlaceCtx { r: (*g).r, rng: &rng, f: &(*(*g).ft).feats[index as usize], fi: index, seed: seed }
+        let placed: bool = wgft_place.run_feature(&c, x, y, z)
+        box_drain(g, space, x, y, z, placed)
+        return placed
+    }
+}

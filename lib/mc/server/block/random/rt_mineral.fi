@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/random/rt_mineral.fi -- budding amethyst grows clusters and copper oxidises (vanilla BuddingAmethystBlock,
+// ChangeOverTimeBlock).
+
+import std.rt
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.mc_registry
+import mc.server.block.bk_query
+import mc.server.block.random.rt_registry
+import mc.server.block.tool.bt_ground
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { mineral_bind, weathers, tick_copper }
+
+const BUD_ONE_IN: i32 = 5
+const BUDS: i32 = 4
+const OXIDISE_CHANCE: f32 = 0.05688889f
+// Blocks further away than this (Manhattan) do not hold oxidation back.
+const NEIGHBOUR_REACH: i32 = 4
+// Vanilla WeatherState: unaffected is the youngest.
+const OXIDISED: i32 = 3
+const FRESH_FACTOR: f32 = 0.75f
+
+fn bud_name(i: i32) -> str {
+    if i == 0 { return "small_amethyst_bud" }
+    if i == 1 { return "medium_amethyst_bud" }
+    if i == 2 { return "large_amethyst_bud" }
+    return "amethyst_cluster"
+}
+
+// The stage after what stands there now, facing `d`; empty when nothing grows there.
+fn next_bud(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, d: i32) -> str {
+    let there: i32 = rs_core.rs_get(rs, x, y, z)
+    if bk_query.is_air(rs, there) || (bk_query.is_named(rs, there, "water") && bk_query.water_source_at(rs, x, y, z)) { return bud_name(0) }
+    var i: i32 = 0
+    while i < BUDS - 1 {
+        if bk_query.is_named(rs, there, bud_name(i)) && bk_query.facing_of(rs, there) == d { return bud_name(i + 1) }
+        i = i + 1
+    }
+    return ""
+}
+
+fn tick_budding(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if rs_core.rs_random(rs, BUD_ONE_IN) != 0 { return }
+    let d: i32 = rs_core.rs_random(rs, 6)
+    let px: i32 = x + rs_dir.dir_dx(d)
+    let py: i32 = y + rs_dir.dir_dy(d)
+    let pz: i32 = z + rs_dir.dir_dz(d)
+    let name: str = next_bud(rs, px, py, pz, d)
+    if name.n == 0 { return }
+    let wet: bool = bk_query.water_source_at(rs, px, py, pz)
+    var bud: i32 = bk_query.with_dir(rs, bk_query.default_of(rs, name), "facing", d)
+    bud = bk_query.with_flag(rs, bud, "waterlogged", wet)
+    rs_core.rs_set(rs, px, py, pz, bud, 3)
+}
+
+fn next_stage(rs: *mut rs_core.Rs, block: i32) -> i32 {
+    unsafe { return mc_bdata.bd_block_link(&(*rs).facts, block, mc_bdata.LINK_NEXT_STAGE) }
+}
+
+// The last stage has no next one to follow; only its name tells it from other blocks.
+fn is_oxidised(rs: *mut rs_core.Rs, block: i32) -> bool {
+    unsafe {
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_block_name(&(*rs).reg, block, &n)
+        return n > 20 && rt.mem_eq(p, "minecraft:oxidized_".p as u64, 19)
+    }
+}
+
+// Oxidation stage of copper, -1 for anything else. Waxed blocks have no stage.
+fn age_of(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    var block: i32 = bk_query.block_of(rs, state)
+    var steps: i32 = 0
+    while next_stage(rs, block) >= 0 {
+        block = next_stage(rs, block)
+        steps = steps + 1
+    }
+    if steps > 0 { return OXIDISED - steps }
+    if is_oxidised(rs, block) { return OXIDISED }
+    return 0 - 1
+}
+
+fn weathers(rs: *mut rs_core.Rs, state: i32) -> bool { return next_stage(rs, bk_query.block_of(rs, state)) >= 0 }
+
+// A younger neighbour stops it; older ones speed it up.
+fn oxidise(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let age: i32 = age_of(rs, state)
+    var older: i32 = 0
+    var same: i32 = 0
+    var dx: i32 = 0 - NEIGHBOUR_REACH
+    while dx <= NEIGHBOUR_REACH {
+        var dy: i32 = 0 - NEIGHBOUR_REACH
+        while dy <= NEIGHBOUR_REACH {
+            var dz: i32 = 0 - NEIGHBOUR_REACH
+            while dz <= NEIGHBOUR_REACH {
+                let far: i32 = abs(dx) + abs(dy) + abs(dz)
+                if far > 0 && far <= NEIGHBOUR_REACH {
+                    let other: i32 = age_of(rs, rs_core.rs_get(rs, x + dx, y + dy, z + dz))
+                    if other >= 0 && other < age { return }
+                    if other > age { older = older + 1 }
+                    if other == age { same = same + 1 }
+                }
+                dz = dz + 1
+            }
+            dy = dy + 1
+        }
+        dx = dx + 1
+    }
+    let ratio: f32 = ((older + 1) as f32) / ((older + same + 1) as f32)
+    var chance: f32 = ratio * ratio
+    if age == 0 { chance = chance * FRESH_FACTOR }
+    if rs_core.rs_unit(rs) >= chance { return }
+    let next: i32 = bt_ground.carried(rs, next_stage(rs, bk_query.block_of(rs, state)), state)
+    rs_core.rs_set(rs, x, y, z, next, 3)
+}
+
+fn abs(v: i32) -> i32 {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+fn tick_copper(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if rs_core.rs_unit(rs) < OXIDISE_CHANCE { oxidise(rs, x, y, z, state) }
+}
+
+fn mineral_bind(rs: *mut rs_core.Rs) { rt_registry.rt_register(rs, mc_bfamily.FAM_BUDDING_AMETHYST, tick_budding) }

@@ -45,6 +45,8 @@ function startBot(scenario, opts) {
 
   client.on('packet', (d, meta) => {
     if (meta.state !== 'play' || done) return
+    // Scenarios that watch more than blocks record it themselves.
+    if (opts && opts.onPacket && res.base) opts.onPacket(d, meta.name, res, now)
     if (meta.name === 'position') {
       if (!res.pos) res.pos = { x: d.x, y: d.y, z: d.z }
       client.write('teleport_confirm', { teleportId: d.teleportId })

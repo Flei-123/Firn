@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/fire/fr_fire.fi -- the fire blocks: ageing, burning down, spreading and dying out in rain (vanilla
+// FireBlock and SoulFireBlock).
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.fire.fr_state
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_watch
+import mc.server.sv_state
+import mc.server.vitals.explosion.prime
+
+export { fire_blocks_bind }
+
+const DELAY_MIN: i32 = 30
+const DELAY_SPAN: i32 = 10
+const MAX_AGE: i32 = 15
+// Placed blocks update neighbours and clients; age steps stay silent.
+const FLAGS_SPREAD: i32 = 3
+const FLAGS_AGE: i32 = 4
+
+fn schedule(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let delay: i32 = DELAY_MIN + rs_core.rs_random(rs, DELAY_SPAN)
+    rs_core.rs_schedule(rs, x, y, z, rs_core.rs_kind_of_state(rs, state), delay, rs_core.PRIO_NORMAL)
+}
+
+fn rains_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return (*rs).raining && rs_core.rs_column_top(rs, x, z) < y }
+}
+
+fn near_rain(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    return rains_at(rs, x, y, z) || rains_at(rs, x - 1, y, z) || rains_at(rs, x + 1, y, z) || rains_at(rs, x, y, z - 1) ||
+    rains_at(rs, x, y, z + 1)
+}
+
+fn burns_forever(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    var tag: i32 = mc_bfamily.TAG_INFINIBURN_OVERWORLD
+    unsafe { if (*rs).nether { tag = mc_bfamily.TAG_INFINIBURN_NETHER } }
+    return bk_query.tagged_at(rs, x, y - 1, z, tag)
+}
+
+fn put_out(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) { rs_core.rs_set(rs, x, y, z, 0, FLAGS_SPREAD) }
+
+// Removes or replaces a burning neighbour; TNT goes off.
+fn burn_out(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, bound: i32, age: i32) {
+    let state: i32 = rs_core.rs_get(rs, x, y, z)
+    let odds: i32 = fr_state.burn_odds(rs, state)
+    if rs_core.rs_random(rs, bound) >= odds { return }
+    let stays: bool = rs_core.rs_random(rs, age + 10) < 5 && !rains_at(rs, x, y, z)
+    var next: i32 = 0
+    if stays {
+        var older: i32 = age + rs_core.rs_random(rs, 5) / 4
+        if older > MAX_AGE { older = MAX_AGE }
+        next = fr_state.with_age(rs, x, y, z, older)
+    }
+    if bk_query.is_named(rs, state, "tnt") {
+        unsafe { prime.prime_block((*rs).ctx as *mut sv_state.Server, x, y, z, 0 as u64) }
+    }
+    rs_core.rs_set(rs, x, y, z, next, FLAGS_SPREAD)
+}
+
+// How readily an empty block catches fire from its neighbours.
+fn odds_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    if !bk_query.is_air(rs, rs_core.rs_get(rs, x, y, z)) { return 0 }
+    var best: i32 = 0
+    var d: i32 = 0
+    while d < 6 {
+        let odds: i32 = fr_state.ignite_odds(rs, rs_core.rs_get(rs, x + rs_dir.dir_dx(d), y + rs_dir.dir_dy(d), z + rs_dir.dir_dz(d)))
+        if odds > best { best = odds }
+        d = d + 1
+    }
+    return best
+}
+
+fn catch_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, height: i32, age: i32) {
+    let odds: i32 = odds_at(rs, x, y, z)
+    if odds <= 0 { return }
+    var bound: i32 = 100
+    if height > 1 { bound = bound + (height - 1) * 100 }
+    var difficulty: i32 = 0
+    unsafe { difficulty = (*rs).difficulty }
+    let chance: i32 = (odds + 40 + difficulty * 7) / (age + 30)
+    if chance <= 0 || rs_core.rs_random(rs, bound) > chance { return }
+    unsafe { if (*rs).raining && near_rain(rs, x, y, z) { return } }
+    var older: i32 = age + rs_core.rs_random(rs, 5) / 4
+    if older > MAX_AGE { older = MAX_AGE }
+    rs_core.rs_set(rs, x, y, z, fr_state.with_age(rs, x, y, z, older), FLAGS_SPREAD)
+}
+
+fn spread(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, age: i32) {
+    burn_out(rs, x + 1, y, z, 300, age)
+    burn_out(rs, x - 1, y, z, 300, age)
+    burn_out(rs, x, y - 1, z, 250, age)
+    burn_out(rs, x, y + 1, z, 250, age)
+    burn_out(rs, x, y, z - 1, 300, age)
+    burn_out(rs, x, y, z + 1, 300, age)
+    var dx: i32 = 0 - 1
+    while dx <= 1 {
+        var dz: i32 = 0 - 1
+        while dz <= 1 {
+            var dy: i32 = 0 - 1
+            while dy <= 4 {
+                if dx != 0 || dy != 0 || dz != 0 { catch_at(rs, x + dx, y + dy, z + dz, dy, age) }
+                dy = dy + 1
+            }
+            dz = dz + 1
+        }
+        dx = dx + 1
+    }
+}
+
+// Whether this fire is over: unsupported, without fuel or burnt down.
+fn dies(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, age: i32) -> bool {
+    let below: i32 = rs_core.rs_get(rs, x, y - 1, z)
+    if !fr_state.flammable_near(rs, x, y, z) {
+        if !bk_query.sturdy(rs, below, rs_dir.UP) || age > 3 { put_out(rs, x, y, z) }
+        return true
+    }
+    if age == MAX_AGE && rs_core.rs_random(rs, 4) == 0 && !fr_state.can_burn(rs, below) {
+        put_out(rs, x, y, z)
+        return true
+    }
+    return false
+}
+
+fn tick_fire(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    schedule(rs, x, y, z, state)
+    unsafe { if !(*rs).fire_tick { return } }
+    if !fr_state.survives_at(rs, x, y, z) { put_out(rs, x, y, z) }
+    let forever: bool = burns_forever(rs, x, y, z)
+    let age: i32 = bk_query.int_of(rs, state, "age")
+    var raining: bool = false
+    unsafe { raining = (*rs).raining }
+    if !forever && raining && near_rain(rs, x, y, z) && rs_core.rs_unit(rs) < 0.2f + (age as f32) * 0.03f {
+        put_out(rs, x, y, z)
+        return
+    }
+    var older: i32 = age + rs_core.rs_random(rs, 3) / 2
+    if older > MAX_AGE { older = MAX_AGE }
+    if older != age && bk_query.family(rs, rs_core.rs_get(rs, x, y, z)) == mc_bfamily.FAM_FIRE {
+        rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, state, "age", older), FLAGS_AGE)
+    }
+    if !forever && dies(rs, x, y, z, age) { return }
+    spread(rs, x, y, z, age)
+}
+
+fn placed_fire(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if !fr_state.survives_at(rs, x, y, z) {
+        put_out(rs, x, y, z)
+        return
+    }
+    schedule(rs, x, y, z, state)
+}
+
+fn survives_fire(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool { return fr_state.survives_at(rs, x, y, z) }
+
+// A changed neighbour changes the sides the flames cling to.
+fn shape_fire(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    let next: i32 = fr_state.with_age(rs, x, y, z, bk_query.int_of(rs, state, "age"))
+    if next != state { rs_core.rs_set(rs, x, y, z, next, FLAGS_AGE) }
+}
+
+fn survives_soul(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return fr_state.is_soul_base(rs, rs_core.rs_get(rs, x, y - 1, z))
+}
+
+fn fire_blocks_bind(rs: *mut rs_core.Rs) {
+    var fire: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    fire.tick = tick_fire
+    fire.placed = placed_fire
+    fire.survives = survives_fire
+    fire.shape = shape_fire
+    fire.watch = rs_watch.watch_any
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_FIRE, fire)
+    var soul: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    soul.survives = survives_soul
+    soul.watch = rs_watch.watch_down
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_SOUL_FIRE, soul)
+}

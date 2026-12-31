@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/grow/gw_grow.fi -- the `Rs.grow_tree` hook: a ripe plant becomes its tree or huge mushroom (vanilla
+// TreeGrower.growTree), placed by the world generator's feature code (gen/wgft_grower).
+
+import std.rt
+import mc.mc_registry
+import mc.gen.wgft_grower
+import mc.server.block.bk_query
+import mc.server.grow.gw_species
+import mc.server.rs.rs_core
+import mc.server.sv_state
+
+export { grow_install, grow_feature_at }
+
+// Vanilla writes feature blocks with neighbour updates and without shape updates; the removal of the plant is silent.
+const PLACE_FLAGS: i32 = 19
+const SILENT_FLAGS: i32 = 20
+const FLOWER_REACH: i32 = 2
+
+fn read_block(ctx: u64, x: i32, y: i32, z: i32) -> i32 { return rs_core.rs_get(ctx as *mut rs_core.Rs, x, y, z) }
+
+fn write_block(ctx: u64, x: i32, y: i32, z: i32, state: i32) { rs_core.rs_set(ctx as *mut rs_core.Rs, x, y, z, state, PLACE_FLAGS) }
+
+// Loaded on the first plant that grows: most servers never need it.
+fn grower_of(rs: *mut rs_core.Rs) -> *mut wgft_grower.Grower {
+    unsafe {
+        if (*rs).features != 0 { return (*rs).features as *mut wgft_grower.Grower }
+        let srv: *mut sv_state.Server = (*rs).ctx as *mut sv_state.Server
+        var names: [str; 32] = [""; 32]
+        let count: usize = gw_species.feature_names(&names)
+        let g: *mut wgft_grower.Grower = wgft_grower.grower_open((*sv_state.srv_root(srv)).cfg.gen_dir, &(*rs).reg, (*rs).min_y,
+            (*rs).max_y - (*rs).min_y, &names, count)
+        (*rs).features = g as u64
+        return g
+    }
+}
+
+fn name_of(rs: *mut rs_core.Rs, state: i32) -> str {
+    unsafe {
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_block_name(&(*rs).reg, bk_query.block_of(rs, state), &n)
+        if n > 10 && rt.mem_eq(p, "minecraft:".p as u64, 10) { return str { p: (p + (10 as u64)) as *mut u8, n: n - 10 } }
+        return str { p: p as *mut u8, n: n }
+    }
+}
+
+// True when the feature grew; the world is unchanged otherwise.
+fn grow_feature_at(rs: *mut rs_core.Rs, name: str, x: i32, y: i32, z: i32) -> bool {
+    let g: *mut wgft_grower.Grower = grower_of(rs)
+    let index: i32 = wgft_grower.grower_feature(g, name)
+    if index < 0 { return false }
+    let space: wgft_grower.GrowSpace = wgft_grower.GrowSpace { ctx: rs as u64, state_at: read_block, set_state: write_block }
+    let seed: i64 = ((rs_core.rs_random(rs, 0x40000000) as i64) << 30) | (rs_core.rs_random(rs, 0x40000000) as i64)
+    return wgft_grower.grower_place(g, &space, index, x, y, z, seed)
+}
+
+fn flower_near(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    let g: *mut wgft_grower.Grower = grower_of(rs)
+    var dy: i32 = 0 - 1
+    while dy <= 1 {
+        var dz: i32 = 0 - FLOWER_REACH
+        while dz <= FLOWER_REACH {
+            var dx: i32 = 0 - FLOWER_REACH
+            while dx <= FLOWER_REACH {
+                if wgft_grower.grower_has_tag_flower(g, rs_core.rs_get(rs, x + dx, y + dy, z + dz)) { return true }
+                dx = dx + 1
+            }
+            dz = dz + 1
+        }
+        dy = dy + 1
+    }
+    return false
+}
+
+fn is_square(rs: *mut rs_core.Rs, block: i32, x: i32, y: i32, z: i32) -> bool {
+    return bk_query.block_of(rs, rs_core.rs_get(rs, x, y, z)) == block &&
+    bk_query.block_of(rs, rs_core.rs_get(rs, x + 1, y, z)) == block &&
+    bk_query.block_of(rs, rs_core.rs_get(rs, x, y, z + 1)) == block &&
+    bk_query.block_of(rs, rs_core.rs_get(rs, x + 1, y, z + 1)) == block
+}
+
+fn set_square(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, states: *[i32; 4]) {
+    var i: i32 = 0
+    while i < 4 {
+        unsafe { rs_core.rs_set(rs, x + (i & 1), y, z + (i >> 1), (*states)[i as usize], SILENT_FLAGS) }
+        i = i + 1
+    }
+}
+
+// The four plants make way for the tree and come back when it does not fit.
+fn grow_square(rs: *mut rs_core.Rs, s: *gw_species.Species, x: i32, y: i32, z: i32) {
+    var plants: [i32; 4] = [0, 0, 0, 0]
+    let none: [i32; 4] = [0, 0, 0, 0]
+    var i: i32 = 0
+    while i < 4 {
+        plants[i as usize] = rs_core.rs_get(rs, x + (i & 1), y, z + (i >> 1))
+        i = i + 1
+    }
+    var name: str = ""
+    unsafe {
+        name = (*s).mega
+        if rs_core.rs_random(rs, 2) == 0 { name = (*s).mega_other }
+    }
+    set_square(rs, x, y, z, &none)
+    if !grow_feature_at(rs, name, x, y, z) { set_square(rs, x, y, z, &plants) }
+}
+
+fn pick_single(rs: *mut rs_core.Rs, s: *gw_species.Species, x: i32, y: i32, z: i32) -> str {
+    unsafe {
+        let rare: bool = (*s).rare_percent > 0 && rs_core.rs_random(rs, 100) < (*s).rare_percent
+        let bees: bool = (*s).single_bees != (*s).single && flower_near(rs, x, y, z)
+        if rare {
+            if bees { return (*s).rare_bees }
+            return (*s).rare
+        }
+        if bees { return (*s).single_bees }
+        return (*s).single
+    }
+}
+
+// A waterlogged plant leaves its water behind.
+fn remainder_of(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    if bk_query.flag_of(rs, state, "waterlogged") { return bk_query.default_of(rs, "water") }
+    return 0
+}
+
+fn grow_single(rs: *mut rs_core.Rs, s: *gw_species.Species, x: i32, y: i32, z: i32, state: i32) {
+    let name: str = pick_single(rs, s, x, y, z)
+    rs_core.rs_set(rs, x, y, z, remainder_of(rs, state), SILENT_FLAGS)
+    if !grow_feature_at(rs, name, x, y, z) { rs_core.rs_set(rs, x, y, z, state, SILENT_FLAGS) }
+}
+
+// Finds the north-west corner of a square of four equal plants that contains (x, z).
+fn square_corner(rs: *mut rs_core.Rs, block: i32, x: i32, y: i32, z: i32, cx: *mut i32, cz: *mut i32) -> bool {
+    var dx: i32 = 0
+    while dx >= 0 - 1 {
+        var dz: i32 = 0
+        while dz >= 0 - 1 {
+            if is_square(rs, block, x + dx, y, z + dz) {
+                unsafe {
+                    *cx = x + dx
+                    *cz = z + dz
+                }
+                return true
+            }
+            dz = dz - 1
+        }
+        dx = dx - 1
+    }
+    return false
+}
+
+fn grow_plant(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let s: gw_species.Species = gw_species.species_of(name_of(rs, state))
+    if s.block.n == 0 { return }
+    if s.soil.n > 0 && !bk_query.named_at(rs, x, y - 1, z, s.soil) { return }
+    var cx: i32 = 0
+    var cz: i32 = 0
+    if s.mega.n > 0 && square_corner(rs, bk_query.block_of(rs, state), x, y, z, &cx, &cz) {
+        grow_square(rs, &s, cx, y, cz)
+        return
+    }
+    if s.single.n > 0 { grow_single(rs, &s, x, y, z, state) }
+}
+
+fn grow_install(rs: *mut rs_core.Rs) {
+    unsafe { (*rs).grow_tree = grow_plant }
+}

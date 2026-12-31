@@ -4,6 +4,7 @@ Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_s
 `sv_state.Server.bes`, `be_access.fi`: the record behind a block).
 
 - `be_unpack.fi`: rolls the pending loot of a generated chest on its first access.
+- `piston_nbt.fi`: blocks on the move (`rs/rs_piston_state.fi`) as `minecraft:piston` entries of the same file.
 - `record_nbt.fi`: 1.20.1 block entity compound, used by `be_persist.fi` and by saved world chunks.
 - `be_persist.fi`: `<world dir>/firn_be.nbt`, written with the world save.
 - `drops.fi`: contents spill when the block goes away.
