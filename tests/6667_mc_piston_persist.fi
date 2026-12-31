@@ -1,0 +1,75 @@
+// expect_exit: 0
+// SPDX-License-Identifier: MPL-2.0
+// Blocks on the move survive a save and load of the block entity file.
+
+import std.rt
+import std.fs
+import mc.mc_version
+import mc.mc_versions
+import mc.server.sv_state
+import mc.server.sv_core
+import mc.server.sv_world
+import mc.server.sv_ver
+import mc.server.sv_vers
+import mc.server.be.be_persist
+import mc.server.block.bk_query
+import mc.server.block.piston.pn_moving
+import mc.server.rs.rs_piston_state
+
+fn fail(msg: str) -> i32 {
+    var o: rt.Buf = rt.buf_new()
+    unsafe {
+        rt.buf_push_bytes(&o, "FAIL ".p as u64, 5)
+        rt.buf_push_bytes(&o, msg.p as u64, msg.n)
+    }
+    rt.buf_push(&o, 10)
+    rt.write_everything(1, rt.buf_ptr(&o), rt.buf_len(&o))
+    rt.buf_free(&o)
+    return 1
+}
+
+fn no_blocks(ctx: u64, cx: i32, cz: i32, col: *mut sv_world.Column) -> bool {
+    unsafe { rt.mem_set((*col).blocks, 0 as u8, 384 * 512) }
+    return true
+}
+
+fn release(ctx: u64) {}
+
+fn server(dir: str) -> *mut sv_state.Server {
+    var ver: mc_version.Version = mc_version.version_empty()
+    let got_version: bool = mc_versions.version_by_protocol(763, &ver)
+    var ad: sv_ver.ServerVersion = sv_ver.adapter_none()
+    let got_adapter: bool = sv_vers.server_version_by_protocol(763, &ad)
+    var world: sv_world.WorldSource = sv_world.WorldSource { ctx: 0, fill: no_blocks, release: release, min_y: 0 - 64, height: 384, spawn_x: 0,
+        spawn_y: 64, spawn_z: 0, biome: ad.biome_default, uniform: false }
+    let srv: *mut sv_state.Server = sv_core.server_box(sv_core.server_new(sv_state.config_default(), ver, world, sv_ver.adapter_alloc(ad)))
+    unsafe {
+        rt.buf_push_bytes(&(*srv).world_dir, dir.p as u64, dir.n)
+        (*srv).bes.loaded = true
+    }
+    return srv
+}
+
+fn main() -> i32 {
+    let dir: str = "/tmp/firn_test_6667"
+    let made: bool = fs.mkdir_all(dir) catch false
+    let first: *mut sv_state.Server = server(dir)
+    unsafe {
+        let stone: i32 = bk_query.default_of(&(*first).rs, "sticky_piston")
+        pn_moving.start(&(*first).rs, rs_piston_state.Mover { live: true, x: 3, y: 0 - 60, z: 0 - 7, moved: stone, dir: 5, extending: true,
+                source: false, age: 1 })
+        if !made || !be_persist.be_save(first) { return fail("save") }
+        let second: *mut sv_state.Server = server(dir)
+        be_persist.be_load(second)
+        let m: *mut rs_piston_state.Mover = pn_moving.find(&(*second).rs, 3, 0 - 60, 0 - 7)
+        if m as u64 == 0 as u64 { return fail("mover lost") }
+        if (*m).moved != stone { return fail("moved state") }
+        if (*m).dir != 5 || (*m).age != 1 { return fail("direction or progress") }
+        if !(*m).extending || (*m).source { return fail("flags") }
+        // Negative control: nothing appears where nothing moved.
+        if pn_moving.find(&(*second).rs, 4, 0 - 60, 0 - 7) as u64 != 0 as u64 { return fail("mover out of nowhere") }
+        let gone: bool = rt.unlink_file("/tmp/firn_test_6667/firn_be.nbt\0".p as u64)
+        if !gone { return fail("cleanup") }
+    }
+    return 0
+}

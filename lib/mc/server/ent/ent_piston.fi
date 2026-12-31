@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_piston.fi -- moving piston blocks carry entities with them (vanilla PistonMovingBlockEntity:
+// moveCollidedEntities for the faces, moveStuckEntities for what stands on honey). Players are left out: their client
+// runs the stroke itself after the block event.
+
+import std.math
+import mc.server.block.bk_query
+import mc.server.ent.ent_index
+import mc.server.ent.ent_move
+import mc.server.ent.ent_moving
+import mc.server.ent.ent_table
+import mc.server.ent.ent_world
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_piston_state
+import mc.server.sv_state
+
+export { piston_push }
+
+const STEP: f64 = 0.5
+const NUDGE: f64 = 0.01
+// Vanilla AABB height of the zone above a honey block that drags entities along.
+const HONEY_REACH: f64 = 1.5000010000000001
+
+struct Stroke {
+    shape: ent_moving.Shape,
+    dir: i32,
+    // Pushes a piston base back into its own cell.
+    retracting_base: bool,
+    slime: bool,
+    cell: [i32; 3],
+}
+
+// Vanilla PistonMath.getMovementArea: the slab the leading face of the box sweeps in this step.
+fn swept(b: ent_move.Aabb, dir: i32) -> ent_move.Aabb {
+    var out: ent_move.Aabb = b
+    let a: usize = ent_moving.axis_of(dir)
+    if ent_moving.sign_of(dir) > 0.0 {
+        out.lo[a] = b.hi[a]
+        out.hi[a] = b.hi[a] + STEP
+    } else {
+        out.hi[a] = b.lo[a]
+        out.lo[a] = b.lo[a] - STEP
+    }
+    return out
+}
+
+fn hits(a: ent_move.Aabb, b: ent_move.Aabb) -> bool {
+    return a.lo[0] < b.hi[0] && a.hi[0] > b.lo[0] && a.lo[1] < b.hi[1] && a.hi[1] > b.lo[1] && a.lo[2] < b.hi[2] && a.hi[2] > b.lo[2]
+}
+
+// How far `body` has to travel along `dir` to leave the area.
+fn overlap(area: ent_move.Aabb, body: ent_move.Aabb, dir: i32) -> f64 {
+    let a: usize = ent_moving.axis_of(dir)
+    if ent_moving.sign_of(dir) > 0.0 { return area.hi[a] - body.lo[a] }
+    return body.hi[a] - area.lo[a]
+}
+
+fn shift(srv: *mut sv_state.Server, e: *mut ent_table.Entity, dir: i32, dist: f64) {
+    var want: [f64; 3] = [0.0; 3]
+    want[ent_moving.axis_of(dir)] = dist * ent_moving.sign_of(dir)
+    unsafe {
+        var w: ent_move.MoveWorld = ent_world.world_for_entities(srv)
+        ent_moving.noclip(dir)
+        let body: ent_move.Aabb = ent_move.aabb_at((*e).x, (*e).y, (*e).z, (*e).width, (*e).height)
+        let m: ent_move.Motion = ent_move.move_box(&w, body, want, 0.0, (*e).on_ground)
+        ent_moving.noclip(ent_moving.NO_DIR)
+        (*e).x = (*e).x + m.d[0]
+        (*e).y = (*e).y + m.d[1]
+        (*e).z = (*e).z + m.d[2]
+        if m.landed { (*e).on_ground = true }
+    }
+}
+
+fn body_of(e: *mut ent_table.Entity) -> ent_move.Aabb {
+    unsafe { return ent_move.aabb_at((*e).x, (*e).y, (*e).z, (*e).width, (*e).height) }
+}
+
+fn launch(e: *mut ent_table.Entity, dir: i32) {
+    unsafe {
+        if ent_moving.axis_of(dir) == 0 { (*e).vx = ent_moving.sign_of(dir) }
+        if ent_moving.axis_of(dir) == 1 { (*e).vy = ent_moving.sign_of(dir) }
+        if ent_moving.axis_of(dir) == 2 { (*e).vz = ent_moving.sign_of(dir) }
+        (*e).impulse = true
+    }
+}
+
+// Vanilla fixEntityWithinPistonBase: nothing stays inside the cell the base returns to.
+fn leave_base(srv: *mut sv_state.Server, e: *mut ent_table.Entity, st: *mut Stroke) {
+    var cell: ent_move.Aabb = ent_move.Aabb { lo: [0.0; 3], hi: [0.0; 3] }
+    var dir: i32 = 0
+    unsafe {
+        cell.lo = [(*st).cell[0] as f64, (*st).cell[1] as f64, (*st).cell[2] as f64]
+        dir = rs_dir.dir_opposite((*st).dir)
+    }
+    cell.hi = [cell.lo[0] + 1.0, cell.lo[1] + 1.0, cell.lo[2] + 1.0]
+    let body: ent_move.Aabb = body_of(e)
+    if !hits(body, cell) { return }
+    var common: ent_move.Aabb = body
+    var a: usize = 0
+    while a < 3 {
+        common.lo[a] = math.fmax(body.lo[a], cell.lo[a])
+        common.hi[a] = math.fmin(body.hi[a], cell.hi[a])
+        a += 1
+    }
+    let whole: f64 = overlap(cell, body, dir) + NUDGE
+    let part: f64 = overlap(cell, common, dir) + NUDGE
+    if math.fabs(whole - part) < NUDGE { shift(srv, e, dir, math.fmin(whole, STEP) + NUDGE) }
+}
+
+fn push_one(srv: *mut sv_state.Server, e: *mut ent_table.Entity, st: *mut Stroke) {
+    var dir: i32 = 0
+    var n: usize = 0
+    var slime: bool = false
+    var base: bool = false
+    unsafe {
+        dir = (*st).dir
+        n = (*st).shape.n
+        slime = (*st).slime
+        base = (*st).retracting_base
+    }
+    var far: f64 = 0.0
+    var i: usize = 0
+    var near: bool = false
+    let body: ent_move.Aabb = body_of(e)
+    while i < n && far < STEP {
+        var area: ent_move.Aabb = ent_move.Aabb { lo: [0.0; 3], hi: [0.0; 3] }
+        unsafe { area = swept((*st).shape.part[i], dir) }
+        if hits(area, body) {
+            near = true
+            far = math.fmax(far, overlap(area, body, dir))
+        }
+        i += 1
+    }
+    if !near { return }
+    if slime { launch(e, dir) }
+    if far <= 0.0 { return }
+    shift(srv, e, dir, math.fmin(far, STEP) + NUDGE)
+    if base { leave_base(srv, e, st) }
+}
+
+// Everything but players near the block.
+fn each_near(srv: *mut sv_state.Server, st: *mut Stroke, visit: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut Stroke)) {
+    unsafe {
+        let x: f64 = (*st).cell[0] as f64
+        let z: f64 = (*st).cell[2] as f64
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, x - 2.0, z - 2.0, x + 3.0, z + 3.0)
+        while true {
+            let e: *mut ent_table.Entity = ent_index.query_next(&q)
+            if e as u64 == 0 as u64 { break }
+            if (*e).kind != ent_table.KIND_PLAYER { visit(srv, e, st) }
+        }
+    }
+}
+
+// Entities standing on a honey block that slides sideways ride along.
+fn drag_one(srv: *mut sv_state.Server, e: *mut ent_table.Entity, st: *mut Stroke) {
+    var area: ent_move.Aabb = ent_move.Aabb { lo: [0.0; 3], hi: [0.0; 3] }
+    var dir: i32 = 0
+    unsafe {
+        if !(*e).on_ground || (*st).shape.n == 0 { return }
+        area = (*st).shape.part[0]
+        dir = (*st).dir
+    }
+    // The honey block is lower and narrower than its cell; the zone spans the whole cell above its top.
+    let top: f64 = area.hi[1]
+    let grow: f64 = (1.0 - (area.hi[0] - area.lo[0])) / 2.0
+    area.lo = [area.lo[0] - grow, top, area.lo[2] - grow]
+    unsafe { area.hi = [area.lo[0] + 1.0, (*st).cell[1] as f64 + HONEY_REACH, area.lo[2] + 1.0] }
+    if hits(area, body_of(e)) { shift(srv, e, dir, STEP) }
+}
+
+// Advances the entities for one half block step of `m`; called before the mover's age goes up.
+fn piston_push(srv: *mut sv_state.Server, m: *mut rs_piston_state.Mover) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        var dir: i32 = (*m).dir
+        if !(*m).extending { dir = rs_dir.dir_opposite(dir) }
+        var st: Stroke = Stroke { shape: ent_moving.shape_of(rs, m), dir: dir,
+            retracting_base: !(*m).extending && (*m).source, slime: bk_query.is_named(rs, (*m).moved, "slime_block"),
+            cell: [(*m).x, (*m).y, (*m).z] }
+        if st.shape.n == 0 { return }
+        each_near(srv, &st, push_one)
+        let level: bool = ent_moving.axis_of(dir) != 1
+        if level && bk_query.is_named(rs, (*m).moved, "honey_block") { each_near(srv, &st, drag_one) }
+    }
+}

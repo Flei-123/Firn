@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_moving.fi -- the collision boxes of blocks on the move (vanilla PistonMovingBlockEntity.getCollisionShape),
+// used by entity collision and by the piston that carries entities along.
+
+import mc.mc_bdata
+import mc.server.block.bk_query
+import mc.server.block.piston.pn_moving
+import mc.server.ent.ent_move
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_piston_state
+
+export { Shape, shape_of, collect_moving, noclip, axis_of, sign_of, NO_DIR }
+
+const STEP: f64 = 0.5
+const NO_DIR: i32 = 0 - 1
+const PART_CAP: usize = 8
+
+// Boxes in world coordinates.
+struct Shape {
+    n: usize,
+    part: [ent_move.Aabb; 8],
+}
+
+// Vanilla NOCLIP: while a piston shifts entities, blocks travelling its way do not stop them. Server thread only.
+static mut noclip_dir: i32 = 0 - 1
+
+fn noclip(dir: i32) {
+    unsafe { noclip_dir = dir }
+}
+
+fn axis_of(dir: i32) -> usize {
+    if dir == rs_dir.DOWN || dir == rs_dir.UP { return 1 }
+    if dir == rs_dir.NORTH || dir == rs_dir.SOUTH { return 2 }
+    return 0
+}
+
+fn sign_of(dir: i32) -> f64 {
+    if dir == rs_dir.UP || dir == rs_dir.SOUTH || dir == rs_dir.EAST { return 1.0 }
+    return 0.0 - 1.0
+}
+
+// A retracting piston collides as its head, not as the base it is about to become.
+fn shape_state(rs: *mut rs_core.Rs, m: *mut rs_piston_state.Mover, progress: f64) -> i32 {
+    unsafe {
+        if (*m).extending || !(*m).source { return (*m).moved }
+        var head: i32 = bk_query.with_dir(rs, bk_query.default_of(rs, "piston_head"), "facing", bk_query.facing_of(rs, (*m).moved))
+        var kind: str = "normal"
+        if bk_query.is_named(rs, (*m).moved, "sticky_piston") { kind = "sticky" }
+        head = bk_query.with_text(rs, head, "type", kind)
+        return bk_query.with_flag(rs, head, "short", progress > 0.25)
+    }
+}
+
+fn offset_of(m: *mut rs_piston_state.Mover, progress: f64) -> [f64; 3] {
+    var back: f64 = 1.0 - progress
+    var out: [f64; 3] = [0.0; 3]
+    unsafe {
+        if (*m).extending { back = progress - 1.0 }
+        out = [(*m).x as f64, (*m).y as f64, (*m).z as f64]
+        out[axis_of((*m).dir)] = out[axis_of((*m).dir)] + back * sign_of((*m).dir)
+    }
+    return out
+}
+
+// The carried block at the position it has reached.
+fn shape_of(rs: *mut rs_core.Rs, m: *mut rs_piston_state.Mover) -> Shape {
+    var progress: f64 = 0.0
+    unsafe { progress = (*m).age as f64 * STEP }
+    var out: Shape = Shape { n: 0, part: [ent_move.Aabb { lo: [0.0; 3], hi: [0.0; 3] }; 8] }
+    let state: i32 = shape_state(rs, m, progress)
+    let at: [f64; 3] = offset_of(m, progress)
+    unsafe {
+        let facts: *mut mc_bdata.BlockData = &(*rs).facts
+        let shape: i32 = mc_bdata.bd_shape(facts, state)
+        var i: i32 = 0
+        while i < mc_bdata.bd_box_count(facts, shape) && out.n < PART_CAP {
+            let b: mc_bdata.Box = mc_bdata.bd_box(facts, shape, i)
+            out.part[out.n] = ent_move.Aabb { lo: [at[0] + b.x0, at[1] + b.y0, at[2] + b.z0], hi: [at[0] + b.x1, at[1] + b.y1, at[2] + b.z1] }
+            out.n = out.n + 1
+            i += 1
+        }
+    }
+    return out
+}
+
+// The boxes of the moving_piston cell at (x, y, z).
+fn collect_moving(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, out: *mut ent_move.Boxes) {
+    let m: *mut rs_piston_state.Mover = pn_moving.find(rs, x, y, z)
+    if m as u64 == 0 as u64 { return }
+    unsafe {
+        var way: i32 = (*m).dir
+        if !(*m).extending { way = rs_dir.dir_opposite(way) }
+        if way == noclip_dir { return }
+    }
+    let shape: Shape = shape_of(rs, m)
+    var i: usize = 0
+    while i < shape.n {
+        ent_move.boxes_add(out, shape.part[i])
+        i += 1
+    }
+}

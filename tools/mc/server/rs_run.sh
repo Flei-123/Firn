@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/server/rs_run.sh [stage1|stage2|fluid|place|support|tick|grow|fire|flora] -- block behaviour vs vanilla 1.20.1: creative bot builds circuits or pours fluids; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block; fluid: water and lava (spread, slopes, sources, waterlogging, hardening, draining); place: every block item set in several situations, final states compared (PLACE_FILTER=<item regex> narrows it).; support: the support of every block is taken away, states and drops compared; grow: saplings, mushrooms and fungi bone-mealed into trees; fire: spreading, burning out, soul fire, lava, flint and steel, rain; flora: chain plants, bamboo, amethyst, copper.
+# tools/mc/server/rs_run.sh [stage1|stage2|fluid|place|support|tick|grow|fire|flora|piston] -- block behaviour vs vanilla 1.20.1: creative bot builds circuits or pours fluids; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block; fluid: water and lava (spread, slopes, sources, waterlogging, hardening, draining); place: every block item set in several situations, final states compared (PLACE_FILTER=<item regex> narrows it).; support: the support of every block is taken away, states and drops compared; grow: saplings, mushrooms and fungi bone-mealed into trees; fire: spreading, burning out, soul fire, lava, flint and steel, rain; flora: chain plants, bamboo, amethyst, copper; piston: block action packets and entities carried by pistons.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -8,15 +8,15 @@ export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
 STAGE=${1:-stage1}
-case "$STAGE" in tick) BOT=bot_tick.cjs; CHECK=check_tick.cjs ;; grow) BOT=bot_grow.cjs; CHECK=check_grow.cjs ;; fire) BOT=bot_fire.cjs; CHECK=check_fire.cjs ;; flora) BOT=bot_flora.cjs; CHECK=check_flora.cjs ;; stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;;
+case "$STAGE" in piston) BOT=bot_piston.cjs; CHECK=check_piston.cjs ;; tick) BOT=bot_tick.cjs; CHECK=check_tick.cjs ;; grow) BOT=bot_grow.cjs; CHECK=check_grow.cjs ;; fire) BOT=bot_fire.cjs; CHECK=check_fire.cjs ;; flora) BOT=bot_flora.cjs; CHECK=check_flora.cjs ;; stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;;
 fluid) BOT=bot_fluid.cjs; CHECK=check_fluid.cjs ;; place|support) BOT=bot_place.cjs; CHECK=check_place.cjs ;;
-*) echo "usage: rs_run.sh [stage1|stage2|fluid|place|support|tick|grow|fire|flora]"; exit 2 ;; esac
+*) echo "usage: rs_run.sh [stage1|stage2|fluid|place|support|tick|grow|fire|flora|piston]"; exit 2 ;; esac
 # The long stage walks far and must not be disturbed by random ticks.
 VIEW=8; SIM=4; TICKS=3000; BOT_ARGS=""; RULES=""; FIRN_ARGS=""; RULES_BOT=RuleBot
 case "$STAGE" in
 tick)
   VIEW=8; SIM=8; TICKS=48000; FIRN_ARGS="--ops RsBot:4" ;;
-grow|fire|flora)
+grow|fire|flora|piston)
   VIEW=8; SIM=8; TICKS=48000; FIRN_ARGS="--ops RsBot:4" ;;
 place|support)
   VIEW=10; SIM=10; TICKS=48000; BOT_ARGS=${PLACE_FILTER:-}; FIRN_ARGS="--ops $RULES_BOT:4"
@@ -56,7 +56,7 @@ force-gamemode=true
 PROPS
 echo "eula=true" > "$W/vanilla/eula.txt"
 # The tick stage builds its scene itself and therefore needs an operator called RsBot on vanilla too.
-case "$STAGE" in tick|grow|fire|flora) python3 -I -c 'import hashlib,json,uuid
+case "$STAGE" in tick|grow|fire|flora|piston) python3 -I -c 'import hashlib,json,uuid
 h=bytearray(hashlib.md5(b"OfflinePlayer:RsBot").digest());h[6]=h[6]&15|48;h[8]=h[8]&63|128
 print(json.dumps([{"uuid":str(uuid.UUID(bytes=bytes(h))),"name":"RsBot","level":4}]))' > "$W/vanilla/ops.json" ;; esac
 mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
