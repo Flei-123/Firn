@@ -33,3 +33,8 @@ Gate: `tools/mc/menu/run_options.sh`.
 clickEvent (run_command with a slash, suggest_command, copy_to_clipboard, open_url into the clipboard) and hoverEvent
 tooltips: mc_text_event.fi (parsed), mc_chat_links.fi (per chat line), mc_chat_click.fi (hit test, tooltip),
 client/cl_chat_click.fi (actions). Gate: tools/mc/menu/run_chatclick.sh, unit test tests/5952_mc_chat_click.fi.
+
+## World list
+
+The search box filters by name or folder (worlds/wld_filter.fi). Worlds made by the official 1.20.1 server open directly:
+tools/mc/menu/run_vanillaworld.sh, unit test tests/5953_mc_world_filter.fi.
