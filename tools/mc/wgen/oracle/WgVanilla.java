@@ -51,6 +51,8 @@ public final class WgVanilla {
         access = layers.replaceFrom(RegistryLayer.WORLDGEN, worldgen).compositeAccess();
         bindTags(access.registryOrThrow(Registries.BIOME), resources);
         bindTags(BuiltInRegistries.BLOCK, resources);
+        // Structures test fluids by tag (ocean ruins sink through water).
+        bindTags(BuiltInRegistries.FLUID, resources);
         var settings = access.registryOrThrow(Registries.NOISE_SETTINGS).getHolderOrThrow(NoiseGeneratorSettings.OVERWORLD);
         var preset = access.registryOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
                 .getHolderOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD);

@@ -5,6 +5,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.WgVanilla;
+import net.minecraft.world.level.levelgen.structure.TemplateStructurePiece;
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
@@ -16,9 +17,12 @@ import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStr
  * and prints the starts of the listed structures in the line format of start_probe.fi.
  */
 public class WgStartOracle {
-    // Firn prints in structure set order: pillager_outposts before villages.
+    // Firn prints in structure set order (the set names sorted), so this list follows it.
     static final List<String> NAMES = List.of(
-            "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
+            "buried_treasure", "desert_pyramid", "igloo", "jungle_pyramid", "ocean_ruin_cold", "ocean_ruin_warm",
+            "pillager_outpost", "ruined_portal", "ruined_portal_desert", "ruined_portal_jungle", "ruined_portal_mountain",
+            "ruined_portal_ocean", "ruined_portal_swamp", "shipwreck", "shipwreck_beached", "stronghold", "swamp_hut",
+            "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
 
     public static void main(String[] args) throws Exception {
         PrintStream out = new PrintStream(args[0]);
@@ -47,12 +51,29 @@ public class WgStartOracle {
                         StructureStart start = chunk.getStartForStructure(structure);
                         if (start == null || !start.isValid()) continue;
                         out.println("start " + seed + " " + name + " " + x + " " + z + " " + start.getPieces().size());
-                        if (pieces) for (StructurePiece piece : start.getPieces()) print(out, (PoolElementStructurePiece) piece);
+                        if (pieces) for (StructurePiece piece : start.getPieces()) {
+                            if (piece instanceof PoolElementStructurePiece jigsaw) print(out, jigsaw);
+                            else printCode(out, piece);
+                        }
                     }
                 }
             }
         }
         out.close();
+    }
+
+    /** Heading as Firn numbers it: north, east, south, west; -1 for none. */
+    static int heading(StructurePiece p) {
+        var facing = p.getOrientation();
+        return facing == null ? -1 : (facing.get2DDataValue() + 2) % 4;
+    }
+
+    static void printCode(PrintStream out, StructurePiece p) {
+        var b = p.getBoundingBox();
+        int turn = p instanceof TemplateStructurePiece template
+                ? template.placeSettings().getRotation().ordinal() : heading(p);
+        out.println("  c " + turn + " " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.maxX() + " "
+                + b.maxY() + " " + b.maxZ());
     }
 
     static void print(PrintStream out, PoolElementStructurePiece p) {

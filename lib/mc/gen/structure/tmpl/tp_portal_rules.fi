@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_portal_rules.fi -- the processors of a ruined portal, in vanilla's order: ignored blocks,
+// random replacements, ageing, protected blocks, lava, blackstone. Works on the unturned "name[props]" text.
+import mc.gen.mg_mth
+import mc.gen.mg_random
+import mc.gen.structure.st_text
+import mc.gen.structure.tmpl.tp_connect
+import mc.gen.structure.tmpl.tp_portal_flags
+import mc.gen.structure.st_portal_setup
+
+export { Ground, apply_rules, stairs_text, slab_text, wall_text, blackstone_text }
+
+// What the processors see at the target position and remember about the portal.
+struct Ground {
+    flags: i32,
+    mossiness: f32,
+    world: str,
+}
+
+fn put(out: *mut st_text.Text, text: str) {
+    st_text.text_clear(out)
+    st_text.text_push(out, text)
+}
+
+fn stairs_text(name: str, facing: str, half: str, out: *mut st_text.Text) {
+    put(out, name)
+    st_text.text_push(out, "[facing=")
+    st_text.text_push(out, facing)
+    st_text.text_push(out, ",half=")
+    st_text.text_push(out, half)
+    st_text.text_push(out, ",shape=straight,waterlogged=false]")
+}
+
+fn slab_text(name: str, kind: str, out: *mut st_text.Text) {
+    put(out, name)
+    st_text.text_push(out, "[type=")
+    st_text.text_push(out, kind)
+    st_text.text_push(out, ",waterlogged=false]")
+}
+
+fn wall_text(name: str, out: *mut st_text.Text) {
+    put(out, name)
+    st_text.text_push(out, "[east=none,north=none,south=none,up=true,waterlogged=false,west=none]")
+}
+
+// RuleProcessor: at most one rule fits a block; false if none changed it.
+fn replaced(g: *Ground, name: str, seed: i64, out: *mut st_text.Text) -> bool {
+    unsafe {
+        var rng: mg_random.Rng = mg_random.rng_legacy(seed)
+        let cold: bool = ((*g).flags & tp_portal_flags.COLD) != 0
+        if name == "gold_block" {
+            if mg_random.rng_next_float(&rng) >= 0.3f { return false }
+            put(out, "air")
+            return true
+        }
+        if name == "lava" {
+            if tp_portal_flags.placement_of((*g).flags) == st_portal_setup.ON_OCEAN_FLOOR { put(out, "magma_block") }
+            else if cold { put(out, "netherrack") }
+            else if mg_random.rng_next_float(&rng) < 0.2f { put(out, "magma_block") }
+            else { return false }
+            return true
+        }
+        if name != "netherrack" || cold || mg_random.rng_next_float(&rng) >= 0.07f { return false }
+        put(out, "magma_block")
+        return true
+    }
+}
+
+fn facing_word(i: i32) -> str {
+    if i == 0 { return "north" }
+    if i == 1 { return "east" }
+    if i == 2 { return "south" }
+    return "west"
+}
+
+fn random_stairs(rng: *mut mg_random.Rng, name: str, out: *mut st_text.Text) {
+    let facing: str = facing_word(mg_random.rng_next_int_bound(rng, 4))
+    var half: str = "top"
+    if mg_random.rng_next_int_bound(rng, 2) == 1 { half = "bottom" }
+    stairs_text(name, facing, half, out)
+}
+
+// `put` copies the text, so slices of local buffers do not outlive their use here and below.
+#[allow_escape]
+fn age_stone(rng: *mut mg_random.Rng, mossiness: f32, out: *mut st_text.Text) {
+    if mg_random.rng_next_float(rng) >= 0.5f { return }
+    var plain: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+    var mossy: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+    random_stairs(rng, "stone_brick_stairs", &plain)
+    random_stairs(rng, "mossy_stone_brick_stairs", &mossy)
+    let green: bool = mg_random.rng_next_float(rng) < mossiness
+    let pick: i32 = mg_random.rng_next_int_bound(rng, 2)
+    if green {
+        if pick == 0 { put(out, "mossy_stone_bricks") } else { put(out, st_text.text_str(&mossy)) }
+    } else {
+        if pick == 0 { put(out, "cracked_stone_bricks") } else { put(out, st_text.text_str(&plain)) }
+    }
+}
+
+fn age_stairs(rng: *mut mg_random.Rng, mossiness: f32, text: str, out: *mut st_text.Text) {
+    if mg_random.rng_next_float(rng) >= 0.5f { return }
+    let green: bool = mg_random.rng_next_float(rng) < mossiness
+    let pick: i32 = mg_random.rng_next_int_bound(rng, 2)
+    if !green {
+        if pick == 0 { slab_text("stone_slab", "bottom", out) } else { slab_text("stone_brick_slab", "bottom", out) }
+    } else if pick == 0 {
+        stairs_text("mossy_stone_brick_stairs", st_text.prop_value(text, "facing"), st_text.prop_value(text, "half"), out)
+    } else {
+        slab_text("mossy_stone_brick_slab", "bottom", out)
+    }
+}
+
+// BlockAgeProcessor: rewrites `out`, which already holds the block.
+#[allow_escape]
+fn age(g: *Ground, seed: i64, out: *mut st_text.Text) {
+    unsafe {
+        var rng: mg_random.Rng = mg_random.rng_legacy(seed)
+        var before: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        put(&before, st_text.text_str(out))
+        let text: str = st_text.text_str(&before)
+        let name: str = tp_connect.block_name(text)
+        let m: f32 = (*g).mossiness
+        if name == "stone_bricks" || name == "stone" || name == "chiseled_stone_bricks" { age_stone(&rng, m, out) }
+        else if st_text.str_ends(name, "_stairs") { age_stairs(&rng, m, text, out) }
+        else if st_text.str_ends(name, "_slab") { if mg_random.rng_next_float(&rng) < m { slab_text("mossy_stone_brick_slab", "bottom", out) } }
+        else if st_text.str_ends(name, "_wall") { if mg_random.rng_next_float(&rng) < m { wall_text("mossy_stone_brick_wall", out) } }
+        else if name == "obsidian" { if mg_random.rng_next_float(&rng) < 0.15f { put(out, "crying_obsidian") } }
+    }
+}
+
+fn blackstone_name(name: str) -> str {
+    if name == "cobblestone" || name == "mossy_cobblestone" { return "blackstone" }
+    if name == "stone" { return "polished_blackstone" }
+    if name == "stone_bricks" || name == "mossy_stone_bricks" { return "polished_blackstone_bricks" }
+    if name == "cobblestone_stairs" || name == "mossy_cobblestone_stairs" { return "blackstone_stairs" }
+    if name == "stone_stairs" { return "polished_blackstone_stairs" }
+    if name == "stone_brick_stairs" || name == "mossy_stone_brick_stairs" { return "polished_blackstone_brick_stairs" }
+    if name == "cobblestone_slab" || name == "mossy_cobblestone_slab" { return "blackstone_slab" }
+    if name == "smooth_stone_slab" || name == "stone_slab" { return "polished_blackstone_slab" }
+    if name == "stone_brick_slab" || name == "mossy_stone_brick_slab" { return "polished_blackstone_brick_slab" }
+    if name == "stone_brick_wall" || name == "mossy_stone_brick_wall" { return "polished_blackstone_brick_wall" }
+    if name == "cobblestone_wall" || name == "mossy_cobblestone_wall" { return "blackstone_wall" }
+    if name == "chiseled_stone_bricks" { return "chiseled_polished_blackstone" }
+    if name == "cracked_stone_bricks" { return "cracked_polished_blackstone_bricks" }
+    if name == "iron_bars" { return "chain" }
+    return ""
+}
+
+// BlackstoneReplaceProcessor: rewrites `out`, keeping facing, half and slab type.
+#[allow_escape]
+fn blackstone_text(out: *mut st_text.Text) {
+    var before: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+    put(&before, st_text.text_str(out))
+    let text: str = st_text.text_str(&before)
+    let name: str = blackstone_name(tp_connect.block_name(text))
+    if name.n == 0 { return }
+    if st_text.str_ends(name, "_stairs") { stairs_text(name, st_text.prop_value(text, "facing"), st_text.prop_value(text, "half"), out) }
+    else if st_text.str_ends(name, "_slab") { slab_text(name, st_text.prop_value(text, "type"), out) }
+    else if st_text.str_ends(name, "_wall") { wall_text(name, out) }
+    else if name == "chain" { put(out, "chain[axis=y,waterlogged=false]") }
+    else { put(out, name) }
+}
+
+fn protected(name: str) -> bool {
+    return name == "bedrock" || name == "spawner" || name == "chest" || name == "end_portal_frame" || name == "reinforced_deepslate"
+}
+
+fn full_cube(text: str) -> bool {
+    let name: str = tp_connect.block_name(text)
+    if st_text.str_ends(name, "_stairs") || st_text.str_ends(name, "_wall") { return false }
+    if st_text.str_ends(name, "_slab") { return st_text.prop_value(text, "type") == "double" }
+    return name != "iron_bars" && name != "chain" && name != "chest" && name != "air" && name != "lava"
+}
+
+// Turns the template block `text` at (x, y, z) into what gets placed; false if nothing is.
+fn apply_rules(g: *Ground, text: str, x: i32, y: i32, z: i32, out: *mut st_text.Text) -> bool {
+    unsafe {
+        let name: str = tp_connect.block_name(text)
+        if name == "structure_block" { return false }
+        if name == "air" && ((*g).flags & tp_portal_flags.AIR_POCKET) == 0 { return false }
+        let seed: i64 = mg_mth.get_seed(x, y, z)
+        if !replaced(g, name, seed, out) { put(out, text) }
+        age(g, seed, out)
+        if protected(tp_connect.block_name((*g).world)) { return false }
+        if tp_connect.block_name((*g).world) == "lava" && !full_cube(st_text.text_str(out)) { put(out, "lava") }
+        if ((*g).flags & tp_portal_flags.BLACKSTONE) != 0 { blackstone_text(out) }
+        return true
+    }
+}

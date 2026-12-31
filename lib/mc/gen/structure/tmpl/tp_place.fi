@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_place.fi -- StructureTemplate.placeInWorld for the pieces vanilla places as templates:
+// rotation around a pivot, waterlogging, container seeds, entities. Writes only the decorated chunk.
+import mc.gen.mg_mth
+import mc.gen.mg_random
+import mc.gen.wgft_region
+import mc.gen.structure.st_names
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_stamp
+import mc.gen.structure.st_state
+import mc.gen.structure.st_text
+import mc.gen.structure.st_tpl
+
+export { Placement, template_named, words, word_at, origin_x, origin_z, template_box, cell_x, cell_z, turned_x, turned_z, may_write, choose_palette, kept, put_block, place_all, place_entities }
+
+struct Placement {
+    lib: *mut st_pool.Lib,
+    region: *mut wgft_region.Region,
+    rng: *mut mg_random.Rng,
+    out: *mut st_stamp.Contents,
+    tpl: *st_tpl.Tpl,
+    // Template position, as vanilla's templatePosition.
+    x: i32,
+    y: i32,
+    z: i32,
+    rot: i32,
+    pivot_x: i32,
+    pivot_z: i32,
+    palette: usize,
+    // False when vanilla draws the height anew for every chunk (beached wrecks).
+    level_across_chunks: bool,
+    // Template x is flipped before turning (vanilla Mirror.FRONT_BACK).
+    mirrored: bool,
+    // The piece is placed as a whole by one chunk and may reach into its neighbours.
+    whole: bool,
+    // Containers are recorded for this chunk: the one whose contents `out` collects.
+    loot_cx: i32,
+    loot_cz: i32,
+}
+
+// The template "<folder><name>"; loading is a lookup once the kit has been built.
+// The name table copies the path, so the local buffer may die with this frame.
+#[allow_escape]
+fn template_named(lib: *mut st_pool.Lib, folder: str, name: str) -> i32 {
+    unsafe {
+        var path: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        st_text.text_push(&path, folder)
+        st_text.text_push(&path, name)
+        return st_tpl.tpl_load((*lib).tpls, st_pool.data_root(lib), st_text.text_str(&path), (*lib).states, (*lib).names)
+    }
+}
+
+fn words(list: str) -> usize {
+    var at: usize = 0
+    var n: usize = 0
+    while at < list.n {
+        at = st_text.str_find(list, 32 as u8, at) + 1
+        n = n + 1
+    }
+    return n
+}
+
+fn word_at(list: str, index: usize) -> str {
+    var at: usize = 0
+    var n: usize = 0
+    while n < index {
+        at = st_text.str_find(list, 32 as u8, at) + 1
+        n = n + 1
+    }
+    return st_text.str_range(list, at, st_text.str_find(list, 32 as u8, at))
+}
+
+// Turning around a pivot is turning around the origin and then shifting by pivot - turn(pivot).
+fn origin_x(x: i32, rot: i32, pivot_x: i32, pivot_z: i32) -> i32 {
+    return x + pivot_x - st_rot.rot_x(rot, pivot_x, pivot_z)
+}
+
+fn origin_z(z: i32, rot: i32, pivot_x: i32, pivot_z: i32) -> i32 {
+    return z + pivot_z - st_rot.rot_z(rot, pivot_x, pivot_z)
+}
+
+fn template_box(t: *st_tpl.Tpl, x: i32, y: i32, z: i32, rot: i32, pivot_x: i32, pivot_z: i32) -> st_rot.Box {
+    unsafe {
+        return st_rot.template_box((*t).sx, (*t).sy, (*t).sz, origin_x(x, rot, pivot_x, pivot_z), y, origin_z(z, rot, pivot_x, pivot_z), rot)
+    }
+}
+
+fn flip(p: *Placement, bx: i32) -> i32 {
+    unsafe {
+        if (*p).mirrored { return 0 - bx }
+        return bx
+    }
+}
+
+// World column of template column (bx, bz).
+fn cell_x(p: *Placement, bx: i32, bz: i32) -> i32 {
+    unsafe { return origin_x((*p).x, (*p).rot, (*p).pivot_x, (*p).pivot_z) + st_rot.rot_x((*p).rot, flip(p, bx), bz) }
+}
+
+fn cell_z(p: *Placement, bx: i32, bz: i32) -> i32 {
+    unsafe { return origin_z((*p).z, (*p).rot, (*p).pivot_x, (*p).pivot_z) + st_rot.rot_z((*p).rot, flip(p, bx), bz) }
+}
+
+// Column (bx, bz) turned around the origin.
+fn turned_x(rot: i32, bx: i32, bz: i32) -> i32 { return st_rot.rot_x(rot, bx, bz) }
+fn turned_z(rot: i32, bx: i32, bz: i32) -> i32 { return st_rot.rot_z(rot, bx, bz) }
+
+fn may_write(p: *Placement, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let r: *wgft_region.Region = (*p).region
+        if (*p).whole {
+            if !wgft_region.can_write(r, x, z) { return false }
+        } else if (x >> 4) != (*r).nx || (z >> 4) != (*r).nz {
+            return false
+        }
+        return y > (*r).min_y && y < (*r).min_y + (*r).height
+    }
+}
+
+// StructurePlaceSettings.getRandomPalette: seeded by the template position.
+fn choose_palette(p: *mut Placement) {
+    unsafe {
+        let n: usize = (*(*p).tpl).npal
+        (*p).palette = 0
+        if n < 2 { return }
+        var rng: mg_random.Rng = mg_random.rng_legacy(mg_mth.get_seed((*p).x, (*p).y, (*p).z))
+        (*p).palette = mg_random.rng_next_int_bound(&rng, n as i32) as usize
+    }
+}
+
+// BlockIgnoreProcessor: structure blocks always stay out, air too when `skip_air`.
+fn kept(p: *Placement, b: *st_tpl.TBlock, skip_air: bool) -> bool {
+    unsafe {
+        let flags: u8 = st_state.state_at((*(*p).lib).states, st_tpl.tpl_state((*p).tpl, b, (*p).palette)).flags
+        if (flags & st_state.F_STRUCT_BLOCK) != 0 { return false }
+        return !skip_air || (flags & st_state.F_AIR) == 0
+    }
+}
+
+fn record_container(p: *Placement, b: *st_tpl.TBlock, x: i32, y: i32, z: i32) {
+    unsafe {
+        let seed: i64 = mg_random.rng_next_long((*p).rng)
+        if (x >> 4) != (*p).loot_cx || (z >> 4) != (*p).loot_cz { return }
+        st_stamp.add_loot((*p).out, st_stamp.Loot { x: x, y: y, z: z, table: (*b).loot, seed: seed })
+    }
+}
+
+// Places `state` (unrotated) where block `b` of the template lands.
+fn put_block(p: *Placement, b: *st_tpl.TBlock, state: i32) {
+    unsafe {
+        let x: i32 = cell_x(p, (*b).x, (*b).z)
+        let y: i32 = (*p).y + (*b).y
+        let z: i32 = cell_z(p, (*b).x, (*b).z)
+        if !may_write(p, x, y, z) { return }
+        let states: *mut st_state.States = (*(*p).lib).states
+        var st: *st_state.State = st_state.state_at(states, st_state.state_at(states, state).rot[(*p).rot as usize])
+        // Vanilla keeps water that was there inside blocks that can hold it.
+        if (*(*(*p).region).ft).water_source[wgft_region.block_at((*p).region, x, y, z) as usize] { st = st_state.state_at(states, (*st).wet) }
+        if (*b).has_nbt && ((*st).flags & st_state.F_CONTAINER) != 0 { record_container(p, b, x, y, z) }
+        wgft_region.set_block((*p).region, x, y, z, (*st).code)
+    }
+}
+
+fn place_entities(p: *Placement) {
+    unsafe {
+        if (*p).out == (0 as *mut st_stamp.Contents) { return }
+        var piece: st_piece.Piece = st_piece.piece_blank()
+        piece.rot = (*p).rot
+        piece.x = origin_x((*p).x, (*p).rot, (*p).pivot_x, (*p).pivot_z)
+        piece.y = (*p).y
+        piece.z = origin_z((*p).z, (*p).rot, (*p).pivot_x, (*p).pivot_z)
+        var stamp: st_stamp.Stamp = st_stamp.Stamp { lib: (*p).lib, region: (*p).region, rng: (*p).rng, seed: 0, out: (*p).out }
+        var i: usize = 0
+        while i < (*(*p).tpl).nent {
+            st_stamp.record_resident(&stamp, st_tpl.tpl_ent((*p).tpl, i), &piece)
+            i = i + 1
+        }
+    }
+}
+
+// The whole template through the ignore processor.
+fn place_all(p: *Placement, skip_air: bool) {
+    unsafe {
+        var i: usize = 0
+        while i < (*(*p).tpl).nblocks {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+            if kept(p, b, skip_air) { put_block(p, b, st_tpl.tpl_state((*p).tpl, b, (*p).palette)) }
+            i = i + 1
+        }
+    }
+}

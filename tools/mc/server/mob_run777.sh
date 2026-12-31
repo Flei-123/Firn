@@ -3,7 +3,7 @@
 #   species and drops a pig to its death; check_mobs777.cjs compares type ids and health. MOB_KEEP=<dir> keeps the recordings.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 JDK=${JDK25:-/root/tools/jdk25}

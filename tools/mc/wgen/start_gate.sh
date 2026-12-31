@@ -20,7 +20,7 @@ if ! cmp -s "$W/ref.txt" "$W/got.txt"; then
     [ -n "${KEEP:-}" ] && cp "$W/ref.txt" "$W/got.txt" "$KEEP/"
     exit 1
 fi
-echo "  ok    structure starts: $(grep -c '^start' "$W/ref.txt") starts, $(grep -c '^  p' "$W/ref.txt") pieces, $(grep -c '^    j' "$W/ref.txt") junctions, $(grep -c '^ring' "$W/ref.txt") ring positions identical (seeds $SEEDS, range $RANGE)"
+echo "  ok    structure starts: $(grep -c '^start' "$W/ref.txt") starts, $(grep -c '^  [pc] ' "$W/ref.txt") pieces, $(grep -c '^    j' "$W/ref.txt") junctions, $(grep -c '^ring' "$W/ref.txt") ring positions identical (seeds $SEEDS, range $RANGE)"
 
 # Negative control: a changed village salt must be noticed.
 sed -i 's/10387312/10387311/' "$W/data/structure_set/villages.json"

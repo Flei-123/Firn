@@ -8,15 +8,17 @@ import mc.gen.wgft_region
 import mc.gen.structure.st_names
 import mc.gen.structure.st_rot
 import mc.gen.structure.st_state
+import mc.gen.structure.st_text
 import mc.gen.structure.st_tpl
 import mc.gen.structure.st_pool
 import mc.gen.structure.st_piece
 import mc.gen.structure.st_process
 
-export { Loot, Resident, Contents, contents_empty, Stamp, stamp_piece }
+export { Loot, Resident, Spawner, Contents, contents_empty, contents_clear, add_loot, set_loot, add_spawner, add_resident, record_resident, Stamp, stamp_piece }
 
 const MAX_LOOT: usize = 32
 const MAX_RESIDENTS: usize = 64
+const MAX_SPAWNERS: usize = 8
 
 // A container placed with its loot table; `table` is NO_NAME for containers without one.
 struct Loot {
@@ -36,17 +38,36 @@ struct Resident {
     yaw: f32,
 }
 
+// A monster spawner and the entity it breeds.
+struct Spawner {
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: i32,
+}
+
 // What structures put into a chunk beyond its blocks.
 struct Contents {
     nloot: usize,
     loot: [Loot; 32],
     nresidents: usize,
     residents: [Resident; 64],
+    nspawners: usize,
+    spawners: [Spawner; 8],
 }
 
 fn contents_empty() -> Contents {
     return Contents { nloot: 0, loot: [Loot { x: 0, y: 0, z: 0, table: 0, seed: 0 as i64 }; 32],
-        nresidents: 0, residents: [Resident { id: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f }; 64] }
+        nresidents: 0, residents: [Resident { id: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f }; 64],
+        nspawners: 0, spawners: [Spawner { x: 0, y: 0, z: 0, kind: 0 }; 8] }
+}
+
+fn contents_clear(out: *mut Contents) {
+    unsafe {
+        (*out).nloot = 0
+        (*out).nresidents = 0
+        (*out).nspawners = 0
+    }
 }
 
 struct Stamp {
@@ -58,11 +79,44 @@ struct Stamp {
     out: *mut Contents,
 }
 
-fn holds_water(l: *st_pool.Lib, code: u16) -> bool {
+// `out` is 0 for chunks that are only decorated for their neighbour; both adders then do nothing.
+fn add_loot(out: *mut Contents, l: Loot) {
     unsafe {
-        let name: str = st_state.block_of_code((*l).states, code)
-        if name == "water" || name == "seagrass" || name == "tall_seagrass" { return true }
-        return name == "kelp" || name == "kelp_plant" || name == "bubble_column"
+        if out == (0 as *mut Contents) || (*out).nloot >= MAX_LOOT { return }
+        (*out).loot[(*out).nloot] = l
+        (*out).nloot = (*out).nloot + 1
+    }
+}
+
+// Replaces the table of the container at that place (a data marker names it after the block went in), or adds it.
+fn set_loot(out: *mut Contents, l: Loot) {
+    unsafe {
+        if out == (0 as *mut Contents) { return }
+        var i: usize = 0
+        while i < (*out).nloot {
+            if (*out).loot[i].x == l.x && (*out).loot[i].y == l.y && (*out).loot[i].z == l.z {
+                (*out).loot[i] = l
+                return
+            }
+            i = i + 1
+        }
+        add_loot(out, l)
+    }
+}
+
+fn add_spawner(out: *mut Contents, sp: Spawner) {
+    unsafe {
+        if out == (0 as *mut Contents) || (*out).nspawners >= MAX_SPAWNERS { return }
+        (*out).spawners[(*out).nspawners] = sp
+        (*out).nspawners = (*out).nspawners + 1
+    }
+}
+
+fn add_resident(out: *mut Contents, r: Resident) {
+    unsafe {
+        if out == (0 as *mut Contents) || (*out).nresidents >= MAX_RESIDENTS { return }
+        (*out).residents[(*out).nresidents] = r
+        (*out).nresidents = (*out).nresidents + 1
     }
 }
 
@@ -70,10 +124,7 @@ fn record_loot(s: *Stamp, c: *st_process.Cell, table: i32) {
     unsafe {
         // Drawn for every container, also outside the generated chunk: later draws depend on it.
         let seed: i64 = mg_random.rng_next_long((*s).rng)
-        let out: *mut Contents = (*s).out
-        if out == (0 as *mut Contents) || (*out).nloot >= MAX_LOOT { return }
-        (*out).loot[(*out).nloot] = Loot { x: (*c).x, y: (*c).y, z: (*c).z, table: table, seed: seed }
-        (*out).nloot = (*out).nloot + 1
+        add_loot((*s).out, Loot { x: (*c).x, y: (*c).y, z: (*c).z, table: table, seed: seed })
     }
 }
 
@@ -83,7 +134,7 @@ fn write_cell(s: *Stamp, c: *st_process.Cell, b: *st_tpl.TBlock, rot: i32) {
         let r: *mut wgft_region.Region = (*s).region
         if (*c).y <= (*r).min_y || (*c).y >= (*r).min_y + (*r).height { return }
         var st: *st_state.State = st_state.state_at((*l).states, st_state.state_at((*l).states, (*c).state).rot[rot as usize])
-        let wet: bool = holds_water(l, wgft_region.block_at(r, (*c).x, (*c).y, (*c).z))
+        let wet: bool = (*(*r).ft).water_source[wgft_region.block_at(r, (*c).x, (*c).y, (*c).z) as usize]
         if wet { st = st_state.state_at((*l).states, (*st).wet) }
         if (*b).has_nbt && ((*st).flags & st_state.F_CONTAINER) != 0 { record_loot(s, c, (*b).loot) }
         wgft_region.set_block(r, (*c).x, (*c).y, (*c).z, (*st).code)
@@ -136,15 +187,14 @@ fn record_resident(s: *Stamp, e: *st_tpl.TEnt, p: *st_piece.Piece) {
         let r: *wgft_region.Region = (*s).region
         let bx: i32 = (*p).x + st_rot.rot_x((*p).rot, (*e).bx, (*e).bz)
         let bz: i32 = (*p).z + st_rot.rot_z((*p).rot, (*e).bx, (*e).bz)
-        if (bx >> 4) != (*r).nx || (bz >> 4) != (*r).nz || (*out).nresidents >= MAX_RESIDENTS { return }
-        (*out).residents[(*out).nresidents] = Resident {
-            id: (*e).id,
-            x: ((*p).x as f64) + st_rot.rot_fx((*p).rot, (*e).x, (*e).z),
-            y: ((*p).y as f64) + (*e).y,
-            z: ((*p).z as f64) + st_rot.rot_fz((*p).rot, (*e).x, (*e).z),
-            yaw: (*e).yaw + ((90 * (*p).rot) as f32),
-        }
-        (*out).nresidents = (*out).nresidents + 1
+        if (bx >> 4) != (*r).nx || (bz >> 4) != (*r).nz { return }
+        add_resident(out, Resident {
+                id: (*e).id,
+                x: ((*p).x as f64) + st_rot.rot_fx((*p).rot, (*e).x, (*e).z),
+                y: ((*p).y as f64) + (*e).y,
+                z: ((*p).z as f64) + st_rot.rot_fz((*p).rot, (*e).x, (*e).z),
+                yaw: (*e).yaw + ((90 * (*p).rot) as f32),
+            })
     }
 }
 
