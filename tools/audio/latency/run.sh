@@ -39,7 +39,7 @@ RC
         --file="$pa/rc.pa" --log-target=stderr >"$pa/log" 2>&1 &
     DPID=$!
     for _ in $(seq 100); do
-        if [ -S "$pa/native" ] && pactl --server="unix:$pa/native" list short sinks 2>/dev/null | grep -q nul; then
+        if [ -S "$pa/native" ] && pactl --server="unix:$pa/native" list short sinks 2>/dev/null | grep >/dev/null -c nul; then
             return 0
         fi
         sleep 0.1

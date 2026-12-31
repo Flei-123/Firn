@@ -56,8 +56,8 @@ commit mathkit "edition" && push mathkit
 check "publish a package with a registry dependency" release textkit 1.0.0
 ( cd "$W/report" && "$FI" add textkit > /dev/null )
 check "publish a package two levels up" release report 1.0.0
-check "search lists every package" bash -c "'$FI' search | grep -c . | grep -qx 3"
-check "search filters and shows the newest version" bash -c "'$FI' search math | grep -q '^mathkit .*2.0.0 (4 versions)'"
+check "search lists every package" bash -c "'$FI' search | grep -c . | grep >/dev/null -cx 3"
+check "search filters and shows the newest version" bash -c "'$FI' search math | grep >/dev/null -c '^mathkit .*2.0.0 (4 versions)'"
 
 "$FI" new console "$W/app" > /dev/null 2>&1 || (cd "$W" && "$FI" new app --console > /dev/null)
 cd "$W/app" || exit 1
@@ -69,23 +69,23 @@ check "verify passes" "$FI" verify
 check "locked rebuild passes" "$FI" build . -o ./prog2 --locked
 "$FI" remove report > /dev/null
 
-check "add mathkit@^1.2 picks 1.3.0" bash -c "'$FI' add 'mathkit@^1.2' | grep -q 'mathkit 1.3.0'"
-check "firn.deps keeps the requirement" bash -c "awk '\$1 == \"mathkit\" && \$3 == \"@^1.2\"' firn.deps | grep -q ."
+check "add mathkit@^1.2 picks 1.3.0" bash -c "'$FI' add 'mathkit@^1.2' | grep >/dev/null -c 'mathkit 1.3.0'"
+check "firn.deps keeps the requirement" bash -c "awk '\$1 == \"mathkit\" && \$3 == \"@^1.2\"' firn.deps | grep >/dev/null -c ."
 check "add twice is refused" refused "already a dependency" "$FI" add 'mathkit@^1.2'
-check "update stays inside the requirement" bash -c "'$FI' deps update mathkit | grep -q 'unchanged mathkit'"
+check "update stays inside the requirement" bash -c "'$FI' deps update mathkit | grep >/dev/null -c 'unchanged mathkit'"
 "$FI" remove mathkit > /dev/null
-check "add without requirement picks 2.0.0" bash -c "'$FI' add mathkit | grep -q 'mathkit 2.0.0'"
+check "add without requirement picks 2.0.0" bash -c "'$FI' add mathkit | grep >/dev/null -c 'mathkit 2.0.0'"
 "$FI" remove mathkit > /dev/null
-check "~1.0 picks 1.0.0" bash -c "'$FI' add 'mathkit@~1.0' | grep -q 'mathkit 1.0.0'"
+check "~1.0 picks 1.0.0" bash -c "'$FI' add 'mathkit@~1.0' | grep >/dev/null -c 'mathkit 1.0.0'"
 "$FI" remove mathkit > /dev/null
-check "a range with blanks is stored with commas" bash -c "'$FI' add 'mathkit@>=1.0, <1.3' | grep -q 'mathkit 1.2.0' && grep -q ' @>=1.0,<1.3 ' firn.deps && '$FI' deps update mathkit"
+check "a range with blanks is stored with commas" bash -c "'$FI' add 'mathkit@>=1.0, <1.3' | grep >/dev/null -c 'mathkit 1.2.0' && grep -q ' @>=1.0,<1.3 ' firn.deps && '$FI' deps update mathkit"
 "$FI" remove mathkit > /dev/null
 check "unsatisfiable requirement lists the versions" refused "available: 1.0.0 1.2.0 1.3.0 2.0.0" "$FI" add 'mathkit@^3'
 check "bad requirement is reported" refused "bad version requirement" "$FI" add 'mathkit@^^'
 check "unknown package is reported" refused "not in the registry" "$FI" add nothere
-check "a bundled module needs no add" bash -c "'$FI' add std.json | grep -q 'ships with Firn'"
-check "yank hides a version" bash -c "'$FI' yank mathkit 2.0.0 | grep -q yanked"
-check "a yanked version is skipped" bash -c "'$FI' add mathkit | grep -q 'mathkit 1.3.0'"
+check "a bundled module needs no add" bash -c "'$FI' add std.json | grep >/dev/null -c 'ships with Firn'"
+check "yank hides a version" bash -c "'$FI' yank mathkit 2.0.0 | grep >/dev/null -c yanked"
+check "a yanked version is skipped" bash -c "'$FI' add mathkit | grep >/dev/null -c 'mathkit 1.3.0'"
 "$FI" remove mathkit > /dev/null
 
 cp "$W/index/packages/mathkit" "$W/mathkit.good"
@@ -122,8 +122,8 @@ check "a symlink of a package is never followed" bash -c "'$FI' add evillink 'fi
 git -C "$W/index" add -A && git -C "$W/index" commit -q -m entries
 git clone -q --bare "$W/index" "$W/index.git"
 export FIRN_REGISTRY=file://$W/index.git
-check "search reads an index that is a git repository" bash -c "'$FI' search report | grep -q '^report '"
-check "add from a git index" bash -c "'$FI' add 'mathkit@^1' | grep -q 'mathkit 1.3.0'"
+check "search reads an index that is a git repository" bash -c "'$FI' search report | grep >/dev/null -c '^report '"
+check "add from a git index" bash -c "'$FI' add 'mathkit@^1' | grep >/dev/null -c 'mathkit 1.3.0'"
 check "publish needs a local index checkout" refused "local index checkout" "$FI" publish "$W/mathkit"
 check "offline fetch works from the cache" env FIRN_OFFLINE=1 "$FI" fetch
 

@@ -73,7 +73,7 @@ inject() { # command and arguments; waits until the app has logged the answer
     $ADB shell setprop debug.firn.ime "\"$SEQ $*\""
     local i=0
     while [ $i -lt 40 ]; do
-        $ADB logcat -d -s firn:I 2>/dev/null | grep -q "imeinject seq=$SEQ ok=1" && break
+        $ADB logcat -d -s firn:I 2>/dev/null | grep >/dev/null -c "imeinject seq=$SEQ ok=1" && break
         sleep 0.25; i=$((i + 1))
     done
     sleep 1.5
@@ -91,7 +91,7 @@ dismiss_anr
 tap 500 385
 wait_shown 1; check "tap into the field: the keyboard is shown" "[ $? = 0 ]"
 sleep 2
-$ADB logcat -d 2>/dev/null | grep -q 'firn *: ime: ready'
+$ADB logcat -d 2>/dev/null | grep >/dev/null -c 'firn *: ime: ready'
 check "the input method was built" "[ $? = 0 ]"
 
 echo "== 3. commit, umlaut, composition =="
@@ -127,7 +127,7 @@ expect "deleteSurroundingText(1,0) removes the a-umlaut" 4772c3bc64
 echo "== 5. Enter =="
 inject enter
 sleep 1
-check "the Enter action reached the program" "$ADB logcat -d -s firn:I 2>/dev/null | grep -q 'imenote=enter'"
+check "the Enter action reached the program" "$ADB logcat -d -s firn:I 2>/dev/null | grep >/dev/null -c 'imenote=enter'"
 
 echo "== 5b. multi-line text area =="
 tap 500 365
@@ -153,8 +153,8 @@ inject key 67
 expect "text area: Backspace removes d, u-umlaut, N and the line break" 4869
 
 echo "== 6. no timeouts, no crash =="
-check "no 'ime: request timed out' in the log" "! $ADB logcat -d 2>/dev/null | grep -q 'ime: .*timed out'"
-check "the process is alive" "$ADB shell pidof $PKG | grep -q ."
+check "no 'ime: request timed out' in the log" "! $ADB logcat -d 2>/dev/null | grep >/dev/null -c 'ime: .*timed out'"
+check "the process is alive" "$ADB shell pidof $PKG | grep >/dev/null -c ."
 
 [ $fail -eq 0 ] && echo "IME INJECT PASSED" || echo "IME INJECT FAILED"
 exit $fail

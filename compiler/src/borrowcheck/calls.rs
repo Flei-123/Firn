@@ -135,7 +135,11 @@ impl Flow<'_> {
             let Some((n, rest)) = parameter_of(dst) else { continue };
             let Some(a) = args.get(n) else { continue };
             let mut found = self.instantiate(src, args, e.span, st);
-            for p in self.reached_by(a, st) {
+            let reached = match place_path(a).filter(|_| !rest.is_empty() && self.ty.is_gc_handle(a)) {
+                Some(handle) => self.object_behind(&handle, st),
+                None => self.reached_by(a, st),
+            };
+            for p in reached {
                 let name = self.name_of_owner(&format!("{p}{rest}"));
                 for o in &mut found {
                     o.take = e.span;

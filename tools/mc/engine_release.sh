@@ -15,15 +15,15 @@ mkdir -p "$OUT" "$W/win/sounds" "$W/linux/sounds"
 
 "$FIRNC" --target=x86_64-windows --win-subsystem=windows --opt-level="$OPT" -o "$W/win/mcplay.exe" demos/mcplay/main.fi 2>"$W/e1" || { head -10 "$W/e1"; fail "windows build"; }
 "$FIRNC" --opt-level="$OPT" -o "$W/linux/mcplay" demos/mcplay/main.fi 2>"$W/e2" || { head -10 "$W/e2"; fail "linux build"; }
-head -c 2 "$W/win/mcplay.exe" | grep -q MZ || fail "mcplay.exe is not a PE file"
-head -c 4 "$W/linux/mcplay" | grep -q ELF || fail "mcplay is not an ELF file"
+head -c 2 "$W/win/mcplay.exe" | grep >/dev/null -c MZ || fail "mcplay.exe is not a PE file"
+head -c 4 "$W/linux/mcplay" | grep >/dev/null -c ELF || fail "mcplay is not an ELF file"
 
 "$FIRNC" -o "$W/gen" tools/sounds/gen/main.fi 2>"$W/e3" || { head -10 "$W/e3"; fail "sound generator"; }
 "$W/gen" tools/sounds/mc.json "$W/win/sounds" >/dev/null || fail "sound bank"
 cp -r "$W/win/sounds/." "$W/linux/sounds/"
 [ -s "$W/win/sounds/bank.json" ] || fail "no bank.json"
 
-if find "$W/win" "$W/linux" \( -iname '*.jar' -o -name blockstates -o -name textures -o -name pack.mcmeta -o -iname '*.ogg' \) | grep -q .; then fail "package contains Mojang-style assets"; fi
+if find "$W/win" "$W/linux" \( -iname '*.jar' -o -name blockstates -o -name textures -o -name pack.mcmeta -o -iname '*.ogg' \) | grep >/dev/null -c .; then fail "package contains Mojang-style assets"; fi
 
 python3 -I - "$W" "$OUT" "$VERSION" "$BASE_URL" <<'PY' || fail "packaging"
 import hashlib, json, os, sys, zipfile

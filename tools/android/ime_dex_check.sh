@@ -32,10 +32,10 @@ fi
 "$DEXDUMP" -d "$W/ime.dex" > "$W/dump.txt" 2>&1
 check "dexdump reads the file (DEX version 035)" "grep -q \"DEX version '035'\" $W/dump.txt"
 check "class org.firn.ImeView extends android.view.View" \
-    "grep -A3 \"Class descriptor  : 'Lorg/firn/ImeView;'\" $W/dump.txt | grep -q \"Superclass        : 'Landroid/view/View;'\""
+    "grep -A3 \"Class descriptor  : 'Lorg/firn/ImeView;'\" $W/dump.txt | grep >/dev/null -c \"Superclass        : 'Landroid/view/View;'\""
 check "class org.firn.ImeConn extends BaseInputConnection" \
-    "grep -A3 \"Class descriptor  : 'Lorg/firn/ImeConn;'\" $W/dump.txt | grep -q \"BaseInputConnection;'\""
-check "the static field e (boolean)" "grep -A2 \"name          : 'e'\" $W/dump.txt | grep -q \"type          : 'Z'\""
+    "grep -A3 \"Class descriptor  : 'Lorg/firn/ImeConn;'\" $W/dump.txt | grep >/dev/null -c \"BaseInputConnection;'\""
+check "the static field e (boolean)" "grep -A2 \"name          : 'e'\" $W/dump.txt | grep >/dev/null -c \"type          : 'Z'\""
 check "onCheckIsTextEditor reads the field (sget-boolean)" "grep -q 'sget-boolean v0, Lorg/firn/ImeView;.e:Z' $W/dump.txt"
 check "both constructors call their super constructor (invoke-direct)" \
     "[ \$(grep -c 'invoke-direct' $W/dump.txt) = 2 ]"

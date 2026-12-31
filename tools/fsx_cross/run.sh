@@ -36,7 +36,7 @@ fi
 
 echo "== fsx_cross: leftovers =="
 # no temporary names of std.fsx in the work directory tree or /tmp from this run
-if find "$TMPD" -name '*.tmp-*' | grep -q .; then
+if find "$TMPD" -name '*.tmp-*' | grep >/dev/null -c .; then
     echo "FAIL  temporary copy names left behind"
     exit 1
 fi

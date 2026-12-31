@@ -128,7 +128,7 @@ ok=0
 for i in 1 2 3 4 5 6 7 8; do [ "$(cat par$i.rc)" = "0" ] && cmp -s par$i cold || ok=1; done
 check "8 parallel builds all succeed and equal the cold build" $ok
 [ "$(objects)" -eq 1 ]; check "exactly one entry afterwards" $?
-ls "$FIRN_CACHE_DIR/objects" | grep -q '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
+ls "$FIRN_CACHE_DIR/objects" | grep >/dev/null -c '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
 "$FIRNC" main.fi -o after 2> after.log
 [ "$(ev after.log)" = "cache: hit " ]; check "hit after the parallel run" $?
 
@@ -233,7 +233,7 @@ damaged_object "" "cache: miss cache: store cache: objsave "
 grep -q '^len=0$' "$FIRN_CACHE_DIR"/objects/*.fc; check "executable entry holds no assembler text" $?
 "$FIRNC" comptime.fi -o on1 2> on1.log
 [ "$(evo on1.log)" = "cache: miss cache: skip " ]; check "uncacheable program stores no object" $?
-ls "$FIRN_CACHE_DIR/objects" | grep -q '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
+ls "$FIRN_CACHE_DIR/objects" | grep >/dev/null -c '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
 rm -rf "$FIRN_CACHE_DIR"
 for i in 1 2 3 4 5 6; do
     ( "$FIRNC" main.fi -o pp$i 2> /dev/null; echo $? > pp$i.rc ) &

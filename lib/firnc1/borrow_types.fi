@@ -12,6 +12,7 @@ import borrow_cx
 
 export { is_int_expr, name_is, name_starts, name_length, expr_ty, ty_holds_view, ty_holds_address, holds_view, holds_address,
     owns_buffer, is_array, is_str, is_struct_value, is_length_read, elements_hold_views, is_dropped, is_pointer_expr, is_gc_handle,
+    is_tracked_handle,
     keeps_reference, is_handover, buffer_paths,
     holds_safe_view }
 
@@ -40,7 +41,7 @@ fn is_buffer_name(x: *mut borrow_cx.Cx, name: u32) -> bool {
 
 // `Vec`, `rt.Buf` and `str` keep their address in an integer or raw word; a
 // slice of them is a view.
-fn struct_holds_view(x: *mut borrow_cx.Cx, t: u32, depth: u32, in_object: bool) -> bool {
+fn struct_holds_view(x: *mut borrow_cx.Cx, t: u32, depth: u32, objects: *mut Vec[u32]) -> bool {
     let tt: *mut types.Types = borrow_cx.cx_types(x)
     let si: usize = types.ty_a(tt, t) as usize
     if depth >= MAX_DEPTH || is_buffer_name(x, types.st_name(tt, si)) || types.str_like(tt, t) {
@@ -48,7 +49,7 @@ fn struct_holds_view(x: *mut borrow_cx.Cx, t: u32, depth: u32, in_object: bool) 
     }
     var k: u32 = 0
     while k < types.st_flen(tt, si) {
-        if holds_view_at(x, types.sf_ty(tt, types.st_foff(tt, si) + k), depth + 1, in_object) {
+        if holds_view_at(x, types.sf_ty(tt, types.st_foff(tt, si) + k), depth + 1, objects) {
             return true
         }
         k = k + 1
@@ -56,23 +57,31 @@ fn struct_holds_view(x: *mut borrow_cx.Cx, t: u32, depth: u32, in_object: bool) 
     return false
 }
 
-// `in_object`: `t` is part of a collector object already.
-fn holds_view_at(x: *mut borrow_cx.Cx, t: u32, depth: u32, in_object: bool) -> bool {
+// The collector keeps the object alive, not the buffers its fields look into
+// (docs/SAFETY.md, N8). `objects`: the classes looked at already. The question
+// is whether any view is reachable, so each class is walked once.
+fn object_holds_view(x: *mut borrow_cx.Cx, class: u32, depth: u32, objects: *mut Vec[u32]) -> bool {
+    if vec_contains[u32](objects, class) {
+        return false
+    }
+    vec_push[u32](objects, class)
+    return holds_view_at(x, class, depth, objects)
+}
+
+fn holds_view_at(x: *mut borrow_cx.Cx, t: u32, depth: u32, objects: *mut Vec[u32]) -> bool {
     let tt: *mut types.Types = borrow_cx.cx_types(x)
     let k: u32 = types.ty_kind(tt, t)
-    // The collector keeps the object alive, not the buffers its fields look into
-    // (docs/SAFETY.md, N8). One level: class graphs are cyclic.
     if k == types.K_PTR && struct_name_starts(x, types.ty_a(tt, t), "gc ") {
-        return !in_object && holds_view_at(x, types.ty_a(tt, t), depth, true)
+        return object_holds_view(x, types.ty_a(tt, t), depth, objects)
     }
     if k == types.K_PTR || k == types.K_FN || k == types.K_ERROR {
         return true
     }
     if k == types.K_ARR {
-        return holds_view_at(x, types.ty_a(tt, t), depth, in_object)
+        return holds_view_at(x, types.ty_a(tt, t), depth, objects)
     }
     if k == types.K_STRUCT {
-        return struct_holds_view(x, t, depth, in_object)
+        return struct_holds_view(x, t, depth, objects)
     }
     return false
 }
@@ -147,7 +156,12 @@ fn holds_safe_view_at(x: *mut borrow_cx.Cx, t: u32, depth: u32) -> bool {
 fn holds_safe_view(x: *mut borrow_cx.Cx, e: u32) -> bool { return holds_safe_view_at(x, expr_ty(x, e), 0) }
 
 // Can a value of this type hold a pointer: a view, a reference, a closure?
-fn ty_holds_view(x: *mut borrow_cx.Cx, t: u32) -> bool { return holds_view_at(x, t, 0, false) }
+fn ty_holds_view(x: *mut borrow_cx.Cx, t: u32) -> bool {
+    var objects: Vec[u32] = vec_new[u32]()
+    let found: bool = holds_view_at(x, t, 0, &objects)
+    vec_free[u32](&objects)
+    return found
+}
 
 // A view, or an integer wide enough to carry an address.
 fn ty_holds_address(x: *mut borrow_cx.Cx, t: u32) -> bool {
@@ -202,6 +216,11 @@ fn is_gc_handle(x: *mut borrow_cx.Cx, e: u32) -> bool {
     let t: u32 = expr_ty(x, e)
     let tt: *mut types.Types = borrow_cx.cx_types(x)
     return types.ty_kind(tt, t) == types.K_PTR && struct_name_starts(x, types.ty_a(tt, t), "gc ")
+}
+
+// Is `e` a `Gc` handle whose object can hold views?
+fn is_tracked_handle(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    return is_gc_handle(x, e) && holds_view(x, e)
 }
 
 // `s.n`, `v.len`: reading the length of a stale view touches no memory.

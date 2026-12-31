@@ -28,5 +28,5 @@ trap 'rm -rf "$W"' EXIT
     || { echo "FAIL wincred.exe does not build"; grep -v RWX "$W/build.log" | head -8; exit 1; }
 out=$(timeout 120 "$WINE" "$W/wincred.exe" 2>&1); rc=$?
 echo "$out" | tail -8
-[ $rc -eq 0 ] && echo "$out" | grep -q ' 0 failed' || { echo "FAIL wincred (exit $rc)"; exit 1; }
+[ $rc -eq 0 ] && echo "$out" | grep >/dev/null -c ' 0 failed' || { echo "FAIL wincred (exit $rc)"; exit 1; }
 echo "wincred ok"

@@ -12,7 +12,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cp "$HERE/smoke.ps1" "$HERE/programs.txt" "$STAGE/"
 while read -r program; do
-    head -1 "$ROOT/$program" | grep -q '^// expect_exit: ' \
+    head -1 "$ROOT/$program" | grep >/dev/null -c '^// expect_exit: ' \
         || { echo "kit: $program lacks an expect_exit header" >&2; exit 1; }
     install -D -m 644 "$ROOT/$program" "$STAGE/$program"
 done < <(grep -v '^#' "$HERE/programs.txt")

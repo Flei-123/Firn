@@ -54,7 +54,7 @@ if FIRNC=$FIRNC FIRN_ROOT=$ROOT bash "$W/p1/build.sh" >"$W/build.log" 2>&1; then
 echo "== 3. it starts (Xvfb, --selftest)"
 if command -v xvfb-run >/dev/null 2>&1; then
     out=$(APPKIT_HOME=$W/home timeout 60 xvfb-run -a -s "-screen 0 1280x800x24" "$W/p1/build/probe-app" --selftest 2>&1)
-    echo "$out" | grep -q 'SELFTEST ok frames=30' && ok "30 frames painted, clean exit" || bad "selftest" "$out"
+    echo "$out" | grep >/dev/null -c 'SELFTEST ok frames=30' && ok "30 frames painted, clean exit" || bad "selftest" "$out"
     grep -q 'first frame' "$W/home/logs/probe-app/app.log" 2>/dev/null && ok "the log has the first frame" || bad "no log"
     grep -q 'end$' "$W/home/logs/probe-app/app.log" 2>/dev/null && ok "and the end of the run" || bad "the run did not end cleanly"
     out=$(APPKIT_HOME=$W/home "$W/p1/build/probe-app" --selftest 2>&1 </dev/null); 
@@ -67,9 +67,9 @@ if [ -n "$TOOL" ] && python3 -c 'import cryptography' 2>/dev/null; then
     echo 1.2.3 > "$W/p1/VERSION"
     out=$(cd "$W/p1" && FIRN_ROOT=$ROOT FIRNC=$FIRNC ORIENTSTORE_TOOL=$TOOL bash release.sh --notes "dry run notes" 2>&1) \
         && ok "release.sh (dry run) published and verified" || bad "release.sh" "$(echo "$out" | tail -6)"
-    echo "$out" | grep -q 'bin:probe-app' && ok "it published bin:probe-app" || bad "no bin:probe-app in the output"
-    echo "$out" | grep -q 'Fassung     1.2.3' && ok "at version 1.2.3" || bad "wrong version"
-    echo "$out" | grep -q 'Ergebnis    in Ordnung' && ok "and the store verifies" || bad "store verify"
+    echo "$out" | grep >/dev/null -c 'bin:probe-app' && ok "it published bin:probe-app" || bad "no bin:probe-app in the output"
+    echo "$out" | grep >/dev/null -c 'Fassung     1.2.3' && ok "at version 1.2.3" || bad "wrong version"
+    echo "$out" | grep >/dev/null -c 'Ergebnis    in Ordnung' && ok "and the store verifies" || bad "store verify"
     # a real store is never touched without --store-repo and a yes
     out=$(cd "$W/p1" && FIRN_ROOT=$ROOT FIRNC=$FIRNC ORIENTSTORE_TOOL=$TOOL bash release.sh --store-repo "$W/real" </dev/null 2>&1); 
     [ ! -d "$W/real/speicher" ] && ok "a real store needs the typed YES (nothing was written)" || bad "a store was written without a yes"
@@ -89,8 +89,8 @@ if [ -d "${NDK:-/root/android-ndk-min}" ] && [ -n "$AAPT2" ] && command -v keyto
     APK=$W/p1/build/probe-app.apk
     if [ -s "$APK" ]; then
         badging=$("$AAPT2" dump badging "$APK" 2>/dev/null)
-        echo "$badging" | grep -q "package: name='org.probe.app'" && ok "the package is the android id of the generator" || bad "package name" "$(echo "$badging" | head -2)"
-        echo "$badging" | grep -q 'UPDATE_PACKAGES_WITHOUT_USER_ACTION' && ok "the manifest asks for the installer permissions" || bad "installer permissions missing"
+        echo "$badging" | grep >/dev/null -c "package: name='org.probe.app'" && ok "the package is the android id of the generator" || bad "package name" "$(echo "$badging" | head -2)"
+        echo "$badging" | grep >/dev/null -c 'UPDATE_PACKAGES_WITHOUT_USER_ACTION' && ok "the manifest asks for the installer permissions" || bad "installer permissions missing"
         python3 - "$APK" <<'PY' && ok "the APK has classes.dex and both native libraries" || bad "APK contents"
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
@@ -144,8 +144,8 @@ if [ -d "${NDK:-/root/android-ndk-min}" ] && [ -n "$AAPT2" ] && command -v keyto
     (cd "$W/p6/oneapp" && KEYSTORE=$W/test.jks "$FIRN" build --target android --abi x86_64 >"$W/t_and.log" 2>&1) && ok "firn build --target android" || bad "target android" "$(tail -3 "$W/t_and.log")"
     APK6=$W/p6/oneapp/dist/android/oneapp-x86_64.apk
     if [ -s "$APK6" ]; then
-        "$AAPT2" dump badging "$APK6" 2>/dev/null | grep -q "package: name='com.fleitec.fui.oneapp'" && ok "the apk carries the app id" || bad "apk package name"
-        # Read whole: `unzip | grep -q` fails under pipefail when grep leaves before unzip is done.
+        "$AAPT2" dump badging "$APK6" 2>/dev/null | grep >/dev/null -c "package: name='com.fleitec.fui.oneapp'" && ok "the apk carries the app id" || bad "apk package name"
+        # Read whole: `unzip | grep >/dev/null -c` fails under pipefail when grep leaves before unzip is done.
         APK6_FILES=$(unzip -l "$APK6" 2>/dev/null)
         grep -q 'lib/x86_64/libfirnapp.so' <<<"$APK6_FILES" && ok "the apk has the native library" || bad "apk native library"
         grep -q 'assets/greeting.json' <<<"$APK6_FILES" && ok "the data file is an apk asset" || bad "apk asset"

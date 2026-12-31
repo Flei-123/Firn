@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MPL-2.0
+// hdl.module -- describe a clocked circuit by running a Firn program.
+//
+//     import hdl.module as hdl
+//
+//     var m = hdl.new_module("counter")
+//     let en = m.input("en", 1)
+//     let count = m.reg("count", 8, 0)
+//     let one = m.lit(1, 8)
+//     let next = m.add(count, one)
+//     m.set_if(count, en, next)
+//     m.output("value", count)
+//     print(m.verilog())
+//
+// Every module has one clock (`clk`) and one synchronous reset (`rst`).
+// Every value has a name and a width. A width that does not fit is an error
+// while the program runs, never a silent cut in the Verilog.
+import std.rt
+import std.map
+import std.strmethods
+
+export { Sig, Mem, Port, Reg, Module, new_module, bits_for, fail }
+
+const EXIT_BAD_CIRCUIT: i64 = 101
+const NO_DRIVER: str = ""
+
+// A handle: copies refer to the same wire.
+struct Sig { name: str, width: i32 }
+struct Mem { name: str, width: i32, depth: i32 }
+struct Port { name: str, width: i32, is_output: bool }
+struct Reg { name: str, width: i32, init: u64, enable: str, next: str }
+
+struct Module {
+    name: str,
+    ports: Vec[Port],
+    regs: Vec[Reg],
+    lines: Vec[str],
+    names: Set[str],
+    temps: i32,
+}
+
+// A wrong circuit is a bug of the generator, there is nothing to recover.
+fn fail(message: str) {
+    eprintln(f"hdl: {message}")
+    rt.panic_trace()
+    rt.finish(EXIT_BAD_CIRCUIT)
+}
+
+// Bits needed to count from 0 to `n - 1`, at least 1.
+fn bits_for(n: i32) -> i32 {
+    var bits = 1
+    while bits < 31 && (1 << bits) < n { bits += 1 }
+    return bits
+}
+
+fn new_module(name: str) -> Module {
+    var m = Module {
+        name: name,
+        ports: Vec[Port].new(),
+        regs: Vec[Reg].new(),
+        lines: Vec[str].new(),
+        names: Set[str].new(),
+        temps: 0,
+    }
+    m.names.add("clk")
+    m.names.add("rst")
+    return m
+}
+
+fn larger(a: i32, b: i32) -> i32 {
+    if a > b { return a }
+    return b
+}
+
+impl Module {
+    // ------------------------------------------------------------ names
+
+    fn claim(*mut self, name: str, width: i32) {
+        if width < 1 { fail(f"{self.name}.{name}: width {width}") }
+        if !self.names.add(name) { fail(f"{self.name}.{name}: the name is taken") }
+    }
+
+    fn wire(*mut self, width: i32, expr: str) -> Sig {
+        let name: str = f"t{self.temps}"
+        self.temps += 1
+        return self.named(name, width, expr)
+    }
+
+    // A wire with a chosen name, readable in a waveform.
+    fn named(*mut self, name: str, width: i32, expr: str) -> Sig {
+        self.claim(name, width)
+        self.lines.push(f"  wire [{width - 1}:0] {name} = {expr};")
+        return Sig { name: name, width: width }
+    }
+
+    fn alias(*mut self, name: str, a: Sig) -> Sig {
+        return self.named(name, a.width, a.name)
+    }
+
+    fn same_width(*self, what: str, a: Sig, b: Sig) {
+        if a.width != b.width {
+            fail(f"{self.name}: {what}({a.name}:{a.width}, {b.name}:{b.width}) needs equal widths")
+        }
+    }
+
+    // ------------------------------------------------------------ ports
+
+    fn input(*mut self, name: str, width: i32) -> Sig {
+        self.claim(name, width)
+        self.ports.push(Port { name: name, width: width, is_output: false })
+        return Sig { name: name, width: width }
+    }
+
+    fn output(*mut self, name: str, value: Sig) {
+        self.claim(name, value.width)
+        self.ports.push(Port { name: name, width: value.width, is_output: true })
+        self.lines.push(f"  assign {name} = {value.name};")
+    }
+
+    // ------------------------------------------------------ combinational
+
+    fn lit(*mut self, value: u64, width: i32) -> Sig {
+        if width < 64 && (value >> (width as u64)) != 0 {
+            fail(f"{self.name}: {value} does not fit {width} bits")
+        }
+        return self.wire(width, f"{width}'d{value}")
+    }
+
+    fn invert(*mut self, a: Sig) -> Sig { return self.wire(a.width, f"~{a.name}") }
+
+    fn binary(*mut self, what: str, op: str, a: Sig, b: Sig) -> Sig {
+        self.same_width(what, a, b)
+        return self.wire(a.width, f"{a.name} {op} {b.name}")
+    }
+
+    fn bit_and(*mut self, a: Sig, b: Sig) -> Sig { return self.binary("bit_and", "&", a, b) }
+    fn bit_or(*mut self, a: Sig, b: Sig) -> Sig { return self.binary("bit_or", "|", a, b) }
+    fn bit_xor(*mut self, a: Sig, b: Sig) -> Sig { return self.binary("bit_xor", "^", a, b) }
+
+    // Wraps around at the common width.
+    fn add(*mut self, a: Sig, b: Sig) -> Sig { return self.binary("add", "+", a, b) }
+    fn sub(*mut self, a: Sig, b: Sig) -> Sig { return self.binary("sub", "-", a, b) }
+
+    fn equal(*mut self, a: Sig, b: Sig) -> Sig {
+        self.same_width("equal", a, b)
+        return self.wire(1, f"{a.name} == {b.name}")
+    }
+
+    // Two's complement, one bit wider than the wider operand: never overflows.
+    fn add_signed(*mut self, a: Sig, b: Sig) -> Sig {
+        let width = larger(a.width, b.width) + 1
+        let x = self.sign_extend(a, width)
+        let y = self.sign_extend(b, width)
+        return self.wire(width, f"{x.name} + {y.name}")
+    }
+
+    // Two's complement, full product.
+    fn mul_signed(*mut self, a: Sig, b: Sig) -> Sig {
+        let width = a.width + b.width
+        let x = self.sign_extend(a, width)
+        let y = self.sign_extend(b, width)
+        return self.wire(width, f"{x.name} * {y.name}")
+    }
+
+    fn mux(*mut self, sel: Sig, when_one: Sig, when_zero: Sig) -> Sig {
+        if sel.width != 1 { fail(f"{self.name}: mux needs a 1 bit select, {sel.name} has {sel.width}") }
+        self.same_width("mux", when_one, when_zero)
+        return self.wire(when_one.width, f"{sel.name} ? {when_one.name} : {when_zero.name}")
+    }
+
+    fn slice(*mut self, a: Sig, high: i32, low: i32) -> Sig {
+        if low < 0 || high < low || high >= a.width {
+            fail(f"{self.name}: {a.name}[{high}:{low}] is outside of {a.width} bits")
+        }
+        return self.wire(high - low + 1, f"{a.name}[{high}:{low}]")
+    }
+
+    fn bit(*mut self, a: Sig, index: i32) -> Sig { return self.slice(a, index, index) }
+
+    // Element `index` of a bus that packs equal elements, element 0 lowest.
+    fn element(*mut self, bus: Sig, index: i32, width: i32) -> Sig {
+        return self.slice(bus, (index + 1) * width - 1, index * width)
+    }
+
+    // Packs the parts into one bus, part 0 lowest.
+    fn pack(*mut self, parts: &Vec[Sig]) -> Sig {
+        if parts.len() == 0 { fail(f"{self.name}: pack of nothing") }
+        var width = 0
+        var names = Vec[str].new()
+        for i in 0..parts.len() {
+            let part = parts[parts.len() - 1 - i]
+            width += part.width
+            names.push(part.name)
+        }
+        let list: str = ", ".join(names)
+        return self.wire(width, f"{{{list}}}")
+    }
+
+    fn sign_extend(*mut self, a: Sig, width: i32) -> Sig {
+        return self.extend("sign_extend", a, width, f"{a.name}[{a.width - 1}]")
+    }
+
+    fn zero_extend(*mut self, a: Sig, width: i32) -> Sig {
+        return self.extend("zero_extend", a, width, "1'b0")
+    }
+
+    fn extend(*mut self, what: str, a: Sig, width: i32, fill: str) -> Sig {
+        if width < a.width { fail(f"{self.name}: {what}({a.name}:{a.width}) to {width} bits") }
+        if width == a.width { return Sig { name: a.name, width: width } }
+        return self.wire(width, f"{{{{{width - a.width}{{{fill}}}}}, {a.name}}}")
+    }
+
+    // ---------------------------------------------------------- registers
+
+    // A register holds its value until `set` or `set_if` gives it a driver.
+    fn reg(*mut self, name: str, width: i32, init: u64) -> Sig {
+        self.claim(name, width)
+        self.regs.push(Reg { name: name, width: width, init: init, enable: NO_DRIVER, next: NO_DRIVER })
+        return Sig { name: name, width: width }
+    }
+
+    fn set(*mut self, target: Sig, next: Sig) {
+        let always_on = Sig { name: "1'b1", width: 1 }
+        self.set_if(target, always_on, next)
+    }
+
+    fn set_if(*mut self, target: Sig, enable: Sig, next: Sig) {
+        self.same_width("set", target, next)
+        if enable.width != 1 { fail(f"{self.name}: enable {enable.name} has {enable.width} bits") }
+        for i in 0..self.regs.len() {
+            if self.regs[i].name == target.name {
+                if self.regs[i].next != NO_DRIVER { fail(f"{self.name}.{target.name}: has two drivers") }
+                self.regs[i].enable = enable.name
+                self.regs[i].next = next.name
+                return
+            }
+        }
+        fail(f"{self.name}.{target.name}: is not a register")
+    }
+
+    // The value one clock later.
+    fn delay(*mut self, a: Sig) -> Sig {
+        let name: str = f"r{self.temps}"
+        self.temps += 1
+        let r = self.reg(name, a.width, 0)
+        self.set(r, a)
+        return r
+    }
+
+    fn delay_by(*mut self, a: Sig, clocks: i32) -> Sig {
+        var out = Sig { name: a.name, width: a.width }
+        for i in 0..clocks { out = self.delay(out) }
+        return out
+    }
+
+    // ----------------------------------------------------------- memories
+
+    fn memory(*mut self, name: str, width: i32, depth: i32) -> Mem {
+        self.claim(name, width)
+        if depth < 2 { fail(f"{self.name}.{name}: depth {depth}") }
+        self.lines.push(f"  reg [{width - 1}:0] {name} [0:{depth - 1}];")
+        return Mem { name: name, width: width, depth: depth }
+    }
+
+    fn check_address(*self, mem: Mem, addr: Sig) {
+        if addr.width != bits_for(mem.depth) {
+            fail(f"{self.name}.{mem.name}: address has {addr.width} bits, needs {bits_for(mem.depth)}")
+        }
+    }
+
+    fn write(*mut self, mem: Mem, enable: Sig, addr: Sig, data: Sig) {
+        self.check_address(mem, addr)
+        if data.width != mem.width { fail(f"{self.name}.{mem.name}: data has {data.width} bits, needs {mem.width}") }
+        self.lines.push(f"  always @(posedge clk) if ({enable.name}) {mem.name}[{addr.name}] <= {data.name};")
+    }
+
+    // Synchronous read like a real SRAM: the data arrives one clock later.
+    fn read(*mut self, mem: Mem, addr: Sig) -> Sig {
+        self.check_address(mem, addr)
+        let name: str = f"q{self.temps}"
+        self.temps += 1
+        self.claim(name, mem.width)
+        self.lines.push(f"  reg [{mem.width - 1}:0] {name};")
+        self.lines.push(f"  always @(posedge clk) {name} <= {mem.name}[{addr.name}];")
+        return Sig { name: name, width: mem.width }
+    }
+
+    // ---------------------------------------------------------- instances
+
+    // Places `child` inside this module. `inputs` follow the order of the
+    // child's input ports; the result holds its outputs in port order.
+    fn place(*mut self, name: str, child: &Module, inputs: &Vec[Sig]) -> Vec[Sig] {
+        self.claim(name, 1)
+        var binds = Vec[str].new()
+        binds.push(".clk(clk)")
+        binds.push(".rst(rst)")
+        var outputs = Vec[Sig].new()
+        var used = 0
+        for i in 0..child.ports.len() {
+            let port = child.ports[i]
+            if port.is_output {
+                let out: str = f"{name}_{port.name}"
+                self.claim(out, port.width)
+                self.lines.push(f"  wire [{port.width - 1}:0] {out};")
+                binds.push(f".{port.name}({out})")
+                outputs.push(Sig { name: out, width: port.width })
+            } else {
+                if used >= inputs.len() as i32 { fail(f"{self.name}.{name}: input {port.name} is not connected") }
+                let given = inputs[used]
+                if given.width != port.width {
+                    fail(f"{self.name}.{name}.{port.name}: has {port.width} bits, {given.name} has {given.width}")
+                }
+                binds.push(f".{port.name}({given.name})")
+                used += 1
+            }
+        }
+        if used != inputs.len() as i32 { fail(f"{self.name}.{name}: {inputs.len()} inputs given, {used} exist") }
+        let list: str = ", ".join(binds)
+        self.lines.push(f"  {child.name} {name} ({list});")
+        return outputs
+    }
+
+    // ------------------------------------------------------------ output
+
+    fn header(*self) -> str {
+        var ports = Vec[str].new()
+        ports.push("  input wire clk")
+        ports.push("  input wire rst")
+        for i in 0..self.ports.len() {
+            let port = self.ports[i]
+            let direction: str = if port.is_output { "output" } else { "input" }
+            ports.push(f"  {direction} wire [{port.width - 1}:0] {port.name}")
+        }
+        let list: str = ",\n".join(ports)
+        return f"module {self.name} (\n{list}\n);\n"
+    }
+
+    fn register_text(*self, r: &Reg) -> str {
+        if r.next == NO_DRIVER { fail(f"{self.name}.{r.name}: the register is never set") }
+        return f"  always @(posedge clk) if (rst) {r.name} <= {r.width}'d{r.init}; else if ({r.enable}) {r.name} <= {r.next};"
+    }
+
+    // Verilog-2005 of this module alone; print the modules it places as well.
+    fn verilog(*self) -> str {
+        var out = Vec[str].new()
+        for i in 0..self.regs.len() {
+            out.push(f"  reg [{self.regs[i].width - 1}:0] {self.regs[i].name};")
+        }
+        for i in 0..self.lines.len() { out.push(self.lines[i]) }
+        for i in 0..self.regs.len() { out.push(self.register_text(&self.regs[i])) }
+        let body: str = "\n".join(out)
+        return f"{self.header()}{body}\nendmodule\n"
+    }
+}

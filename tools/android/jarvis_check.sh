@@ -79,7 +79,7 @@ kbd() { $ADB shell dumpsys input_method | grep -c 'mInputShown=true'; }
 wait_kbd() { for _ in $(seq 20); do [ "$(kbd)" = 1 ] && break; sleep 1; done; kbd; }
 wait_sent() { for _ in $(seq 15); do [ "$(grep -c "\"text\": \"$1\"" "$SLOG")" -ge "${2:-1}" ] && break; sleep 1; done; grep -c "\"text\": \"$1\"" "$SLOG"; }
 # (an emulator "isn't responding" dialog covers the app on a cold, loaded host: tapped away every 4th miss)
-wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep -q "$2" && break
+wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep >/dev/null -c "$2" && break
         [ $((i % 4)) = 0 ] && dismiss_anr; sleep 1.5; done; ocr "$1" | grep -c "$2"; }
 # BACK only while the keyboard is up: without it BACK leaves the app (a slow host shows the keyboard seconds late)
 hide_kbd() { if [ "$(kbd)" = 1 ]; then $ADB shell input keyevent KEYCODE_BACK; fi; sleep 1; }
@@ -131,7 +131,7 @@ online_pill() { local i n=${1:-2b_online}; for i in $(seq 30); do shot $n
 from PIL import Image
 im=Image.open(sys.argv[1]).convert('L').crop((820,140,1080,240))
 im.resize((im.width*3,im.height*3)).save(sys.argv[2])" "$OUT/$n.png" "$W/pill.png"
-        tesseract "$W/pill.png" stdout --psm 7 2>/dev/null | grep -qi 'online' && { echo 1; return; }; sleep 1.5; done; echo 0; }
+        tesseract "$W/pill.png" stdout --psm 7 2>/dev/null | grep >/dev/null -ci 'online' && { echo 1; return; }; sleep 1.5; done; echo 0; }
 check "online after the login" "$(online_pill)" 1
 tap $FIELD_X $FIELD_Y 1; check "Gboard shows for the message field" "$(wait_kbd)" 1; $ADB shell input text hello; sleep 1
 hide_kbd # BACK only while the keyboard is up, else it leaves the app

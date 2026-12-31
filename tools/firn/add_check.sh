@@ -78,7 +78,7 @@ cp firn.lock d1.lock
 ck "diamond: locked rebuild is reproducible" '"$FIRN" build . -o ./d1bin2 --locked >/dev/null 2>&1 && cmp -s d1.lock firn.lock && cmp -s d1bin d1bin2'
 ck "diamond: verify accepts both checkouts" '"$FIRN" verify >/dev/null && [ -f .firn/deps/ua/.firn/deps/txt/.firn/pin ] && cmp -s .firn/deps/ua/.firn/deps/txt/.firn/pin .firn/deps/ub/.firn/deps/txt/.firn/pin'
 ck "diamond: tree marks one used copy and one duplicate" 'out=$("$FIRN" tree) && [ "$(grep -c "\[used\]" <<< "$out")" = 1 ] && [ "$(grep -c "\[not used: same package as the used copy\]" <<< "$out")" = 1 ] && grep -q "^    txt 0.1.0 .*\[used\]" <<< "$out"'
-ck "diamond: tree marks no package that occurs once" 'out=$("$FIRN" tree) && ! grep "^  u[ab] " <<< "$out" | grep -q "\["'
+ck "diamond: tree marks no package that occurs once" 'out=$("$FIRN" tree) && ! grep "^  u[ab] " <<< "$out" | grep >/dev/null -c "\["'
 ck "diamond: verify catches a missing pin marker" 'rm .firn/deps/ua/.firn/deps/txt/.firn/pin && ! "$FIRN" verify >/dev/null 2>&1 && "$FIRN" fetch >/dev/null && "$FIRN" verify >/dev/null'
 
 cd "$T"

@@ -89,7 +89,7 @@ until_arrived '[ "$(field open)" = 1 ]' $ADB shell input keycombination KEYCODE_
 check "Shift+F10 opens it too" '[ "$(field open)" = 1 ]'
 key '[ "$(field open)" = 0 ]' KEYCODE_ESCAPE || true
 
-keyboard_shown() { prints_line mInputShown=true $ADB shell dumpsys input_method; }
+keyboard_shown() { $ADB shell dumpsys input_method | grep >/dev/null -c mInputShown=true; }
 # the system reports the keyboard as shown before the app has its new visible edge; the placement needs that edge
 keyboard_up() { [ "$(field bottom)" -gt 0 ] && [ "$(field bottom)" -lt "$((FULL_BOTTOM - KEYBOARD_MIN))" ]; }
 open_keyboard() {

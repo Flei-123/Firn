@@ -88,7 +88,7 @@
 
 use crate::fx::{HashMap, HashSet};
 
-use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, Program, Stmt, UnOp};
+use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, LambdaDecl, Program, Stmt, UnOp};
 use crate::callgraph::CallGraph;
 use crate::diag::{Diag, Span};
 use crate::recheck::{self, Reader, Topic, Writer};
@@ -225,9 +225,8 @@ pub(crate) fn has_allow_escape(f: &FnDecl) -> bool {
     f.attrs.iter().any(|a| a.name == "allow_escape")
 }
 
-/// A generated closure body (`__closure#N`, round 58). Deliberately NOT
-/// checked — see `docs/ROUND79.md` §4, gap E4. It is skipped in BOTH
-/// compilers, so that the two never disagree about it.
+/// A generated closure body (`__closure#N`, round 58). Not checked as a function
+/// of its own: `closure_body` walks it in the frame that writes it.
 fn is_closure(name: &str) -> bool {
     name.starts_with("__closure#")
 }
@@ -413,6 +412,8 @@ struct Pass<'a> {
     /// two runs over the same function.
     consulted: RefCell<Vec<String>>,
     depth: u32,
+    /// Inside a closure body: the names it declares. A `return` leaves the closure only.
+    closure_locals: Option<Vec<(String, Span)>>,
     out: Vec<(Span, String, String, String)>,
 }
 
@@ -447,6 +448,7 @@ impl<'a> Pass<'a> {
             found: vec![0u64; f.params.len()],
             consulted: RefCell::new(Vec::new()),
             depth: 0,
+            closure_locals: None,
             out: Vec::new(),
         }
     }
@@ -722,6 +724,27 @@ impl<'a> Pass<'a> {
 
     /// The taint of the ADDRESS of the place `e` (`&e`). `at` is where the
     /// `&` stands, for the message.
+    /// A closure body is a frame of its own inside this one: what it captured keeps
+    /// its mark, and what it stores or lets out is judged like anywhere else.
+    fn closure_body(&mut self, d: &LambdaDecl) {
+        let mut own: Vec<(String, Span)> = d.params.iter().map(|p| (p.name.clone(), p.span)).collect();
+        collect_locals(&d.body, &mut own);
+        let before = self.taint.clone();
+        let declared = self.locals.len();
+        for (name, sp) in &own {
+            self.declare(name, *sp);
+            self.write_local(name, Taint::default());
+        }
+        let fend = std::mem::replace(&mut self.fend, d.body.end);
+        let outer = self.closure_locals.replace(own);
+        self.block(&d.body);
+        self.closure_locals = outer;
+        self.fend = fend;
+        drop(self.locals.drain(declared..));
+        // The closure may run or not.
+        merge(&mut self.taint, before);
+    }
+
     fn address_of(&self, e: &Expr, at: Span) -> Taint {
         match &e.kind {
             ExprKind::Ident(n) => match self.decl_of(n) {
@@ -935,7 +958,12 @@ impl<'a> Pass<'a> {
             Stmt::Return { value, span } => {
                 if let Some(v) = value {
                     self.expr(v);
-                    let t = self.value(v);
+                    let mut t = self.value(v);
+                    if let Some(own) = &self.closure_locals {
+                        // What the enclosing frame holds is still alive when the closure returns.
+                        t.params = 0;
+                        t.local = t.local.filter(|l| own.iter().any(|(n, _)| *n == l.name));
+                    }
                     self.flow(&t, SINK_RETURN, &Route::Return, *span);
                 }
             }
@@ -957,14 +985,13 @@ impl<'a> Pass<'a> {
                 self.call(name, args, sp);
                 self.match_cases(name);
             }
-            // Round 58: a closure body is its own function and is checked
-            // nowhere — see gap E4 in docs/ROUND79.md.
             ExprKind::Lambda(d) => {
                 // The thread may outlive this frame: what it captures must not look into it.
                 for name in crate::thread_closure::detached_captures(d.id) {
                     let t = self.taint_under(&name);
                     self.flow(&t, SINK_THREAD, &Route::ThreadCapture, e.span);
                 }
+                self.closure_body(d);
             }
             ExprKind::Unary(_, a) => self.expr(a),
             ExprKind::Binary(_, a, b) => {

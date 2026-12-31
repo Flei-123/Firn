@@ -59,7 +59,7 @@ Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
 bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
-wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep -qE "$1" && return 0; sleep 1; done; return 1; }
+wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; sleep 1; done; return 1; }
 # One run: join (awaited in the log), four stairs (one per facing) in a row 5 blocks in front of the player, who looks south and slightly down.
 # $2 = 1: press T (pack reload) afterwards. A lost join / tp is an environment flake: the attempt is repeated (own player name), up to 3 times.
 run_one() { # name, reload, env...

@@ -91,7 +91,7 @@ for s in 0 1; do
     undef=$(nm -u "$f" 2>/dev/null | awk '{print $NF}' | sed '/^$/d' | grep -vxF osum_panic)
     [ -z "$undef" ] && ok "firnc$s: NO undefined symbol other than osum_panic" \
                     || { bad "firnc$s: undefined symbols"; echo "$undef" | sed 's/^/        /'; }
-    # NOTE: no `... | grep -q` here. `grep -q` leaves the pipe as soon as it
+    # NOTE: no `... | grep >/dev/null -c` here. `grep -q` leaves the pipe as soon as it
     # has its hit, the producer dies of SIGPIPE, and with `set -o pipefail`
     # the pipeline then reports a FAILURE -- nondeterministically, because
     # it is a race. That cost this script two runs; the output goes into a

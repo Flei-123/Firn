@@ -16,7 +16,7 @@ trap 'rm -rf "$T"' EXIT
 export BUNDLE=off NO_TEST_MODE=1 FIRNC=$T/firnc1 TEST_LEVELS=${STAGE1_LEVEL:-devfast} UNSUPPORTED_EXITS="3 4 5 6" UNSUPPORTED_LOG=$T/unsupported
 : > "$UNSUPPORTED_LOG"
 for f in tests/*.fi; do
-    head -n 3 "$f" | grep -q '^// firnc1_skip' || echo "$f"
+    head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip' || echo "$f"
 done > "$T/list"
 
 bash tools/testcases/run_many.sh < "$T/list"

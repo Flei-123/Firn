@@ -18,22 +18,15 @@ until_state() {
     return 1
 }
 
-# prints_line <pattern> <command...>. Never `command | grep -q`: under pipefail grep leaving early fails the command
-# with SIGPIPE and a match reads as none.
-prints_line() {
-    local pattern=$1 out
-    shift
-    out=$("$@" 2>/dev/null) || return 1
-    grep -q -- "$pattern" <<<"$out"
-}
-
-app_focused() { prints_line "mCurrentFocus=.* $1/" $ADB shell dumpsys window; }
+# `grep -c` reads to the end: `grep -q` would fail the writer with SIGPIPE under pipefail and hide the match
+app_focused() { $ADB shell dumpsys window 2>/dev/null | grep >/dev/null -c "mCurrentFocus=.* $1/"; }
 
 # Input only reaches the app while its window has the focus; a system dialog of a loaded emulator takes it away.
 wait_focus() { until_state "app_focused $1 || { dismiss_anr; false; }"; }
 
 # A fresh start has the focus while the splash screen still covers it and swallows touches.
-app_shown() { app_focused "$1" && ! prints_line "Splash Screen $1" $ADB shell dumpsys window windows; }
+splash_up() { $ADB shell dumpsys window windows 2>/dev/null | grep >/dev/null -c "Splash Screen $1"; }
+app_shown() { app_focused "$1" && ! splash_up "$1"; }
 wait_shown() { until_state "app_shown $1 || { dismiss_anr; false; }"; }
 
 # start_app <package> <activity> <ready condition>

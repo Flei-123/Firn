@@ -161,9 +161,9 @@ echo "== 7. thresholds and filters =="
 [ $? -eq 1 ]; check "fail-under 90 strikes at 84.6 percent" $?
 "$COV" report --fail-under 80 "$T/branch.json" > /dev/null
 check "fail-under 80 passes" $?
-"$COV" report --include nothing "$T/branch.json" | grep -q "^total  *0/0"
+"$COV" report --include nothing "$T/branch.json" | grep >/dev/null -c "^total  *0/0"
 check "include filter drops everything else" $?
-"$COV" report --exclude branch.fi "$T/both.json" | grep -q "branch.fi"
+"$COV" report --exclude branch.fi "$T/both.json" | grep >/dev/null -c "branch.fi"
 [ $? -ne 0 ]; check "exclude filter" $?
 
 echo "== 8. counter-checks =="

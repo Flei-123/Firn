@@ -181,6 +181,11 @@ struct Esc {
     // --- its locals (parameters included), in the order they turn up
     lname: Vec[u32], ldecl: Vec[u64], lidx: Vec[u32],
 
+    // --- inside a closure body: the names it declares, from `own_first` on
+    in_closure: bool,
+    own: Vec[u32],
+    own_first: usize,
+
     // --- the marks: place path -> taint, insertion ordered
     pcomp: Vec[u32], // the components of every path, one after another
     marks: Vec[u64], // MK words per mark: off | len << 32, mask, lname | take << 32
@@ -248,9 +253,8 @@ fn is_internal(it: *mut intern.Interner, nr: u32) -> bool {
     return false
 }
 
-// A generated closure body (`__closure#N`, round 58). Deliberately NOT
-// checked -- gap E4 of docs/ROUND79.md. It is skipped in BOTH compilers, so
-// that the two never disagree about it.
+// A generated closure body (`__closure#N`, round 58). Not checked as a function
+// of its own: `walk_closure` walks it in the frame that writes it.
 fn is_closure(it: *mut intern.Interner, nr: u32) -> bool {
     var w: [u8; 10] = "__closure#"
     unsafe { return intern.intern_prefix(it, nr, (&w[0]) as u64, 10) }
@@ -320,6 +324,11 @@ fn is_local(e: *mut Esc, nr: u32) -> bool {
 }
 
 fn declare(e: *mut Esc, nr: u32, at: u64) {
+    unsafe {
+        if (*e).in_closure {
+            vec_push[u32](&(*e).own, nr)
+        }
+    }
     if is_local(e, nr) {
         return
     }
@@ -1203,7 +1212,10 @@ fn walk_stmt(e: *mut Esc, s: u32) {
         if a == ast.S_RET {
             if ast.s_a(b, s) != NOTHING {
                 walk_expr(e, ast.s_a(b, s))
-                let v4: Taint = value(e, ast.s_a(b, s))
+                var v4: Taint = value(e, ast.s_a(b, s))
+                if (*e).in_closure {
+                    v4 = closure_result(e, v4)
+                }
                 flow(e, v4, SINK_RETURN, R_RETURN, NOTHING, 0, at)
             }
             return
@@ -1267,6 +1279,7 @@ fn walk_node(e: *mut Esc, x0: u32) {
                 return
             }
             if a == ast.E_LAMBDA {
+                walk_closure(e, x)
                 return
             }
             if a == ast.E_IFEX {
@@ -1375,6 +1388,76 @@ fn walk_call(e: *mut Esc, x: u32) {
                     j = j + 1
                 }
             }
+            i = i + 1
+        }
+    }
+}
+
+// ------------------------------------------------------------- closure bodies
+
+// What the enclosing frame holds is still alive when the closure returns.
+fn closure_result(e: *mut Esc, t: Taint) -> Taint {
+    unsafe {
+        var out: Taint = t
+        out.mask = 0
+        var i: usize = (*e).own_first
+        while i < vec_len[u32](&(*e).own) {
+            if vec_at[u32](&(*e).own, i) == t.lname {
+                return out
+            }
+            i = i + 1
+        }
+        out.lname = NOTHING
+        return out
+    }
+}
+
+// A closure body is a frame of its own inside this one: what it captured keeps
+// its mark, and what it stores or lets out is judged like anywhere else.
+fn walk_closure(e: *mut Esc, x: u32) {
+    unsafe {
+        let b: *mut ast.Tree = tree(e)
+        let fi: i64 = fn_index(e, ast.e_a(b, x))
+        if fi < 0 || (*e).depth >= MAX_DEPTH {
+            return
+        }
+        var before: Snap = snap_take(e)
+        let outer_closure: bool = (*e).in_closure
+        let outer_first: usize = (*e).own_first
+        let outer_end: u64 = (*e).fend
+        let body: u32 = ast.fn_body(b, fi as usize)
+        (*e).in_closure = true
+        (*e).own_first = vec_len[u32](&(*e).own)
+        (*e).fend = ast.block_end(b, body)
+        (*e).depth = (*e).depth + 1
+        closure_locals(e, x, body)
+        walk_block(e, body)
+        (*e).depth = (*e).depth - 1
+        vec_shorten[u32](&(*e).own, (*e).own_first)
+        (*e).fend = outer_end
+        (*e).own_first = outer_first
+        (*e).in_closure = outer_closure
+        // The closure may run or not.
+        snap_merge(e, &before)
+        snap_free(e, &before)
+    }
+}
+
+// The parameters and locals of the body start without a mark, whatever a name
+// of the same spelling holds outside.
+fn closure_locals(e: *mut Esc, x: u32, body: u32) {
+    unsafe {
+        let b: *mut ast.Tree = tree(e)
+        for k in 0 as u32..ast.e_c(b, x) {
+            declare(e, ast.param_name(b, ast.e_b(b, x) + k), ast.param_pos(b, ast.e_b(b, x) + k))
+        }
+        collect_block(e, b, body)
+        var i: usize = (*e).own_first
+        while i < vec_len[u32](&(*e).own) {
+            vec_clear[u32](&(*e).pbuf)
+            vec_push[u32](&(*e).pbuf, vec_at[u32](&(*e).own, i))
+            let off: u32 = push_pbuf(e)
+            write_local(e, off, 1, t_none())
             i = i + 1
         }
     }
@@ -1712,6 +1795,7 @@ fn esc_empty() -> Esc {
         sum_off: vec_new[u32](), sum: vec_new[u64](),
         who: NOTHING, fend: 0, np: 0, poff: 0, found: vec_new[u64](),
         lname: vec_new[u32](), ldecl: vec_new[u64](), lidx: vec_new[u32](),
+        in_closure: false, own: vec_new[u32](), own_first: 0,
         pcomp: vec_new[u32](), marks: vec_new[u64](), takes: vec_new[u64](), snaps: vec_new[u64](), srec: vec_new[u64](), lazy_at: 0,
         pbuf: vec_new[u32](),
         ninfo: vec_new[u32](),
@@ -1732,6 +1816,7 @@ fn esc_free(e: *mut Esc) {
         vec_free[u64](&(*e).ldecl)
         vec_free[u32](&(*e).lidx)
         vec_free[u32](&(*e).pcomp)
+        vec_free[u32](&(*e).own)
         vec_free[u64](&(*e).marks)
         vec_free[u64](&(*e).takes)
         vec_free[u64](&(*e).snaps)
@@ -1752,7 +1837,7 @@ fn esc_free(e: *mut Esc) {
 }
 
 // Is this function left out? `extern fn` has no body here, a closure body is
-// checked nowhere (gap E4), and `#[allow_escape]` vouches for the whole
+// walked where the closure is written, and `#[allow_escape]` vouches for the whole
 // function -- its summary stays EMPTY, so no call of it is blamed for what
 // it does with the pointers it is given. Anything else would make the way
 // out useless: the author would silence the function and the caller would go

@@ -25,6 +25,14 @@ impl Flow<'_> {
 
     /// The entries a value gives to the name `name` and its parts.
     fn parts(&mut self, name: &str, value: &Expr, st: &State, out: &mut Vec<(String, Origin)>) {
+        self.contained(name, value, st, out);
+        let known = out.iter().any(|(at, o)| at == name && o.target == Target::Object);
+        if let Some(object) = self.new_object(value, known) {
+            out.push((name.to_string(), object));
+        }
+    }
+
+    fn contained(&mut self, name: &str, value: &Expr, st: &State, out: &mut Vec<(String, Origin)>) {
         match &value.kind {
             ExprKind::StructLit(_, fields, _) if !self.ty.is_str(value) => {
                 for (field, v, _) in fields {
@@ -80,7 +88,9 @@ impl Flow<'_> {
             out.push((format!("{name}{}", &en.name[source.len()..]), en.origin.clone()));
         }
         // A part of a larger view looks where the whole looks.
-        let whole = st.entries.iter().filter(|en| en.name != source && covers(&en.name, source));
+        let whole = st.entries.iter().filter(|en| {
+            en.name != source && en.origin.target != Target::Object && covers(&en.name, source)
+        });
         for en in whole {
             let mut o = en.origin.clone();
             if o.symbolic() {
@@ -118,7 +128,11 @@ impl Flow<'_> {
                 // A field of a `Gc` handle keeps the handle's name; aliases rule out replacing.
                 let handle = self.ty.is_gc_handle(b);
                 let pointer = !handle && matches!(self.ty.of(b), Some(Type::Ptr { .. }));
-                let (bases, strong) = if pointer { (through(self, b), false) } else { self.places(b, st) };
+                let (mut bases, strong) = if pointer { (through(self, b), false) } else { self.places(b, st) };
+                if handle {
+                    let others: Vec<String> = bases.iter().flat_map(|p| self.other_handles(p, st)).collect();
+                    bases.extend(others);
+                }
                 let strong = strong && !handle;
                 (bases.into_iter().map(|p| format!("{p}.{f}")).collect(), strong)
             }
@@ -161,8 +175,11 @@ impl Flow<'_> {
         // Behind a pointer only what safe code may read is followed: raw pointers and
         // addresses in integers are answered for with `unsafe`. Following them
         // too multiplies without end in pointer-rich programs.
-        let untracked = handed_over || (self.through_pointer(target) && !self.ty.expr_holds_safe_view(value));
-        let found = if untracked { Vec::new() } else { self.origins(value, st) };
+        let hidden = !self.ty.expr_holds_safe_view(value) && !self.ty.is_tracked_handle(value);
+        let untracked = handed_over || (self.through_pointer(target) && hidden);
+        let mut found = if untracked { Vec::new() } else { self.origins(value, st) };
+        let known = found.iter().any(|o| o.target == Target::Object);
+        found.extend(self.new_object(value, known));
         let (names, strong) = self.places(target, st);
         let single = names.len() == 1;
         for name in names {

@@ -29,7 +29,7 @@ PLAY_LIST=tools/mc/play/play.list
 play_names() { grep -v '^#' "$PLAY_LIST" | cut -d'|' -f1 | tr ',' '\n'; }
 
 # r220: a firnc older than r167 makes every GL stage (mcplay MCPLAY_GL=1 with mesher threads) segfault in the first frame
-if [ "$ONLY" = play ] || { [ -n "$ONLY" ] && play_names | grep -qxF "$ONLY"; } || [ -z "$ONLY" ]; then
+if [ "$ONLY" = play ] || { [ -n "$ONLY" ] && play_names | grep >/dev/null -cxF "$ONLY"; } || [ -z "$ONLY" ]; then
     bash tools/mc/check_firnc.sh "$FIRNC" || { echo "RESULT mc: FAIL (stale firnc)"; exit 1; }
 fi
 # every .fi file of the tree must be in the canonical shape of firnfmt (test.sh section 23

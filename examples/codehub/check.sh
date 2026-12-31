@@ -45,7 +45,7 @@ done
 cmp -s "$W/native-1996x1211.png" "$W/native-1996x1211-hover.png" && { echo "   FAIL: hover changes nothing"; fail=1; } || echo "   hover on the red button changes the picture"
 echo "== 3. the theme file =="
 "$FIRNC" -o "$W/themefile" tools/fui/themefile_main.fi && "$W/themefile" examples/codehub/codehub.theme | sed 's/^/   /'
-"$W/themefile" examples/codehub/codehub.theme | grep -q accepted || fail=1
+"$W/themefile" examples/codehub/codehub.theme | grep >/dev/null -c accepted || fail=1
 echo "== 4. WebAssembly =="
 "$FIRNC" --opt-level=release-fast --target=wasm32-browser -o examples/codehub/site/codehub.wasm examples/codehub/web.fi || exit 1
 echo "   codehub.wasm: $(stat -c %s examples/codehub/site/codehub.wasm) octets"

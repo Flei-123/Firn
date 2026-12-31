@@ -57,7 +57,7 @@ differing=""
 compare_one() {
     local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
-    if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
+    if head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip'; then
         echo "+skipped 1"
         return 0
     fi
@@ -86,7 +86,7 @@ compare_one() {
         echo "+same 1"
     else
         echo "+different 1"
-        if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
+        if echo "$KNOWN" | tr ' ' '\n' | grep >/dev/null -cxF "$f"; then
             echo "+known 1"
         else
             echo "+unexpected 1"

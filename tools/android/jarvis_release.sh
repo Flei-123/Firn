@@ -93,7 +93,7 @@ echo "$VER_OUT" | sed 's/^/  /'
 # english: ok -- the store tool prints German messages
 # A channel other than 'stabil' alone makes `store verify` complain "no channel stabil": expected for a test-only package.
 NOCHAN="kein Kanal 'stabil'"  # english: ok
-if echo "$VER_OUT" | grep '^FEHLER' | grep -v "$NOCHAN" | grep -q .; then
+if echo "$VER_OUT" | grep '^FEHLER' | grep -v "$NOCHAN" | grep >/dev/null -c .; then
     echo "verify found real errors" >&2; exit 1
 fi
 echo "== builds and channels"

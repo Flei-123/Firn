@@ -88,7 +88,7 @@ run_world() {
     gen $name
     [ -d "$base/world" ] || { fail "world $name missing" $name; return; }
     "$W/prog" tree "$base/world" > "$W/$name.t_fi" 2>"$W/$name.err"; rc=$?
-    tail -1 "$W/$name.t_fi" | grep -q '^#' && okl "A: Firn read+rewrote every tree byte-identically ($(tail -1 "$W/$name.t_fi" | cut -c3-))" $name
+    tail -1 "$W/$name.t_fi" | grep >/dev/null -c '^#' && okl "A: Firn read+rewrote every tree byte-identically ($(tail -1 "$W/$name.t_fi" | cut -c3-))" $name
     [ $rc = 0 ] || fail "A: Firn tree rc=$rc" $name
     "$W/prog" blocks "$base/world" > "$W/$name.b_fi" 2>>"$W/$name.err"; rc=$?
     [ $rc = 0 ] && okl "B: every section re-packs to the original long array ($(grep -c '^S' "$W/$name.b_fi") sections)" $name || fail "B: Firn blocks rc=$rc" $name

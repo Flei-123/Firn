@@ -28,7 +28,7 @@ STALE=0
 # with '// expect-here': the absolute line moves with every change to the module.
 resolve_error_line() {       # $1 = generated file
     local line
-    head -1 "$1" | grep -q 'expect_error: @:' || return 0
+    head -1 "$1" | grep >/dev/null -c 'expect_error: @:' || return 0
     line=$(grep -n '// expect-here$' "$1" | cut -d: -f1)
     sed -i "1s/expect_error: @:/expect_error: $line:/" "$1"
 }

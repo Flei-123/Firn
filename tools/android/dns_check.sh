@@ -41,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 ok()  { PASS=$((PASS+1)); echo "  ok    $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL  $1"; [ -n "${2:-}" ] && echo "        $2" | head -6; }
-has() { if printf '%s\n' "$2" | grep -qE -- "$3"; then ok "$1"; else bad "$1" "wanted /$3/ in: $2"; fi; }
+has() { if printf '%s\n' "$2" | grep >/dev/null -cE -- "$3"; then ok "$1"; else bad "$1" "wanted /$3/ in: $2"; fi; }
 
 echo "== 1. the device"
 booted() { [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
@@ -84,7 +84,7 @@ $ADB shell am start -n $PKG/android.app.NativeActivity >/dev/null
 OUT=""
 for i in $(seq 1 40); do
     OUT=$($ADB shell cat $D/stdout.txt 2>/dev/null | tr -d '\r')
-    printf '%s' "$OUT" | grep -q '^DONE' && break
+    printf '%s' "$OUT" | grep >/dev/null -c '^DONE' && break
     sleep 2
 done
 echo "$OUT" | sed 's/^/        | /'
@@ -100,7 +100,7 @@ has "name -> address through the fake server" "$OUT" '^FAKE plain\.test OK 192\.
 has "CNAME chain through the fake server" "$OUT" '^FAKE chain\.test OK 192\.0\.2\.2'
 has "NXDOMAIN is an error" "$OUT" '^FAKE nx\.test ERR'
 has "a silent server ends in an error, not a hang" "$OUT" '^FAKE silent\.test ERR'
-if printf '%s\n' "$OUT" | grep -qE '^SYS example\.com OK '; then ok "the default resolver reaches the real network"
+if printf '%s\n' "$OUT" | grep >/dev/null -cE '^SYS example\.com OK '; then ok "the default resolver reaches the real network"
 else echo "  note  default resolver: no answer for example.com (no route?): $(printf '%s\n' "$OUT" | grep '^SYS')"; fi
 has "the fake server saw the questions" "$(tr -d '\0' <"$W/dns.log")" '^Q plain\.test 1 udp'
 CRASH=$($ADB logcat -d | grep -cE 'FATAL|SIGSEGV|SIGSYS|SIGABRT|ANR in '$PKG)
@@ -188,7 +188,7 @@ tls_send
 sleep 6
 LOG=$($ADB logcat -d -s firn-push)
 has "log: tls handshake failed" "$LOG" 'tls handshake failed'
-if printf '%s\n' "$LOG" | grep -qF 'connected (tls'; then bad "a wrong pin must not connect" "$LOG"; else ok "a wrong pin never connects"; fi
+if printf '%s\n' "$LOG" | grep >/dev/null -cF 'connected (tls'; then bad "a wrong pin must not connect" "$LOG"; else ok "a wrong pin never connects"; fi
 has "a wrong pin shows no notification" "$(NOTES wrong-pin-line)" '^0$'
 CRASH=$($ADB logcat -d | grep -cE 'FATAL|SIGSEGV|SIGSYS|SIGABRT|ANR in '$PKG)
 [ "$CRASH" = 0 ] && ok "no crash" || bad "no crash" "$CRASH crash lines in logcat"

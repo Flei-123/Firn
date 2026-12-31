@@ -64,7 +64,7 @@ expect() {
         text=$(screen_text "$name")
         missing=""
         for re in "$@"; do
-            echo "$text" | grep -qE -- "$re" || missing=$re
+            echo "$text" | grep >/dev/null -cE -- "$re" || missing=$re
         done
         if [ -z "$missing" ]; then pass "$name"; return 0; fi
         dismiss_anr || sleep 1
@@ -118,7 +118,7 @@ front() { $ADB shell dumpsys window 2>/dev/null | grep -m1 mCurrentFocus; }
 wait_front() { # <regex of the focused window>
     local i
     for i in $(seq 20); do
-        front | grep -qE "$1" && return 0
+        front | grep >/dev/null -cE "$1" && return 0
         dismiss_anr || sleep 1
     done
     fail "window '$1' never came to the front: $(front)"
@@ -128,7 +128,7 @@ picker_open() { wait_front 'documentsui' && sleep 2; }
 back_to_app() { # BACK until the app has the focus again
     local i
     for i in 1 2 3 4; do
-        front | grep -q "$PKG_A/org.firn.FirnMain\|$PKG_A/android.app.NativeActivity" && return 0
+        front | grep >/dev/null -c "$PKG_A/org.firn.FirnMain\|$PKG_A/android.app.NativeActivity" && return 0
         $ADB shell input keyevent KEYCODE_BACK
         sleep 2
     done

@@ -147,7 +147,7 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
         # the optimised build: nothing that was direct may become indirect
         "$cc" --emit=asm "$W/both.fi" -o "$W/opt.s" 2>/dev/null || { report "$who: optimised --emit=asm failed"; return; }
         for f in direct twice_wins; do
-            if body "$W/opt.s" "$f" | grep -qE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
+            if body "$W/opt.s" "$f" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
                 report "$who: '$f' became an INDIRECT call under the optimiser"
             fi
         done
@@ -156,14 +156,14 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
     # 1. the direct call stays direct
     local d
     d=$(body "$W/asm.s" "direct")
-    if ! printf '%s\n' "$d" | grep -qE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.add$'; then
+    if ! printf '%s\n' "$d" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.add$'; then
         report "$who: 'direct' does not contain 'call <add>' (the direct call became indirect)"
         printf '%s\n' "$d" | grep -n 'call' | sed 's/^/        /'
     fi
-    if printf '%s\n' "$d" | grep -qE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
+    if printf '%s\n' "$d" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
         report "$who: 'direct' contains an INDIRECT call"
     fi
-    if printf '%s\n' "$d" | grep -q '__fnv'; then
+    if printf '%s\n' "$d" | grep >/dev/null -c '__fnv'; then
         report "$who: 'direct' touches a function record"
     fi
 
@@ -175,18 +175,18 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
         report "$who: 'through' has $n 'call rax' instead of exactly 1"
         printf '%s\n' "$th" | grep -n 'call' | sed 's/^/        /'
     fi
-    if printf '%s\n' "$th" | grep -qE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.'; then
+    if printf '%s\n' "$th" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.'; then
         report "$who: 'through' contains a direct call"
     fi
 
     # 3. a METHOD of the same name wins -- and stays direct
     local tw
     tw=$(body "$W/asm.s" "twice_wins")
-    if ! printf '%s\n' "$tw" | grep -qE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.Named__twice$'; then
+    if ! printf '%s\n' "$tw" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.Named__twice$'; then
         report "$who: 'twice_wins' does not call the METHOD Named__twice directly"
         printf '%s\n' "$tw" | grep -n 'call' | sed 's/^/        /'
     fi
-    if printf '%s\n' "$tw" | grep -qE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
+    if printf '%s\n' "$tw" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
         report "$who: 'twice_wins' calls INDIRECTLY -- the field beat the method"
     fi
 

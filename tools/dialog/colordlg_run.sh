@@ -32,7 +32,7 @@ echo "== 1. colordlg_main (checks without a window) =="
 "$FIRNC" --opt-level=dev -o "$W/colordlg" tools/fui/colordlg_main.fi || exit 1
 mkdir -p "$W/home"
 COLORDLG_TEST=1 HOME="$W/home" "$W/colordlg" ${PROOF:+"$PROOF"} | tee "$W/check.out" | grep -v '^  ok ' | tail -n 40
-tail -n 1 "$W/check.out" | grep -q '^COLORDLG PASSED$' || { echo "FAILED: colordlg_main"; FAIL=1; }
+tail -n 1 "$W/check.out" | grep >/dev/null -c '^COLORDLG PASSED$' || { echo "FAILED: colordlg_main"; FAIL=1; }
 echo "   $(grep -c '^  ok ' "$W/check.out") checks ok, $(grep -c '^  WRONG' "$W/check.out") wrong"
 
 echo
@@ -47,7 +47,7 @@ python3 tools/dialog/colordlg_live.py "$W/colordlg_live_main" ${PROOF:+"$PROOF"}
 if grep -q 'SKIP' "$W/live.out"; then
     echo "   (skipped)"
 else
-    tail -n 1 "$W/live.out" | grep -q '^colordlg live: all checks passed$' || { echo "FAILED: live"; FAIL=1; }
+    tail -n 1 "$W/live.out" | grep >/dev/null -c '^colordlg live: all checks passed$' || { echo "FAILED: live"; FAIL=1; }
     echo "   $(grep -c '^  OK ' "$W/live.out") live checks ok"
 fi
 

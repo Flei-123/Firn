@@ -22,7 +22,7 @@ for d in mcplay mcclient; do
     [ "${WINE_COPY_DIST:-0}" = 1 ] && cp "$W/$d.exe" "$DIST/$d.exe"   # dev-fast build: the dist package comes from tools/mc/dist.sh
 done
 echo "  ok  cross-compile: mcplay.exe $(stat -c %s "$W/mcplay.exe") B, mcclient.exe $(stat -c %s "$W/mcclient.exe") B"
-head -c 2 "$W/mcplay.exe" | grep -q MZ || fail "mcplay.exe is not a PE file"
+head -c 2 "$W/mcplay.exe" | grep >/dev/null -c MZ || fail "mcplay.exe is not a PE file"
 SND=${MCPLAY_SOUNDS:-${XDG_CACHE_HOME:-$HOME/.cache}/mcplay/sounds}
 [ -s "$SND/bank.json" ] && export MCPLAY_SOUNDS="$SND"
 MCV=1.20.1; VIEW=${MC_VIEW:-4}
