@@ -7,7 +7,7 @@ ticks; `rt_bind.random_bind` fills the registry from `sv_block_kinds.fi`.
 | `rt_run.fi` | which chunks and positions tick (`randomTickSpeed` per 16^3 section, players within 128 blocks) |
 | `rt_registry.fi` | block family -> handler |
 | `rt_crop.fi` | crops, stems, farmland, nether wart, sweet berries |
-| `rt_sapling.fi` | saplings (the tree comes from the `Rs.grow_tree` hook) |
+| `rt_sapling.fi` | saplings, mangrove propagules (the tree comes from the `Rs.grow_tree` hook, `server/grow`) |
 | `rt_spread.fi`, `rt_vine.fi` | grass, mycelium, mushrooms, vines |
 | `rt_plant.fi` | sugar cane, cactus |
 | `rt_melt.fi` | ice, snow layers, leaf decay |

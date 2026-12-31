@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/server/rs_run.sh [stage1|stage2|fluid|place|support] -- block behaviour vs vanilla 1.20.1: creative bot builds circuits or pours fluids; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block; fluid: water and lava (spread, slopes, sources, waterlogging, hardening, draining); place: every block item set in several situations, final states compared (PLACE_FILTER=<item regex> narrows it).; support: the support of every block is taken away, states and drops compared.
+# tools/mc/server/rs_run.sh [stage1|stage2|fluid|place|support|tick|grow] -- block behaviour vs vanilla 1.20.1: creative bot builds circuits or pours fluids; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block; fluid: water and lava (spread, slopes, sources, waterlogging, hardening, draining); place: every block item set in several situations, final states compared (PLACE_FILTER=<item regex> narrows it).; support: the support of every block is taken away, states and drops compared; grow: saplings, mushrooms and fungi bone-mealed into trees.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -8,13 +8,15 @@ export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
 STAGE=${1:-stage1}
-case "$STAGE" in tick) BOT=bot_tick.cjs; CHECK=check_tick.cjs ;; stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;;
+case "$STAGE" in tick) BOT=bot_tick.cjs; CHECK=check_tick.cjs ;; grow) BOT=bot_grow.cjs; CHECK=check_grow.cjs ;; stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;;
 fluid) BOT=bot_fluid.cjs; CHECK=check_fluid.cjs ;; place|support) BOT=bot_place.cjs; CHECK=check_place.cjs ;;
-*) echo "usage: rs_run.sh [stage1|stage2|fluid|place|support|tick]"; exit 2 ;; esac
+*) echo "usage: rs_run.sh [stage1|stage2|fluid|place|support|tick|grow]"; exit 2 ;; esac
 # The long stage walks far and must not be disturbed by random ticks.
 VIEW=8; SIM=4; TICKS=3000; BOT_ARGS=""; RULES=""; FIRN_ARGS=""; RULES_BOT=RuleBot
 case "$STAGE" in
 tick)
+  VIEW=8; SIM=8; TICKS=48000; FIRN_ARGS="--ops RsBot:4" ;;
+grow)
   VIEW=8; SIM=8; TICKS=48000; FIRN_ARGS="--ops RsBot:4" ;;
 place|support)
   VIEW=10; SIM=10; TICKS=48000; BOT_ARGS=${PLACE_FILTER:-}; FIRN_ARGS="--ops $RULES_BOT:4"
@@ -26,6 +28,12 @@ W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
 trap cleanup EXIT
+# The trees come from the configured features of the user's jar.
+if [ "$STAGE" = grow ]; then
+  cp -r tools/mcgen/worldgen/1.20.1 "$W/data"
+  bash tools/mc/wgen/extract_struct_data.sh "$JARS/server-1.20.1.jar" "$W/data" || { echo "  FAIL  extract data"; exit 1; }
+  FIRN_ARGS="$FIRN_ARGS --worldgen $W/data"
+fi
 ERR=0
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 VPORT=$(free_port); FPORT=$(free_port)
@@ -48,9 +56,9 @@ force-gamemode=true
 PROPS
 echo "eula=true" > "$W/vanilla/eula.txt"
 # The tick stage builds its scene itself and therefore needs an operator called RsBot on vanilla too.
-[ "$STAGE" = tick ] && python3 -I -c 'import hashlib,json,uuid
+case "$STAGE" in tick|grow) python3 -I -c 'import hashlib,json,uuid
 h=bytearray(hashlib.md5(b"OfflinePlayer:RsBot").digest());h[6]=h[6]&15|48;h[8]=h[8]&63|128
-print(json.dumps([{"uuid":str(uuid.UUID(bytes=bytes(h))),"name":"RsBot","level":4}]))' > "$W/vanilla/ops.json"
+print(json.dumps([{"uuid":str(uuid.UUID(bytes=bytes(h))),"name":"RsBot","level":4}]))' > "$W/vanilla/ops.json" ;; esac
 mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
 ( cd "$W/vanilla" && exec java -Xmx1G -jar "$JARS/server-1.20.1.jar" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
 VPID=$!
