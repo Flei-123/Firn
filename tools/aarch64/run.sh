@@ -183,7 +183,7 @@ one_case() {
     fi
     # `// only_target: x86_64` = the feature under test exists on x86-64 only
     # (r904 stack guard: aarch64 startup belongs to fUi). Not comparable.
-    if head -5 "$file" | grep -q '^// only_target: x86_64$'; then
+    if head -5 "$file" | grep >/dev/null -c '^// only_target: x86_64$'; then
         echo "NOTSUP $file :: [x86-only] the feature this case tests exists on x86-64 only"
         return
     fi
@@ -191,7 +191,7 @@ one_case() {
     # wraparound of release-fast (tests/028, 030, 054, 1334b); the checked
     # default would trap on purpose. Build both sides at that level.
     local FLAGS="$FLAGS" testkit=0 xcmd acmd
-    if head -5 "$file" | grep -q '^// only_mode: opt$'; then
+    if head -5 "$file" | grep >/dev/null -c '^// only_mode: opt$'; then
         FLAGS="--opt-level=release-fast"
     fi
     # r778: a file with `#[test]` functions and NO `fn main` is a testkit file

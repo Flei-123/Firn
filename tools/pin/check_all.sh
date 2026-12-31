@@ -17,7 +17,7 @@ check_repo() {
     [ -n "$reference" ] || reference=$version
     if [ "$version" = "$reference" ]; then ok "$name: pin $version equals $reference"; else bad "$name: pin $version differs from $reference"; fi
     check "$name: $version installed" test -x "$FIRN_HOME/versions/$version/bin/firnc"
-    if git -C "$repo" ls-files -s -- vendor/firn 2> /dev/null | grep -qv '^120000'; then bad "$name: no tracked vendor/firn"; else ok "$name: no tracked vendor/firn"; fi
+    if git -C "$repo" ls-files -s -- vendor/firn 2> /dev/null | grep >/dev/null -cv '^120000'; then bad "$name: no tracked vendor/firn"; else ok "$name: no tracked vendor/firn"; fi
 }
 
 while read -r name path pin_dir; do

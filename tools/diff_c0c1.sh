@@ -232,7 +232,7 @@ for f in "$DIR"/*.fi; do
     idx=$((idx+1))
     [ $(( (idx - 1) % SN )) -eq "$SK" ] || continue
     case "$f" in *"${DIFF_ONLY:-}"*) ;; *) continue;; esac
-    if head -n 3 "$f" | grep -q '^// firnc1_skip'; then continue; fi
+    if head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip'; then continue; fi
     inc programs
     has_dev=0
     kind=$(sed -n 's|^// diff: ||p' "$f" | head -n 1)

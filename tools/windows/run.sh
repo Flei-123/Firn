@@ -108,7 +108,7 @@ one_case() {
     esac
 
     local FLAGS="$FLAGS" testkit=0
-    if head -5 "$file" | grep -q '^// only_mode: opt$'; then
+    if head -5 "$file" | grep >/dev/null -c '^// only_mode: opt$'; then
         FLAGS="--opt-level=release-fast"
     fi
     if grep -q '^#\[test\]' "$file" && ! grep -q '^fn main' "$file"; then

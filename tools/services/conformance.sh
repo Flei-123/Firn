@@ -48,7 +48,7 @@ expect() {
     local name="$1" log="$2" rc="$3" want="$4"
     local last
     last=$(tail -n 1 "$log")
-    if [ "$rc" -eq 0 ] && printf '%s' "$last" | grep -q "caps $want: .* 0 failures"; then
+    if [ "$rc" -eq 0 ] && printf '%s' "$last" | grep >/dev/null -c "caps $want: .* 0 failures"; then
         echo "PASS $name: $last"
     else
         echo "FAIL $name (rc $rc): $last"

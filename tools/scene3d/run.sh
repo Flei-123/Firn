@@ -16,14 +16,14 @@ command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || { echo "ffmpeg/
 "$W/mini" --out "$W/a.mp4" --fps 10 --duration 1 --width 160 --height 90 --ss 1 --threads 2 > "$W/run.log" 2>&1 || report "video run: $(head -3 "$W/run.log")"
 probe() { ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,width,height,nb_read_frames,pix_fmt -of default=nw=1 "$1" 2>&1; }
 P=$(probe "$W/a.mp4")
-echo "$P" | grep -q '^codec_name=h264$' || report "codec: $P"
-echo "$P" | grep -q '^width=160$' || report "width: $P"
-echo "$P" | grep -q '^height=90$' || report "height: $P"
-echo "$P" | grep -q '^nb_read_frames=10$' || report "frames: $P"
-echo "$P" | grep -q '^pix_fmt=yuv420p$' || report "pix_fmt: $P"
+echo "$P" | grep >/dev/null -c '^codec_name=h264$' || report "codec: $P"
+echo "$P" | grep >/dev/null -c '^width=160$' || report "width: $P"
+echo "$P" | grep >/dev/null -c '^height=90$' || report "height: $P"
+echo "$P" | grep >/dev/null -c '^nb_read_frames=10$' || report "frames: $P"
+echo "$P" | grep >/dev/null -c '^pix_fmt=yuv420p$' || report "pix_fmt: $P"
 
 "$W/mini" --out "$W/b.mp4" --fps 10 --duration 1 --width 160 --height 90 --ss 1 --threads 2 --from 2 --to 5 > "$W/run2.log" 2>&1 || report "range run"
-probe "$W/b.mp4" | grep -q '^nb_read_frames=3$' || report "range frames: $(probe "$W/b.mp4")"
+probe "$W/b.mp4" | grep >/dev/null -c '^nb_read_frames=3$' || report "range frames: $(probe "$W/b.mp4")"
 
 "$W/mini" --out "$W/s.png" --still 0.5 --width 160 --height 90 --ss 1 --threads 2 > "$W/run3.log" 2>&1 || report "still run"
 python3 -I - "$W/s.png" <<'PY' || report "still png content"

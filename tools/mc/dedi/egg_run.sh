@@ -64,7 +64,7 @@ PIDS="$PIDS $(cat $W/hold.pid)"
 for _ in $(seq 1 60); do grep -q 'Done (' "$SRV/out.log" 2>/dev/null && break; sleep 0.1; done
 check "startup Done line matches the egg done string" "grep -q 'Done (' $SRV/out.log"
 PING=$(node tools/mc/dedi/probe.cjs ping 127.0.0.1 $PORT)
-check "motd and max players from the egg variables" "echo '$PING' | grep -q 'Egg Test Server' && echo '$PING' | grep -q '\"max\":5'"
+check "motd and max players from the egg variables" "echo '$PING' | grep >/dev/null -c 'Egg Test Server' && echo '$PING' | grep >/dev/null -c '\"max\":5'"
 echo stop > "$SRV/in.fifo"
 for _ in $(seq 1 60); do [ -f "$SRV/exit.code" ] && break; sleep 0.1; done
 check "stop exits 0" "[ \"\$(cat $SRV/exit.code 2>/dev/null)\" = 0 ]"

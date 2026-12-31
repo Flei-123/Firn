@@ -32,7 +32,7 @@ fail() { echo "FAIL: $1"; echo "RESULT mc-dist: FAIL"; exit 1; }
 "$FIRNC" --target=x86_64-windows --win-subsystem=windows --opt-level="$OPT" -o "$PKG/mcplay.exe" demos/mcplay/main.fi 2>"$W/e1" || { head -10 "$W/e1"; fail "mcplay.exe"; }
 "$FIRNC" --target=x86_64-windows --opt-level="$OPT" -o "$PKG/mcplay-console.exe" demos/mcplay/main.fi 2>"$W/e2" || { head -10 "$W/e2"; fail "mcplay-console.exe"; }
 "$FIRNC" --target=x86_64-windows --opt-level="$OPT" -o "$PKG/mcclient.exe" demos/mcclient/main.fi 2>"$W/e3" || { head -10 "$W/e3"; fail "mcclient.exe"; }
-for f in mcplay mcplay-console mcclient; do head -c 2 "$PKG/$f.exe" | grep -q MZ || fail "$f.exe is not a PE file"; done
+for f in mcplay mcplay-console mcclient; do head -c 2 "$PKG/$f.exe" | grep >/dev/null -c MZ || fail "$f.exe is not a PE file"; done
 echo "  ok  exes: $(stat -c %s "$PKG/mcplay.exe") / $(stat -c %s "$PKG/mcplay-console.exe") / $(stat -c %s "$PKG/mcclient.exe") B"
 
 # 2) sound bank (deterministic synthesis, tools/sounds/gen)
@@ -53,7 +53,7 @@ Sound bank: sounds\\ next to the exe is used automatically.
 Textures and models: read at run time from your own Minecraft installation (versions\\<version>\\<version>.jar, or MC_VANILLA_JAR), cached in %LOCALAPPDATA%\\mcplay. No Mojang files are shipped. MC_VANILLA=0 turns it off.
 EOF
 
-if find "$PKG" \( -iname '*.jar' -o -name blockstates -o -name textures -o -name pack.mcmeta -o -iname '*.ogg' \) | grep -q .; then fail "package contains Mojang-style assets"; fi
+if find "$PKG" \( -iname '*.jar' -o -name blockstates -o -name textures -o -name pack.mcmeta -o -iname '*.ogg' \) | grep >/dev/null -c .; then fail "package contains Mojang-style assets"; fi
 echo "  ok  no Mojang assets in the package"
 
 # 4) zip + installer

@@ -61,7 +61,7 @@ norm_asm() { perl tools/asm_norm.pl < "$1"; }
 
 for f in "${FILES[@]}"; do
     [ "$looked" -ge "$MAX" ] && break
-    if head -n 3 "$f" | grep -q '^// firnc1_skip'; then skipped=$((skipped+1)); continue; fi
+    if head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip'; then skipped=$((skipped+1)); continue; fi
     # hosted executables only (the kernel profile / freestanding code is not pruned)
     if grep -qE '^profile (kernel|freestanding)|--profile=kernel|expect_compile_error|expect_error' "$f"; then
         skipped=$((skipped+1)); continue

@@ -16,7 +16,7 @@ PKG=org.firn.hostinfotest
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok    $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL  $1"; [ -n "${2:-}" ] && echo "        $2" | head -6; }
-has() { if printf '%s\n' "$2" | grep -qE -- "$3"; then ok "$1"; else bad "$1" "wanted /$3/ in: $2"; fi; }
+has() { if printf '%s\n' "$2" | grep >/dev/null -cE -- "$3"; then ok "$1"; else bad "$1" "wanted /$3/ in: $2"; fi; }
 
 [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] || { echo "SKIP: no booted device"; exit 0; }
 ABI=$($ADB shell getprop ro.product.cpu.abi | tr -d '\r')
@@ -63,7 +63,7 @@ has "font size changed while running: new text scale arrives" "$LV" "LIVE text=1
 # ROTATION: bars move to other sides -> the insets are read again
 $ADB shell settings put system accelerometer_rotation 0
 $ADB shell settings put system user_rotation 1
-for i in $(seq 1 15); do sleep 1; LV=$($ADB shell cat /sdcard/Android/data/$PKG/files/stdout.txt 2>/dev/null | tr -d '\r' | grep "^LIVE" | tail -1); echo "$LV" | grep -q "looks=[3-9]" && break; done
+for i in $(seq 1 15); do sleep 1; LV=$($ADB shell cat /sdcard/Android/data/$PKG/files/stdout.txt 2>/dev/null | tr -d '\r' | grep "^LIVE" | tail -1); echo "$LV" | grep >/dev/null -c "looks=[3-9]" && break; done
 echo "   $LV"
 has "rotation: the insets were read again (looks >= 3)" "$LV" "looks=[3-9]"
 $ADB shell settings put system user_rotation 0

@@ -50,7 +50,7 @@ env FIRN_AUDIO=null MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_SNOW_LOG=1 MCPLAY_WE
 PP=$!
 wait_for() {
     local i
-    for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/run.out" 2>/dev/null | grep -Eq "$1" && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 1; done
+    for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/run.out" 2>/dev/null | grep >/dev/null -Ec "$1" && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 1; done
     return 1
 }
 last() { grep -E "mcplay: snowlog" "$W/run.out" | tail -1; }

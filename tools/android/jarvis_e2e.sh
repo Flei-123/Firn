@@ -90,7 +90,7 @@ word_at() { python3 -I "$(dirname "${BASH_SOURCE[0]}")/ocr_words.py" "$OUT/$1.pn
 # touch the n-th word matching a regex ($1); fails (returns 1) when the word is not on the screen
 tap_word() { local p; shot _w; p=$(word_at _w "$1" "${2:-1}"); [ -n "$p" ] || { echo "  (no word $1 on the screen)"; cp "$OUT/_w.png" "$OUT/nf_$(echo "$1" | tr -cd A-Za-z).png"; return 1; }
     $ADB shell input tap $p; sleep "${3:-1.5}"; }
-wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep -q "$2" && break; sleep 1.5; done; ocr "$1" | grep -c "$2"; }
+wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep >/dev/null -c "$2" && break; sleep 1.5; done; ocr "$1" | grep -c "$2"; }
 wait_log() { local i; for i in $(seq ${2:-20}); do grep -q "$1" "$SLOG" && break; sleep 1; done; grep -c "$1" "$SLOG"; }
 # a focused button (blue border) defeats full-page OCR: crop the region, scale x3, read one line
 ocr_crop() { python3 -I -c "import sys
@@ -142,7 +142,7 @@ notes() { $ADB shell dumpsys notification --noredact; }
 note_lines() { notes | awk -v p="$PKG" '/NotificationRecord\(/ { inrec = ($0 ~ "pkg=" p " ") }
     inrec && /android.title=String \(/ { t=$0; sub(/.*android.title=String \(/,"",t); sub(/\)$/,"",t) }
     inrec && /android.text=String \(/ { x=$0; sub(/.*android.text=String \(/,"",x); sub(/\)$/,"",x); print t " | " x }'; }
-ui() { local i=0; while [ $i -lt 5 ]; do $ADB shell uiautomator dump /sdcard/ui.xml 2>&1 | grep -q dumped && break; sleep 1; i=$((i+1)); done
+ui() { local i=0; while [ $i -lt 5 ]; do $ADB shell uiautomator dump /sdcard/ui.xml 2>&1 | grep >/dev/null -c dumped && break; sleep 1; i=$((i+1)); done
     $ADB shell cat /sdcard/ui.xml | tr '>' '\n'; }
 mid() { echo "$1" | tr '[],' '   ' | awk '{print int(($1+$3)/2), int(($2+$4)/2)}'; }
 # touch the first element of the system UI (uiautomator) whose text matches the regex
@@ -338,7 +338,7 @@ check "the text carries the server path of the file" "$(wait_log '"text": ".*/sr
 # ---- 5. file receive ---------------------------------------------------------------------------------------------------------
 echo "== 5. file receive"
 send_text file
-check "the file came down to Downloads/Jarvis" "$(for _ in $(seq 20); do $ADB shell cat /sdcard/Download/Jarvis/report.txt 2>/dev/null | grep -q 'hello report' && echo yes && break; sleep 1; done)" yes
+check "the file came down to Downloads/Jarvis" "$(for _ in $(seq 20); do $ADB shell cat /sdcard/Download/Jarvis/report.txt 2>/dev/null | grep >/dev/null -c 'hello report' && echo yes && break; sleep 1; done)" yes
 $ADB shell am start -n $ACT >/dev/null; sleep 2
 
 # ---- 6. push in the background ----------------------------------------------------------------------------------------------
@@ -355,24 +355,24 @@ open_sidebar; sidebar_new # an empty chat: the history of the event's chat must 
 $ADB shell input keyevent KEYCODE_HOME; sleep 3
 check "the app is in the background" "$($ADB shell dumpsys activity activities | grep -c "topResumedActivity=.*$PKG")" 0
 push "Worker done" "Merge finished äö" # english: ok
-for _ in $(seq 20); do note_lines | grep -q 'Worker done' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'Worker done' && break; sleep 1; done
 check "a real notification: title | text" "$(note_lines | grep 'Worker done' | head -1)" "Worker done | Merge finished äö" # english: ok
 check "the process lives on (foreground service)" "$($ADB shell pidof $PKG)" "$P1"
 check "the service text is neutral (no 'Relay')" "$(notes | grep -A25 "pkg=$PKG" | grep -ci 'relay')" 0
 push "Second" "another line"
-for _ in $(seq 20); do note_lines | grep -q 'Second' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'Second' && break; sleep 1; done
 check "a second event: a second notification" "$(note_lines | grep -c 'Second')" 1
-for _ in $(seq 10); do note_lines | grep -q 'Worker done' || break; sleep 1; done # the replaced notification vanishes a moment later
+for _ in $(seq 10); do note_lines | grep >/dev/null -c 'Worker done' || break; sleep 1; done # the replaced notification vanishes a moment later
 check "same chat: the second event replaces the first (one keyed notification per chat)" "$(note_lines | grep -c 'Worker done')" 0
 # a second chat (c2): its own notification next to the one of c1, neither replaces the other
 push "Chat two" "from the second chat" c2
-for _ in $(seq 20); do note_lines | grep -q 'Chat two' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'Chat two' && break; sleep 1; done
 check "second chat: its own notification appears" "$(note_lines | grep -c 'Chat two | from the second chat')" 1
 check "second chat: the notification of the first chat is still there" "$(note_lines | grep -c 'Second | another line')" 1
 check "two chats: two notifications of the app (not counting the service one)" "$(note_lines | grep -c 'Second\|Chat two')" 2
 push "Chat two again" "more from c2" c2
-for _ in $(seq 20); do note_lines | grep -q 'Chat two again' && break; sleep 1; done
-for _ in $(seq 10); do note_lines | grep -q 'Chat two |' || break; sleep 1; done # the replaced notification vanishes a moment later
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'Chat two again' && break; sleep 1; done
+for _ in $(seq 10); do note_lines | grep >/dev/null -c 'Chat two |' || break; sleep 1; done # the replaced notification vanishes a moment later
 check "second chat, second event: replaces its own, leaves the other" "$(note_lines | grep -c 'Chat two again')$(note_lines | grep -c 'Chat two |')$(note_lines | grep -c 'Second')" 101
 # tap a notification of the shade: the app comes to the front with the chat of that notification
 tap_note() { # title prefix
@@ -400,7 +400,7 @@ check "tap c2: the chat of c1 is not on screen (its history 'hello' is gone)" "$
 echo "== 6b. push while the app is in front (chat c2 on screen)"
 check "the app is in front before the push" "$($ADB shell dumpsys activity activities | grep -c "topResumedActivity=.*$PKG")" 1
 push "Front c1" "arrived while open" c1
-for _ in $(seq 20); do note_lines | grep -q 'Front c1' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'Front c1' && break; sleep 1; done
 check "front: the notification is posted anyway (title | text)" "$(note_lines | grep 'Front c1' | head -1)" "Front c1 | arrived while open"
 check "front: the app stays in front (the push does not steal or switch the chat)" "$($ADB shell dumpsys activity activities | grep -c "topResumedActivity=.*$PKG")" 1
 shot 12_front_before_tap
@@ -427,14 +427,14 @@ check "front tap: the notification is gone (auto-cancel)" "$(note_lines | grep -
 echo "== 6c. push without a chat id (cid missing)"
 $ADB shell input keyevent KEYCODE_HOME; sleep 3
 push "No chat" "event without cid" -
-for _ in $(seq 20); do note_lines | grep -q 'No chat' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'No chat' && break; sleep 1; done
 check "no cid: a real notification (title | text)" "$(note_lines | grep 'No chat' | head -1)" "No chat | event without cid"
 check "no cid: the process lives" "$([ -n "$($ADB shell pidof $PKG)" ] && echo yes)" yes
 push "Keyed again" "c2 after the unkeyed one" c2
-for _ in $(seq 20); do note_lines | grep -q 'Keyed again' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'Keyed again' && break; sleep 1; done
 check "no cid: a keyed event next to it does not replace it" "$(note_lines | grep -c 'No chat')$(note_lines | grep -c 'Keyed again')" 11
 push "No chat two" "second event without cid" -
-for _ in $(seq 20); do note_lines | grep -q 'No chat two' && break; sleep 1; done
+for _ in $(seq 20); do note_lines | grep >/dev/null -c 'No chat two' && break; sleep 1; done
 check "no cid: a second unkeyed event shows too" "$(note_lines | grep -c 'No chat two')" 1
 check "no cid: the keyed notification of c2 is untouched" "$(note_lines | grep -c 'Keyed again')" 1
 echo "  tap the notification without a chat id"
@@ -509,7 +509,7 @@ fi
 echo "== 8b. voice output with a speech engine"
 ENG=$($ADB shell cmd package query-services -a android.intent.action.TTS_SERVICE 2>/dev/null | grep -c 'GoogleTtsService')
 check "the image has a speech engine (google_apis)" "$ENG" 1
-for _ in $(seq 20); do $ADB logcat -d | grep -q 'firn-tts: finished speaking\|firn-tts: no engine answered' && break; sleep 1; done
+for _ in $(seq 20); do $ADB logcat -d | grep >/dev/null -c 'firn-tts: finished speaking\|firn-tts: no engine answered' && break; sleep 1; done
 $ADB logcat -d | grep 'firn-tts' | tail -8 | sed 's/^/  tts-log /'
 check "tts: the engine was asked (log 'engine requested')" "$($ADB logcat -d | grep -c 'firn-tts: engine requested')" 1
 check "tts: the engine took the text (log 'engine ready, speaking')" "$($ADB logcat -d | grep -c 'firn-tts: engine ready, speaking')" 1

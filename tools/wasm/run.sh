@@ -87,7 +87,7 @@ one() {
     # "// wasm_nostderr: <reason>" (first 5 lines): stdout and exit code are compared, stderr is not
     # (timing-dependent diagnostics, e.g. hole counts that depend on wall-clock budgets).
     local nostderr=0
-    head -5 "$f" | grep -q '^// wasm_nostderr:' && nostderr=1
+    head -5 "$f" | grep >/dev/null -c '^// wasm_nostderr:' && nostderr=1
     if [ -n "$skip" ]; then
         printf 'REFUSED\t%s\tskipped -- %s\n' "$f" "$skip" > "$W/res/$id"
         return
@@ -103,14 +103,14 @@ one() {
         [ "$lvl" = "dev" ] && flags="--no-opt"
         # ROUND 72 (test.sh): these programs exist to show release-fast
         # wrapping; every other level panics on purpose.
-        if [ "$lvl" != "release-fast" ] && head -5 "$f" | grep -q '^// only_mode: opt$'; then
+        if [ "$lvl" != "release-fast" ] && head -5 "$f" | grep >/dev/null -c '^// only_mode: opt$'; then
             continue
         fi
         # `// not_mode: opt` (test.sh r724): the program proves a run-time check (panic) and has no
         # meaning in release-fast, where nothing is checked. Natively an out-of-bounds read there is a
         # SEGV (exit 139); in the wasm linear memory it is harmless (exit 0) -- an expected divergence
         # that exists only because release-fast has no bounds checks, so the level is skipped.
-        if [ "$lvl" = "release-fast" ] && head -5 "$f" | grep -q '^// not_mode: opt$'; then
+        if [ "$lvl" = "release-fast" ] && head -5 "$f" | grep >/dev/null -c '^// not_mode: opt$'; then
             continue
         fi
         if ! timeout 300 "$FIRNC" $flags -o "$base.$lvl.nat" "$f" > "$base.$lvl.ncomp" 2>&1; then
@@ -238,7 +238,7 @@ for f in $(grep '^SAME' "$W/results.tsv" | cut -f2); do
     # wrapping (`// only_mode: opt`, see test.sh): they have no other
     # native reference.
     lvl=dev-fast
-    head -5 "$f" | grep -q '^// only_mode: opt$' && lvl=release-fast
+    head -5 "$f" | grep >/dev/null -c '^// only_mode: opt$' && lvl=release-fast
     if [ ! -f "$W/$id.$lvl.nrc" ]; then
         "$FIRNC" --opt-level=$lvl -o "$W/$id.$lvl.nat" "$f" > /dev/null 2>&1 || { bad="$bad $f"; continue; }
         timeout "$RUN_TIMEOUT" "$W/$id.$lvl.nat" < /dev/null > "$W/$id.$lvl.nout" 2> "$W/$id.$lvl.nerr"
@@ -251,7 +251,7 @@ for f in $(grep '^SAME' "$W/results.tsv" | cut -f2); do
     timeout "$RUN_TIMEOUT" node --stack-size=7800 tools/wasm/run.mjs "$W/$id.disp.wasm" < /dev/null > "$W/$id.dout" 2> "$W/$id.derr"
     rc=$?
     # `// wasm_nostderr:` (as in step 1): stderr is timing-dependent for this program, do not compare it
-    if head -5 "$f" | grep -q '^// wasm_nostderr:'; then cp "$W/$id.$lvl.nerr" "$W/$id.derr" 2>/dev/null; fi
+    if head -5 "$f" | grep >/dev/null -c '^// wasm_nostderr:'; then cp "$W/$id.$lvl.nerr" "$W/$id.derr" 2>/dev/null; fi
     if [ "$rc" = "$(cat "$W/$id.$lvl.nrc" 2>/dev/null)" ] && cmp -s "$W/$id.dout" "$W/$id.$lvl.nout" \
         && cmp -s "$W/$id.derr" "$W/$id.$lvl.nerr"; then
         ok=$((ok + 1))

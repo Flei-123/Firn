@@ -16,13 +16,13 @@ APK=$W/dist/hello-1.2.3-android.apk
 check "the APK is built" "[ -f $APK ]"
 if [ -f "$APK" ]; then
     B=$("$BT/aapt2" dump badging "$APK")
-    check "package id and version code (1.2.3 -> 10203)" "echo \"\$B\" | grep -q \"package: name='de.example.hello' versionCode='10203' versionName='1.2.3'\""
-    check "the launcher icon is the adaptive icon" "echo \"\$B\" | grep -q \"application-icon-.*ic_launcher.xml\""
-    check "the label is the app's name" "echo \"\$B\" | grep -q \"application-label:'Hello'\""
-    check "the signature verifies (v3)" "$BT/apksigner verify --verbose $APK 2>&1 | grep -q 'v3 scheme.*: true'"
+    check "package id and version code (1.2.3 -> 10203)" "echo \"\$B\" | grep >/dev/null -c \"package: name='de.example.hello' versionCode='10203' versionName='1.2.3'\""
+    check "the launcher icon is the adaptive icon" "echo \"\$B\" | grep >/dev/null -c \"application-icon-.*ic_launcher.xml\""
+    check "the label is the app's name" "echo \"\$B\" | grep >/dev/null -c \"application-label:'Hello'\""
+    check "the signature verifies (v3)" "$BT/apksigner verify --verbose $APK 2>&1 | grep >/dev/null -c 'v3 scheme.*: true'"
     L=$(unzip -l "$APK")
-    for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do check "mipmap-$d has the three icons" "echo \"\$L\" | grep -q \"mipmap-$d-v4/ic_launcher_round.png\" && echo \"\$L\" | grep -q \"mipmap-$d-v4/ic_launcher_foreground.png\""; done
-    check "the native library is in (arm64-v8a and x86_64)" "echo \"\$L\" | grep -q 'lib/arm64-v8a/' && echo \"\$L\" | grep -q 'lib/x86_64/'"
+    for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do check "mipmap-$d has the three icons" "echo \"\$L\" | grep >/dev/null -c \"mipmap-$d-v4/ic_launcher_round.png\" && echo \"\$L\" | grep >/dev/null -c \"mipmap-$d-v4/ic_launcher_foreground.png\""; done
+    check "the native library is in (arm64-v8a and x86_64)" "echo \"\$L\" | grep >/dev/null -c 'lib/arm64-v8a/' && echo \"\$L\" | grep >/dev/null -c 'lib/x86_64/'"
     check "no .idsig is left" "[ ! -f $APK.idsig ]"
 fi
 echo "android.sh: $((PASS+FAIL)) checks, $FAIL failed"

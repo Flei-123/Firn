@@ -163,7 +163,7 @@ for cc in 0 1; do
         bad "kernel [$(name_of "$cc")]: did not build: $(head -2 "$TMPD/build.log")"
         continue
     fi
-    if readelf -S -W "$TMPD/k.$cc.o" | grep -qE "\] +\.bss "; then ok; else
+    if readelf -S -W "$TMPD/k.$cc.o" | grep >/dev/null -cE "\] +\.bss "; then ok; else
         bad "kernel [$(name_of "$cc")]: no .bss in the object file"
     fi
     # Everything undefined has to be a name the KERNEL defines itself.

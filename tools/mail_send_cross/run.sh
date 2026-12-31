@@ -14,7 +14,7 @@ for flags in "--no-opt" "--opt-level=dev-fast" "--opt-level=release-fast" "--opt
     "$FIRNC" $flags tools/mail_send_cross/sendtool.fi -o "$D/sendtool" || { echo "FAIL build $flags"; bad=1; continue; }
     out=$(python3 tools/mail_send_cross/mail_send_cross.py "$D/sendtool" "$CASES" 7 2>&1 | tail -3)
     echo "$flags: $out"
-    echo "$out" | grep -q "mismatches 0" || bad=1
+    echo "$out" | grep >/dev/null -c "mismatches 0" || bad=1
 done
 [ $bad = 0 ] && echo "mail_send_cross: OK" || echo "mail_send_cross: FAIL"
 exit $bad

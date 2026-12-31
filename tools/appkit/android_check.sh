@@ -77,8 +77,8 @@ FAIL=0
 FAILED=""
 ok()  { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); FAILED="$FAILED\n  - $1"; printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2" | head -12; }
-expect() { if printf '%s' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1" "wanted '$3' in: $2"; fi; }
-refute() { if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1" "did NOT want '$3' in: $2"; else ok "$1"; fi; }
+expect() { if printf '%s' "$2" | grep >/dev/null -cF -- "$3"; then ok "$1"; else bad "$1" "wanted '$3' in: $2"; fi; }
+refute() { if printf '%s' "$2" | grep >/dev/null -cF -- "$3"; then bad "$1" "did NOT want '$3' in: $2"; else ok "$1"; fi; }
 
 echo "== 1. the device"
 booted() { [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
@@ -164,7 +164,7 @@ app_out() { $ADB shell "cat $FILES/stdout.txt 2>/dev/null" | tr -d '\r'; }
 wait_for() {  # wait_for <regex> [seconds]: until the program's output has it
     local n=${2:-60} i
     for i in $(seq 1 "$n"); do
-        if app_out | grep -qE -- "$1"; then return 0; fi
+        if app_out | grep >/dev/null -cE -- "$1"; then return 0; fi
         sleep 1
     done
     return 1

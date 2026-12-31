@@ -42,7 +42,7 @@ if [ -z "$APK" ]; then
 fi
 [ -f "$APK" ] || { echo "no APK"; exit 1; }
 $ADB install -r "$APK" | tail -1
-$ADB shell cmd overlay list 2>/dev/null | grep -q "$OVERLAY" || { echo "SKIPPED: overlay $OVERLAY missing on this image"; exit 0; }
+$ADB shell cmd overlay list 2>/dev/null | grep >/dev/null -c "$OVERLAY" || { echo "SKIPPED: overlay $OVERLAY missing on this image"; exit 0; }
 $ADB shell cmd overlay disable "$OVERLAY" >/dev/null 2>&1
 $ADB shell am force-stop $PKG
 
@@ -78,7 +78,7 @@ echo "== 3. the system re-creates the activity (overlay on) =="
 $ADB shell cmd overlay enable "$OVERLAY" >/dev/null 2>&1
 sleep 8
 check "the same process lives on" "[ \"\$(pid_of)\" = '$P0' ]"
-check "the log says: activity relaunching" "$ADB logcat -d | grep -q 'activity relaunching'"
+check "the log says: activity relaunching" "$ADB logcat -d | grep >/dev/null -c 'activity relaunching'"
 check "the picture is the program's again" "wait_picture"
 
 echo "== 4. a second time (overlay off) =="
@@ -87,7 +87,7 @@ $ADB logcat -c
 $ADB shell cmd overlay disable "$OVERLAY" >/dev/null 2>&1
 sleep 8
 check "the same process lives on" "[ \"\$(pid_of)\" = '$P0' ]"
-check "the log says: activity relaunching" "$ADB logcat -d | grep -q 'activity relaunching'"
+check "the log says: activity relaunching" "$ADB logcat -d | grep >/dev/null -c 'activity relaunching'"
 check "the picture is the program's again" "wait_picture"
 
 echo "== 5. it still answers =="

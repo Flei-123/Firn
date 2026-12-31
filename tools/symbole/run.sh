@@ -38,7 +38,7 @@ set +e; "$W/prog"; RC=$?; set -e
 SYMS=$(nm "$W/prog" | awk '$2 == "T" { print $3 }')
 
 # 2. the entry point is bare
-printf '%s\n' "$SYMS" | grep -qx 'main' || report "the entry point 'main' is missing or was renamed"
+printf '%s\n' "$SYMS" | grep >/dev/null -cx 'main' || report "the entry point 'main' is missing or was renamed"
 
 # 3. both module functions exist separately
 A=$(printf '%s\n' "$SYMS" | grep -c '^_F[0-9]\+\.a__help$' || true)

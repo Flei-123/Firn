@@ -119,10 +119,10 @@ check "registry: Publisher" "[ \"\$(regval Publisher)\" = 'FleiTec' ]"
 check "registry: InstallLocation" "[ \"\$(regval InstallLocation)\" = '$(winp "$INST")' ]"
 check "registry: DisplayIcon is the .ico" "[ \"\$(regval DisplayIcon)\" = '$(winp "$INST")\\hello.ico' ]"
 check "registry: UninstallString" "[ \"\$(regval UninstallString)\" = '\"$(winp "$INST")\\uninstall.exe\" /uninstall' ]"
-check "registry: QuietUninstallString" "regval QuietUninstallString | grep -q '/uninstall /S'"
+check "registry: QuietUninstallString" "regval QuietUninstallString | grep >/dev/null -c '/uninstall /S'"
 check "registry: URLInfoAbout" "[ \"\$(regval URLInfoAbout)\" = 'https://example.org/' ]"
 check "registry: NoModify and NoRepair" "[ \"\$(regval NoModify)\" = 0x1 ] && [ \"\$(regval NoRepair)\" = 0x1 ]"
-check "registry: EstimatedSize is a number" "regval EstimatedSize | grep -q '^0x'"
+check "registry: EstimatedSize is a number" "regval EstimatedSize | grep >/dev/null -c '^0x'"
 check "registry: InstallDate is today" "[ \"\$(regval InstallDate)\" = \"\$(date -u +%Y%m%d)\" ]"
 LNK1=$PROGS/Hello\ App.lnk; LNK2=$DESK/Hello\ App.lnk
 check "Start Menu shortcut written" "[ -f \"$LNK1\" ]"
@@ -236,7 +236,7 @@ PY
     for i in $(seq 1 20); do grep -q '^done' "$T/gui.log" 2>/dev/null && break; sleep 1; done
     check "the click installs (the log says done)" "grep -q '^done, 0 warnings' $T/gui.log"
     GDIR=$(sed -n 's/^install .* into //p' "$T/gui.log" | head -1)
-    check "...into the default folder %LOCALAPPDATA%\\Programs\\<name>" "echo '$GDIR' | grep -q 'AppData/Local/Programs/Hello App'"
+    check "...into the default folder %LOCALAPPDATA%\\Programs\\<name>" "echo '$GDIR' | grep >/dev/null -c 'AppData/Local/Programs/Hello App'"
     HOMEDIR="$WINEPREFIX/drive_c/users/root/AppData/Local/Programs/Hello App"
     check "the program is there" "[ -f \"$HOMEDIR/hello.exe\" ]"
     sleep 1
@@ -330,10 +330,10 @@ python3 -c "import zipfile;zipfile.ZipFile('$T/portable.zip').extractall('$T/pz'
 PD=$T/pz/demo-1.0.0
 check "the zip holds the program and portable.txt" "[ -f $PD/portable.exe ] && [ -f $PD/portable.txt ]"
 OUT=$(cd "$PD" && timeout 60 wine portable.exe 2>&1 | tr -d '\r')
-check "with portable.txt the data folders are next to the program" "echo \"\$OUT\" | grep -q 'config=Z:/tmp.*/pz/demo-1.0.0/data/config/demo'"
+check "with portable.txt the data folders are next to the program" "echo \"\$OUT\" | grep >/dev/null -c 'config=Z:/tmp.*/pz/demo-1.0.0/data/config/demo'"
 rm -f "$PD/portable.txt"
 OUT=$(cd "$PD" && timeout 60 wine portable.exe 2>&1 | tr -d '\r')
-check "without it they are in the user profile" "echo \"\$OUT\" | grep -q 'config=C:/users/.*/FleiTec/demo'"
+check "without it they are in the user profile" "echo \"\$OUT\" | grep >/dev/null -c 'config=C:/users/.*/FleiTec/demo'"
 
 if [ "${PACK_WINE_APP:-0}" = "1" ]; then
     echo "-- an appkit program: its window on the Win32 back end, with the icon patched in"
@@ -345,7 +345,7 @@ if [ "${PACK_WINE_APP:-0}" = "1" ]; then
         $P pe-icon --exe "$A/build/hello.exe" --ico "$ICONS/hello.ico" --out "$T/app-i.exe" >/dev/null
         mkdir -p "$T/apphome"
         OUT=$(APPKIT_HOME=$(winp "$T/apphome") timeout 120 wine "$T/app-i.exe" --selftest 2>&1 | tr -d '\r')
-        check "its window opens and draws 30 frames (SELFTEST ok)" "echo \"\$OUT\" | grep -q 'SELFTEST ok frames=30'"
+        check "its window opens and draws 30 frames (SELFTEST ok)" "echo \"\$OUT\" | grep >/dev/null -c 'SELFTEST ok frames=30'"
     fi
 fi
 

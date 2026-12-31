@@ -80,8 +80,8 @@ FAILED=""
 ok()  { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); FAILED="$FAILED\n  - $1"; printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2" | head -8; }
 # expect <name> <haystack> <needle>
-expect() { if printf '%s' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1" "wanted '$3' in: $2"; fi; }
-refute() { if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1" "did NOT want '$3' in: $2"; else ok "$1"; fi; }
+expect() { if printf '%s' "$2" | grep >/dev/null -cF -- "$3"; then ok "$1"; else bad "$1" "wanted '$3' in: $2"; fi; }
+refute() { if printf '%s' "$2" | grep >/dev/null -cF -- "$3"; then bad "$1" "did NOT want '$3' in: $2"; else ok "$1"; fi; }
 
 export ORIENTSTORE_REPO=$W/repo
 STORE="python3 $STORE_TOOL"
@@ -387,7 +387,7 @@ out=$(run "$APP" version)
 expect "the program on disk is 1.1.0 again" "$out" "VERSION 1.1.0"
 sleep 1
 if [ "$TARGET" = windows ]; then
-    if ps -eo args | grep -q '[i]nst.app\.exe'; then bad "the hung new version is still running"; wineserver -k 2>/dev/null; else ok "the hung new version was stopped"; fi
+    if ps -eo args | grep >/dev/null -c '[i]nst.app\.exe'; then bad "the hung new version is still running"; wineserver -k 2>/dev/null; else ok "the hung new version was stopped"; fi
 elif pgrep -f "$W/inst/app" >/dev/null 2>&1; then bad "the hung new version is still running"; pkill -f "$W/inst/app"; else ok "the hung new version was stopped"; fi
 
 echo

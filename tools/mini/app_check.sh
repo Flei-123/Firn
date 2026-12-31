@@ -72,8 +72,8 @@ PIDS="$PIDS $APP"
 find_win || { bad "window appears"; cat "$WORK/app1.out"; exit 1; }
 sleep 0.8
 ok "window appears ($W)"
-check "frameless (motif hints)" 'xprop -id "$W" _MOTIF_WM_HINTS 2>/dev/null | grep -q "0x2, 0x0, 0x0"'
-check "topmost (_NET_WM_STATE_ABOVE)" 'xprop -id "$W" _NET_WM_STATE 2>/dev/null | grep -q ABOVE'
+check "frameless (motif hints)" 'xprop -id "$W" _MOTIF_WM_HINTS 2>/dev/null | grep >/dev/null -c "0x2, 0x0, 0x0"'
+check "topmost (_NET_WM_STATE_ABOVE)" 'xprop -id "$W" _NET_WM_STATE 2>/dev/null | grep >/dev/null -c ABOVE'
 RIGHT=$(( $(geom "Absolute upper-left X") + $(geom "Width") )); BOTTOM=$(( $(geom "Absolute upper-left Y") + $(geom "Height") ))
 check "bottom right corner ($RIGHT x $BOTTOM of 1024 x 768)" '[ $RIGHT -ge 980 ] && [ $RIGHT -le 1024 ] && [ $BOTTOM -ge 700 ] && [ $BOTTOM -le 768 ]'
 shot 1_start
@@ -104,10 +104,10 @@ check "window stays at the bottom edge" '[ $(( $(geom "Absolute upper-left Y") +
 echo "== 3. hotkey =="
 xdotool key ctrl+alt+j
 sleep 0.6
-check "Ctrl+Alt+J hides" 'xwininfo -id "$W" | grep -q "IsUnMapped"'
+check "Ctrl+Alt+J hides" 'xwininfo -id "$W" | grep >/dev/null -c "IsUnMapped"'
 xdotool key ctrl+alt+j
 sleep 0.6
-check "Ctrl+Alt+J shows again" 'xwininfo -id "$W" | grep -q "IsViewable"'
+check "Ctrl+Alt+J shows again" 'xwininfo -id "$W" | grep >/dev/null -c "IsViewable"'
 shot 4_after_hotkey
 
 echo "== 4. second start: stored login =="

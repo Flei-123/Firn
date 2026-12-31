@@ -54,7 +54,7 @@ bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 # wait (up to $2 s) until server.log has a line matching the regex $1 (after line $3, default 0); 0 = found
-wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep -qE "$1" && return 0; sleep 1; done; return 1; }
+wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; sleep 1; done; return 1; }
 # One run. The picture is only meaningful when the player is really UP in the air looking over the terrain (r194): a player that fell into a
 # hillside sees a flat stone wall in both runs and the A/B pictures are equal. So: wait for the join (log, not a fixed sleep: under load the
 # client needs > 6 s), toggle fly once (F), tp, wait for the server's "Teleported", and at the end check the position line of mcplay. A lost tp

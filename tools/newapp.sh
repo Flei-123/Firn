@@ -51,13 +51,13 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; usage ;;
     esac
 done
-if ! printf '%s' "$ID" | grep -Eq '^[a-z0-9][a-z0-9-]{0,39}$'; then
+if ! printf '%s' "$ID" | grep >/dev/null -Ec '^[a-z0-9][a-z0-9-]{0,39}$'; then
     echo "app-id must be lower case letters, digits and '-' (at most 40): '$ID'" >&2; exit 2
 fi
-if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){0,3}(-[0-9A-Za-z.-]+)?$'; then
+if ! printf '%s' "$VERSION" | grep >/dev/null -Ec '^[0-9]+(\.[0-9]+){0,3}(-[0-9A-Za-z.-]+)?$'; then
     echo "--version must look like 0.1.0 or 0.2.0-beta.1: '$VERSION'" >&2; exit 2
 fi
-if printf '%s%s%s' "$NAME" "$VENDOR" "$STORE_URL" | grep -q '[|"\\&]'; then
+if printf '%s%s%s' "$NAME" "$VENDOR" "$STORE_URL" | grep >/dev/null -c '[|"\\&]'; then
     echo "Name, vendor and store address must not contain | \" \\ or &" >&2; exit 2
 fi
 [ -n "$DIR" ] || DIR=$PWD/$ID
@@ -95,7 +95,7 @@ else
         echo "cannot find the store's public key: give --store-key HEX or --store-key-file FILE" >&2; exit 2
     fi
 fi
-printf '%s' "$KEY" | grep -Eq '^[0-9a-f]{64}$' || { echo "the store key is not 64 hex digits: '$KEY'" >&2; exit 2; }
+printf '%s' "$KEY" | grep >/dev/null -Ec '^[0-9a-f]{64}$' || { echo "the store key is not 64 hex digits: '$KEY'" >&2; exit 2; }
 echo "store key  $KEY   (from $KEY_SOURCE)"
 
 # ---- the project

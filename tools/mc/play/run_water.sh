@@ -41,7 +41,7 @@ for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break;
 grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did not start"; }
 for gr in "doDaylightCycle false" "doMobSpawning false" "doWeatherCycle false" "spawnRadius 0"; do echo "gamerule $gr" >&3; done
 echo "time set day" >&3
-wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep -qE "$1" && return 0; sleep 1; done; return 1; }
+wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; sleep 1; done; return 1; }
 srv_cmd() { local nl; nl=$(wc -l < "$W/server.log"); echo "$1" >&3; wait_log "$2" "${3:-30}" "$nl"; }
 srv_cmd "forceload add 0 0 15 15" "force loaded" || fail "forceload"
 sleep 3

@@ -11,6 +11,8 @@
 #      (tools/strlib/expand.py --check, lib/rc/gen_tests.sh --check).
 #   5. No hand-written spin lock in lib/: thread_lock and std.sync sleep on a
 #      futex and tell the collector, a `while __atomic_swap` loop does neither.
+#   6. No `grep -q` behind a pipe in a script with `pipefail`: it leaves at the first
+#      match, the producer dies of SIGPIPE and the check is red now and then.
 # Exit 0 = clean, 1 = a guard struck. Usage: bash tools/hygiene/check.sh
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -65,6 +67,14 @@ SPIN=$(grep -rnE 'while +__atomic_swap\(' lib --include='*.fi' | grep -v '^lib/g
 if [ -n "$SPIN" ]; then
     echo "HYGIENE: hand-written spin lock, use thread_lock or std.sync:"
     echo "$SPIN"
+    rc=1
+fi
+
+EARLY=$(grep -rl 'pipefail' tools test.sh --include='*.sh' |
+    xargs grep -nE '(^|[^|])\| *grep +(-[a-zA-Z]+ +)*-[a-zA-Z]*q')
+if [ -n "$EARLY" ]; then
+    echo "HYGIENE: 'grep -q' behind a pipe under pipefail, write 'grep >/dev/null -c':"
+    echo "$EARLY"
     rc=1
 fi
 

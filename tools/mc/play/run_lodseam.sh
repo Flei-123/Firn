@@ -92,7 +92,7 @@ Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
 bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
-wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep -qE "$1" && return 0; sleep 1; done; return 1; }
+wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; sleep 1; done; return 1; }
 # One run: join, fly (F), tp to spawn; $2 = hop z (empty = stay at spawn, else tp to (0.5 100 z) after $3 s); the shot is taken at the end.
 # A lost join / tp / the player not up at the end = environment flake: repeated (own player name), up to 3 times.
 run_one() { # name, hop_z, env...

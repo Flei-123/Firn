@@ -63,7 +63,7 @@ sleep 8
 dismiss_anr
 $ADB shell input swipe 1 1 2 2 50
 sleep 1
-check "the app is alive" "$ADB shell pidof $PKG | grep -q ."
+check "the app is alive" "$ADB shell pidof $PKG | grep >/dev/null -c ."
 
 echo "== 3. vertical scroll area =="
 swipe_until v 150 500 600 500 250 300
@@ -150,7 +150,7 @@ check "the text area band sprang back (to = 0)" "[ \"$(field to)\" = 0 ]"
 check "the text area stays at its top (t = 0)" "[ \"$(field t)\" = 0 ]"
 
 echo "== 7. no crash =="
-check "the process is alive" "$ADB shell pidof $PKG | grep -q ."
+check "the process is alive" "$ADB shell pidof $PKG | grep >/dev/null -c ."
 
 [ $fail -eq 0 ] && echo "SWIPE PASSED" || echo "SWIPE FAILED"
 exit $fail

@@ -50,12 +50,12 @@ echo "== 1. the ELF header names the machine =="
     || { bad "aarch64 compilation of tools/aarch64/table.fi"; cat "$WORK/c1.log"; }
 "$FIRNC" --target=x86_64-linux  -c -o "$WORK/table.x86.o" tools/aarch64/table.fi >"$WORK/c2.log" 2>&1 \
     || bad "x86 compilation of tools/aarch64/table.fi"
-if "$READELF" -h "$WORK/table.a64.o" | grep -q 'Machine:.*AArch64'; then
+if "$READELF" -h "$WORK/table.a64.o" | grep >/dev/null -c 'Machine:.*AArch64'; then
     ok "the aarch64 object file says EM_AARCH64"
 else
     bad "the aarch64 object file does not say EM_AARCH64"
 fi
-if readelf -h "$WORK/table.x86.o" | grep -q 'Machine:.*X86-64'; then
+if readelf -h "$WORK/table.x86.o" | grep >/dev/null -c 'Machine:.*X86-64'; then
     ok "counter-check: the same source for x86 still says EM_X86_64"
 else
     bad "counter-check: the x86 object file does not say EM_X86_64"

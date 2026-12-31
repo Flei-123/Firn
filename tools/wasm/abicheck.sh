@@ -48,7 +48,7 @@ done
 # Control: a list without one needed name must reject the notebook.
 grep -v ' env.firn_web_store_set$' "$LIST" > "$W/short.list"
 core_of "$W/short.list" > "$W/short-core.txt"
-if imports_of "$W/notebook.wasm" | grep -qvxF -f "$W/short-core.txt"; then ok "control: a shortened list rejects the notebook"; else bad "control: shortened list still accepted"; fi
+if imports_of "$W/notebook.wasm" | grep >/dev/null -cvxF -f "$W/short-core.txt"; then ok "control: a shortened list rejects the notebook"; else bad "control: shortened list still accepted"; fi
 
 echo "== 3. the browser loader defines every listed name =="
 missing=0

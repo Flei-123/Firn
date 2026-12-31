@@ -77,12 +77,12 @@ while y < 400 and sum(im.getpixel((8, y))) < 14: y += 1
 print(int(74 * im.width / 1080), y + int(80 * im.width / 1080))" "$OUT/_h.png"); sleep "${1:-3}"; }
 tap_word() { local p; shot _w; p=$(word_at _w "$1" "${2:-1}"); [ -n "$p" ] || { echo "  (no word $1 on the screen)"; return 1; }
     $ADB shell input tap $p; sleep "${3:-1.5}"; }
-wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep -q -E "$2" && break; sleep 1.5; done; ocr "$1" | grep -c -E "$2"; }
+wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep >/dev/null -c -E "$2" && break; sleep 1.5; done; ocr "$1" | grep -c -E "$2"; }
 kbd() { $ADB shell dumpsys input_method | grep -c 'mInputShown=true'; }
 wait_kbd_up() { local i; for i in $(seq 12); do [ "$(kbd)" = 1 ] && return 0; sleep 1; done; return 1; }
 hide_kbd() { if [ "$(kbd)" = 1 ]; then $ADB shell input keyevent KEYCODE_BACK; fi; sleep 1; }
 type_into() { tap_word "$1" 1 1.5 || return 1; wait_kbd_up || note "keyboard did not show for $1"; $ADB shell input text "$2"; sleep 1; hide_kbd; }
-ui() { local i=0; while [ $i -lt 4 ]; do $ADB shell uiautomator dump /sdcard/ui.xml 2>&1 | grep -q dumped && break; sleep 1; i=$((i+1)); done; $ADB shell cat /sdcard/ui.xml | tr '>' '\n'; }
+ui() { local i=0; while [ $i -lt 4 ]; do $ADB shell uiautomator dump /sdcard/ui.xml 2>&1 | grep >/dev/null -c dumped && break; sleep 1; i=$((i+1)); done; $ADB shell cat /sdcard/ui.xml | tr '>' '\n'; }
 mid() { echo "$1" | tr '[],' '   ' | awk '{print int(($1+$3)/2), int(($2+$4)/2)}'; }
 tap_ui_id() { local b; b=$(ui | grep -E "resource-id=\"[^\"]*$1\"" | grep -oP 'bounds="\K[^"]+' | head -1); [ -n "$b" ] || return 1; $ADB shell input tap $(mid "$b"); sleep 2; }
 applog() { $ADB shell "cat \$(ls -t \$(find /data/data/$PKG /sdcard/Android/data/$PKG -name 'app.log' 2>/dev/null) 2>/dev/null | head -1) 2>/dev/null" | tr -d '\r'; }
@@ -90,8 +90,8 @@ applog() { $ADB shell "cat \$(ls -t \$(find /data/data/$PKG /sdcard/Android/data
 # 30 s of calm, so the default is 0 (like a hasty person; the section "store check under taps" proves nothing blocks).
 wait_update_check() { local i L; [ "${WAIT_UPDATE:-0}" = 1 ] || return 0
     for i in $(seq 45); do sleep 2; L=$(applog)
-        if echo "$L" | grep -q 'update: checking'; then echo "$L" | grep 'update: ' | grep -vq 'checking' && break
-        elif [ $i -ge 25 ] && echo "$L" | grep -q 'main: start'; then break; fi
+        if echo "$L" | grep >/dev/null -c 'update: checking'; then echo "$L" | grep 'update: ' | grep >/dev/null -vc 'checking' && break
+        elif [ $i -ge 25 ] && echo "$L" | grep >/dev/null -c 'main: start'; then break; fi
     done; note "update check settled after about $((i*2)) s"; }
 alive() { [ -n "$($ADB shell pidof $PKG | tr -d '\r')" ] && echo yes || echo no; }
 fatal_lines() { { $ADB logcat -b crash -d; $ADB logcat -b main,system -d -s AndroidRuntime:E ActivityManager:I DEBUG:I libc:F 2>/dev/null; } \
@@ -154,15 +154,15 @@ run_variant() { # abi:perm:density:font
     curl -s -m 5 -X POST "http://127.0.0.1:$PORT/fake/net" -d '{"drop":0,"delay_ms":4000}' >/dev/null
     # the "Live" hint is hidden when the list is fresh: recovered = the task is there and no Offline / No-connection hint is left
     local rec=0 q offpat='Offline|Keine Verbindung' # english: ok
-    for q in $(seq 30); do shot ${tag}_09; if ! ocr ${tag}_09 | grep -qE "$offpat" && ocr ${tag}_09 | grep -q 'milk'; then rec=1; break; fi; sleep 1.5; done
+    for q in $(seq 30); do shot ${tag}_09; if ! ocr ${tag}_09 | grep >/dev/null -cE "$offpat" && ocr ${tag}_09 | grep >/dev/null -c 'milk'; then rec=1; break; fi; sleep 1.5; done
     check "$tag: network back (slow, 4 s): the list recovers alone" "$rec" 1
     check "$tag: no ANR/crash while the REST was bad" "$(alive)" yes
     curl -s -m 5 -X POST "http://127.0.0.1:$PORT/fake/net" -d '{"drop":0,"delay_ms":0}' >/dev/null
     # the store check (async since 0.2.9) starts after 30 s of calm: keep tapping like a hasty person until it is done, nothing may freeze
     local k=0 L2=""
     while [ $k -lt 40 ]; do
-        L2=$(applog); echo "$L2" | grep -q 'update: pass .* done after' && break
-        echo "$L2" | grep -q 'update: .*ERROR\|update: This program' && break
+        L2=$(applog); echo "$L2" | grep >/dev/null -c 'update: pass .* done after' && break
+        echo "$L2" | grep >/dev/null -c 'update: .*ERROR\|update: This program' && break
         for t in Board Aufgaben; do tap_word "$t" 1 0.6; done
         k=$((k+1))
     done

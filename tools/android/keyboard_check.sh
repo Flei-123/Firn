@@ -156,7 +156,7 @@ start; check "the program is on screen" "[ $? = 0 ]"
 tap $FIELD1_DOWN
 wait_shown 1; check "tap into the first field: the keyboard is shown" "[ $? = 0 ]"
 settle
-$ADB logcat -d 2>/dev/null | grep -q 'firn *: ime: ready'
+$ADB logcat -d 2>/dev/null | grep >/dev/null -c 'firn *: ime: ready'
 check "the input method was built (ime: ready in logcat)" "[ $? = 0 ]"
 
 echo "== 3. typing on the keyboard =="

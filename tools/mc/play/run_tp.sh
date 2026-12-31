@@ -46,7 +46,7 @@ DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
 bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
-wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep -qE "$1" && return 0; sleep 1; done; return 1; }
+wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; sleep 1; done; return 1; }
 ERR=0
 PN=PTp1
 env FIRN_AUDIO=null MCPLAY_AUDIO=0 MCPLAY_POS_LOG=1 MCPLAY_RUN_S=${TP_RUN_S:-35} MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 MCPLAY_VIEW=3 \

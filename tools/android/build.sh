@@ -198,11 +198,11 @@ build_abi() { # $1 abi dir, $2 firn target, $3 linker, $4 NDK triple
         echo "ERROR: $abi: link failed (undefined symbols above). A program that uses lib/plat/android/speech.fi needs --speech (libaaudio), camera.fi needs --camera (libcamera2ndk + libmediandk)." >&2
         exit 1
     fi
-    if readelf -d "$out/lib$LIB.so" | grep -q TEXTREL; then
+    if readelf -d "$out/lib$LIB.so" | grep >/dev/null -c TEXTREL; then
         echo "ERROR: $abi: TEXTREL -- Android would refuse the library" >&2
         exit 1
     fi
-    if ! readelf --dyn-syms -W "$out/lib$LIB.so" | grep -q ' firn_activity_create$'; then
+    if ! readelf --dyn-syms -W "$out/lib$LIB.so" | grep >/dev/null -c ' firn_activity_create$'; then
         echo "ERROR: $abi: firn_activity_create not exported (does the program use lib/window?)" >&2
         exit 1
     fi
@@ -361,7 +361,7 @@ rm -f "$BUILD/raw.apk" "$BUILD/aligned.apk"
 # would be an app that cannot update the installed one.
 VERIFY=$("$BT/apksigner" verify --verbose --print-certs "$OUT" 2>&1) || {
     echo "$VERIFY" >&2; echo "ERROR: apksigner verify failed for $OUT" >&2; exit 1; }
-echo "$VERIFY" | grep -Eq 'scheme \(APK Signature Scheme v[23]\): true' || {
+echo "$VERIFY" | grep >/dev/null -Ec 'scheme \(APK Signature Scheme v[23]\): true' || {
     echo "$VERIFY" >&2; echo "ERROR: $OUT has neither a v2 nor a v3 signature" >&2; exit 1; }
 APK_CERT=$(echo "$VERIFY" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1 | tr 'A-F' 'a-f')
 WANT_CERT=${EXPECT_CERT_SHA256:-}

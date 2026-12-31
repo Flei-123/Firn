@@ -42,7 +42,7 @@ differing=""
 compare_one() {
     local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
-    if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
+    if head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip'; then
         echo "+skipped 1"
         return 0
     fi
@@ -59,7 +59,7 @@ compare_one() {
     grep -q '^  (struct' "$TMPD"/typv_a.txt && echo "+with_structs 1"
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/typv_a.txt "$TMPD"/typv_b.txt; then
         echo "+same 1"
-    elif head -n 3 "$f" | grep -q '^// diff: neg'; then
+    elif head -n 3 "$f" | grep >/dev/null -c '^// diff: neg'; then
         echo "+invalid 1"
     else
         echo "+different 1"

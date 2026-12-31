@@ -95,7 +95,7 @@ for stage in $STAGES; do
     fi
     # The UUID has to be the one the VANILLA server derives for the same
     # name -- captured on 2026-08-21 from `java -jar server.jar` 1.20.4.
-    if ! echo "$OUT" | grep -q 'b50ad385-829d-3141-a216-7e7d7539ba7f'; then
+    if ! echo "$OUT" | grep >/dev/null -c 'b50ad385-829d-3141-a216-7e7d7539ba7f'; then
         report "$name: the offline UUID for 'Notch' is not the one vanilla derives"
     else
         echo "  $name: the UUID for 'Notch' is identical to the vanilla one"
@@ -203,7 +203,7 @@ for stage in $STAGES; do
         LOUT=$(timeout 120 python3 tools/mcserver/soak.py "$LKPORT" "$LKP" 1500 200 2>&1)
         kill -9 $LKP 2>/dev/null
         wait $LKP 2>/dev/null
-        if echo "$LOUT" | grep -q 'that is a leak'; then
+        if echo "$LOUT" | grep >/dev/null -c 'that is a leak'; then
             echo "  $name: counter-check -- without bytes_free the RSS climbs, as it must"
             echo "$LOUT" | grep -E '^(ping|login) ' | sed 's/^/  '"$name"':     /'
         else
