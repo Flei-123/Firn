@@ -22,9 +22,10 @@ import mc.mc_texture
 import mc.mc_raster
 import mc.mc_skin_draw
 import mc.quad.quad_raster
+import mc.mc_drawlist
 
 export {
-    Backend, KIND_NONE, KIND_CPU, KIND_GL, KIND_VK, backend_new, backend_cpu, PASS_OPAQUE, PASS_TRANS, PASS_LOD, MESH_OPAQUE, MESH_TRANS, MESH_MODEL, MESH_MODEL_T, ENT_WORDS, ENT_BYTES,
+    Backend, KIND_NONE, KIND_CPU, KIND_GL, KIND_VK, backend_new, backend_cpu, PASS_OPAQUE, PASS_TRANS, PASS_LOD, MESH_OPAQUE, MESH_TRANS, MESH_MODEL, MESH_MODEL_T, ENT_WORDS, ENT_BYTES, draw_items,
 }
 
 const MESH_OPAQUE: i32 = 0
@@ -54,6 +55,10 @@ struct Backend {
     begin: fn(u64, u64, u32),
     // (obj, handle, section origin x, y, z in world blocks) -> triangles submitted
     draw: fn(u64, usize, f64, f64, f64) -> u64,
+    // (obj, *mc_drawlist.DrawList) -> triangles submitted. Optional (has_lists): a back end that keeps draw commands
+    // between frames. Callers go through draw_items, which loops `draw` otherwise.
+    has_lists: bool,
+    draw_list: fn(u64, u64) -> u64,
     end: fn(u64),
     // address of the finished frame: w*h*4 bytes, R G B A, row 0 = top (CPU: the colour buffer, GL: a read back copy)
     present: fn(u64) -> u64,
@@ -90,6 +95,7 @@ fn nop_free(o: u64, h: usize) {}
 fn nop_begin(o: u64, cam: u64, rgba: u32) {}
 fn nop_draw(o: u64, h: usize, ox: f64, oy: f64, oz: f64) -> u64 { return 0 as u64 }
 fn nop_end(o: u64) {}
+fn nop_list(o: u64, l: u64) -> u64 { return 0 as u64 }
 fn nop_present(o: u64) -> u64 { return 0 as u64 }
 fn nop_read(o: u64, out: u64) {}
 fn nop_pass(o: u64, pass: i32) {}
@@ -106,7 +112,7 @@ fn nop_quads(o: u64, recs: u64, n: usize, blend: bool) -> u64 { return 0 as u64 
 // A table whose every entry does nothing (kind NONE); the back ends overwrite the entries.
 fn backend_new() -> Backend {
     return Backend { kind: KIND_NONE, obj: 0, upload_atlas: nop_atlas, mesh_upload: nop_upload, mesh_free: nop_free,
-        begin: nop_begin, draw: nop_draw, end: nop_end, present: nop_present, read_pixels: nop_read,
+        begin: nop_begin, draw: nop_draw, has_lists: false, draw_list: nop_list, end: nop_end, present: nop_present, read_pixels: nop_read,
         set_pass: nop_pass, ent_obj: 0, draw_entities: nop_ents, set_light: nop_light, set_fade: nop_fade, mesh_class: nop_class,
         draw_skinned: nop_skinned, upload_skin: nop_skin_up, clear_depth: nop_clear_depth, upload_sheet: nop_sheet, draw_quads: nop_quads }
 }
@@ -218,4 +224,28 @@ fn backend_cpu(r: *mut mc_raster.Raster) -> Backend {
     b.draw_quads = cpu_quads
     b.clear_depth = cpu_clear_depth
     return b
+}
+
+// Draws a retained list: through the back end's command cache when it has one, else item by item. The screen-door
+// fade of an item applies to that item only; the caller starts with the fade off and it is off again afterwards.
+fn draw_items(b: *mut Backend, l: *mut mc_drawlist.DrawList) -> u64 {
+    unsafe {
+        if (*b).has_lists { return (*b).draw_list((*b).obj, l as u64) }
+        var tris: u64 = 0 as u64
+        var fade: u32 = mc_drawlist.FADE_NONE
+        let n: usize = mc_drawlist.dl_len(l)
+        var i: usize = 0
+        while i < n {
+            let it: *mut mc_drawlist.DrawItem = mc_drawlist.dl_at(l, i)
+            if (*it).fade != fade {
+                fade = (*it).fade
+                if fade == mc_drawlist.FADE_NONE { (*b).set_fade((*b).obj, 64, 0) }
+                else { (*b).set_fade((*b).obj, mc_drawlist.fade_a(fade), mc_drawlist.fade_inv(fade)) }
+            }
+            tris = tris + (*b).draw((*b).obj, (*it).handle as usize, (*it).x, (*it).y, (*it).z)
+            i = i + 1
+        }
+        if fade != mc_drawlist.FADE_NONE { (*b).set_fade((*b).obj, 64, 0) }
+        return tris
+    }
 }

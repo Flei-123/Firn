@@ -28,7 +28,7 @@ void main() {
     vec3 org = u_origin;
     if (u_pool != 0) {
         int slot = int(texelFetch(u_gran, gl_VertexIndex >> 6).r);
-        org = texelFetch(u_org, slot).xyz;
+        org = texelFetch(u_org, slot).xyz + u_origin;
     }
     vec3 p = vec3(float(w0 & 255u), float((w0 >> 8) & 255u), float((w0 >> 16) & 255u)) + org;
     gl_Position = u_rv * vec4(p, 1.0);

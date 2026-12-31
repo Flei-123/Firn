@@ -1,7 +1,8 @@
 // lib/mc/mc_stream.fi -- chunk streaming and threaded section meshing for the voxel client (docs/mc/stream.md).
 //
 // The render thread owns the world, the section table and EVERY back end call (GL lives there). Per frame, stream_frame
-//   1. runs the visibility search (mc_cull: frustum + cave culling) -> sections front to back,
+//   1. asks mc_cull for the sections reachable from the camera (cached until the camera section or a connectivity
+//      changes) and retests the frustum only when the view changed,
 //   2. cancels queued mesh jobs that are now behind the camera and far away (camera moved),
 //   3. picks the sections that need a mesh -- visible ones first, nearest first, then the nearest hidden ones --
 //      takes a SNAPSHOT of their 18^3 neighbourhood on the render thread (the world may change while workers run, so
@@ -9,7 +10,8 @@
 //      new camera position re-prioritises within a few jobs; a section waits for its 8 neighbour columns (AO and
 //      border faces need them) for at most `nbr_wait` frames,
 //   4. uploads finished meshes (mesh_upload of the back end) while the `upload_budget_us` of the frame lasts,
-//   5. draws the visible sections through the back end table (mc_backend).
+//   5. draws the retained draw lists (mc_stream_draw) through the back end table (mc_backend); they are rewritten
+//      only when a mesh, the reachable set or a visibility bit changes.
 // Workers: one mesher per thread (a pool of slots claimed with a CAS), they produce vertex / index copies and the 15 bit
 // face connectivity (mc_cull.cull_conn) and publish them with a state word. No GL, no world access, no locks.
 // Uniform air / solid sections never become jobs.
@@ -28,6 +30,9 @@ import mc.mc_mesh
 import mc.mc_camera
 import mc.mc_backend
 import mc.mc_cull
+import mc.mc_drawlist
+import mc.mc_stream_draw
+import mc.mc_stream_map
 import mc.mc_prof
 import mc.mc_lod
 import mc.mc_lod_tint
@@ -94,7 +99,7 @@ const R_MTV: usize = 48 // translucent model quads (same layout)
 const R_MTN: usize = 49
 
 struct StreamStats {
-    visible: u32, // sections in the draw list
+    visible: u32, // sections with a mesh inside the frustum
     frustum: u32, // sections a frustum-only search would keep (measurement, only with measure = true)
     drawn: u32,
     drawn_trans: u32, // sections drawn in the translucent pass
@@ -156,6 +161,10 @@ struct Stream {
     sp: u64, // 27 words scratch of the snapshot
     rr: usize,
     cull: mc_cull.Cull,
+    draw: mc_stream_draw.DrawSet, // what is drawn, kept between frames
+    mesh_rev: u64, // bumped when a section or column changes what it shows
+    table_rev: u64, // bumped when section table entries move, appear or disappear
+    gmap: mc_stream_map.GraphMap, // table entry per cull graph index
     st: StreamStats,
     trans_tab: u64, // u8 [65536] opaque table with bit 1 = translucent (0 = single pass, see stream_set_translucent)
     src_opaque: u64,
@@ -187,9 +196,6 @@ struct Stream {
     models: u64, // *mut mc_model_mesh.ModelSet or 0 (stream_set_models; CPU back end only)
 }
 
-static mut ENT_BUF: u64 = 0
-static mut ENT_CAP: usize = 0
-
 fn now_ns() -> u64 {
     return time.monotonic_ns()
 }
@@ -211,7 +217,7 @@ fn stream_new(min_y: i32, nsec: i32, dist: i32, t: *mut mc_mesh.MeshTables, pool
             max_inflight: 64, max_submit: 32, snap_budget_us: 1500 as u64, upload_budget_us: 2000 as u64, nbr_wait: 30 as u32,
             sync: false, setback: false, use_cull: true, measure: false, frame: 0 as u32, inflight: 0,
             tbl: 0, cap: 0, used: 0, live: 0, ctbl: 0, ccap: 0, cused: 0, clive: 0, pend: 0, npend: 0, pcap: 0,
-            recs: 0, slots: 0, sp: 0, rr: 0, cull: mc_cull.cull_new(min_y, nsec), st: zero_stats(),
+            recs: 0, slots: 0, sp: 0, rr: 0, cull: mc_cull.cull_new(min_y, nsec), draw: mc_stream_draw.ds_new(), mesh_rev: 1 as u64, table_rev: 1 as u64, gmap: mc_stream_map.gm_new(), st: zero_stats(),
             trans_tab: 0, src_opaque: 0, lod_dist: 0, lod_hyst: 1, lod_bin_near: 1, lod_bin: 4, lod_bin_mid: 2, lod_mid_w: 5, lod_bin_far: 8, lod_far_at: 24, lod_fade_frames: 10, lod_ahead: 2, lod_budget_us: 1500 as u64, lod_epoch: 0 as u64, lq_valid: false, lq_sig: 0 as u64, lq_epoch: 0 as u64, lq_cx: 0, lq_cz: 0,
             lodm: mc_mesh.mesher_new(), lsc: rt.heap_alloc(4096), lod_tint_on: true, lodt: 0, lcand: rt.heap_alloc(LOD_MAXQ * 8), lncand: 0, light: false, wl: 0, models: 0 }
         s.recs = rt.heap_alloc(STREAM_NREC * REC_WORDS * 8)
@@ -292,6 +298,8 @@ fn stream_free(s: *mut Stream, b: *mut mc_backend.Backend) {
         if (*s).lodt != 0 { rt.heap_free((*s).lodt, 2 * mc_lod_tint.MAP_IDS) }
         rt.heap_free((*s).lcand, LOD_MAXQ * 8)
         mc_cull.cull_free(&(*s).cull)
+        mc_stream_draw.ds_free(&(*s).draw)
+        mc_stream_map.gm_free(&(*s).gmap)
         if (*s).trans_tab != 0 {
             (*s).tables.opaque = (*s).src_opaque
             rt.heap_free((*s).trans_tab, mc_mesh.STATE_N)
@@ -310,6 +318,8 @@ fn stream_free(s: *mut Stream, b: *mut mc_backend.Backend) {
 fn free_sec_meshes(s: *mut Stream, b: *mut mc_backend.Backend, slot: usize) {
     unsafe {
         let h: usize = rt.ld64((*s).tbl, slot * EW + 1) as usize
+        if h != 0 || rt.ld64((*s).tbl, slot * EW + 7) != 0 as u64 || rt.ld64((*s).tbl, slot * EW + 8) != 0 as u64 ||
+        rt.ld64((*s).tbl, slot * EW + 9) != 0 as u64 { (*s).mesh_rev = (*s).mesh_rev + 1 as u64 }
         if h != 0 && b as u64 != 0 { (*b).mesh_free((*b).obj, h) }
         let ht: usize = rt.ld64((*s).tbl, slot * EW + 7) as usize
         if ht != 0 && b as u64 != 0 { (*b).mesh_free((*b).obj, ht) }
@@ -436,6 +446,7 @@ fn sec_entry(s: *mut Stream, key: u64) -> usize {
             sec_rebuild(s, ncap)
         }
         let slot: usize = sec_free_slot(s, key)
+        (*s).table_rev = (*s).table_rev + 1 as u64
         rt.st64((*s).tbl, slot * EW, key)
         rt.st64((*s).tbl, slot * EW + 1, 0 as u64)
         rt.st64((*s).tbl, slot * EW + 2, ST_DIRTY)
@@ -577,10 +588,10 @@ fn col_put(s: *mut Stream, cx: i32, cz: i32, chunk: u64) -> bool {
         rt.st64((*s).ctbl, slot * CW + 1, chunk)
         rt.st64((*s).ctbl, slot * CW + 2, (*s).frame as u64)
         rt.st64((*s).ctbl, slot * CW + 3, 1 as u64)
-        if (*s).lod_dist > 0 { rt.st64((*s).ctbl, slot * CW + C_MODE, 1 as u64) }
+        if (*s).lod_dist > 0 { col_show(s, slot, C_MODE, 1 as u64) }
         rt.st64((*s).ctbl, slot * CW + C_FLAGS, 1 as u64) // stale: LOD mesh not built
-        rt.st64((*s).ctbl, slot * CW + C_FK, 0 as u64)
-        rt.st64((*s).ctbl, slot * CW + C_FT, 0 as u64)
+        col_show(s, slot, C_FK, 0 as u64)
+        col_show(s, slot, C_FT, 0 as u64)
         rt.st64((*s).ctbl, slot * CW + C_OLH, 0 as u64)
         (*s).cused = (*s).cused + 1
         (*s).clive = (*s).clive + 1
@@ -656,6 +667,7 @@ fn stream_chunk_unloaded(s: *mut Stream, b: *mut mc_backend.Backend, cx: i32, cz
                 let job: u64 = rt.ld64((*s).tbl, slot * EW + 4)
                 if job != 0 as u64 { cancel_rec(s, (job - 1 as u64) as usize) }
                 rt.st64((*s).tbl, slot * EW + 2, ST_TOMB)
+                (*s).table_rev = (*s).table_rev + 1 as u64
                 (*s).live = (*s).live - 1
             }
             sy = sy + 1
@@ -1449,6 +1461,7 @@ fn consume(s: *mut Stream, b: *mut mc_backend.Backend, deadline_ns: u64) {
                 }
                 mc_cull.cull_set(&(*s).cull, key_cx(key), key_sy(key), key_cz(key), rt.ld64((*s).recs, r * REC_WORDS + R_CONN) as u32)
                 (*s).st.uploaded = (*s).st.uploaded + 1 as u32
+                (*s).mesh_rev = (*s).mesh_rev + 1 as u64
             }
             (*s).st.mesh_ns = (*s).st.mesh_ns + rt.ld64((*s).recs, r * REC_WORDS + R_NS)
             free_result((*s).recs, r)
@@ -1459,20 +1472,6 @@ fn consume(s: *mut Stream, b: *mut mc_backend.Backend, deadline_ns: u64) {
     }
 }
 
-// One frame: search, schedule, upload, draw. Call b.begin before and b.end after. Returns the triangles drawn.
-fn ent_cache(s: *mut Stream, nvis: usize) {
-    if nvis > ENT_CAP {
-        if ENT_BUF != 0 as u64 { rt.heap_free(ENT_BUF, ENT_CAP * 8) }
-        ENT_CAP = nvis * 2 + 1024
-        ENT_BUF = rt.heap_alloc(ENT_CAP * 8)
-    }
-    var k: usize = 0
-    while k < nvis {
-        unsafe { rt.st64(ENT_BUF, k, sec_find(s, mc_cull.cull_out_key(&(*s).cull, k)) as u64) }
-        k = k + 1
-    }
-}
-
 fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera) -> u64 {
     unsafe {
         (*s).frame = (*s).frame + 1 as u32
@@ -1480,17 +1479,12 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
         (*s).st = zero_stats()
         (*s).st.upload_bytes = keep_up
         let t0: u64 = now_ns()
-        // 1 visibility
-        var nvis: usize = 0
-        if (*s).use_cull {
-            nvis = mc_cull.cull_run(&(*s).cull, cam, (*s).dist + lod_extra(s), (*s).setback)
-        } else {
-            nvis = mc_cull.cull_run_frustum(&(*s).cull, cam, (*s).dist + lod_extra(s))
-        }
-        ent_cache(s, nvis)
+        // 1 visibility: the cached section graph and the column masks of this view
+        let reach: i32 = (*s).dist + lod_extra(s)
+        let ngraph: usize = mc_cull.cull_graph(&(*s).cull, cam, reach, (*s).setback, !(*s).use_cull, (*s).inflight > 0)
+        let view: u64 = mc_cull.cull_view(&(*s).cull, cam, reach)
         let t1: u64 = now_ns()
         (*s).st.cull_us = (t1 - t0) / 1000 as u64
-        (*s).st.visible = nvis as u32
         // 1b LOD ring state machine (before scheduling: far columns stop meshing, near ones start)
         let tl0: u64 = now_ns()
         lod_modes(s, b, cam)
@@ -1513,15 +1507,16 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
         let pcz: i32 = mc_world.block_to_chunk(floor_i((*cam).z))
         var started: usize = 0
         var k: usize = 0
-        let idle_sched: bool = (*s).npend == 0 && (*s).lod_dist == 0
-        while !idle_sched && k < nvis && started < (*s).max_submit && (*s).inflight < (*s).max_inflight {
-            let key: u64 = mc_cull.cull_out_key(&(*s).cull, k)
-            let e: i64 = rt.ld64(ENT_BUF, k) as i64
+        // the walk over the graph costs as much as a frame has room for; skip it when nothing in reach wants a mesh
+        let idle_sched: bool = !any_wanted(s, pcx, pcz, reach)
+        if !idle_sched { graph_map_sync(s, ngraph) }
+        while !idle_sched && k < ngraph && started < (*s).max_submit && (*s).inflight < (*s).max_inflight {
+            let e: i64 = mc_stream_map.gm_at(&(*s).gmap, k)
             k = k + 1
-            if e >= 0 && wants_mesh(s, e as usize) {
-                if try_submit(s, b, e as usize) { started = started + 1 }
-                if now_ns() > snap_deadline { break }
-            }
+            if e < 0 || !wants_mesh(s, e as usize) { continue }
+            if !mc_cull.cull_view_test(&(*s).cull, cam, mc_cull.cull_graph_key(&(*s).cull, k - 1)) { continue }
+            if try_submit(s, b, e as usize) { started = started + 1 }
+            if now_ns() > snap_deadline { break }
         }
         let ts2: u64 = now_ns()
         mc_prof.prof_add(mc_prof.PH_SSCHED, ts2 - ts1)
@@ -1616,37 +1611,9 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
         let tl1: u64 = now_ns()
         lod_builds(s, b)
         (*s).st.lod_us = (*s).st.lod_us + (now_ns() - tl1) / 1000 as u64
-        // 6 draw (front to back)
-        var tris: u64 = 0
-        var drawn: u32 = 0 as u32
-        k = 0
-        while k < nvis {
-            let key: u64 = mc_cull.cull_out_key(&(*s).cull, k)
-            let e: i64 = rt.ld64(ENT_BUF, k) as i64
-            k = k + 1
-            var inf: u64 = 0 as u64
-            if e >= 0 && (*s).lod_dist > 0 { inf = col_draw_info(s, key_cx(key), key_cz(key)) }
-            let imode: u64 = inf & 255 as u64
-            let ifk: u64 = (inf >> 8 as u64) & 255 as u64
-            if e >= 0 && imode != 0 as u64 && ifk != FK_TOLOD {
-                // this column is shown as LOD
-            } else if e >= 0 {
-                let h: usize = rt.ld64((*s).tbl, (e as usize) * EW + 1) as usize
-                if h != 0 {
-                    if (*s).lod_dist > 0 { fade_apply(b, ifk, inf >> 16 as u64, false) }
-                    tris = tris + (*b).draw((*b).obj, h, (key_cx(key) * 16) as f64, ((*s).min_y + key_sy(key) * 16) as f64,
-                        (key_cz(key) * 16) as f64)
-                    drawn = drawn + 1 as u32
-                }
-                let hmd: usize = rt.ld64((*s).tbl, (e as usize) * EW + 8) as usize
-                if hmd != 0 {
-                    if (*s).lod_dist > 0 { fade_apply(b, ifk, inf >> 16 as u64, false) }
-                    tris = tris + (*b).draw((*b).obj, hmd, (key_cx(key) * 16) as f64, ((*s).min_y + key_sy(key) * 16) as f64,
-                        (key_cz(key) * 16) as f64)
-                    if h == 0 { drawn = drawn + 1 as u32 }
-                }
-            }
-        }
+        // 6 draw: opaque sections front to back
+        refresh_draw_set(s, cam, ngraph, view)
+        var tris: u64 = mc_backend.draw_items(b, &(*s).draw.opaque)
         fade_off(b)
         var tpl: u64 = mc_prof.prof_active_now()
         (*b).set_pass((*b).obj, mc_backend.PASS_LOD)
@@ -1654,50 +1621,102 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
         (*b).set_pass((*b).obj, mc_backend.PASS_OPAQUE)
         tpl = mc_prof.prof_lap(mc_prof.PH_LODD, tpl)
         if (*s).trans_tab != 0 {
-            // translucent pass: every opaque mesh and LOD column is in the frame; sections BACK TO FRONT (the draw list reversed)
+            // translucent pass: every opaque mesh and LOD column is in the frame; sections BACK TO FRONT
             (*b).set_pass((*b).obj, mc_backend.PASS_TRANS)
-            var kt: usize = nvis
-            while kt > 0 {
-                kt = kt - 1
-                let tkey: u64 = mc_cull.cull_out_key(&(*s).cull, kt)
-                let te: i64 = rt.ld64(ENT_BUF, kt) as i64
-                var tinf: u64 = 0 as u64
-                if te >= 0 && (*s).lod_dist > 0 { tinf = col_draw_info(s, key_cx(tkey), key_cz(tkey)) }
-                let tfk: u64 = (tinf >> 8 as u64) & 255 as u64
-                if te >= 0 && ((tinf & 255 as u64) == 0 as u64 || tfk == FK_TOLOD) {
-                    let th: usize = rt.ld64((*s).tbl, (te as usize) * EW + 7) as usize
-                    if th != 0 {
-                        if (*s).lod_dist > 0 { fade_apply(b, tfk, tinf >> 16 as u64, false) }
-                        tris = tris + (*b).draw((*b).obj, th, (key_cx(tkey) * 16) as f64, ((*s).min_y + key_sy(tkey) * 16) as f64,
-                            (key_cz(tkey) * 16) as f64)
-                        (*s).st.drawn_trans = (*s).st.drawn_trans + 1 as u32
-                    }
-                    let thm: usize = rt.ld64((*s).tbl, (te as usize) * EW + 9) as usize
-                    if thm != 0 {
-                        if (*s).lod_dist > 0 { fade_apply(b, tfk, tinf >> 16 as u64, false) }
-                        tris = tris + (*b).draw((*b).obj, thm, (key_cx(tkey) * 16) as f64, ((*s).min_y + key_sy(tkey) * 16) as f64,
-                            (key_cz(tkey) * 16) as f64)
-                    }
-                }
-            }
+            tris = tris + mc_backend.draw_items(b, &(*s).draw.trans)
             tris = tris + lod_draw_trans(s, b, cam)
             (*b).set_pass((*b).obj, mc_backend.PASS_OPAQUE)
             fade_off(b)
         }
         tpl = mc_prof.prof_lap(mc_prof.PH_TRANSD, tpl)
-        (*s).st.drawn = drawn
+        (*s).st.drawn = mc_stream_draw.ds_drawn(&(*s).draw)
+        if (*s).trans_tab != 0 { (*s).st.drawn_trans = mc_stream_draw.ds_drawn_trans(&(*s).draw) }
         (*s).st.tris = tris
+        (*s).st.visible = mc_stream_draw.ds_visible(&(*s).draw)
         (*s).st.draw_us = (now_ns() - t4) / 1000 as u64
         let tb0: u64 = now_ns()
         snap_barrier(s)
         (*s).st.snap_wait_us = (now_ns() - tb0) / 1000 as u64
         if (*s).measure {
-            let keepc: u32 = (*s).cull.st.visited
-            let nf: usize = mc_cull.cull_run_frustum(&(*s).cull, cam, (*s).dist)
-            (*s).st.frustum = nf as u32
-            let _unused: u32 = keepc
+            (*s).st.frustum = mc_cull.cull_run_frustum(&(*s).cull, cam, (*s).dist) as u32
         }
         return tris
+    }
+}
+
+// Looks every graph index up in the section table, only after one of the two changed.
+fn graph_map_sync(s: *mut Stream, ngraph: usize) {
+    unsafe {
+        let grev: u64 = mc_cull.cull_graph_rev(&(*s).cull)
+        if !mc_stream_map.gm_stale(&(*s).gmap, grev, (*s).table_rev) { return }
+        mc_stream_map.gm_begin(&(*s).gmap, grev, (*s).table_rev)
+        var k: usize = 0
+        while k < ngraph {
+            mc_stream_map.gm_push(&(*s).gmap, sec_find(s, mc_cull.cull_graph_key(&(*s).cull, k)))
+            k = k + 1
+        }
+    }
+}
+
+// Collects the draw records again when the graph or a mesh changed, then brings the lists up to date with the view.
+fn refresh_draw_set(s: *mut Stream, cam: *mut mc_camera.Camera, ngraph: usize, view: u64) {
+    unsafe {
+        let grev: u64 = mc_cull.cull_graph_rev(&(*s).cull)
+        if mc_stream_draw.ds_stale(&(*s).draw, grev, (*s).mesh_rev) {
+            mc_stream_draw.ds_begin(&(*s).draw, grev, (*s).mesh_rev)
+            graph_map_sync(s, ngraph)
+            var k: usize = 0
+            while k < ngraph {
+                let e: i64 = mc_stream_map.gm_at(&(*s).gmap, k)
+                if e >= 0 { collect_section(s, e as usize, mc_cull.cull_graph_key(&(*s).cull, k)) }
+                k = k + 1
+            }
+        }
+        mc_stream_draw.ds_update(&(*s).draw, &(*s).cull, cam, view)
+    }
+}
+
+// One section of the graph: skipped without a mesh and while its column is shown as LOD.
+fn collect_section(s: *mut Stream, slot: usize, key: u64) {
+    unsafe {
+        let h: u64 = rt.ld64((*s).tbl, slot * EW + 1)
+        let ht: u64 = rt.ld64((*s).tbl, slot * EW + 7)
+        let hm: u64 = rt.ld64((*s).tbl, slot * EW + 8)
+        let hmt: u64 = rt.ld64((*s).tbl, slot * EW + 9)
+        if (h | ht | hm | hmt) == 0 as u64 { return }
+        var fade: u32 = mc_drawlist.FADE_NONE
+        if (*s).lod_dist > 0 {
+            let inf: u64 = col_draw_info(s, key_cx(key), key_cz(key))
+            let fk: u64 = (inf >> 8 as u64) & 255 as u64
+            if (inf & 255 as u64) != 0 as u64 && fk != FK_TOLOD { return }
+            fade = section_fade(fk, inf >> 16 as u64)
+        }
+        mc_stream_draw.ds_add(&(*s).draw, mc_stream_draw.Rec { key: key, x: (key_cx(key) * 16) as f64,
+                y: ((*s).min_y + key_sy(key) * 16) as f64, z: (key_cz(key) * 16) as f64, opaque: h as u32, model: hm as u32,
+                trans: ht as u32, trans_model: hmt as u32, fade: fade })
+    }
+}
+
+// Screen-door of the sections of a column with the running fade `fk` (the LOD mesh gets the complement, fade_apply).
+fn section_fade(fk: u64, ft: u64) -> u32 {
+    if fk == 0 as u64 { return mc_drawlist.FADE_NONE }
+    var inv: i32 = 1
+    if fk == FK_BIN || fk == FK_TOFULL { inv = 0 }
+    return mc_drawlist.fade_word((ft >> 2 as u64) as i32, inv)
+}
+
+// Every section that wants a mesh is on the pending list (pend_add), so the list answers this without the graph.
+fn any_wanted(s: *mut Stream, pcx: i32, pcz: i32, reach: i32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*s).npend {
+            let key: u64 = rt.ld64((*s).pend, i)
+            i = i + 1
+            if abs_i(key_cx(key) - pcx) > reach || abs_i(key_cz(key) - pcz) > reach { continue }
+            let e: i64 = sec_find(s, key)
+            if e >= 0 && wants_mesh(s, e as usize) { return true }
+        }
+        return false
     }
 }
 
@@ -1748,6 +1767,15 @@ fn stream_flush(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
 fn lod_extra(s: *mut Stream) -> i32 {
     unsafe { if (*s).lod_dist > 0 { return (*s).lod_hyst } }
     return 0
+}
+
+// Writes one of the column words that decide what the column shows (mode, running fade).
+fn col_show(s: *mut Stream, ci: usize, word: usize, v: u64) {
+    unsafe {
+        if rt.ld64((*s).ctbl, ci * CW + word) == v { return }
+        rt.st64((*s).ctbl, ci * CW + word, v)
+        (*s).mesh_rev = (*s).mesh_rev + 1 as u64
+    }
 }
 
 fn col_mode(s: *mut Stream, cx: i32, cz: i32) -> u64 {
@@ -1816,8 +1844,8 @@ fn lod_release(s: *mut Stream, b: *mut mc_backend.Backend, ci: usize) {
         let oh: usize = rt.ld64((*s).ctbl, ci * CW + C_OLH) as usize
         if oh != 0 && b as u64 != 0 { (*b).mesh_free((*b).obj, oh) }
         rt.st64((*s).ctbl, ci * CW + C_OLH, 0 as u64)
-        rt.st64((*s).ctbl, ci * CW + C_FK, 0 as u64)
-        rt.st64((*s).ctbl, ci * CW + C_FT, 0 as u64)
+        col_show(s, ci, C_FK, 0 as u64)
+        col_show(s, ci, C_FT, 0 as u64)
         let raw: u64 = rt.ld64((*s).ctbl, ci * CW + C_RAW)
         if raw != 0 { rt.heap_free(raw, RAW_BYTES) }
         rt.st64((*s).ctbl, ci * CW + C_LH, 0 as u64)
@@ -1908,15 +1936,15 @@ fn lod_fade_done(s: *mut Stream, b: *mut mc_backend.Backend, ci: usize) {
             let key: u64 = rt.ld64((*s).ctbl, ci * CW)
             lod_free_sections(s, b, key_cx(key), key_cz(key))
         }
-        rt.st64((*s).ctbl, ci * CW + C_FK, 0 as u64)
-        rt.st64((*s).ctbl, ci * CW + C_FT, 0 as u64)
+        col_show(s, ci, C_FK, 0 as u64)
+        col_show(s, ci, C_FT, 0 as u64)
     }
 }
 
 fn lod_fade_start(s: *mut Stream, b: *mut mc_backend.Backend, ci: usize, fk: u64) {
     lod_fade_done(s, b, ci)
-    unsafe { rt.st64((*s).ctbl, ci * CW + C_FK, fk) }
-    unsafe { rt.st64((*s).ctbl, ci * CW + C_FT, 0 as u64) }
+    unsafe { col_show(s, ci, C_FK, fk) }
+    unsafe { col_show(s, ci, C_FT, 0 as u64) }
 }
 
 // y range of a LOD mesh (draw origin y0, top hi above min_y) visible?
@@ -2004,29 +2032,29 @@ fn lod_modes(s: *mut Stream, b: *mut mc_backend.Backend, cam: *mut mc_camera.Cam
                 // running cross-fade: advance, finish
                 if rt.ld64((*s).ctbl, i * CW + C_FK) != 0 as u64 {
                     let nft: u64 = rt.ld64((*s).ctbl, i * CW + C_FT) + fstep
-                    if nft >= 256 as u64 || !fade_on { lod_fade_done(s, b, i) } else { rt.st64((*s).ctbl, i * CW + C_FT, nft) }
+                    if nft >= 256 as u64 || !fade_on { lod_fade_done(s, b, i) } else { col_show(s, i, C_FT, nft) }
                 }
                 if mode == 1 as u64 {
                     if d <= (*s).dist {
-                        rt.st64((*s).ctbl, i * CW + C_MODE, 2 as u64)
+                        col_show(s, i, C_MODE, 2 as u64)
                         if rt.ld64((*s).ctbl, i * CW + C_FK) == FK_TOLOD {
                             // came back while the sections still fade out: keep them, no fade
-                            rt.st64((*s).ctbl, i * CW + C_FK, 0 as u64)
-                            rt.st64((*s).ctbl, i * CW + C_FT, 0 as u64)
+                            col_show(s, i, C_FK, 0 as u64)
+                            col_show(s, i, C_FT, 0 as u64)
                         }
                         mark_column(s, kx, kz)
                     }
                 } else if mode == 2 as u64 {
                     if d > (*s).dist + hy && built {
-                        rt.st64((*s).ctbl, i * CW + C_MODE, 1 as u64)
+                        col_show(s, i, C_MODE, 1 as u64)
                         lod_free_sections(s, b, kx, kz)
                     } else if lod_col_ready(s, kx, kz) {
-                        rt.st64((*s).ctbl, i * CW + C_MODE, 0 as u64)
+                        col_show(s, i, C_MODE, 0 as u64)
                         // LOD -> sections: the sections fade in over the LOD mesh
                         if fade_on && rt.ld64((*s).ctbl, i * CW + C_LH) != 0 as u64 { lod_fade_start(s, b, i, FK_TOFULL) }
                     }
                 } else if d > (*s).dist + hy && built {
-                    rt.st64((*s).ctbl, i * CW + C_MODE, 1 as u64)
+                    col_show(s, i, C_MODE, 1 as u64)
                     // sections -> LOD: the sections stay meshed until the fade ended
                     if fade_on && rt.ld64((*s).ctbl, i * CW + C_LH) != 0 as u64 {
                         lod_fade_start(s, b, i, FK_TOLOD)
@@ -2176,13 +2204,13 @@ fn lod_build(s: *mut Stream, b: *mut mc_backend.Backend, ci: usize, bin: i32) {
             rt.st64((*s).ctbl, ci * CW + C_OLH, old as u64)
             rt.st64((*s).ctbl, ci * CW + C_OLY, old_y0)
             rt.st64((*s).ctbl, ci * CW + C_OHI, old_hi)
-            rt.st64((*s).ctbl, ci * CW + C_FK, FK_BIN)
-            rt.st64((*s).ctbl, ci * CW + C_FT, 0 as u64)
+            col_show(s, ci, C_FK, FK_BIN)
+            col_show(s, ci, C_FT, 0 as u64)
         } else if (*s).lod_fade_frames > 0 && old == 0 && h != 0 && drawn_lod && rt.ld64((*s).ctbl, ci * CW + C_FK) == 0 as u64 {
             // first mesh of a column that is shown as LOD: fades in out of the background
             rt.st64((*s).ctbl, ci * CW + C_OLH, 0 as u64)
-            rt.st64((*s).ctbl, ci * CW + C_FK, FK_BIN)
-            rt.st64((*s).ctbl, ci * CW + C_FT, 0 as u64)
+            col_show(s, ci, C_FK, FK_BIN)
+            col_show(s, ci, C_FT, 0 as u64)
         }
         rt.st64((*s).ctbl, ci * CW + C_BIN, bin as u64)
         rt.st64((*s).ctbl, ci * CW + C_HI, hi as u64)

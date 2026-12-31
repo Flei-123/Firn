@@ -22,7 +22,7 @@ void main() {
     vec3 org = u_origin;
     if (u_pool != 0) {
         int slot = int(texelFetch(u_gran, gl_VertexID >> 6).r);
-        org = texelFetch(u_org, slot).xyz;
+        org = texelFetch(u_org, slot).xyz + u_origin;
     }
     gl_Position = u_rv * vec4(a_pos + org, 1.0);
     v_depth = gl_Position.w;

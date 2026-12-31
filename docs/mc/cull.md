@@ -6,3 +6,7 @@
 * NOT done: Measurements (sections/frame), see docs/mc/stream.md "Open".
 
 Note (mc_stream, 12.10.): with the set-back rule one of 12 random poses in tests/2773 hid a visible section; mc_stream defaults to setback = false (exact, byte-identical images).
+
+Caching (r301): `cull_graph` (search without frustum, front to back) is rebuilt only when the camera section, the
+distance or a connectivity changes; `cull_view` + `cull_view_test` retest the frustum per column only when the view
+changes. `cull_run_graph` = both; `cull_run` = plain frustum BFS.

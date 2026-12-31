@@ -87,3 +87,16 @@ Section: 4084 vertices = 32672 B VBO + 24504 B IBO (test chunk). Not implemented
   colours as the CPU (upload 6 ms / 89-125 ms). `be_atlas` now reads the limit (`glbe_max_layers`) and uploads only what fits (`glbe_layers_lost`); tiles beyond read the
   last layer. A real fallback (2nd array / atlas pages) is open. Defrag with 24 unequal sections (1-7 x 4 quads, holes): frag 408 -> 0 permille, frame checksum equal to legacy.
   Mip/aniso: 1-px checker luma stddev nearest 49.5, mip 4.0, mip+aniso8 1.4 (smoother as expected; no CPU reference for mip).
+
+## r301 (2026-12-31): retained draw lists
+* `lib/mc/mc_drawlist.fi` is the list a caller keeps (handle, fade, section origin in f64). `Backend.draw_list` (GL)
+  compiles it once into runs and commands (`gl_mc_list.fi`) and replays them (`gl_mc_replay.fi`); it is compiled again
+  only when the list, the pool layout, the anchor or the set of visible face directions changes. Back ends without
+  lists draw item by item (`mc_backend.draw_items`). Single `draw` calls go through the same compile path.
+* Section origins are stored relative to an anchor (whole blocks, moved every 256 blocks); the camera is one uniform
+  (`gl_mc_origin.fi`), so a moving camera rewrites no origin.
+* Translucent model meshes live in pool pages; list order is kept, sorted indices are uploaded only after a new sort.
+* Vulkan: no pool and no indirect draws yet (one draw per section and frame); sorted indices are written only after a
+  new sort (`lib/mc/vk_mc_order.fi`).
+* Gate: `bash tools/gpu/list_gate.sh` (standing / turning camera: lists compiled, bytes and calls per frame; GL against
+  the CPU rasterizer; negative control).

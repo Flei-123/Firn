@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_mc_order.fi -- index buffers of the translucent model meshes of the Vulkan back end (lib/mc/vk_mc.fi).
+// One host visible buffer per mesh with one copy per frame in flight. A copy is rewritten only when the quad order
+// changed since it was last written, so a standing camera uploads nothing.
+
+import std.rt
+import std.vec
+import mc.mc_quad_sort
+import gpu.vk_frame
+import gpu.vk_mem
+
+export { Orders, ord_new, ord_free, ord_add, ord_sync, ord_take, ord_bytes_written }
+
+const COPIES: usize = 2 // = vk_mc.NFR, frames in flight
+const INDEX_BYTES_PER_QUAD: usize = 24 // 6 x u32
+
+struct Order {
+    buf: vk_mem.Buf,
+    stride: u64, // bytes of one copy
+    ver: u64, // bumped when the quad order changed
+    wrote0: u64, // version each copy holds
+    wrote1: u64,
+    used: bool
+}
+
+struct Orders {
+    items: vec.Vec[Order],
+    written: u64 // bytes written into index copies since open
+}
+
+fn ord_new() -> Orders {
+    return Orders { items: vec.vec_new[Order](), written: 0 as u64 }
+}
+
+// Frees every buffer at once: only after the device is idle.
+fn ord_free(o: *mut Orders, x: *mut vk_mem.X) {
+    unsafe {
+        var i: usize = 0
+        while i < vec.vec_len[Order](&(*o).items) {
+            let it: *mut Order = vec.vec_elem_ptr[Order](&(*o).items, i)
+            if (*it).used { vk_mem.buf_free(x, &(*it).buf) }
+            i = i + 1
+        }
+        vec.vec_free[Order](&(*o).items)
+    }
+}
+
+// New index buffer for `nq` quads. Returns an id >= 1, 0 = no memory (the mesh then draws in mesh order).
+fn ord_add(o: *mut Orders, x: *mut vk_mem.X, nq: usize) -> u64 {
+    unsafe {
+        let stride: u64 = (nq * INDEX_BYTES_PER_QUAD) as u64
+        let buf: vk_mem.Buf = vk_mem.buf_make(x, stride * COPIES as u64, vk_mem.U_INDEX, vk_mem.MEM_STAGING)
+        if !buf.ok { return 0 as u64 }
+        let fresh: Order = Order { buf: buf, stride: stride, ver: 0 as u64, wrote0: 0 as u64, wrote1: 0 as u64, used: true }
+        var i: usize = 0
+        while i < vec.vec_len[Order](&(*o).items) {
+            let it: *mut Order = vec.vec_elem_ptr[Order](&(*o).items, i)
+            if !(*it).used {
+                *it = fresh
+                return (i + 1) as u64
+            }
+            i = i + 1
+        }
+        vec.vec_push[Order](&(*o).items, fresh)
+        return vec.vec_len[Order](&(*o).items) as u64
+    }
+}
+
+// The copy of frame slot `slot`, brought up to date with the order for the camera (cx, cy, cz relative to the mesh).
+// Writes the buffer handle and offset of the copy.
+fn ord_sync(o: *mut Orders, id: u64, sorts: *mut mc_quad_sort.QuadSorts, sort_id: u64, slot: usize,
+    cx: f64, cy: f64, cz: f64, buf: *mut u64, off: *mut u64) {
+    unsafe {
+        let it: *mut Order = vec.vec_elem_ptr[Order](&(*o).items, (id - 1 as u64) as usize)
+        if mc_quad_sort.qs_update(sorts, sort_id, cx, cy, cz) { (*it).ver = (*it).ver + 1 as u64 }
+        let have: u64 = if slot == 0 { (*it).wrote0 } else { (*it).wrote1 }
+        *buf = (*it).buf.buf
+        *off = (*it).stride * slot as u64
+        if have == (*it).ver { return }
+        mc_quad_sort.qs_write_indices(sorts, sort_id, (*it).buf.ptr + *off)
+        (*o).written = (*o).written + (*it).stride
+        if slot == 0 { (*it).wrote0 = (*it).ver } else { (*it).wrote1 = (*it).ver }
+    }
+}
+
+// Releases the id and hands the buffer to the caller, who destroys it once the frames in flight are done.
+fn ord_take(o: *mut Orders, id: u64) -> vk_mem.Buf {
+    unsafe {
+        let it: *mut Order = vec.vec_elem_ptr[Order](&(*o).items, (id - 1 as u64) as usize)
+        (*it).used = false
+        return (*it).buf
+    }
+}
+
+fn ord_bytes_written(o: *mut Orders) -> u64 {
+    unsafe { return (*o).written }
+}

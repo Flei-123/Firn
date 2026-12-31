@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_list.fi -- gpu.gl_mc_list: draw command lists of the multi draw modes.
+//
+// A mc_drawlist.DrawList is compiled into runs (one multi draw per pool page, or per stretch of a page when the order
+// is visible). The commands are written once and replayed every frame; they are compiled again only when the list,
+// the pool layout, the anchor or the set of visible face directions changes. Single `draw` calls are collected into an
+// internal list and compiled on every flush, so there is one path from a mesh to a GL call.
+
+import std.rt
+import std.vec
+import mc.mc_drawlist
+import mc.mc_prof
+import mc.mc_quad_sort
+import gpu.gl33
+import gpu.gl_mc
+import gpu.gl_mc_model
+import gpu.gl_mc_origin
+import gpu.gl_mc_pool
+import gpu.gl_mc_replay
+
+export { CmdList, Run, SortRef, RUN_VOXEL, RUN_MODEL, cl_new, cl_free, flush_batch, draw_list }
+
+const RUN_VOXEL: u32 = 0
+const RUN_MODEL: u32 = 1
+const RUN_SINGLE: u32 = 2 // a model mesh with its own vertex array (no room in a page)
+
+struct Cmd { count: u32, instances: u32, first: u32, base_vertex: u32, base_instance: u32 } // glMultiDrawElementsIndirect layout
+
+struct Run { kind: u32, page: u32, fade: u32, first: u32, count: u32 } // RUN_SINGLE: first = index in `singles`
+
+struct SortRef { slot: u32, x: f64, y: f64, z: f64 } // a translucent model section and its origin
+
+// The face directions that can face the camera only change when it crosses a section border (bk_visible).
+struct FaceKey { x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32 }
+
+struct CmdList {
+    runs: vec.Vec[Run],
+    cmds: vec.Vec[Cmd], // MODE_INDIRECT
+    counts: vec.Vec[i32], // MODE_MULTI
+    offsets: vec.Vec[u64],
+    bases: vec.Vec[i32],
+    singles: vec.Vec[SortRef],
+    sorted: vec.Vec[SortRef],
+    ind_buf: u32,
+    built: bool,
+    list_rev: u64,
+    layout_rev: u64,
+    anchor_rev: u64,
+    faces: FaceKey,
+    sort_due: bool,
+    sort_x: f64, sort_y: f64, sort_z: f64, // camera of the last translucent sort pass
+    draws: u64,
+    tris: u64,
+    submitted: u64 // triangles after the face buckets
+}
+
+fn cl_new() -> CmdList {
+    return CmdList { runs: vec.vec_new[Run](), cmds: vec.vec_new[Cmd](), counts: vec.vec_new[i32](), offsets: vec.vec_new[u64](),
+        bases: vec.vec_new[i32](), singles: vec.vec_new[SortRef](), sorted: vec.vec_new[SortRef](), ind_buf: 0 as u32, built: false,
+        list_rev: 0 as u64, layout_rev: 0 as u64, anchor_rev: 0 as u64, faces: FaceKey { x0: 0, x1: 0, y0: 0, y1: 0, z0: 0, z1: 0 },
+        sort_due: false, sort_x: 0.0, sort_y: 0.0, sort_z: 0.0, draws: 0 as u64, tris: 0 as u64, submitted: 0 as u64 }
+}
+
+fn cl_free(c: *mut CmdList, g: *mut gl33.Gl) {
+    unsafe {
+        vec.vec_free[Run](&(*c).runs)
+        vec.vec_free[Cmd](&(*c).cmds)
+        vec.vec_free[i32](&(*c).counts)
+        vec.vec_free[u64](&(*c).offsets)
+        vec.vec_free[i32](&(*c).bases)
+        vec.vec_free[SortRef](&(*c).singles)
+        vec.vec_free[SortRef](&(*c).sorted)
+        if (*c).ind_buf != 0 as u32 { gl33.gl_delete_buffer(g, (*c).ind_buf) }
+        (*c).ind_buf = 0 as u32
+    }
+}
+
+fn floor_sec(v: f64) -> i32 {
+    let q: f64 = v / 16.0
+    var i: i32 = q as i32
+    if (i as f64) > q { i = i - 1 }
+    return i
+}
+
+fn face_key(gb: *mut gl_mc.GlBackend) -> FaceKey {
+    unsafe {
+        if !(*gb).facecull || !(*gb).cull { return FaceKey { x0: 0, x1: 0, y0: 0, y1: 0, z0: 0, z1: 0 } }
+        return FaceKey { x0: floor_sec((*gb).cx - 0.01), x1: floor_sec((*gb).cx + 0.01),
+            y0: floor_sec((*gb).cy - 0.01), y1: floor_sec((*gb).cy + 0.01),
+            z0: floor_sec((*gb).cz - 0.01), z1: floor_sec((*gb).cz + 0.01) }
+    }
+}
+
+fn same_faces(a: FaceKey, b: FaceKey) -> bool {
+    return a.x0 == b.x0 && a.x1 == b.x1 && a.y0 == b.y0 && a.y1 == b.y1 && a.z0 == b.z0 && a.z1 == b.z1
+}
+
+// The run an item belongs to (kind, fade, page); 0 = nothing to draw.
+fn run_key(gb: *mut gl_mc.GlBackend, it: *mut mc_drawlist.DrawItem) -> u64 {
+    unsafe {
+        let h: usize = (*it).handle as usize
+        if h < 1 || h > (*gb).slot_cap { return 0 as u64 }
+        let b: usize = (h - 1) * gl_mc.SLOT_WORDS
+        if rt.ld64((*gb).slots, b + gl_mc.S_USED) == 0 as u64 || rt.ld64((*gb).slots, b + gl_mc.S_STAGED) != 0 as u64 { return 0 as u64 }
+        var kind: u32 = RUN_VOXEL
+        if rt.ld64((*gb).slots, b + gl_mc.S_MODEL) != 0 as u64 {
+            if rt.ld64((*gb).slots, b + gl_mc.S_MNQ) == 0 as u64 || (*gb).mprog == 0 as u32 { return 0 as u64 }
+            kind = if gl_mc_model.model_pooled(gb, b) { RUN_MODEL } else { RUN_SINGLE }
+        } else if rt.ld64((*gb).slots, b + gl_mc.S_NIDX) < 3 as u64 {
+            return 0 as u64
+        }
+        var page: u64 = 0 as u64
+        if kind != RUN_SINGLE { page = rt.ld64((*gb).slots, b + gl_mc.S_PAGE) }
+        return (((kind + 1 as u32) as u64) << 48 as u64) | (((*it).fade as u64) << 24 as u64) | page
+    }
+}
+
+// Appends `n` draws to the last run when it has the same key, else starts a new one.
+fn run_add(c: *mut CmdList, key: u64, first: usize, n: usize) {
+    unsafe {
+        let kind: u32 = ((key >> 48 as u64) as u32) - 1 as u32
+        let fade: u32 = ((key >> 24 as u64) & 16777215 as u64) as u32
+        let page: u32 = (key & 16777215 as u64) as u32
+        let len: usize = vec.vec_len[Run](&(*c).runs)
+        if len > 0 && kind != RUN_SINGLE {
+            let last: *mut Run = vec.vec_elem_ptr[Run](&(*c).runs, len - 1)
+            if (*last).kind == kind && (*last).page == page && (*last).fade == fade {
+                (*last).count = (*last).count + n as u32
+                return
+            }
+        }
+        vec.vec_push[Run](&(*c).runs, Run { kind: kind, page: page, fade: fade, first: first as u32, count: n as u32 })
+    }
+}
+
+fn cmd_count(gb: *mut gl_mc.GlBackend, c: *mut CmdList) -> usize {
+    unsafe {
+        if (*gb).mode == gl_mc.MODE_INDIRECT { return vec.vec_len[Cmd](&(*c).cmds) }
+        return vec.vec_len[i32](&(*c).counts)
+    }
+}
+
+fn push_cmd(gb: *mut gl_mc.GlBackend, c: *mut CmdList, count: u32, first: u32, base: u32) {
+    unsafe {
+        if (*gb).mode == gl_mc.MODE_INDIRECT {
+            vec.vec_push[Cmd](&(*c).cmds, Cmd { count: count, instances: 1 as u32, first: first, base_vertex: base, base_instance: 0 as u32 })
+        } else {
+            vec.vec_push[i32](&(*c).counts, count as i32)
+            vec.vec_push[u64](&(*c).offsets, (first as u64) * 4 as u64)
+            vec.vec_push[i32](&(*c).bases, base as i32)
+        }
+    }
+}
+
+// A voxel section: one command, or up to four when its indices are bucketed by face direction.
+fn emit_voxel(gb: *mut gl_mc.GlBackend, c: *mut CmdList, b: usize, it: *mut mc_drawlist.DrawItem) {
+    unsafe {
+        let nidx: u32 = rt.ld64((*gb).slots, b + gl_mc.S_NIDX) as u32
+        let io: u32 = rt.ld64((*gb).slots, b + gl_mc.S_IOFF) as u32
+        let vo: u32 = rt.ld64((*gb).slots, b + gl_mc.S_VOFF) as u32
+        if rt.ld64((*gb).slots, b + gl_mc.S_BK) == 0 as u64 || !(*gb).cull {
+            push_cmd(gb, c, nidx, io, vo)
+            (*c).submitted = (*c).submitted + (nidx / 3 as u32) as u64
+            return
+        }
+        let rx: f64 = (*it).x - (*gb).cx
+        let ry: f64 = (*it).y - (*gb).cy
+        let rz: f64 = (*it).z - (*gb).cz
+        var start: usize = 0 // the open range [start, end) of visible buckets
+        var end: usize = 0
+        var prev: usize = 0
+        var k: usize = 0
+        while k <= gl_mc.FB_N {
+            var be: usize = prev
+            var vis: bool = false
+            if k < gl_mc.FB_N {
+                be = gl_mc_pool.bk_end(gb, b, k)
+                vis = be > prev && gl_mc_pool.bk_visible(k, rx, ry, rz)
+            }
+            if vis && end == prev && end > start {
+                end = be
+            } else if vis || k == gl_mc.FB_N {
+                if end > start {
+                    push_cmd(gb, c, (end - start) as u32, io + start as u32, vo)
+                    (*c).submitted = (*c).submitted + ((end - start) / 3) as u64
+                }
+                if vis {
+                    start = prev
+                    end = be
+                }
+            }
+            prev = be
+            k = k + 1
+        }
+    }
+}
+
+fn emit(gb: *mut gl_mc.GlBackend, c: *mut CmdList, key: u64, it: *mut mc_drawlist.DrawItem) {
+    unsafe {
+        let slot: usize = (*it).handle as usize - 1
+        let b: usize = slot * gl_mc.SLOT_WORDS
+        let kind: u32 = ((key >> 48 as u64) as u32) - 1 as u32
+        let ref: SortRef = SortRef { slot: slot as u32, x: (*it).x, y: (*it).y, z: (*it).z }
+        if rt.ld64((*gb).slots, b + gl_mc.S_MODEL) != 0 as u64 && rt.ld64((*gb).slots, b + gl_mc.S_ORD) != mc_quad_sort.QS_NONE {
+            vec.vec_push[SortRef](&(*c).sorted, ref)
+        }
+        (*c).draws = (*c).draws + 1 as u64
+        if kind == RUN_SINGLE {
+            run_add(c, key, vec.vec_len[SortRef](&(*c).singles), 1)
+            vec.vec_push[SortRef](&(*c).singles, ref)
+            (*c).tris = (*c).tris + rt.ld64((*gb).slots, b + gl_mc.S_MNQ) * 2 as u64
+            return
+        }
+        gl_mc_origin.org_set(&(*gb).org, slot, (*it).x, (*it).y, (*it).z)
+        let first: usize = cmd_count(gb, c)
+        if kind == RUN_MODEL {
+            let n: u32 = (rt.ld64((*gb).slots, b + gl_mc.S_MNQ) * 6 as u64) as u32
+            push_cmd(gb, c, n, rt.ld64((*gb).slots, b + gl_mc.S_IOFF) as u32, rt.ld64((*gb).slots, b + gl_mc.S_VOFF) as u32)
+            (*c).tris = (*c).tris + (n / 3 as u32) as u64
+            (*c).submitted = (*c).submitted + (n / 3 as u32) as u64
+        } else {
+            (*c).tris = (*c).tris + rt.ld64((*gb).slots, b + gl_mc.S_NIDX) / 3 as u64
+            emit_voxel(gb, c, b, it)
+        }
+        let added: usize = cmd_count(gb, c) - first
+        if added > 0 { run_add(c, key, first, added) }
+    }
+}
+
+// Unordered lists are grouped: every run key once, in ascending order (voxel pages before model pages).
+fn emit_grouped(gb: *mut gl_mc.GlBackend, c: *mut CmdList, l: *mut mc_drawlist.DrawList) {
+    let n: usize = mc_drawlist.dl_len(l)
+    var keys: vec.Vec[u64] = vec.vec_new[u64]()
+    var groups: vec.Vec[u64] = vec.vec_new[u64]()
+    var i: usize = 0
+    while i < n {
+        let key: u64 = run_key(gb, mc_drawlist.dl_at(l, i))
+        vec.vec_push[u64](&keys, key)
+        if key != 0 as u64 { group_add(&groups, key) }
+        i = i + 1
+    }
+    var g: usize = 0
+    while g < vec.vec_len[u64](&groups) {
+        let want: u64 = vec.vec_at[u64](&groups, g)
+        i = 0
+        while i < n {
+            if vec.vec_at[u64](&keys, i) == want { emit(gb, c, want, mc_drawlist.dl_at(l, i)) }
+            i = i + 1
+        }
+        g = g + 1
+    }
+    vec.vec_free[u64](&keys)
+    vec.vec_free[u64](&groups)
+}
+
+// Keeps `groups` sorted and free of duplicates (a handful of entries: one per page).
+fn group_add(groups: *mut vec.Vec[u64], key: u64) {
+    let n: usize = vec.vec_len[u64](groups)
+    var at: usize = 0
+    while at < n && vec.vec_at[u64](groups, at) < key { at = at + 1 }
+    if at < n && vec.vec_at[u64](groups, at) == key { return }
+    vec.vec_push[u64](groups, key)
+    var i: usize = n
+    while i > at {
+        vec.vec_set[u64](groups, i, vec.vec_at[u64](groups, i - 1))
+        i = i - 1
+    }
+    vec.vec_set[u64](groups, at, key)
+}
+
+fn compile(gb: *mut gl_mc.GlBackend, c: *mut CmdList, l: *mut mc_drawlist.DrawList) {
+    let t0: u64 = mc_prof.prof_active_now()
+    unsafe {
+        vec.vec_clear[Run](&(*c).runs)
+        vec.vec_clear[Cmd](&(*c).cmds)
+        vec.vec_clear[i32](&(*c).counts)
+        vec.vec_clear[u64](&(*c).offsets)
+        vec.vec_clear[i32](&(*c).bases)
+        vec.vec_clear[SortRef](&(*c).singles)
+        vec.vec_clear[SortRef](&(*c).sorted)
+        (*c).draws = 0 as u64
+        (*c).tris = 0 as u64
+        (*c).submitted = 0 as u64
+        gl_mc_origin.org_reserve(&(*gb).org, &(*gb).g, (*gb).slot_cap)
+        if (*l).ordered {
+            let n: usize = mc_drawlist.dl_len(l)
+            var i: usize = 0
+            while i < n {
+                let it: *mut mc_drawlist.DrawItem = mc_drawlist.dl_at(l, i)
+                let key: u64 = run_key(gb, it)
+                if key != 0 as u64 { emit(gb, c, key, it) }
+                i = i + 1
+            }
+        } else {
+            emit_grouped(gb, c, l)
+        }
+        upload_commands(gb, c)
+        (*c).built = true
+        (*c).list_rev = (*l).rev
+        (*c).layout_rev = (*gb).layout_rev
+        (*c).anchor_rev = (*gb).org.rev
+        (*c).faces = face_key(gb)
+        (*c).sort_due = true
+        (*gb).list_builds = (*gb).list_builds + 1 as u64
+    }
+    mc_prof.prof_add(mc_prof.PH_FLB, mc_prof.prof_active_now() - t0)
+}
+
+fn upload_commands(gb: *mut gl_mc.GlBackend, c: *mut CmdList) {
+    unsafe {
+        let n: usize = vec.vec_len[Cmd](&(*c).cmds)
+        if n == 0 { return }
+        let g: *mut gl33.Gl = &(*gb).g
+        if (*c).ind_buf == 0 as u32 { (*c).ind_buf = gl33.gl_gen_buffer(g) }
+        gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*c).ind_buf)
+        gl33.gl_buffer_data(g, gl33.GL_DRAW_INDIRECT_BUFFER, vec.vec_ptr[Cmd](&(*c).cmds), n * 20, gl33.GL_DYNAMIC_DRAW)
+        (*gb).frame_list_bytes = (*gb).frame_list_bytes + (n * 20) as u64
+    }
+}
+
+fn current(gb: *mut gl_mc.GlBackend, c: *mut CmdList, l: *mut mc_drawlist.DrawList) -> bool {
+    unsafe {
+        return (*c).built && (*c).list_rev == (*l).rev && (*c).layout_rev == (*gb).layout_rev &&
+        (*c).anchor_rev == (*gb).org.rev && same_faces((*c).faces, face_key(gb))
+    }
+}
+
+// Compiles and draws what `draw` has collected since the last flush.
+fn flush_batch(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        if mc_drawlist.dl_len(&(*gb).imm) == 0 { return }
+        (*gb).imm.ordered = (*gb).trans_pass
+        compile(gb, &(*gb).cmd_imm, &(*gb).imm)
+        gl_mc_replay.replay(gb, &(*gb).cmd_imm)
+        mc_drawlist.dl_clear(&(*gb).imm)
+        (*gb).batch = (*gb).batch + 1 as u64
+    }
+}
+
+// A retained list: compiled only when something it depends on changed.
+fn draw_list(gb: *mut gl_mc.GlBackend, l: *mut mc_drawlist.DrawList) -> u64 {
+    unsafe {
+        flush_batch(gb)
+        let c: *mut CmdList = if (*l).id == 0 as u32 { &(*gb).cmd_opaque } else { &(*gb).cmd_trans }
+        if !current(gb, c, l) { compile(gb, c, l) }
+        let t0: u64 = mc_prof.prof_active_now()
+        gl_mc_replay.replay(gb, c)
+        mc_prof.prof_add(mc_prof.PH_FLG, mc_prof.prof_active_now() - t0)
+        (*gb).draws = (*gb).draws + (*c).draws
+        (*gb).tris = (*gb).tris + (*c).tris
+        return (*c).tris
+    }
+}
