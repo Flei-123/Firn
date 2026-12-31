@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/block_icon.fi -- the picture and tint of crumbs of a block: the "particle" texture of its model
+// (blockstates/<name>.json -> model -> parents), as BlockModelShaper.getParticleIcon.
+
+import std.rt
+import std.json
+import std.str
+import mc.mc_gui_pack
+import mc.mc_registry
+import mc.quad.stage
+import mc.quad.sheet
+
+export { icon_of_state, TINT_NONE }
+
+const MAX_PARENTS: usize = 8
+const TINT_NONE: i32 = 0xFFFFFF
+
+fn put(b: *mut rt.Buf, s: str) { rt.buf_push_bytes(b, s.p as u64, s.length()) }
+
+fn find(s: str.Span, ch: u8) -> usize {
+    var i: usize = 0
+    while i < s.n {
+        if rt.ld8(s.p as u64, i) == ch { return i }
+        i = i + 1
+    }
+    return s.n
+}
+
+// "minecraft:block/x" -> assets/minecraft/<dir>/block/x<ext>
+fn asset_path(out: *mut rt.Buf, dir: str, name: str.Span, ext: str) {
+    var skip: usize = find(name, 58 as u8) + 1
+    if skip > name.n { skip = 0 }
+    put(out, "assets/minecraft/")
+    put(out, dir)
+    rt.buf_push_bytes(out, (name.p as u64) + (skip as u64), name.n - skip)
+    put(out, ext)
+}
+
+fn read_doc(pk: *mut mc_gui_pack.GuiPack, path: *mut rt.Buf, doc: *mut json.Json) -> bool {
+    var raw: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    unsafe {
+        if mc_gui_pack.gpack_entry(pk, rt.buf_str(path), &raw) {
+            ok = true
+            let _ = json.json_parse(doc, rt.buf_ptr(&raw), raw.len) catch |e| (false)
+        }
+    }
+    rt.buf_free(&raw)
+    return ok
+}
+
+fn member(doc: *mut json.Json, obj: u32, key: str) -> u32 {
+    if obj == json.JSON_NONE { return json.JSON_NONE }
+    return json.json_get(doc, obj, key.p as u64, key.length())
+}
+
+// The first "model" string anywhere below node (variants and multipart look different, both end in one).
+fn first_model(doc: *mut json.Json, node: u32, depth: i32) -> u32 {
+    if depth > 6 || node == json.JSON_NONE { return json.JSON_NONE }
+    let kind: u8 = json.json_kind(doc, node)
+    if kind != json.JSON_OBJECT && kind != json.JSON_ARRAY { return json.JSON_NONE }
+    if kind == json.JSON_OBJECT {
+        let m: u32 = member(doc, node, "model")
+        if m != json.JSON_NONE { return m }
+    }
+    var i: usize = 0
+    while i < json.json_count(doc, node) {
+        let found: u32 = first_model(doc, json.json_child_at(doc, node, i), depth + 1)
+        if found != json.JSON_NONE { return found }
+        i = i + 1
+    }
+    return json.JSON_NONE
+}
+
+struct Texture {
+    name: rt.Buf, // "block/x" once found
+    tinted: bool, // some face has a tintindex
+}
+
+fn has_tint(doc: *mut json.Json, node: u32) -> bool {
+    let els: u32 = member(doc, node, "elements")
+    if els == json.JSON_NONE { return false }
+    var i: usize = 0
+    while i < json.json_count(doc, els) {
+        let faces: u32 = member(doc, json.json_child_at(doc, els, i), "faces")
+        var k: usize = 0
+        while faces != json.JSON_NONE && k < json.json_count(doc, faces) {
+            if member(doc, json.json_child_at(doc, faces, k), "tintindex") != json.JSON_NONE { return true }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// A model and its parents, the child first. Texture maps merge: a child's entry wins, also for a "#ref" in a parent.
+struct Chain {
+    docs: [json.Json; 8],
+    n: usize,
+}
+
+fn chain_load(ch: *mut Chain, pk: *mut mc_gui_pack.GuiPack, model: *mut rt.Buf, out: *mut Texture) {
+    var path: rt.Buf = rt.buf_new()
+    unsafe { asset_path(&path, "models/", str.Span { p: rt.buf_ptr(model) as *mut u8, n: (*model).len }, ".json") }
+    unsafe {
+        while (*ch).n < MAX_PARENTS {
+            let doc: *mut json.Json = &(*ch).docs[(*ch).n]
+            *doc = json.json_new()
+            (*ch).n = (*ch).n + 1
+            if !read_doc(pk, &path, doc) { break }
+            let root: u32 = json.json_root(doc)
+            if has_tint(doc, root) { (*out).tinted = true }
+            let parent: u32 = member(doc, root, "parent")
+            if parent == json.JSON_NONE { break }
+            path.len = 0
+            asset_path(&path, "models/", json.json_string(doc, parent), ".json")
+        }
+    }
+    rt.buf_free(&path)
+}
+
+// The texture entry `key` of the merged map; false when no model of the chain has it.
+fn chain_texture(ch: *mut Chain, key: *mut rt.Buf, value: *mut str.Span) -> bool {
+    var i: usize = 0
+    unsafe {
+        while i < (*ch).n {
+            let doc: *mut json.Json = &(*ch).docs[i]
+            let textures: u32 = member(doc, json.json_root(doc), "textures")
+            if textures != json.JSON_NONE {
+                let v: u32 = json.json_get(doc, textures, rt.buf_ptr(key), (*key).len)
+                if v != json.JSON_NONE {
+                    *value = json.json_string(doc, v)
+                    return true
+                }
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// Follows the "particle" key through its "#ref"s.
+fn resolve(pk: *mut mc_gui_pack.GuiPack, model: *mut rt.Buf, out: *mut Texture) {
+    var chain: Chain = Chain { docs: [json.json_new(); 8], n: 0 }
+    chain_load(&chain, pk, model, out)
+    var want: rt.Buf = rt.buf_new()
+    put(&want, "particle")
+    var s: str.Span = str.Span { p: 0 as *mut u8, n: 0 }
+    var hops: usize = 0
+    while hops < MAX_PARENTS && chain_texture(&chain, &want, &s) {
+        if s.n > 0 && rt.ld8(s.p as u64, 0) == 35 as u8 {
+            want.len = 0
+            rt.buf_push_bytes(&want, (s.p as u64) + 1 as u64, s.n - 1)
+            hops = hops + 1
+        } else {
+            unsafe { rt.buf_push_bytes(&(*out).name, s.p as u64, s.n) }
+            break
+        }
+    }
+    rt.buf_free(&want)
+    var i: usize = 0
+    while i < chain.n {
+        json.json_free(&chain.docs[i])
+        i = i + 1
+    }
+}
+
+fn block_texture(pk: *mut mc_gui_pack.GuiPack, name: str.Span, out: *mut Texture) {
+    var path: rt.Buf = rt.buf_new()
+    asset_path(&path, "blockstates/", name, ".json")
+    var doc: json.Json = json.json_new()
+    var model: rt.Buf = rt.buf_new()
+    if read_doc(pk, &path, &doc) {
+        let m: u32 = first_model(&doc, json.json_root(&doc), 0)
+        if m != json.JSON_NONE {
+            let s: str.Span = json.json_string(&doc, m)
+            rt.buf_push_bytes(&model, s.p as u64, s.n)
+        }
+    }
+    json.json_free(&doc)
+    if model.len > 0 { resolve(pk, &model, out) }
+    rt.buf_free(&model)
+    rt.buf_free(&path)
+}
+
+// Sheet sprite of the block of `state` (-1 none); tinted tells whether the block is coloured by the biome.
+fn icon_of_state(s: *mut stage.Stage, reg: *mut mc_registry.Registry, state: i32, tinted: *mut bool) -> i32 {
+    unsafe {
+        *tinted = false
+        let block: i32 = mc_registry.reg_block_of_state(reg, state)
+        if block < 0 || !(*s).ready { return 0 - 1 }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_block_name(reg, block, &n)
+        var tex: Texture = Texture { name: rt.buf_new(), tinted: false }
+        block_texture(&(*s).pk, str.Span { p: p as *mut u8, n: n }, &tex)
+        var at: i32 = 0 - 1
+        if tex.name.len > 0 {
+            var path: rt.Buf = rt.buf_new()
+            asset_path(&path, "textures/", str.Span { p: rt.buf_ptr(&tex.name) as *mut u8, n: tex.name.len }, ".png")
+            at = sheet.sheet_load(&(*s).sheet, &(*s).pk, rt.buf_str(&path))
+            rt.buf_free(&path)
+        }
+        *tinted = tex.tinted
+        rt.buf_free(&tex.name)
+        return at
+    }
+}

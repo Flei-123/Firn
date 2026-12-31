@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/draw.fi -- camera facing quads for all live particles (SingleQuadParticle.render).
+
+import std.math
+import mc.quad.quad_list
+import mc.quad.sheet
+import mc.mc_camera
+import mc.client.particles.ids
+import mc.client.particles.pool
+import mc.client.world_env
+import mc.client.particles.sprites
+
+export { draw_all }
+
+const MAX_DIST: f64 = 64.0
+
+fn size_of_now(p: *mut pool.Particle, t: f64) -> f64 {
+    unsafe {
+        let s: f64 = (*p).size
+        let m: i32 = (*p).shape
+        if m == pool.S_GROW { return s * math.fmax(0.0, math.fmin(t * 32.0, 1.0)) }
+        if m == pool.S_FLAME { return s * (1.0 - t * t * 0.5) }
+        if m == pool.S_LAVA { return s * (1.0 - t * t) }
+        if m == pool.S_PORTAL {
+            let k: f64 = 1.0 - t
+            return s * (1.0 - k * k)
+        }
+        if m == pool.S_REVERSE { return s * (1.0 - t / 1.5) }
+        if m == pool.S_SHRIEK { return s * math.fmin(t * 0.75, 1.0) }
+        if m == pool.S_FLASH { return 7.1 * math.sin((t * 4.0 - 1.0) * 0.25 * 3.14159265) }
+        return s
+    }
+}
+
+// Sheet sprite of this frame: the fixed one, or the frame of the type's list that matches the age (SpriteSet.get).
+fn sprite_of(p: *mut pool.Particle, sp: *mut sprites.Sprites) -> i32 {
+    unsafe {
+        if (*p).sprite >= 0 { return (*p).sprite }
+        let n: i32 = sprites.sprites_count(sp, (*p).kind)
+        if n <= 0 { return 0 - 1 }
+        var life: i32 = (*p).life
+        if life < 1 { life = 1 }
+        var at: i32 = (*p).age * (n - 1) / life
+        if (*p).kind == ids.P_CHERRY_LEAVES { at = (((*p).x0 * 7.0) as i32) % n }
+        if at < 0 { at = 0 - at }
+        if at >= n { at = n - 1 }
+        return sprites.sprites_at(sp, (*p).kind, at)
+    }
+}
+
+fn set_uv(q: *mut quad_list.Quad, s: sheet.Sprite, cu: f64, cv: f64) {
+    unsafe {
+        var x: f64 = s.x as f64
+        var y: f64 = s.y as f64
+        var w: f64 = s.w as f64
+        var h: f64 = s.h as f64
+        if cu >= 0.0 {
+            x = x + cu / 4.0 * w
+            y = y + cv / 4.0 * h
+            w = w / 4.0
+            h = h / 4.0
+        } else if s.h > s.w {
+            h = w // animated strip: first frame
+        }
+        (*q).u0 = x
+        (*q).v0 = y
+        (*q).u1 = x + w
+        (*q).v1 = y + h
+    }
+}
+
+fn draw_one(p: *mut pool.Particle, sp: *mut sprites.Sprites, sh: *mut sheet.Sheet, e: *mut world_env.Env, cam: *mut mc_camera.Camera,
+    partial: f64, cut: *mut quad_list.QuadList, blend: *mut quad_list.QuadList) {
+    unsafe {
+        let x: f64 = (*p).px + ((*p).x - (*p).px) * partial
+        let y: f64 = (*p).py + ((*p).y - (*p).py) * partial
+        let z: f64 = (*p).pz + ((*p).z - (*p).pz) * partial
+        let dx: f64 = x - (*cam).x
+        let dy: f64 = y - (*cam).y
+        let dz: f64 = z - (*cam).z
+        if dx * dx + dy * dy + dz * dz > MAX_DIST * MAX_DIST { return }
+        let at: i32 = sprite_of(p, sp)
+        if at < 0 { return }
+        var life: i32 = (*p).life
+        if life < 1 { life = 1 }
+        let h: f64 = size_of_now(p, math.fmin((((*p).age as f64) + partial) / (life as f64), 1.0))
+        if h <= 0.0 { return }
+        var q: quad_list.Quad = quad_list.quad_new()
+        // top left corner; u goes right, v goes down
+        q.ox = x + (0.0 - (*cam).rx + (*cam).ux) * h
+        q.oy = y + (0.0 - (*cam).ry + (*cam).uy) * h
+        q.oz = z + (0.0 - (*cam).rz + (*cam).uz) * h
+        q.ux = (*cam).rx * 2.0 * h
+        q.uy = (*cam).ry * 2.0 * h
+        q.uz = (*cam).rz * 2.0 * h
+        q.vx = 0.0 - (*cam).ux * 2.0 * h
+        q.vy = 0.0 - (*cam).uy * 2.0 * h
+        q.vz = 0.0 - (*cam).uz * 2.0 * h
+        set_uv(&q, sheet.sheet_get(sh, at), (*p).cu, (*p).cv)
+        var light: f64 = 1.0
+        if (*p).flags & pool.F_GLOW == 0 as u32 { light = world_env.env_brightness(e, x, y, z) }
+        else { q.flags = quad_list.F_FOGLESS }
+        q.r = ((*p).r * light * 255.0) as i32
+        q.g = ((*p).g * light * 255.0) as i32
+        q.b = ((*p).b * light * 255.0) as i32
+        q.a = (math.fmax(0.0, math.fmin((*p).a, 1.0)) * 255.0) as i32
+        if (*p).flags & pool.F_BLEND != 0 as u32 { quad_list.list_add(blend, &q) }
+        else { quad_list.list_add(cut, &q) }
+    }
+}
+
+// Emitters and the like have no picture and are skipped by sprite_of.
+fn draw_all(pl: *mut pool.Pool, sp: *mut sprites.Sprites, sh: *mut sheet.Sheet, e: *mut world_env.Env, cam: *mut mc_camera.Camera,
+    partial: f64, cut: *mut quad_list.QuadList, blend: *mut quad_list.QuadList) {
+    var i: usize = 0
+    unsafe {
+        while i < (*pl).n {
+            draw_one(pool.pool_at(pl, i), sp, sh, e, cam, partial, cut, blend)
+            i = i + 1
+        }
+    }
+}

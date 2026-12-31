@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/tick.fi -- one game tick of all particles (Particle.tick and its overrides).
+
+import std.math
+import mc.client.particles.ids
+import mc.client.particles.rng
+import mc.client.particles.pool
+import mc.client.world_env
+import mc.client.particles.spawn
+
+export { tick_all }
+
+// Particles born during a tick are collected first: the pool is walked while they appear.
+struct Born {
+    list: [spawn.Spec; 64],
+    n: usize,
+}
+
+fn born_add(b: *mut Born, s: *mut spawn.Spec) {
+    unsafe {
+        if (*b).n >= 64 { return }
+        (*b).list[(*b).n] = *s
+        (*b).n = (*b).n + 1
+    }
+}
+
+fn child(b: *mut Born, kind: i32, p: *mut pool.Particle, x: f64, y: f64, z: f64) -> spawn.Spec {
+    unsafe {
+        var s: spawn.Spec = spawn.spec_at(kind, x, y, z)
+        s.vx = (*p).vx
+        s.vy = (*p).vy
+        s.vz = (*p).vz
+        return s
+    }
+}
+
+// Moves by (dx, dy, dz), stopping at block faces; the particle is a point, which its 0.2 block box hardly differs from.
+fn move_by(p: *mut pool.Particle, e: *mut world_env.Env, dx: f64, dy: f64, dz: f64) {
+    unsafe {
+        if (*p).flags & pool.F_STOPPED != 0 as u32 { return }
+        if (*p).flags & pool.F_PHYSICS == 0 as u32 {
+            (*p).x = (*p).x + dx
+            (*p).y = (*p).y + dy
+            (*p).z = (*p).z + dz
+            return
+        }
+        if dx != 0.0 && world_env.env_solid(e, (*p).x + dx, (*p).y, (*p).z) { (*p).vx = 0.0 } else { (*p).x = (*p).x + dx }
+        if dz != 0.0 && world_env.env_solid(e, (*p).x, (*p).y, (*p).z + dz) { (*p).vz = 0.0 } else { (*p).z = (*p).z + dz }
+        var ground: bool = false
+        if dy != 0.0 && world_env.env_solid(e, (*p).x, (*p).y + dy, (*p).z) {
+            if dy < 0.0 {
+                (*p).y = math.floor((*p).y + dy) + 1.0001
+                ground = true
+            }
+            if math.fabs(dy) >= 0.00001 { (*p).flags = (*p).flags | pool.F_STOPPED }
+        } else { (*p).y = (*p).y + dy }
+        if ground { (*p).flags = (*p).flags | pool.F_GROUND }
+    }
+}
+
+fn damp(p: *mut pool.Particle, f: f64) {
+    unsafe {
+        (*p).vx = (*p).vx * f
+        (*p).vy = (*p).vy * f
+        (*p).vz = (*p).vz * f
+    }
+}
+
+fn expired(p: *mut pool.Particle) -> bool {
+    unsafe {
+        let a: i32 = (*p).age
+        (*p).age = a + 1
+        return a >= (*p).life
+    }
+}
+
+fn base_tick(p: *mut pool.Particle, e: *mut world_env.Env) {
+    unsafe {
+        (*p).vy = (*p).vy - 0.04 * (*p).gravity
+        let y0: f64 = (*p).y
+        move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+        if (*p).flags & pool.F_SPEEDUP != 0 as u32 && (*p).y == y0 {
+            (*p).vx = (*p).vx * 1.1
+            (*p).vz = (*p).vz * 1.1
+        }
+        damp(p, (*p).friction)
+        if (*p).flags & pool.F_GROUND != 0 as u32 {
+            (*p).vx = (*p).vx * 0.7
+            (*p).vz = (*p).vz * 0.7
+        }
+    }
+}
+
+// Positions that are a pure function of the age (portals, enchanting glyphs).
+fn path_tick(p: *mut pool.Particle) {
+    unsafe {
+        let t: f64 = ((*p).age as f64) / ((*p).life as f64)
+        if (*p).behave == pool.M_PORTAL {
+            let k: f64 = 1.0 - (0.0 - t + t * t * 2.0)
+            (*p).x = (*p).x0 + (*p).vx * k
+            (*p).y = (*p).y0 + (*p).vy * k + (1.0 - t)
+            (*p).z = (*p).z0 + (*p).vz * k
+        } else if (*p).behave == pool.M_REVERSE_PORTAL {
+            (*p).x = (*p).x + (*p).vx * t
+            (*p).y = (*p).y + (*p).vy * t
+            (*p).z = (*p).z + (*p).vz * t
+        } else {
+            let k: f64 = 1.0 - t
+            var q: f64 = 1.0 - k
+            q = q * q
+            q = q * q
+            (*p).x = (*p).x0 + (*p).vx * k
+            (*p).y = (*p).y0 + (*p).vy * k - q * 1.2
+            (*p).z = (*p).z0 + (*p).vz * k
+        }
+    }
+}
+
+fn falling_kind(k: i32) -> i32 {
+    if k == ids.P_DRIPPING_LAVA { return ids.P_FALLING_LAVA }
+    if k == ids.P_DRIPPING_WATER { return ids.P_FALLING_WATER }
+    if k == ids.P_DRIPPING_HONEY { return ids.P_FALLING_HONEY }
+    if k == ids.P_DRIPPING_TEAR { return ids.P_FALLING_TEAR }
+    if k == ids.P_DRIPPING_DS_LAVA { return ids.P_FALLING_DS_LAVA }
+    return ids.P_FALLING_DS_WATER
+}
+
+fn landing_kind(k: i32) -> i32 {
+    if k == ids.P_FALLING_LAVA || k == ids.P_FALLING_DS_LAVA { return ids.P_LANDING_LAVA }
+    if k == ids.P_FALLING_HONEY { return ids.P_LANDING_HONEY }
+    if k == ids.P_FALLING_TEAR { return ids.P_LANDING_TEAR }
+    if k == ids.P_FALLING_WATER || k == ids.P_FALLING_DS_WATER { return ids.P_SPLASH }
+    return 0 - 1
+}
+
+fn drip_tick(p: *mut pool.Particle, e: *mut world_env.Env, born: *mut Born) -> bool {
+    unsafe {
+        (*p).life = (*p).life - 1
+        if (*p).life <= 0 {
+            if (*p).behave == pool.M_DRIP_HANG {
+                var s: spawn.Spec = child(born, falling_kind((*p).kind), p, (*p).x, (*p).y, (*p).z)
+                born_add(born, &s)
+            }
+            return false
+        }
+        (*p).vy = (*p).vy - (*p).gravity
+        move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+        if (*p).behave == pool.M_DRIP_HANG {
+            damp(p, 0.02)
+        } else if (*p).behave == pool.M_DRIP_FALL && (*p).flags & pool.F_GROUND != 0 as u32 {
+            let k: i32 = landing_kind((*p).kind)
+            if k >= 0 {
+                var s: spawn.Spec = spawn.spec_at(k, (*p).x, (*p).y, (*p).z)
+                born_add(born, &s)
+            }
+            return false
+        }
+        damp(p, 0.98)
+        return true
+    }
+}
+
+fn emitter_tick(p: *mut pool.Particle, born: *mut Born) -> bool {
+    unsafe {
+        var i: i32 = 0
+        while i < 6 {
+            var s: spawn.Spec = spawn.spec_at(ids.P_EXPLOSION, (*p).x + (rng.next() - rng.next()) * 4.0, (*p).y + (rng.next() - rng.next()) * 4.0,
+                (*p).z + (rng.next() - rng.next()) * 4.0)
+            s.vx = ((*p).age as f64) / ((*p).life as f64)
+            born_add(born, &s)
+            i = i + 1
+        }
+        (*p).age = (*p).age + 1
+        return (*p).age < (*p).life
+    }
+}
+
+fn water_tick(p: *mut pool.Particle, e: *mut world_env.Env) -> bool {
+    unsafe {
+        (*p).life = (*p).life - 1
+        if (*p).life <= 0 { return false }
+        (*p).vy = (*p).vy - (*p).gravity
+        move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+        damp(p, 0.98)
+        if (*p).flags & pool.F_GROUND != 0 as u32 {
+            if rng.next() < 0.5 { return false }
+            (*p).vx = (*p).vx * 0.7
+            (*p).vz = (*p).vz * 0.7
+        }
+        return !world_env.env_solid(e, (*p).x, (*p).y, (*p).z)
+    }
+}
+
+fn campfire_tick(p: *mut pool.Particle, e: *mut world_env.Env) -> bool {
+    unsafe {
+        (*p).age = (*p).age + 1
+        if (*p).age >= (*p).life || (*p).a <= 0.0 { return false }
+        (*p).vx = (*p).vx + rng.signed() / 5000.0
+        (*p).vz = (*p).vz + rng.signed() / 5000.0
+        (*p).vy = (*p).vy - (*p).gravity
+        move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+        if (*p).age >= (*p).life - 60 && (*p).a > 0.01 { (*p).a = (*p).a - 0.015 }
+        return true
+    }
+}
+
+// One particle; false = it is gone.
+fn step(p: *mut pool.Particle, e: *mut world_env.Env, born: *mut Born) -> bool {
+    unsafe {
+        (*p).px = (*p).x
+        (*p).py = (*p).y
+        (*p).pz = (*p).z
+        let m: i32 = (*p).behave
+        if m == pool.M_DRIP_HANG || m == pool.M_DRIP_FALL { return drip_tick(p, e, born) }
+        if m == pool.M_EMITTER { return emitter_tick(p, born) }
+        if m == pool.M_WATER_DROP { return water_tick(p, e) }
+        if m == pool.M_CAMPFIRE { return campfire_tick(p, e) }
+        if expired(p) { return false }
+        if m == pool.M_PORTAL || m == pool.M_REVERSE_PORTAL || m == pool.M_ENCHANT { path_tick(p) }
+        else if m == pool.M_BUBBLE {
+            (*p).vy = (*p).vy - 0.04 * (*p).gravity
+            move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+            damp(p, (*p).friction)
+            return world_env.env_water(e, (*p).x, (*p).y, (*p).z)
+        } else if m == pool.M_FALL_DUST {
+            move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+            (*p).vy = math.fmax((*p).vy - 0.003, 0.0 - 0.14)
+        } else if m == pool.M_DRAGON {
+            if (*p).flags & pool.F_GROUND != 0 as u32 { (*p).vy = (*p).vy + 0.002 }
+            move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+            damp(p, (*p).friction)
+        } else if m == pool.M_CURRENT {
+            let angle: f64 = ((*p).age as f64) * 0.08
+            (*p).vx = ((*p).vx + 0.6 * math.cos(angle)) * 0.07
+            (*p).vz = ((*p).vz + 0.6 * math.sin(angle)) * 0.07
+            move_by(p, e, (*p).vx, (*p).vy, (*p).vz)
+            return world_env.env_water(e, (*p).x, (*p).y, (*p).z)
+        } else {
+            base_tick(p, e)
+            if m == pool.M_INK && (*p).age > (*p).life / 2 { (*p).a = 1.0 - (((*p).age - (*p).life / 2) as f64) / ((*p).life as f64) }
+        }
+        // lava trails smoke while it is young
+        if (*p).kind == ids.P_LAVA && rng.next() > ((*p).age as f64) / ((*p).life as f64) {
+            var s: spawn.Spec = child(born, ids.P_SMOKE, p, (*p).x, (*p).y, (*p).z)
+            born_add(born, &s)
+        }
+        // SimpleAnimatedParticle fades out in its second half
+        if ((*p).kind == ids.P_END_ROD || (*p).kind == ids.P_TOTEM || (*p).kind == ids.P_FIREWORK) && (*p).age > (*p).life / 2 {
+            (*p).a = 1.0 - (((*p).age - (*p).life / 2) as f64) / ((*p).life as f64)
+        }
+        return true
+    }
+}
+
+fn tick_all(pl: *mut pool.Pool, e: *mut world_env.Env) {
+    var born: Born = Born { list: [spawn.spec_at(0, 0.0, 0.0, 0.0); 64], n: 0 }
+    var i: usize = 0
+    unsafe {
+        while i < (*pl).n {
+            if step(pool.pool_at(pl, i), e, &born) { i = i + 1 }
+            else { pool.pool_remove(pl, i) }
+        }
+    }
+    var k: usize = 0
+    while k < born.n {
+        spawn.add(pl, &born.list[k])
+        k = k + 1
+    }
+}

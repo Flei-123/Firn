@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/crumbs.fi -- terrain and item particles: a random quarter of the picture (TerrainParticle and
+// BreakingItemParticle), plus the dust colour of falling sand.
+
+import std.rt
+import std.str
+import mc.client.cl_ctx
+import mc.mc_registry
+import mc.quad.sheet
+import mc.quad.stage
+import mc.client.particles.ids
+import mc.client.block_props
+import mc.client.particles.rng
+import mc.client.particles.pool
+import mc.client.particles.block_icon
+
+export { crumb, item_crumb, destroy_block, hit_block, dust_color }
+
+const GRASS_TINT: i32 = 0x91BD59
+const FOLIAGE_TINT: i32 = 0x77AB2F
+
+// Cached: parsing the model files once per block state is enough.
+fn icon(c: *mut cl_ctx.Ctx, state: i32) -> i32 {
+    unsafe {
+        if state <= 0 || state >= 65536 || (*c).st.parts.icon == 0 as u64 { return 0 - 1 }
+        let have: i32 = rt.ld16((*c).st.parts.icon, state as usize) as i32
+        if have != 0 { return have - 2 }
+        var tinted: bool = false
+        var at: i32 = block_icon.icon_of_state(&(*c).st.quads, &(*c).reg, state, &tinted)
+        // stored as index + 2: 0 = not looked up yet, 1 = no picture; bit 15 = tinted
+        var word: i32 = at + 2
+        if tinted { word = word | 32768 }
+        rt.st16((*c).st.parts.icon, state as usize, word as u16)
+        return word - 2
+    }
+}
+
+fn block_is(c: *mut cl_ctx.Ctx, state: i32, name: str) -> bool {
+    unsafe { return mc_registry.reg_block_of_state(&(*c).reg, state) == block_props.block_named(&(*c).reg, name) }
+}
+
+// The quarter-picture particle shared by blocks and items.
+fn quarter(c: *mut cl_ctx.Ctx, sprite: i32, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, power: f64, scale: f64, shade: f64, tint: i32) {
+    var p: pool.Particle = pool.particle_base(ids.P_BLOCK, x, y, z)
+    pool.particle_spread(&p, vx, vy, vz)
+    p.vx = p.vx * power
+    p.vy = (p.vy - 0.1) * power + 0.1
+    p.vz = p.vz * power
+    p.gravity = 1.0
+    p.size = p.size / 2.0 * scale
+    p.sprite = sprite
+    p.cu = rng.next() * 3.0
+    p.cv = rng.next() * 3.0
+    p.r = shade * (((tint >> 16) & 255) as f64) / 255.0
+    p.g = shade * (((tint >> 8) & 255) as f64) / 255.0
+    p.b = shade * ((tint & 255) as f64) / 255.0
+    unsafe {
+        pool.pool_add(&(*c).st.parts.live, &p)
+    }
+}
+
+fn crumb(c: *mut cl_ctx.Ctx, state: i32, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, power: f64, scale: f64) {
+    let word: i32 = icon(c, state)
+    if word < 0 { return }
+    let at: i32 = word & 32767
+    var tint: i32 = block_icon.TINT_NONE
+    // grass blocks keep their dirt coloured crumbs (TerrainParticle)
+    if (word & 32768) != 0 && !block_is(c, state, "grass_block") {
+        tint = GRASS_TINT
+        if leaves(c, state) { tint = FOLIAGE_TINT }
+    }
+    quarter(c, at, x, y, z, vx, vy, vz, power, scale, 0.6, tint)
+}
+
+fn leaves(c: *mut cl_ctx.Ctx, state: i32) -> bool {
+    unsafe {
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_block_name(&(*c).reg, mc_registry.reg_block_of_state(&(*c).reg, state), &n)
+        let tail: str = "leaves"
+        if p == 0 as u64 || n < tail.length() { return false }
+        return rt.mem_eq(p + (n - tail.length()) as u64, tail.p as u64, tail.length())
+    }
+}
+
+// The crumbs of an item (food, breaking tools, snowballs): its item or block picture.
+fn item_crumb(c: *mut cl_ctx.Ctx, item: i32, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) {
+    unsafe {
+        let s: *mut stage.Stage = &(*c).st.quads
+        if !(*s).ready || item < 0 { return }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&(*c).reg, item, &n)
+        if p == 0 as u64 { return }
+        var at: i32 = load(s, "assets/minecraft/textures/item/", p, n)
+        if at < 0 { at = load(s, "assets/minecraft/textures/block/", p, n) }
+        if at < 0 { return }
+        quarter(c, at, x, y, z, vx, vy, vz, 1.0, 1.0, 1.0, block_icon.TINT_NONE)
+    }
+}
+
+fn load(s: *mut stage.Stage, dir: str, name: u64, n: usize) -> i32 {
+    var path: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&path, dir.p as u64, dir.length())
+    rt.buf_push_bytes(&path, name, n)
+    let ext: str = ".png"
+    rt.buf_push_bytes(&path, ext.p as u64, ext.length())
+    var at: i32 = 0 - 1
+    unsafe { at = sheet.sheet_load(&(*s).sheet, &(*s).pk, rt.buf_str(&path)) }
+    rt.buf_free(&path)
+    return at
+}
+
+// ParticleEngine.destroy for a full block: 4 x 4 x 4 crumbs flying away from the middle.
+fn destroy_block(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32, state: i32) {
+    var i: i32 = 0
+    while i < 64 {
+        let a: f64 = (((i & 3) as f64) + 0.5) / 4.0
+        let b: f64 = ((((i >> 2) & 3) as f64) + 0.5) / 4.0
+        let d: f64 = ((((i >> 4) & 3) as f64) + 0.5) / 4.0
+        crumb(c, state, (x as f64) + a, (y as f64) + b, (z as f64) + d, a - 0.5, b - 0.5, d - 0.5, 1.0, 1.0)
+        i = i + 1
+    }
+}
+
+// ParticleEngine.crack: one crumb on the face being mined.
+fn hit_block(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, state: i32) {
+    var px: f64 = (x as f64) + 0.1 + rng.next() * 0.8
+    var py: f64 = (y as f64) + 0.1 + rng.next() * 0.8
+    var pz: f64 = (z as f64) + 0.1 + rng.next() * 0.8
+    if ny < 0 { py = (y as f64) - 0.1 }
+    if ny > 0 { py = (y as f64) + 1.1 }
+    if nz < 0 { pz = (z as f64) - 0.1 }
+    if nz > 0 { pz = (z as f64) + 1.1 }
+    if nx < 0 { px = (x as f64) - 0.1 }
+    if nx > 0 { px = (x as f64) + 1.1 }
+    crumb(c, state, px, py, pz, 0.0, 0.0, 0.0, 0.2, 0.6)
+}
+
+// Average colour of the block's picture, the tone of falling dust.
+fn dust_color(c: *mut cl_ctx.Ctx, state: i32) -> i32 {
+    let word: i32 = icon(c, state)
+    if word < 0 { return 0x808080 }
+    unsafe {
+        let s: *mut stage.Stage = &(*c).st.quads
+        let sp: sheet.Sprite = sheet.sheet_get(&(*s).sheet, word & 32767)
+        let px: u64 = sheet.sheet_px(&(*s).sheet)
+        var r: i64 = 0
+        var g: i64 = 0
+        var b: i64 = 0
+        var n: i64 = 0
+        var i: i32 = 0
+        while i < sp.w * sp.w {
+            let v: u32 = rt.ld32(px, ((sp.y + i / sp.w) * sheet.SHEET_SIZE + sp.x + i % sp.w) as usize)
+            if (v >> 24 as u32) >= 128 as u32 {
+                r = r + ((v & 255 as u32) as i64)
+                g = g + (((v >> 8 as u32) & 255 as u32) as i64)
+                b = b + (((v >> 16 as u32) & 255 as u32) as i64)
+                n = n + 1 as i64
+            }
+            i = i + 1
+        }
+        if n == 0 as i64 { return 0x808080 }
+        return (((r / n) as i32) << 16) | (((g / n) as i32) << 8) | ((b / n) as i32)
+    }
+}

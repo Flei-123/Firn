@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/feature.fi -- the particle feature: loading, packets, the game tick and the frame.
+
+import std.rt
+import std.math
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.mc_backend
+import mc.mc_client
+import mc.mc_registry
+import mc.mc_sem
+import mc.mc_bdata
+import mc.v763.mc_bdata_v763
+import mc.client.particles.ids
+import mc.client.block_props
+import mc.client.particles.rng
+import mc.client.particles.pool
+import mc.client.particles.state
+import mc.client.particles.sprites
+import mc.client.world_env
+import mc.client.particles.tick
+import mc.client.particles.draw
+import mc.client.particles.emit
+import mc.client.particles.crumbs
+import mc.client.particles.packets
+import mc.client.particles.events
+import mc.client.particles.ambient
+
+export { install }
+
+const TICK_MS: f64 = 50.0
+
+fn on_open(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let st: *mut state.PartState = &(*c).st.parts
+        // the event and packet ids below are those of 1.20.1
+        if (*st).ready || !(*c).st.quads.ready || (*c).cl.ver.protocol != 763 || !cl_env.env_flag("MCPLAY_PARTICLES", true) { return }
+        rng.seed(cl_env.now_ns())
+        (*st).live = pool.pool_new()
+        (*st).icon = rt.heap_alloc(state.BLOCK_CACHE * 2)
+        rt.mem_set((*st).icon, 0 as u8, state.BLOCK_CACHE * 2)
+        (*st).facts = mc_bdata.bdata_open(mc_bdata_v763.bdata_blob())
+        (*st).water = block_props.block_named(&(*c).reg, "water")
+        sprites.sprites_load(&(*st).sprites, &(*c).st.quads.sheet, &(*c).st.quads.pk)
+        (*st).ready = true
+        cl_env.say(f"mcplay: particles ready types={(*st).sprites.loaded}\n")
+    }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let st: *mut state.PartState = &(*c).st.parts
+        if !(*st).ready { return }
+        cl_env.say(f"mcplay: particles end server={(*st).n_server} local={(*st).n_local} ambient={(*st).n_ambient} dropped={(*st).live.dropped} drawn={(*c).st.quads_drawn}\n")
+        pool.pool_free(&(*st).live)
+        rt.heap_free((*st).icon, state.BLOCK_CACHE * 2)
+        (*st).icon = 0 as u64
+        mc_bdata.bdata_free(&(*st).facts)
+        (*st).ready = false
+    }
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe { if (*c).st.parts.ready { pool.pool_clear(&(*c).st.parts.live) } }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if !(*c).st.parts.ready { return }
+        let cl: *mut mc_client.Client = &(*c).cl
+        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_PARTICLES) { packets.on_particles(c, id) }
+        else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_EVENT) { events.on_world_event(c, id) }
+        else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_ENTITY_STATUS) { events.on_entity_status(c, id) }
+        else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_ENTITY_ANIMATION) { events.on_animation(c, id) }
+        else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_EXPLOSION) { events.on_explosion(c, id) }
+    }
+}
+
+fn on_broke(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32, blockstate: i32) {
+    unsafe {
+        if !(*c).st.parts.ready || blockstate <= 0 { return }
+        crumbs.destroy_block(c, x, y, z, blockstate)
+        (*c).st.parts.n_local = (*c).st.parts.n_local + 64 as u64
+    }
+}
+
+// What the own player causes: crumbs of the mined face and dust while sprinting (Entity.spawnSprintParticle).
+fn own_tick(c: *mut cl_ctx.Ctx, e: *mut world_env.Env) {
+    unsafe {
+        if (*c).digging && (*c).hit {
+            let id: i32 = world_env.env_id(e, (*c).dig_x as f64, (*c).dig_y as f64, (*c).dig_z as f64)
+            crumbs.hit_block(c, (*c).dig_x, (*c).dig_y, (*c).dig_z, (*c).pk.nx, (*c).pk.ny, (*c).pk.nz, id)
+            (*c).st.parts.n_local = (*c).st.parts.n_local + 1 as u64
+        }
+        if (*c).pl.sprinting && (*c).pl.on_ground && !(*c).pl.swimming {
+            let under: i32 = world_env.env_id(e, (*c).pl.x, (*c).pl.y - 0.2, (*c).pl.z)
+            if under > 0 {
+                // the player moves ten ticks per second times its step: throw the dust backwards
+                let rad: f64 = (*c).pl.yaw * 0.017453292519943295
+                crumbs.crumb(c, under, (*c).pl.x + rng.signed() * 0.3, (*c).pl.y + 0.1, (*c).pl.z + rng.signed() * 0.3,
+                    math.sin(rad) * 1.0, 1.5, 0.0 - math.cos(rad) * 1.0, 1.0, 1.0)
+                (*c).st.parts.n_local = (*c).st.parts.n_local + 1 as u64
+            }
+        }
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let st: *mut state.PartState = &(*c).st.parts
+        if !(*st).ready || !(*c).have_pos { return }
+        var e: world_env.Env = world_env.env_new(c, (*st).water)
+        tick.tick_all(&(*st).live, &e)
+        own_tick(c, &e)
+        ambient.ambient_tick(c, &e)
+        (*st).tick_ms = cl_env.now_ms()
+        if cl_env.env_flag("MCPLAY_PARTICLE_LOG", false) && (*st).tick_ms > (*st).logged + 1000 as u64 {
+            (*st).logged = (*st).tick_ms
+            cl_env.say(f"mcplay: particles live={(*st).live.n} server={(*st).n_server} ambient={(*st).n_ambient} local={(*st).n_local} quads={(*c).st.quads_drawn}\n")
+        }
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
+    unsafe {
+        let st: *mut state.PartState = &(*c).st.parts
+        if !(*st).ready || !(*c).have_pos { return }
+        var e: world_env.Env = world_env.env_new(c, (*st).water)
+        let partial: f64 = math.fmin(((cl_env.now_ms() - (*st).tick_ms) as f64) / TICK_MS, 1.0)
+        draw.draw_all(&(*st).live, &(*st).sprites, &(*c).st.quads.sheet, &e, &(*c).cam, partial, &(*c).st.quads.cut, &(*c).st.quads.blend)
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_open
+    f.close = on_close
+    f.reset = on_reset
+    f.packet = on_packet
+    f.tick = on_tick
+    f.world = on_world
+    f.broke = on_broke
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

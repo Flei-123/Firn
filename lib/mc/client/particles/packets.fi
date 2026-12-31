@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/packets.fi -- the server's particle packet (level_particles) with its per type options.
+
+import std.bytes
+import mc.client.cl_ctx
+import mc.mc_client
+import mc.mc_pkt_field
+import mc.client.particles.ids
+import mc.client.particles.spawn
+import mc.client.particles.emit
+import mc.client.particles.crumbs
+
+export { on_particles }
+
+fn f32_of(b: *mut bytes.Bytes) -> f64 {
+    return (bytes.get_f32(b) catch (0.0 as f32)) as f64
+}
+
+struct Header {
+    id: i32,
+    count: i32,
+    x: f64, y: f64, z: f64,
+    sx: f32, sy: f32, sz: f32,
+    speed: f32,
+}
+
+fn read_header(cl: *mut mc_client.Client, id: i32, h: *mut Header) -> bool {
+    unsafe {
+        return mc_pkt_field.pkt_varint(cl, id, "particleId", &(*h).id) && mc_pkt_field.pkt_i32(cl, id, "particles", &(*h).count)
+        && mc_pkt_field.pkt_f64(cl, id, "x", &(*h).x) && mc_pkt_field.pkt_f64(cl, id, "y", &(*h).y)
+        && mc_pkt_field.pkt_f64(cl, id, "z", &(*h).z) && mc_pkt_field.pkt_f32(cl, id, "offsetX", &(*h).sx)
+        && mc_pkt_field.pkt_f32(cl, id, "offsetY", &(*h).sy) && mc_pkt_field.pkt_f32(cl, id, "offsetZ", &(*h).sz)
+        && mc_pkt_field.pkt_f32(cl, id, "particleData", &(*h).speed)
+    }
+}
+
+// dust carries rgb + scale, dust_color_transition a second colour before the scale
+fn read_dust(b: *mut bytes.Bytes, s: *mut spawn.Spec) {
+    unsafe {
+        (*s).r = f32_of(b)
+        (*s).g = f32_of(b)
+        (*s).b = f32_of(b)
+        (*s).scale = f32_of(b)
+    }
+}
+
+// Block crumbs and items are made of a picture, not of a type's sprite list.
+fn textured(c: *mut cl_ctx.Ctx, h: *mut Header, arg: i32) {
+    var i: i32 = 0
+    unsafe {
+        while i < (*h).count && i < 256 {
+            let x: f64 = (*h).x + emit.gauss() * ((*h).sx as f64)
+            let y: f64 = (*h).y + emit.gauss() * ((*h).sy as f64)
+            let z: f64 = (*h).z + emit.gauss() * ((*h).sz as f64)
+            let vx: f64 = emit.gauss() * ((*h).speed as f64)
+            let vy: f64 = emit.gauss() * ((*h).speed as f64)
+            let vz: f64 = emit.gauss() * ((*h).speed as f64)
+            if (*h).id == ids.P_ITEM { crumbs.item_crumb(c, arg, x, y, z, vx, vy, vz) }
+            else { crumbs.crumb(c, arg, x, y, z, vx, vy, vz, 1.0, 1.0) }
+            i = i + 1
+        }
+    }
+}
+
+// item data is a slot: present flag, item id, count, nbt
+fn item_of(b: *mut bytes.Bytes) -> i32 {
+    let present: u8 = bytes.get_u8(b) catch (0 as u8)
+    if present == 0 as u8 { return 0 - 1 }
+    return bytes.get_varint(b) catch (0 - 1)
+}
+
+fn on_particles(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        var h: Header = Header { id: 0, count: 0, x: 0.0, y: 0.0, z: 0.0, sx: 0.0 as f32, sy: 0.0 as f32, sz: 0.0 as f32, speed: 0.0 as f32 }
+        if !read_header(cl, id, &h) { return }
+        (*c).st.parts.n_server = (*c).st.parts.n_server + 1 as u64
+        var data: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+        let _ = mc_pkt_field.pkt_view(cl, id, "data", &data)
+        var s: spawn.Spec = spawn.spec_at(h.id, h.x, h.y, h.z)
+        if h.id == ids.P_BLOCK || h.id == ids.P_BLOCK_MARKER {
+            textured(c, &h, bytes.get_varint(&data) catch (0 - 1))
+            return
+        }
+        if h.id == ids.P_ITEM {
+            textured(c, &h, item_of(&data))
+            return
+        }
+        if h.id == ids.P_FALLING_DUST {
+            let rgb: i32 = crumbs.dust_color(c, bytes.get_varint(&data) catch (0 - 1))
+            s.r = (((rgb >> 16) & 255) as f64) / 255.0
+            s.g = (((rgb >> 8) & 255) as f64) / 255.0
+            s.b = ((rgb & 255) as f64) / 255.0
+        }
+        if h.id == ids.P_DUST { read_dust(&data, &s) }
+        if h.id == ids.P_DUST_TRANSITION {
+            s.r = f32_of(&data)
+            s.g = f32_of(&data)
+            s.b = f32_of(&data)
+            data.pos = data.pos + 12 // the target colour
+            s.scale = f32_of(&data)
+        }
+        emit.cloud(c, &s, h.count, h.sx as f64, h.sy as f64, h.sz as f64, h.speed as f64)
+    }
+}

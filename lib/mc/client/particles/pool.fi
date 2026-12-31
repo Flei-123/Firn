@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/particles/pool.fi -- one live particle and the fixed pool. A full pool drops new particles.
+
+import std.rt
+import std.math
+import mc.client.particles.rng
+
+export {
+    Particle, Pool, pool_new, pool_free, pool_clear, pool_add, pool_at, pool_remove, particle_base, particle_spread,
+    MAX_PARTICLES, F_PHYSICS, F_SPEEDUP, F_GROUND, F_STOPPED, F_GLOW, F_BLEND,
+    M_DEFAULT, M_BUBBLE, M_PORTAL, M_REVERSE_PORTAL, M_ENCHANT, M_FALL_DUST, M_DRIP_HANG, M_DRIP_FALL, M_DRIP_LAND, M_CAMPFIRE, M_EMITTER,
+    M_WATER_DROP, M_DRAGON, M_INK, M_LINEAR, M_CURRENT,
+    S_CONST, S_GROW, S_FLAME, S_LAVA, S_PORTAL, S_REVERSE, S_SHRIEK, S_FLASH,
+}
+
+const MAX_PARTICLES: usize = 4096
+
+const F_PHYSICS: u32 = 1 as u32 // collides with blocks
+const F_SPEEDUP: u32 = 2 as u32 // spreads sideways when it cannot rise
+const F_GROUND: u32 = 4 as u32
+const F_STOPPED: u32 = 8 as u32
+const F_GLOW: u32 = 16 as u32 // full bright
+const F_BLEND: u32 = 32 as u32 // alpha blended sheet
+
+// tick behaviours
+const M_DEFAULT: i32 = 0
+const M_BUBBLE: i32 = 1
+const M_PORTAL: i32 = 2
+const M_REVERSE_PORTAL: i32 = 3
+const M_ENCHANT: i32 = 4
+const M_FALL_DUST: i32 = 5
+const M_DRIP_HANG: i32 = 6
+const M_DRIP_FALL: i32 = 7
+const M_DRIP_LAND: i32 = 8
+const M_CAMPFIRE: i32 = 9
+const M_EMITTER: i32 = 10
+const M_WATER_DROP: i32 = 11
+const M_DRAGON: i32 = 12
+const M_INK: i32 = 13
+const M_LINEAR: i32 = 14
+const M_CURRENT: i32 = 15
+
+// size curves over the life time
+const S_CONST: i32 = 0
+const S_GROW: i32 = 1
+const S_FLAME: i32 = 2
+const S_LAVA: i32 = 3
+const S_PORTAL: i32 = 4
+const S_REVERSE: i32 = 5
+const S_SHRIEK: i32 = 6
+const S_FLASH: i32 = 7
+
+struct Particle {
+    x: f64, y: f64, z: f64,
+    px: f64, py: f64, pz: f64,
+    vx: f64, vy: f64, vz: f64,
+    x0: f64, y0: f64, z0: f64,
+    gravity: f64, friction: f64,
+    size: f64, // vanilla quadSize: half the edge length
+    r: f64, g: f64, b: f64, a: f64,
+    age: i32, life: i32,
+    kind: i32, // particle type id
+    behave: i32,
+    shape: i32,
+    flags: u32,
+    sprite: i32, // sheet index of a fixed picture, -1 = picture follows the age in the kind's sprite list
+    cu: f64, cv: f64, // crumbs: the quarter of the picture that is shown (in quarters, 0..3), -1 = whole picture
+}
+
+struct Pool {
+    mem: u64,
+    stride: usize,
+    n: usize,
+    dropped: u64,
+}
+
+fn stride_of() -> usize {
+    var two: [Particle; 2] = [particle_base(0, 0.0, 0.0, 0.0); 2]
+    unsafe { return (((&two[1]) as u64) - ((&two[0]) as u64)) as usize }
+}
+
+// The defaults of vanilla's Particle constructor (no initial speed).
+fn particle_base(kind: i32, x: f64, y: f64, z: f64) -> Particle {
+    return Particle { x: x, y: y, z: z, px: x, py: y, pz: z, vx: 0.0, vy: 0.0, vz: 0.0, x0: x, y0: y, z0: z,
+        gravity: 0.0, friction: 0.98, size: 0.1 * (rng.next() * 0.5 + 0.5) * 2.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0,
+        age: 0, life: (4.0 / (rng.next() * 0.9 + 0.1)) as i32, kind: kind, behave: M_DEFAULT, shape: S_CONST, flags: F_PHYSICS,
+        sprite: 0 - 1, cu: 0.0 - 1.0, cv: 0.0 - 1.0 }
+}
+
+// The random burst vanilla adds to a particle created with a speed.
+fn particle_spread(p: *mut Particle, vx: f64, vy: f64, vz: f64) {
+    let x: f64 = vx + rng.signed() * 0.4
+    let y: f64 = vy + rng.signed() * 0.4
+    let z: f64 = vz + rng.signed() * 0.4
+    let speed: f64 = (rng.next() + rng.next() + 1.0) * 0.15
+    var len: f64 = math.sqrt(x * x + y * y + z * z)
+    if len < 0.000001 { len = 1.0 }
+    unsafe {
+        (*p).vx = x / len * speed * 0.4
+        (*p).vy = y / len * speed * 0.4 + 0.1
+        (*p).vz = z / len * speed * 0.4
+    }
+}
+
+fn pool_new() -> Pool {
+    let s: usize = stride_of()
+    return Pool { mem: rt.heap_alloc(s * MAX_PARTICLES), stride: s, n: 0, dropped: 0 as u64 }
+}
+
+fn pool_free(p: *mut Pool) {
+    unsafe {
+        if (*p).mem != 0 as u64 { rt.heap_free((*p).mem, (*p).stride * MAX_PARTICLES) }
+        (*p).mem = 0 as u64
+        (*p).n = 0
+    }
+}
+
+fn pool_clear(p: *mut Pool) { unsafe { (*p).n = 0 } }
+
+fn pool_at(p: *mut Pool, i: usize) -> *mut Particle { unsafe { return ((*p).mem + (i * (*p).stride) as u64) as *mut Particle } }
+
+fn pool_add(p: *mut Pool, one: *mut Particle) {
+    unsafe {
+        if (*p).n >= MAX_PARTICLES {
+            (*p).dropped = (*p).dropped + 1 as u64
+            return
+        }
+        *pool_at(p, (*p).n) = *one
+        (*p).n = (*p).n + 1
+    }
+}
+
+// Order does not matter: the last one takes the free place.
+fn pool_remove(p: *mut Pool, i: usize) {
+    unsafe {
+        (*p).n = (*p).n - 1
+        if i < (*p).n { *pool_at(p, i) = *pool_at(p, (*p).n) }
+    }
+}
