@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_persist.fi -- the entity file of a generated world's dimension: header, the chunks whose generated contents
+// were claimed, the end crystals, then the mobs. Callers: sv_gen_world.fi (load at start, save with the world).
 import std.rt
-import std.math
-import std.bytes
 import mc.server.sv_state
 import mc.server.sv_edits
+import mc.server.ent.ent_codec as codec
 import mc.server.ent.ent_table
 import mc.server.ent.ent_crystal
 import mc.server.ent.ent_spawn
+import mc.server.mob.mob_persist
 
 export { ents_load, ents_save }
 
 const FILE_NAME: str = "firn_entities.bin"
 const MAGIC: u64 = 4607182418800017408
 const HEADER_WORDS: usize = 3
+// Before the mob records: how many there are and how many words each takes. Files without this section end after the crystals.
+const MOB_HEADER_WORDS: usize = 2
 const ENTITY_WORDS: usize = 8
 const POS_SCALE: f64 = 4096.0
 const YAW_SCALE: f64 = 1024.0
@@ -28,14 +32,6 @@ fn path_of(srv: *mut sv_state.Server) -> rt.Buf {
     unsafe { rt.buf_push_bytes(&b, FILE_NAME.p as u64, FILE_NAME.n) }
     rt.buf_push(&b, 0 as u8)
     return b
-}
-
-fn enc_fixed(v: f64, scale: f64) -> u64 {
-    return bytes.bits_u64(math.floor(v * scale + 0.5) as i64)
-}
-
-fn dec_fixed(w: u64, scale: f64) -> f64 {
-    return (bytes.bits_i64(w) as f64) / scale
 }
 
 fn count_persistent(srv: *mut sv_state.Server) -> usize {
@@ -62,10 +58,10 @@ fn flags_of(e: *mut ent_table.Entity) -> u64 {
 fn put_entity(out: u64, at: usize, e: *mut ent_table.Entity) {
     unsafe {
         rt.st64(out, at, (*e).kind as u64)
-        rt.st64(out, at + 1, enc_fixed((*e).x, POS_SCALE))
-        rt.st64(out, at + 2, enc_fixed((*e).y, POS_SCALE))
-        rt.st64(out, at + 3, enc_fixed((*e).z, POS_SCALE))
-        rt.st64(out, at + 4, enc_fixed((*e).yaw as f64, YAW_SCALE))
+        rt.st64(out, at + 1, codec.enc_fixed((*e).x, POS_SCALE))
+        rt.st64(out, at + 2, codec.enc_fixed((*e).y, POS_SCALE))
+        rt.st64(out, at + 3, codec.enc_fixed((*e).z, POS_SCALE))
+        rt.st64(out, at + 4, codec.enc_fixed((*e).yaw as f64, YAW_SCALE))
         rt.st64(out, at + 5, flags_of(e))
         rt.st64(out, at + 6, (((*e).beam_x as i64) + COORD_BIAS) as u64)
         rt.st64(out, at + 7, ((((*e).beam_y as i64) + COORD_BIAS) as u64) << 32 as u64 | ((((*e).beam_z as i64) + COORD_BIAS) as u64))
@@ -75,8 +71,8 @@ fn put_entity(out: u64, at: usize, e: *mut ent_table.Entity) {
 fn read_entity(srv: *mut sv_state.Server, p: u64, at: usize) {
     unsafe {
         if rt.ld64(p, at) != (ent_table.KIND_CRYSTAL as u64) { return }
-        let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, ent_table.KIND_CRYSTAL, dec_fixed(rt.ld64(p, at + 1), POS_SCALE),
-            dec_fixed(rt.ld64(p, at + 2), POS_SCALE), dec_fixed(rt.ld64(p, at + 3), POS_SCALE), dec_fixed(rt.ld64(p, at + 4), YAW_SCALE) as f32)
+        let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, ent_table.KIND_CRYSTAL, codec.dec_fixed(rt.ld64(p, at + 1), POS_SCALE),
+            codec.dec_fixed(rt.ld64(p, at + 2), POS_SCALE), codec.dec_fixed(rt.ld64(p, at + 3), POS_SCALE), codec.dec_fixed(rt.ld64(p, at + 4), YAW_SCALE) as f32)
         if e as u64 == 0 as u64 { return }
         let flags: u64 = rt.ld64(p, at + 5)
         (*e).show_bottom = (flags & FLAG_SHOW_BOTTOM) != 0 as u64
@@ -87,6 +83,13 @@ fn read_entity(srv: *mut sv_state.Server, p: u64, at: usize) {
                 ((packed & 4294967295 as u64) as i64 - COORD_BIAS) as i32)
         }
     }
+}
+
+fn read_mobs(srv: *mut sv_state.Server, p: u64, words: usize, at: usize) {
+    if words < at + MOB_HEADER_WORDS { return }
+    let count: usize = rt.ld64(p, at) as usize
+    if rt.ld64(p, at + 1) as usize != mob_persist.MOB_WORDS || words < at + MOB_HEADER_WORDS + count * mob_persist.MOB_WORDS { return }
+    mob_persist.mobs_read(srv, p, at + MOB_HEADER_WORDS, count)
 }
 
 fn ents_load(srv: *mut sv_state.Server) {
@@ -107,6 +110,7 @@ fn ents_load(srv: *mut sv_state.Server) {
                 read_entity(srv, p, HEADER_WORDS + seen * 2 + i * ENTITY_WORDS)
                 i = i + 1
             }
+            read_mobs(srv, p, rt.buf_len(&raw) / 8, HEADER_WORDS + seen * 2 + ents * ENTITY_WORDS)
         }
     }
     unsafe { sv_edits.edits_clear_dirty(&(*srv).ent_seen) }
@@ -117,10 +121,12 @@ fn ents_load(srv: *mut sv_state.Server) {
 
 fn ents_save(srv: *mut sv_state.Server) {
     unsafe {
-        if !(*srv).ent_dirty { return }
+        if !(*srv).ent_dirty && !mob_persist.mobs_changed(srv) { return }
         let seen: usize = sv_edits.edits_total(&(*srv).ent_seen)
         let ents: usize = count_persistent(srv)
-        let words: usize = HEADER_WORDS + seen * 2 + ents * ENTITY_WORDS
+        let mobs: usize = mob_persist.mobs_count(srv)
+        let mob_at: usize = HEADER_WORDS + seen * 2 + ents * ENTITY_WORDS
+        let words: usize = mob_at + MOB_HEADER_WORDS + mobs * mob_persist.MOB_WORDS
         let out: u64 = rt.heap_alloc(words * 8 + 8)
         rt.st64(out, 0, MAGIC)
         rt.st64(out, 1, seen as u64)
@@ -146,6 +152,9 @@ fn ents_save(srv: *mut sv_state.Server) {
             }
             i = i + 1
         }
+        rt.st64(out, mob_at, mobs as u64)
+        rt.st64(out, mob_at + 1, mob_persist.MOB_WORDS as u64)
+        mob_persist.mobs_write(srv, out, mob_at + MOB_HEADER_WORDS, mobs)
         var path: rt.Buf = path_of(srv)
         rt.write_file(rt.buf_ptr(&path), out, words * 8)
         rt.buf_free(&path)

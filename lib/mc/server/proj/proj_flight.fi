@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_flight.fi -- what every projectile does in the air: find what the next step runs into, move, slow
+// down and fall.
+
+import std.math
+import mc.server.ent.ent_fluid
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.spawn.spawn_players
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+import mc.server.world.ray
+
+export { Hit, HIT_NONE, HIT_BLOCK, HIT_ENTITY, next_hit, advance, strayed }
+
+const HIT_NONE: i32 = 0
+const HIT_BLOCK: i32 = 1
+const HIT_ENTITY: i32 = 2
+// A victim's box is grown by this much on every side.
+const VICTIM_MARGIN: f64 = 0.3
+// The shooter cannot be hit while the shot leaves it.
+const LEAVE_TICKS: i32 = 5
+const LOST_TICKS: i32 = 1200
+
+struct Hit {
+    kind: i32,
+    // Share of this tick's motion travelled up to the hit.
+    t: f64,
+    victim: *mut ent_table.Entity,
+}
+
+fn can_be_hit(e: *mut ent_table.Entity, v: *mut ent_table.Entity, owner: i32) -> bool {
+    unsafe {
+        if !(*v).used || (*v).dead || ((*v).eid == owner && (*e).age < LEAVE_TICKS) { return false }
+        if (*v).kind == ent_table.KIND_PLAYER { return true }
+        return mob_rec.is_mob(v) && (*mob_rec.mob_of(v)).health > 0.0f
+    }
+}
+
+// Entry of the segment from + t * d (t in 0..1) into the grown box of `v`, 2.0 when it misses.
+fn entry(from: [f64; 3], d: [f64; 3], v: *mut ent_table.Entity) -> f64 {
+    var lo: [f64; 3] = [0.0; 3]
+    var hi: [f64; 3] = [0.0; 3]
+    unsafe {
+        let half: f64 = (*v).width / 2.0 + VICTIM_MARGIN
+        lo = [(*v).x - half, (*v).y - VICTIM_MARGIN, (*v).z - half]
+        hi = [(*v).x + half, (*v).y + (*v).height + VICTIM_MARGIN, (*v).z + half]
+    }
+    var enter: f64 = 0.0
+    var leave: f64 = 1.0
+    var a: usize = 0
+    while a < 3 {
+        if d[a] > 0.0000001 || d[a] < 0.0 - 0.0000001 {
+            let t0: f64 = (lo[a] - from[a]) / d[a]
+            let t1: f64 = (hi[a] - from[a]) / d[a]
+            enter = math.fmax(enter, math.fmin(t0, t1))
+            leave = math.fmin(leave, math.fmax(t0, t1))
+        } else if from[a] < lo[a] || from[a] > hi[a] {
+            return 2.0
+        }
+        a = a + 1
+    }
+    if enter > leave { return 2.0 }
+    return enter
+}
+
+fn victim_hit(srv: *mut sv_state.Server, e: *mut ent_table.Entity, from: [f64; 3], d: [f64; 3], best: *mut Hit) {
+    let owner: i32 = victim_owner(e)
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP {
+        unsafe {
+            let v: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if can_be_hit(e, v, owner) {
+                let t: f64 = entry(from, d, v)
+                if t <= 1.0 && (t < (*best).t || (*best).kind == HIT_NONE) { *best = Hit { kind: HIT_ENTITY, t: t, victim: v } }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn victim_owner(e: *mut ent_table.Entity) -> i32 { unsafe { return (*proj_rec.shot_of(e)).owner_eid } }
+
+// The first thing on the way of this tick: a block, or a living entity before it.
+fn next_hit(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> Hit {
+    var best: Hit = Hit { kind: HIT_NONE, t: 1.0, victim: 0 as *mut ent_table.Entity }
+    var from: [f64; 3] = [0.0; 3]
+    var d: [f64; 3] = [0.0; 3]
+    unsafe {
+        from = [(*e).x, (*e).y, (*e).z]
+        d = [(*e).vx, (*e).vy, (*e).vz]
+        let block: ray.RayHit = ray.ray_clip_solid(&(*srv).rs, from, d, 1.0)
+        if block.hit { best = Hit { kind: HIT_BLOCK, t: block.t, victim: 0 as *mut ent_table.Entity } }
+    }
+    victim_hit(srv, e, from, d, &best)
+    return best
+}
+
+// One tick of free flight with the drag in air and in water.
+fn advance(srv: *mut sv_state.Server, e: *mut ent_table.Entity, gravity: f64, water_drag: f64) {
+    ent_fluid.fluid_drift(srv, e)
+    unsafe {
+        (*e).x = (*e).x + (*e).vx
+        (*e).y = (*e).y + (*e).vy
+        (*e).z = (*e).z + (*e).vz
+        var drag: f64 = 0.99
+        if (*e).water_depth > 0.0 { drag = water_drag }
+        (*e).vx = (*e).vx * drag
+        (*e).vy = (*e).vy * drag - gravity
+        (*e).vz = (*e).vz * drag
+        proj_launch.face_motion(e)
+    }
+}
+
+// True when the shot left every player's window or flew for a minute: it is dropped instead of kept frozen.
+fn strayed(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*e).age > LOST_TICKS || !spawn_players.in_view(srv, (*e).x, (*e).z) }
+}

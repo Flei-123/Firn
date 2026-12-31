@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/world/blk_cache.fi -- block states of the loaded columns (u16 per cell, same index as sv_world.Column.blocks).
+// lib/mc/server/world/blk_cache.fi -- block states of the loaded columns (u16 per cell, same index as sv_world.Column.blocks),
+// followed by their biomes (u16 per 4x4x4 cell, same index as sv_world.Column.biomes).
 // 256 sets with 4 ways: a 16x16 chunk area maps to distinct sets, so one player window never evicts itself.
 
 import std.rt
 
-export { BlockCache, cache_new, cache_free, cache_find, cache_store, cache_count }
+export { BlockCache, cache_new, cache_free, cache_find, cache_store, cache_count, cache_block_bytes, cache_roof, cache_raise }
 
 const SET_SIDE: i32 = 16
 const SETS: usize = 256
 const WAYS: usize = 4
 const SLOTS: usize = 1024
 const KEY_BIAS: i32 = 1073741824
+// A section has 8192 bytes of blocks and 128 of biomes.
+const BIOME_SHARE: usize = 64
+// Behind blocks and biomes each column keeps, per (x, z), the number of cells below which all its blocks lie (u16).
+const LAYER: usize = 256
 
 struct BlockCache {
     keys: u64,
     cols: u64,
     stamps: u64,
     clock: u64,
+    // bytes of the blocks of one column; the biomes follow them
     col_bytes: usize,
     last_key: u64,
     last_col: u64,
@@ -39,12 +45,38 @@ fn cache_new(col_bytes: usize) -> BlockCache {
     return c
 }
 
+fn roof_offset(c: *mut BlockCache) -> usize { unsafe { return (*c).col_bytes + (*c).col_bytes / BIOME_SHARE } }
+
+fn column_bytes(c: *mut BlockCache) -> usize { return roof_offset(c) + LAYER * 2 }
+
+// Cells from the bottom that may hold something other than state 0; `column` is z * 16 + x.
+fn cache_roof(c: *mut BlockCache, col: u64, column: usize) -> i32 { return rt.ld16(col + (roof_offset(c) as u64), column) as i32 }
+
+// Told about every block written into a column; a cell is layer * 256 + column.
+fn cache_raise(c: *mut BlockCache, col: u64, cell: usize) {
+    let height: usize = cell / LAYER + 1
+    if height > cache_roof(c, col, cell % LAYER) as usize { rt.st16(col + (roof_offset(c) as u64), cell % LAYER, height as u16) }
+}
+
+fn measure_roofs(c: *mut BlockCache, col: u64) {
+    unsafe {
+        rt.mem_set(col + (roof_offset(c) as u64), 0 as u8, LAYER * 2)
+        var cell: usize = 0
+        while cell < (*c).col_bytes / 2 {
+            if rt.ld16(col, cell) != 0 as u16 { cache_raise(c, col, cell) }
+            cell = cell + 1
+        }
+    }
+}
+
+fn cache_block_bytes(c: *mut BlockCache) -> usize { unsafe { return (*c).col_bytes } }
+
 fn cache_free(c: *mut BlockCache) {
     unsafe {
         var i: usize = 0
         while i < SLOTS {
             let p: u64 = rt.ld64((*c).cols, i)
-            if p != 0 as u64 { rt.heap_free(p, (*c).col_bytes) }
+            if p != 0 as u64 { rt.heap_free(p, column_bytes(c)) }
             i = i + 1
         }
         rt.heap_free((*c).keys, SLOTS * 8)
@@ -104,17 +136,19 @@ fn cache_find(c: *mut BlockCache, cx: i32, cz: i32) -> u64 {
     }
 }
 
-fn cache_store(c: *mut BlockCache, cx: i32, cz: i32, blocks: u64) -> u64 {
+fn cache_store(c: *mut BlockCache, cx: i32, cz: i32, blocks: u64, biomes: u64) -> u64 {
     unsafe {
         let key: u64 = key_of(cx, cz)
         let set: usize = set_of(cx, cz)
         let found: i32 = slot_find(c, set, key)
         var slot: usize = 0
         if found >= 0 { slot = found as usize } else { slot = slot_oldest(c, set) }
-        if rt.ld64((*c).cols, slot) == 0 as u64 { rt.st64((*c).cols, slot, rt.heap_alloc((*c).col_bytes)) }
+        if rt.ld64((*c).cols, slot) == 0 as u64 { rt.st64((*c).cols, slot, rt.heap_alloc(column_bytes(c))) }
         rt.st64((*c).keys, slot, key)
         let p: u64 = touch(c, slot, key)
         rt.mem_copy(p, blocks, (*c).col_bytes)
+        rt.mem_copy(p + ((*c).col_bytes as u64), biomes, (*c).col_bytes / BIOME_SHARE)
+        measure_roofs(c, p)
         return p
     }
 }

@@ -35,7 +35,9 @@ function firstMeta(run, phase, eid) {
     for (const m of packet.metadata) {
       if (m.key === LEFT_HANDED_KEY && m.value === 2) continue
       if (m.key === SHARED_FLAGS_KEY) continue
-      if (!(m.key in out)) out[m.key] = m.key === WOOL_KEY ? 'wool' : m.value
+      // The colour is random and white, the default, is not sent at all.
+      if (m.key === WOOL_KEY) continue
+      if (!(m.key in out)) out[m.key] = m.value
     }
   }
   return JSON.stringify(out)

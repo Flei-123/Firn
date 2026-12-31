@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+// expect_exit: 0
+// The two shortcuts the tick relies on: entities filed by chunk column (ent_index) and the height of each block column
+// (blk_cache).
+
+import std.io
+import std.rt
+import mc.mc_version
+import mc.mc_versions
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.world.blk_cache
+
+const LAYERS: usize = 16
+const COL_BYTES: usize = 8192
+
+fn expect(ok: bool, name: str) -> i32 {
+    if ok { return 0 }
+    io.print("FAIL ")
+    io.print_line(name)
+    return 1
+}
+
+fn at(t: *mut ent_table.Table, x: f64, z: f64) -> *mut ent_table.Entity {
+    let e: *mut ent_table.Entity = ent_table.table_alloc(t)
+    unsafe {
+        (*e).x = x
+        (*e).z = z
+    }
+    return e
+}
+
+// How often the search around (x, z) reports `want`; a list closed into a ring would never end.
+fn found(t: *mut ent_table.Table, x: f64, z: f64, want: *mut ent_table.Entity) -> i32 {
+    var q: ent_index.Query = ent_index.query_box(t, x - 20.0, z - 20.0, x + 20.0, z + 20.0)
+    var n: i32 = 0
+    while true {
+        let e: *mut ent_table.Entity = ent_index.query_next(&q)
+        unsafe {
+            if e as u64 == 0 as u64 { break }
+            if e as u64 == want as u64 { n = n + 1 }
+        }
+    }
+    return n
+}
+
+fn index_checks(t: *mut ent_table.Table) -> i32 {
+    var bad: i32 = 0
+    let near: *mut ent_table.Entity = at(t, 1.0, 1.0)
+    let far: *mut ent_table.Entity = at(t, 500.0, 500.0)
+    ent_index.index_build(t)
+    bad = bad + expect(found(t, 0.0, 0.0, near) == 1 && found(t, 0.0, 0.0, far) == 0, "finds what is near")
+    let born: *mut ent_table.Entity = at(t, 3.0, 3.0)
+    bad = bad + expect(found(t, 0.0, 0.0, born) == 0, "unfiled until added")
+    ent_index.index_add(t, born)
+    ent_index.index_add(t, born)
+    ent_index.index_add(t, near)
+    bad = bad + expect(found(t, 0.0, 0.0, born) == 1 && found(t, 0.0, 0.0, near) == 1, "added once")
+    unsafe { (*near).x = 0.0 - 0.5 }
+    bad = bad + expect(found(t, 0.0, 0.0, near) == 1, "still found after crossing a column border")
+    return bad
+}
+
+fn roof_checks(c: *mut blk_cache.BlockCache) -> i32 {
+    var bad: i32 = 0
+    let blocks: u64 = rt.heap_alloc(COL_BYTES)
+    let biomes: u64 = rt.heap_alloc(COL_BYTES / 64)
+    rt.mem_set(blocks, 0 as u8, COL_BYTES)
+    // A block in layer 2 of column 17 (x 1, z 1).
+    rt.st16(blocks, 2 * 256 + 17, 1 as u16)
+    let col: u64 = blk_cache.cache_store(c, 0, 0, blocks, biomes)
+    bad = bad + expect(blk_cache.cache_roof(c, col, 17) == 3 && blk_cache.cache_roof(c, col, 18) == 0, "roof measured")
+    blk_cache.cache_raise(c, col, (LAYERS - 1) * 256 + 18)
+    blk_cache.cache_raise(c, col, 0 * 256 + 17)
+    bad = bad + expect(blk_cache.cache_roof(c, col, 18) == LAYERS as i32 && blk_cache.cache_roof(c, col, 17) == 3, "roof only rises")
+    rt.heap_free(blocks, COL_BYTES)
+    rt.heap_free(biomes, COL_BYTES / 64)
+    return bad
+}
+
+fn main() -> i32 {
+    var ver: mc_version.Version = mc_version.version_empty()
+    if !mc_versions.version_by_protocol(763, &ver) { return 2 }
+    var t: ent_table.Table = ent_table.table_new(ver.registry_of())
+    var c: blk_cache.BlockCache = blk_cache.cache_new(COL_BYTES)
+    let bad: i32 = index_checks(&t) + roof_checks(&c)
+    blk_cache.cache_free(&c)
+    ent_table.table_free(&t)
+    return bad
+}

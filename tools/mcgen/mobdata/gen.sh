@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# tools/mcgen/mobdata/gen.sh <763|777> [out.fi] -- dump the entity type facts from the real server classes and regenerate mc_mobdata_vNNN.fi.
+# tools/mcgen/mobdata/gen.sh <763|777> [out.fi] -- dump the entity type facts from the real server classes and regenerate mc_mobdata_vNNN.fi
+#   and the biome spawn lists mc_spawndata_vNNN.fi.
 # Env: MC_JARS (server jars; server-1.20.1-mojang.jar holds the named 1.20.1 classes), JDK25, KEEP_DUMP=<file> keeps the text dump.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -16,7 +17,8 @@ esac
 unzip -qo "$JARS/$BUNDLE" 'META-INF/libraries/*' 'META-INF/versions/*' -d "$W/j"
 GAME=$(find "$W/j/META-INF/versions" -name '*.jar')
 # 1.20.1 says loot_tables, 26.x loot_table.
-unzip -qo "$GAME" 'data/minecraft/loot_table*/entities/*' -d "$W/data"
+unzip -qo "$GAME" 'data/minecraft/loot_table*/entities/*' 'data/minecraft/worldgen/biome/*' -d "$W/data"
+python3 tools/mcgen/mobdata/gen_spawns.py "$W/data/data/minecraft/worldgen/biome" "$PROTOCOL" "lib/mc/v$PROTOCOL/mc_spawndata_v$PROTOCOL.fi"
 TABLES=$(find "$W/data" -type d -name entities | head -1)
 [ "$PROTOCOL" = 763 ] && GAME="$JARS/server-1.20.1-mojang.jar"
 CP="$GAME:$(find "$W/j/META-INF/libraries" -name '*.jar' | tr '\n' ':')"

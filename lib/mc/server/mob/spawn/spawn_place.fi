@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/spawn/spawn_place.fi -- what natural spawning, chunk population and spawners share: picking from the biome
+// list, the room a new mob needs and creating it.
+
+import std.rt
+import mc.mc_mobdata as md
+import mc.mc_registry
+import mc.server.ent.ent_index
+import mc.server.ent.ent_move
+import mc.server.ent.ent_physics
+import mc.server.ent.ent_table
+import mc.server.ent.ent_world
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.spawn.spawn_data
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { rand_below, rand_range, biome_index, species_box, box_unobstructed, has_room, spawn_one }
+
+const BABY_AGE: i32 = 0 - 24000
+const HERD_BABY_ONE_IN: i32 = 20
+const NAMESPACE: str = "minecraft:"
+
+fn rand_below(srv: *mut sv_state.Server, n: i32) -> i32 {
+    unsafe { return (ent_table.rng_next(&(*srv).ents) % (n as u64)) as i32 }
+}
+
+// Both ends included.
+fn rand_range(srv: *mut sv_state.Server, lo: i32, hi: i32) -> i32 {
+    if hi <= lo { return lo }
+    return lo + rand_below(srv, hi - lo + 1)
+}
+
+// Index of the biome at a block in the spawn lists, -1 when unknown.
+fn biome_index(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    let id: i32 = sv_blocks.biome_at(srv, x, y, z)
+    if id < 0 { return 0 - 1 }
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        let i: i32 = mc_registry.reg_biome_find(&(*srv).rs.reg, id)
+        if i < 0 { return 0 - 1 }
+        var len: usize = 0
+        var at: u64 = mc_registry.reg_biome_name(&(*srv).rs.reg, i, &len)
+        if len > NAMESPACE.n && rt.mem_eq(at, NAMESPACE.p as u64, NAMESPACE.n) {
+            at = at + (NAMESPACE.n as u64)
+            len = len - NAMESPACE.n
+        }
+        let name: str = str { p: at as *mut u8, n: len }
+        return spawn_data.spawns_biome(&(*w).spawns, name)
+    }
+}
+
+// The box a mob of this species would stand in, its feet at (x, y, z).
+fn species_box(srv: *mut sv_state.Server, species: i32, x: f64, y: f64, z: f64) -> ent_move.Aabb {
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        let t: i32 = (*mob_world.species_at(w, species as usize)).type_index
+        return ent_move.aabb_at(x, y, z, md.md_fact(&(*w).data, t, md.FACT_WIDTH) as f64 / md.FIXED_ONE,
+            md.md_fact(&(*w).data, t, md.FACT_HEIGHT) as f64 / md.FIXED_ONE)
+    }
+}
+
+fn overlaps(a: ent_move.Aabb, b: ent_move.Aabb) -> bool {
+    return a.lo[0] < b.hi[0] && a.hi[0] > b.lo[0] && a.lo[1] < b.hi[1] && a.hi[1] > b.lo[1] && a.lo[2] < b.hi[2] && a.hi[2] > b.lo[2]
+}
+
+// No player and no mob stands in the box.
+fn box_unobstructed(srv: *mut sv_state.Server, box: ent_move.Aabb) -> bool {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, box.lo[0], box.lo[2], box.hi[0], box.hi[2])
+        while true {
+            let e: *mut ent_table.Entity = ent_index.query_next(&q)
+            if e as u64 == 0 as u64 { break }
+            if ((*e).kind == ent_table.KIND_PLAYER || mob_rec.is_mob(e)) && overlaps(box, ent_physics.entity_box(e)) { return false }
+        }
+    }
+    return true
+}
+
+fn has_room(srv: *mut sv_state.Server, box: ent_move.Aabb) -> bool {
+    var w: ent_move.MoveWorld = ent_world.world_for_entities(srv)
+    return ent_move.box_free(&w, box) && box_unobstructed(srv, box)
+}
+
+// A new mob at a random heading; in a herd animal group every member after the first may be a baby.
+fn spawn_one(srv: *mut sv_state.Server, species: i32, x: f64, y: f64, z: f64, follower: bool) -> *mut ent_table.Entity {
+    let yaw: f32 = rand_below(srv, 360) as f32
+    let e: *mut ent_table.Entity = mob_spawn.mob_new(srv, species as usize, x, y, z, yaw)
+    if e as u64 == 0 as u64 { return e }
+    // The next member of the group must see it.
+    unsafe { ent_index.index_add(&(*srv).ents, e) }
+    if !follower { return e }
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        if ((*mob_world.species_at(w, species as usize)).flags & mob_species.SP_HERD_YOUNG) != 0 as u32
+        && rand_below(srv, HERD_BABY_ONE_IN) == 0 { mob_spawn.set_age(e, BABY_AGE) }
+    }
+    return e
+}

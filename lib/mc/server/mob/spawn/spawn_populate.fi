@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/spawn/spawn_populate.fi -- the animals a freshly generated chunk starts with (vanilla 1.20.1
+// NaturalSpawner.spawnMobsForChunkGeneration). Caller: ent/ent_worldgen.fi, once per chunk.
+
+import std.math
+import mc.mc_bfamily
+import mc.mc_mobdata as md
+import mc.server.block.bk_query
+import mc.server.ent.ent_move
+import mc.server.ent.ent_table
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.spawn.spawn_data
+import mc.server.mob.spawn.spawn_place
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { populate_chunk }
+
+const TRIES: i32 = 4
+const STEP: i32 = 5
+
+struct Group {
+    // Chunk origin, group centre and the current member's column.
+    min_x: i32,
+    min_z: i32,
+    home_x: i32,
+    home_z: i32,
+    x: i32,
+    z: i32,
+    species: i32,
+    members: i32,
+}
+
+// The first cell above the highest block that stops movement, leaves not counted.
+fn ground_y(srv: *mut sv_state.Server, x: i32, z: i32) -> i32 {
+    var y: i32 = sv_blocks.top_block_y(srv, x, z)
+    unsafe {
+        while y > (*srv).world.min_y {
+            let state: i32 = sv_blocks.block_get(srv, x, y, z)
+            if bk_query.is_solid(&(*srv).rs, state) && !bk_query.tagged(&(*srv).rs, state, mc_bfamily.TAG_LEAVES) { break }
+            y = y - 1
+        }
+    }
+    return y + 1
+}
+
+fn clamp_inside(v: i32, min: i32, width: f64) -> f64 {
+    let lo: f64 = min as f64 + width
+    let hi: f64 = min as f64 + 16.0 - width
+    if (v as f64) < lo { return lo }
+    if (v as f64) > hi { return hi }
+    return v as f64
+}
+
+fn place(srv: *mut sv_state.Server, g: *mut Group) -> bool {
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        let y: i32 = ground_y(srv, (*g).x, (*g).z)
+        let probe: ent_move.Aabb = spawn_place.species_box(srv, (*g).species, 0.0, y as f64, 0.0)
+        let width: f64 = probe.hi[0] - probe.lo[0]
+        let x: f64 = clamp_inside((*g).x, (*g).min_x, width)
+        let z: f64 = clamp_inside((*g).z, (*g).min_z, width)
+        if !spawn_place.has_room(srv, spawn_place.species_box(srv, (*g).species, x, y as f64, z)) { return false }
+        let rule: fn(*mut sv_state.Server, i32, i32, i32) -> bool = (*mob_world.species_at(w, (*g).species as usize)).spawn_rule
+        if !rule(srv, math.floor(x) as i32, y, math.floor(z) as i32) { return false }
+        return spawn_place.spawn_one(srv, (*g).species, x, y as f64, z, (*g).members > 0) as u64 != 0 as u64
+    }
+}
+
+fn jitter(srv: *mut sv_state.Server) -> i32 { return spawn_place.rand_below(srv, STEP) - spawn_place.rand_below(srv, STEP) }
+
+fn inside(v: i32, min: i32) -> bool { return v >= min && v < min + 16 }
+
+// Wanders to the next member's column, starting over around the centre when the walk leaves the chunk.
+fn wander(srv: *mut sv_state.Server, g: *mut Group) {
+    unsafe {
+        (*g).x = (*g).x + jitter(srv)
+        (*g).z = (*g).z + jitter(srv)
+        while !inside((*g).x, (*g).min_x) || !inside((*g).z, (*g).min_z) {
+            (*g).x = (*g).home_x + jitter(srv)
+            (*g).z = (*g).home_z + jitter(srv)
+        }
+    }
+}
+
+fn spawn_group(srv: *mut sv_state.Server, g: *mut Group, size: i32) {
+    var i: i32 = 0
+    while i < size {
+        var placed: bool = false
+        var a: i32 = 0
+        while a < TRIES && !placed {
+            placed = place(srv, g)
+            if placed { unsafe { (*g).members = (*g).members + 1 } }
+            wander(srv, g)
+            a = a + 1
+        }
+        i = i + 1
+    }
+}
+
+fn pick_group(srv: *mut sv_state.Server, cx: i32, cz: i32, biome: i32) {
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        var entry: spawn_data.Entry = spawn_data.Entry { category: 0, name: "", weight: 0, min: 0, max: 0 }
+        if !spawn_data.spawns_pick(&(*w).spawns, biome, md.CAT_CREATURE, ent_table.rng_next(&(*srv).ents), &entry) { return }
+        let species: i32 = mob_world.species_find(w, entry.name)
+        if species < 0 { return }
+        let size: i32 = spawn_place.rand_range(srv, entry.min, entry.max)
+        var g: Group = Group { min_x: cx * 16, min_z: cz * 16, home_x: 0, home_z: 0, x: 0, z: 0, species: species, members: 0 }
+        g.x = g.min_x + spawn_place.rand_below(srv, 16)
+        g.z = g.min_z + spawn_place.rand_below(srv, 16)
+        g.home_x = g.x
+        g.home_z = g.z
+        spawn_group(srv, &g, size)
+    }
+}
+
+fn populate_chunk(srv: *mut sv_state.Server, cx: i32, cz: i32) {
+    unsafe {
+        if !(*sv_state.srv_root(srv)).cfg.spawn_animals { return }
+        mob_registry.mobs_ensure(srv)
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        // Vanilla reads the biome at the chunk's corner at the top of the world.
+        let biome: i32 = spawn_place.biome_index(srv, cx * 16, (*srv).world.min_y + (*srv).world.height - 1, cz * 16)
+        let chance: f64 = spawn_data.spawns_chance(&(*w).spawns, biome)
+        while ent_table.rng_unit(&(*srv).ents) < chance {
+            pick_group(srv, cx, cz, biome)
+        }
+    }
+}
