@@ -41,7 +41,7 @@ public class WgStructureBlockOracle {
             "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
             "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold",
-            "mineshaft", "mineshaft_mesa", "bastion_remnant", "nether_fossil", "ruined_portal_nether");
+            "mineshaft", "mineshaft_mesa", "end_city", "bastion_remnant", "nether_fossil", "ruined_portal_nether");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -132,7 +132,9 @@ public class WgStructureBlockOracle {
                     var features = region.rnd;
                     region.rnd = WgCodePieces.levelRandom(vanilla, seed, at);
                     for (var piece : start.getPieces()) settle(piece, region, index, step);
-                    region.codeEntities = start.getPieces().get(0).getClass().getName().contains("MineshaftPieces");
+                    String piece = start.getPieces().get(0).getClass().getName();
+                    // These add entities themselves while they are placed (chest carts, shulkers, item frames).
+                    region.codeEntities = piece.contains("MineshaftPieces") || piece.contains("EndCityPieces");
                     region.placingStructure = true;
                     if (WgOceanRuins.matches(start)) WgOceanRuins.place(start, level, manager, generator, rnd, area, at, region, seed);
                     else start.placeInChunk(level, manager, generator, rnd, area, at);
@@ -149,6 +151,7 @@ public class WgStructureBlockOracle {
         String dim = args.length > 2 ? args[2] : "overworld";
         WgVanilla vanilla = new WgVanilla(dim);
         if (dim.equals("nether")) WgFeatures.dimensionType = net.minecraft.world.level.dimension.BuiltinDimensionTypes.NETHER;
+        if (dim.equals("end")) WgFeatures.dimensionType = net.minecraft.world.level.dimension.BuiltinDimensionTypes.END;
         // Keeps the full vanilla block tags the line above bound.
         WgCarve.tagsBound = true;
         WgFeatures.registries = vanilla.access;

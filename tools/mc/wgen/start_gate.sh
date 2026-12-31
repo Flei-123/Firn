@@ -20,7 +20,7 @@ compare() {
 }
 
 # The changed salt of the negative control: <dim> <set> <salt> <new salt>.
-for case in "overworld villages 10387312 10387311" "nether nether_complexes 30084232 30084231"; do
+for case in "overworld villages 10387312 10387311" "nether nether_complexes 30084232 30084231" "end end_cities 10387313 10387312"; do
     read -r dim set salt other <<<"$case"
     if ! compare "$dim" "$RANGE" "$W/data" "$W/got.txt"; then
         echo "  FAIL  $dim structure starts differ: $(diff "$W/ref.txt" "$W/got.txt" | grep -c '^<') vanilla lines of $(wc -l < "$W/ref.txt")"
