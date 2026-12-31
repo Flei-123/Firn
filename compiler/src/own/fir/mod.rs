@@ -252,7 +252,10 @@ fn revert_calls(f: &mut crate::fir::Func, kept: &crate::fx::HashSet<(usize, usiz
             }
             if let Op::Call { name, .. } = &mut inst.op {
                 if let Some((from, _)) = registry::RENAMES.iter().find(|(_, to)| *to == name.as_str()) {
-                    if defined.contains(*from) {
+                    // The analysis read this call as a fresh copy. `__str_concat` may hand a part
+                    // back, so it must not return where a part may get freed.
+                    let may_hand_back_freed = *from == "__str_concat" && !kept.is_empty();
+                    if defined.contains(*from) && !may_hand_back_freed {
                         *name = from.to_string();
                         any = true;
                     }

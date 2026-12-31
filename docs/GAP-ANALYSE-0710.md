@@ -26,7 +26,7 @@ der Testwerkzeuge.** Am Dell wurde nichts geändert.
 
 * 46 804 Zeilen in `lib/fui` (57 Dateien), 67 Prüfprogramme `tools/fui/*_main.fi`, Plattformschichten X11
   (`lib/window/x11.fi`, eigenes Protokoll, ohne Xlib), Win32 (`lib/window/win32.fi`, 2700 Z.), Android
-  (`lib/window/android.fi`), Web/WASM (`lib/plat/web.fi`), OrientOS (`lib/window/osum.fi`).
+  (`lib/window/android.fi`), Web/WASM (`lib/plat/web.fi`), OrientOS (its own `fuiscene` host in the OrientOS repo).
 * Zwei Modelle nebeneinander: (a) **Szenenbaum** (`scene.fi`: Box/Text/Bild/SVG/Widget, Stilblatt `sheet.fi`,
   Flex `flex.fi`, Ereignisweg capture/target/bubble `event.fi`, a11y `a11y.fi`) und (b) **Immediate-Mode-Teile**
   (`kit.fi`, `controls/`, `controls/`, `markdownview.fi`), die der Aufrufer selbst pro Bild zeichnet und trifft.

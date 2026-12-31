@@ -32,10 +32,8 @@
 //!  * at most `MAX_INLINES` embeddings per module.
 
 use crate::fir::{FTy, Func, Inst, Module, Op, Term, Val};
-use crate::fx::{HashMap, HashSet};
-use crate::inline_graph::CallGraph;
-use crate::inline_reach::Reach;
-use crate::inline_session::Session;
+use crate::fx::HashMap;
+use crate::inline_local::{Budget, Policy};
 
 const MAX_CALLEE_INSTS: usize = 40;
 const MAX_CALLEE_BLOCKS: usize = 8;
@@ -50,18 +48,19 @@ const MAX_CALLEE_BLOCKS: usize = 8;
 /// below every callee bound. A big function is not automatically cold; with
 /// a state machine the opposite holds.
 pub(crate) const MAX_CALLER_INSTS: usize = 24000;
-const MAX_INLINES: usize = 2000;
 /// Upper bound on the instructions of a TRIVIAL LEAF (see `trivial_leaf`).
 const MAX_TRIVIAL_INSTS: usize = 6;
 /// Safety bound on trivial embeddings per module (code size guard).
 const MAX_TRIVIAL_INLINES: usize = 200_000;
-/// Budget of the size-ordered phase (see `inline_by_size`). It replaces the
-/// first-come-first-served budget of MAX_INLINES for the bodies it covers.
-const MAX_PRIO_INLINES: usize = 200_000;
-/// Growth guard of the size-ordered phase, in percent of the module size
-/// before it started.
-const MAX_GROWTH_PCT: usize = 80;
-const HEAT_GROWTH_PCT: usize = 100;
+/// What the size rule lets one caller copy in (see `inline_local::Budget`).
+/// Chosen against the former module-wide budget (40 bench programs: 39 execute
+/// the same instructions; `bin/firnc1.fi` 5 % smaller and 1.2 % more work;
+/// OrientOS kernel `.text` unchanged). A smaller second round costs `hashmap` 16 %.
+const SIZE_BUDGET_FLOOR: usize = 64;
+const SIZE_BUDGET_PERCENT: usize = 60;
+const SIZE_BUDGET_LOOP_EXTRA: usize = 150;
+/// The same for the leaves of the second round.
+const HOT_LEAF_ALLOWANCE: usize = 80;
 /// Largest callee embedded into a (self-)recursive caller in the middle
 /// version kept for the frame budget (see `REC_SMALL`).
 pub(crate) const REC_CALLER_TIER: usize = 10;
@@ -73,7 +72,7 @@ pub(crate) const REC_CALLER_TIER: usize = 10;
 /// Since the value slots are shared by lifetime (regalloc.rs,
 /// `compact_frame`) an embedded body costs a recursive frame little -- but
 /// "little" is a measurement, not a promise. So a recursive caller now takes
-/// the same sites as every other caller (`FIRNC_INLINE_REC=2`, the default on
+/// the same sites as every other caller (`FIRNC_INLINE_REC=1`, the default on
 /// x86-64), its body as it was BEFORE the first such embedding is kept here,
 /// optimised and phi-eliminated like the module (opt.rs, main.rs), and the
 /// code generator compiles both and keeps the embedded one only if its frame
@@ -134,39 +133,11 @@ fn env_usize(name: &str, dflt: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(dflt)
 }
 
-/// `FIRN_MAX_INLINES=<n>` overrides the module bound (measuring aid).
-fn max_inlines() -> usize {
-    std::env::var("FIRN_MAX_INLINES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(MAX_INLINES)
-}
-
 /// Name -> position of every function. The list of functions does not change
 /// while bodies are embedded (only the caller's body does), so one index serves
 /// a whole phase.
 pub(crate) fn name_index(m: &Module) -> HashMap<String, usize> {
     m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect()
-}
-
-/// Can a function reach itself again through at least one call (direct or
-/// indirect recursion)? One answer per function, from the call graph taken
-/// once (`CallGraph::self_recursive`).
-///
-/// Such bodies are NOT embedded. Inlining unrolls one recursion level and
-/// moves its frames into the caller — program code whose effect rests on the
-/// stack depth (the stack scrubbing of the conservative GC, `lib/gc`:
-/// `__gc_scrub_deep`) loses its effect that way. MEASURED in round 37: with
-/// raised bounds (60/10) `__gc_scrub_deep` (29 insts, 9 blocks, recursive)
-/// got embedded into `main` — `tests/520_gc_weak.fi` failed with exit 6,
-/// because phantom pointers in the unscrubbed stack fed the collector.
-///
-/// (Until the Certus compiler was merged this was a walk by NAME over the whole
-/// module for every function, with a linear search of the function list at
-/// every step: 16 seconds for the 400 000 instructions of the Certus JavaScript
-/// engine. With the index and the memoised graph it is a fraction of a second.)
-fn self_recursive_all(cg: &CallGraph, n: usize) -> Vec<bool> {
-    (0..n).map(|i| cg.self_recursive(i)).collect()
 }
 
 /// The HARD blocks: these are about correctness, not size. `#[inline]`
@@ -214,9 +185,6 @@ pub(crate) fn inlinable(callee: &Func) -> bool {
     callee.inst_count() <= MAX_CALLEE_INSTS && callee.blocks.len() <= MAX_CALLEE_BLOCKS
 }
 
-/// Looks for a worthwhile call site in the caller `ci`.
-/// `self_rec`: precomputed per function (does not change through
-/// embeddings — only the caller is mutated).
 /// Blocks of `f` that lie on a loop (inside the natural loop of some back
 /// edge).
 pub(crate) fn forward_only(f: &Func) -> bool {
@@ -267,104 +235,6 @@ pub(crate) fn loop_blocks(f: &Func) -> Vec<bool> {
         }
     }
     on
-}
-
-/// `hot_only` (TEMPO 15, the second round): only call sites INSIDE a loop,
-/// and only callees that call nothing themselves -- the leaves whose body is
-/// what the loop runs, not a whole subtree.
-fn find_site_x(
-    m: &Module,
-    ci: usize,
-    self_rec: &[bool],
-    requested_only: bool,
-    hot_only: bool,
-    leaves: Option<&HashSet<String>>,
-    idx: &HashMap<String, usize>,
-    from_block: usize,
-    cg: &CallGraph,
-) -> Option<(usize, usize, usize)> {
-    let caller = &m.funcs[ci];
-    if caller.constant_time || !caller.secret.is_empty() {
-        return None;
-    }
-    let hot: Vec<bool> = if hot_only {
-        // cheap exit first: no call of an eligible leaf at all (the set is
-        // fixed at the start of the round), or no backward edge
-        let has_call = caller.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| match &i.op {
-                Op::Call { name, .. } => leaves.map(|l| l.contains(name.as_str())).unwrap_or(true),
-                _ => false,
-            })
-        });
-        if !has_call {
-            return None;
-        }
-        let on = loop_blocks(caller);
-        if !on.iter().any(|x| *x) {
-            return None;
-        }
-        on
-    } else {
-        Vec::new()
-    };
-    // The caller limit protects compile time and code size. But it must not
-    // lock out an EXPLICITLY requested inlining -- otherwise `#[inline]`
-    // would depend on how big the caller happens to be. So it is checked
-    // per call site below, not here for the whole function.
-    let caller_full = caller.inst_count() > MAX_CALLER_INSTS;
-    if caller.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
-        return None;
-    }
-    for (bi, b) in caller.blocks.iter().enumerate().skip(from_block) {
-        if hot_only && !hot[bi] {
-            continue;
-        }
-        for (ii, inst) in b.insts.iter().enumerate() {
-            if let Op::Call { name, args } = &inst.op {
-                let gi = match idx.get(name.as_str()) {
-                    Some(&g) => g,
-                    None => continue,
-                };
-                let callee = &m.funcs[gi];
-                if gi == ci || !inlinable(callee) {
-                    continue;
-                }
-                if hot_only
-                    && callee.blocks.iter().any(|b| {
-                        b.insts.iter().any(|i| {
-                            matches!(i.op, Op::Call { .. } | Op::CallIndirect { .. } | Op::Syscall { .. })
-                        })
-                    })
-                {
-                    continue;
-                }
-                // A full caller only takes what is explicitly requested.
-                if caller_full && callee.inline_hint != Some(true) {
-                    continue;
-                }
-                // Default level: ONLY what carries `#[inline]`.
-                if requested_only && callee.inline_hint != Some(true) {
-                    continue;
-                }
-                if callee.params.len() != args.len() {
-                    continue;
-                }
-                if inst.dst.is_some() && callee.ret == FTy::Void {
-                    continue;
-                }
-                // Recursion (indirect one too) is not embedded.
-                if cg.calls_back(gi, ci) {
-                    continue;
-                }
-                // Self reachable bodies neither (see above).
-                if self_rec[gi] {
-                    continue;
-                }
-                return Some((bi, ii, gi));
-            }
-        }
-    }
-    None
 }
 
 /// Embeds exactly one call site.
@@ -724,7 +594,7 @@ fn remap_op(op: &Op, mv: &dyn Fn(Val) -> Val, blockmap: Option<&HashMap<u32, u32
 /// silently measures something other than what one built (as round JIT
 /// did).
 pub fn inline_module_requested_only(m: &mut Module) -> usize {
-    inline_module_inner(m, true)
+    crate::inline_local::run(m, Policy::Requested).0
 }
 
 /// Round EINBETTEN -- MOVE THE BLOCKS OF THE INLINED BODY FORWARD.
@@ -1181,420 +1051,50 @@ fn inline_flagged_leaves_par(
     Some(stats.inlined)
 }
 
-fn growth_base(m: &Module) -> usize {
-    m.funcs.iter().map(|f| f.inst_count()).filter(|&n| n <= MAX_CALLER_INSTS).sum()
-}
-
-/// Phase 2 of the first round (Certus, round INLGZ) -- THE BUDGET GOES TO
-/// THE SMALLEST BODIES FIRST, NOT TO THE FIRST FUNCTIONS OF THE MODULE.
-///
-/// The first-come loop embeds the first eligible site of the first function
-/// that has one and stops after MAX_INLINES (2000). A program that is one big
-/// module -- the Certus browser -- has the budget gone on start-up and UI
-/// code before the JavaScript engine, the lexer and the HTML buffers get a
-/// single embedding: `html.mem.cp_push` (11 instructions) stayed a call 64
-/// million times per github.com load.
-///
-/// Now: in rounds of growing callee size (one per size, from just above the
-/// trivial leaves), every caller embeds every eligible site whose body is at
-/// most the tier size. Small bodies are the ones where the call costs as much
-/// as the body, and they are exactly the hot helpers (buffer push/at, tag
-/// tests, accessors). Budget MAX_PRIO_INLINES sites, and a growth guard in
-/// percent of the module (when it stops the phase it stops at a size
-/// boundary: everything smaller is in). Certus (2.8 million FIR instructions):
-/// every one of the ~37 500 eligible sites fits (+16 % instructions) and the
-/// build got FASTER (103 s -> ~55 s), because the first-come loop restarts at
-/// function 0 after every embedding and searches callees and the call graph
-/// linearly. Measured there: one github.com load 41.06 -> 35.22 billion
-/// instructions (with the table-driven inflate of the same round).
-///
-/// Eligibility is the same as in the first-come loop (`inlinable`, caller
-/// bound, recursion, self recursion, constant time).
-///
-/// A (self-)recursive CALLER is special: every octet of frame growth is paid
-/// once per recursion level. Measured: with every site up to 40 instructions
-/// embedded and one slot per value, the regexp backtracker's frame grew
-/// 7.8 -> 10.5 KiB and `/(a|b)*c/` over 60 000 characters ran off the stack.
-/// With the value slots shared by lifetime (regalloc.rs `compact_frame`) the
-/// growth is small, so on x86-64 (`FIRNC_INLINE_REC=2`, see `REC_ORIGINALS`)
-/// a recursive caller takes the same sites as everybody else, and the code
-/// generator decides per function whether the embedded body fits the frame
-/// budget. Elsewhere (`FIRNC_INLINE_REC=0`) it takes nothing. LIMIT: the call
-/// graph sees direct calls only.
-///
-/// `FIRNC_INLINE_OLD=1` skips this phase (A/B), `FIRNC_INLINE_BUDGET` and
-/// `FIRNC_INLINE_GROWTH` override the two bounds, `FIRNC_INLINE_STATS=1`
-/// prints the numbers per tier.
-fn inline_by_size(m: &mut Module, dbg: bool, changed: &mut Vec<usize>) -> usize {
-    let budget = env_usize("FIRNC_INLINE_BUDGET", MAX_PRIO_INLINES);
-    let growth_pct = env_usize("FIRNC_INLINE_GROWTH", MAX_GROWTH_PCT);
-    let heat_pct = env_usize("FIRNC_INLINE_HEAT", HEAT_GROWTH_PCT);
-    let stats = std::env::var_os("FIRNC_INLINE_STATS").is_some();
-    // The frame budget is decided in codegen_x86 and only the x86-64 frames
-    // share slots by lifetime; the other back ends keep round INLGZ.
-    let rec_default = if crate::target::x86_64_machine() { 2 } else { 0 };
-    let rec_mode = env_usize("FIRNC_INLINE_REC", rec_default);
-    inline_by_size_with(m, dbg || stats, changed, budget, growth_pct, heat_pct, rec_mode)
-}
-
-/// `inline_by_size` with the two bounds and the recursion mode as parameters
-/// (the unit tests set them without touching the process environment).
-/// `rec_mode`: 0 nothing into recursive callers, 1 only one-block bodies up to
-/// `REC_CALLER_TIER`, 2 everything, with the originals kept for the frame
-/// budget.
-fn inline_by_size_with(
-    m: &mut Module,
-    dbg: bool,
-    changed: &mut Vec<usize>,
-    budget: usize,
-    growth_pct: usize,
-    heat_pct: usize,
-    rec_mode: usize,
-) -> usize {
-    let idx: HashMap<String, usize> =
-        m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
-    let cg = CallGraph::new(m, &idx);
-    let mut reach = Reach::new(m, &cg);
-    let nf = m.funcs.len();
-    let base = growth_base(m);
-    let max_growth = base * growth_pct / 100;
-    let mut grown = 0usize;
-    let mut n = 0usize;
-    let mut per_tier: Vec<usize> = Vec::new();
-    let mut kept: HashMap<String, Func> = HashMap::default();
-    let mut small: HashMap<String, Func> = HashMap::default();
-    let mut stopped_by_growth = false;
-    // One tier per callee size, from just above the trivial leaves up: when
-    // the growth guard stops the phase, it stops at a size boundary.
-    let tiers: Vec<usize> = (MAX_TRIVIAL_INSTS + 1..=MAX_CALLEE_INSTS).collect();
-    'tiers: for &tier in tiers.iter() {
-        let at_start = n;
-        for ci in 0..nf {
-            {
-                let c = &m.funcs[ci];
-                if c.constant_time || !c.secret.is_empty() {
-                    continue;
-                }
-            }
-            let caller_rec = cg.self_recursive(ci);
-            if caller_rec && (rec_mode == 0 || (rec_mode == 1 && tier > REC_CALLER_TIER)) {
-                continue;
-            }
-            // Positions, not block numbers: see `Session`.
-            let mut start = 0usize;
-            let mut session: Option<Session> = None;
-            loop {
-                // the budget first: running out of it decides whether the heat phase follows
-                if n >= budget || grown >= max_growth || !reach.may_have_site(ci, tier) {
-                    break;
-                }
-                let caller = &m.funcs[ci];
-                if session.is_none() {
-                    session = Session::open(caller);
-                }
-                let Some(session) = session.as_mut().filter(|s| s.insts() <= MAX_CALLER_INSTS) else { break };
-                let mut site: Option<(usize, usize, usize)> = None;
-                'scan: for (at, &bi) in session.order().iter().enumerate().skip(start) {
-                    for (ii, inst) in caller.blocks[bi as usize].insts.iter().enumerate() {
-                        let (name, args) = match &inst.op {
-                            Op::Call { name, args } => (name, args),
-                            _ => continue,
-                        };
-                        let gi = match idx.get(name) {
-                            Some(&g) => g,
-                            None => continue,
-                        };
-                        if gi == ci {
-                            continue;
-                        }
-                        if !reach.fits(gi, tier) {
-                            continue;
-                        }
-                        let callee = &m.funcs[gi];
-                        if callee.params.len() != args.len() {
-                            continue;
-                        }
-                        if inst.dst.is_some() && callee.ret == FTy::Void {
-                            continue;
-                        }
-                        // Mode 1: into a recursive caller only bodies that
-                        // leave no frame slot behind (one block, no alloca).
-                        if caller_rec
-                            && rec_mode == 1
-                            && !(callee.blocks.len() == 1
-                                && !callee.blocks[0]
-                                    .insts
-                                    .iter()
-                                    .any(|i| matches!(i.op, Op::Alloca { .. })))
-                        {
-                            continue;
-                        }
-                        if cg.calls_back(gi, ci) || cg.self_recursive(gi) {
-                            continue;
-                        }
-                        site = Some((at, ii, gi));
-                        break 'scan;
-                    }
-                }
-                match site {
-                    Some((at, ii, gi)) => {
-                        if dbg && std::env::var_os("FIRNC_INLINE_DEBUG").is_some() {
-                            eprintln!(
-                                "inline: {} <- {} ({} insts, {} blocks, tier {})",
-                                m.funcs[ci].name,
-                                m.funcs[gi].name,
-                                m.funcs[gi].inst_count(),
-                                m.funcs[gi].blocks.len(),
-                                tier
-                            );
-                        }
-                        grown += m.funcs[gi].inst_count();
-                        // ROUND TK2 (r136): keep the recursive caller as it
-                        // was before its first embedding of this phase.
-                        if caller_rec && rec_mode >= 2 && !kept.contains_key(&m.funcs[ci].name) {
-                            kept.insert(m.funcs[ci].name.clone(), m.funcs[ci].clone());
-                        }
-                        session.embed(m, ci, at, ii, gi);
-                        reach.embedded(ci, gi);
-                        changed.push(ci);
-                        n += 1;
-                        start = at;
-                    }
-                    None => {
-                        // mode 1 refuses by the body of the callee, which may change
-                        if rec_mode != 1 {
-                            reach.exhausted(ci, tier);
-                        }
-                        break;
-                    }
-                }
-            }
-            if session.is_some_and(|s| s.close(&mut m.funcs[ci])) {
-                reach.resized(m, ci);
-            }
-            if n >= budget || grown >= max_growth {
-                per_tier.push(n - at_start);
-                stopped_by_growth = n < budget;
-                break 'tiers;
-            }
-        }
-        per_tier.push(n - at_start);
-        // ROUND TK2 (r136): after the last small tier, the recursive callers
-        // that took something so far are snapshot as the middle version
-        // (small bodies only).
-        if rec_mode >= 2 && tier == REC_CALLER_TIER {
-            for name in kept.keys() {
-                if let Some(&ci) = idx.get(name) {
-                    small.insert(name.clone(), m.funcs[ci].clone());
-                }
-            }
-        }
-    }
-    let mut heat_sites = 0usize;
-    let mut heat_copied = 0usize;
-    let mut heat_threshold = 0.0f64;
-    if stopped_by_growth && heat_pct > 0 {
-        let mut ctx = crate::inline_heat::HeatContext {
-            idx: &idx,
-            cg: &cg,
-            kept: &mut kept,
-            rec_mode,
-            max_sites: budget - n,
-            max_copied: base * heat_pct / 100,
-        };
-        let r = crate::inline_heat::run(m, &mut ctx, changed);
-        heat_sites = r.sites;
-        heat_copied = r.copied;
-        heat_threshold = r.threshold;
-        n += r.sites;
-    }
-    if dbg {
-        eprintln!(
-            "inline-by-size: {} sites, tiers {:?} -> {:?}, module {} insts, +{} copied (guard {}), heat {} sites +{} copied (threshold {:.3}), {} recursive callers kept for the frame budget",
-            n, tiers, per_tier, base, grown, max_growth, heat_sites, heat_copied, heat_threshold, kept.len()
-        );
-    }
-    rec_originals_put(kept);
-    rec_small_put(small);
-    n
-}
-
 /// Embeds as long as the heuristic allows. Yields the number of embedded
 /// calls.
-pub fn inline_module(m: &mut Module) -> usize {
-    inline_module_inner(m, false)
+#[cfg(test)]
+fn inline_module(m: &mut Module) -> usize {
+    inline_module_tracked(m).0
 }
 
+/// The first round: every trivial leaf, then what the size rule gives each
+/// caller. Returns the embeddings and the callers that received one.
 pub fn inline_module_tracked(m: &mut Module) -> (usize, Vec<usize>) {
     let mut changed = Vec::new();
-    let n = inline_module_track(m, false, &mut changed);
-    changed.sort();
+    let mut n = 0usize;
+    if std::env::var_os("FIRNC_NO_TRIVIAL").is_none() {
+        n += inline_trivial_leaves(m, std::env::var_os("FIRNC_INLINE_DEBUG").is_some(), &mut changed);
+    }
+    let budget = Budget {
+        floor: env_usize("FIRNC_INLINE_FLOOR", SIZE_BUDGET_FLOOR),
+        percent: env_usize("FIRNC_INLINE_PCT", SIZE_BUDGET_PERCENT),
+        loop_extra: env_usize("FIRNC_INLINE_LOOP", SIZE_BUDGET_LOOP_EXTRA),
+    };
+    // The frame budget is decided in codegen_x86 and only the x86-64 frames
+    // share slots by lifetime: elsewhere a recursive caller takes nothing.
+    let rec_default = usize::from(crate::target::x86_64_machine());
+    let recursive_callers = env_usize("FIRNC_INLINE_REC", rec_default) != 0;
+    let (embedded, callers) = crate::inline_local::run(m, Policy::Size { budget, recursive_callers });
+    n += embedded;
+    changed.extend(callers);
+    changed.sort_unstable();
     changed.dedup();
     (n, changed)
 }
 
 /// TEMPO 15 -- the SECOND round, after every function has been optimized
-/// again, restricted to call sites inside loops and to callees that call
-/// nothing (`find_site_x`, `hot_only`). Unrestricted it cost too much:
-/// `bin/firnc1.fi` +17 % `.text` and ~70 % compile time (measured). The first round works caller by caller in module order, not bottom
-/// up: `mp3__scale_pcm4` (31 instructions optimized) first received three
-/// copies of `bcast` and was then, UNoptimized, 55 instructions -- above the
-/// bound -- when `synth` asked for it. After the clean-up it is small again,
-/// and this round embeds it. Returns the number of embeddings and the
-/// callers that received one (only those need optimizing again).
+/// again: leaves at call sites inside loops. A body that was above the size
+/// bound before the clean-up (`mp3__scale_pcm4` after three copies of
+/// `bcast`) is small now. Returns the number of embeddings and the callers
+/// that received one (only those need optimizing again).
 pub fn inline_module_again(m: &mut Module) -> (usize, Vec<usize>) {
-    let mut changed = Vec::new();
-    let n = inline_module_track_x(m, false, true, &mut changed);
-    changed.sort();
-    changed.dedup();
-    (n, changed)
-}
-
-fn inline_module_inner(m: &mut Module, requested_only: bool) -> usize {
-    let mut changed = Vec::new();
-    inline_module_track(m, requested_only, &mut changed)
-}
-
-fn inline_module_track(m: &mut Module, requested_only: bool, changed: &mut Vec<usize>) -> usize {
-    inline_module_track_x(m, requested_only, false, changed)
-}
-
-fn inline_module_track_x(
-    m: &mut Module,
-    requested_only: bool,
-    hot_only: bool,
-    changed: &mut Vec<usize>,
-) -> usize {
-    let mut n = 0usize;
-    let dbg = std::env::var("FIRNC_INLINE_DEBUG").is_ok();
-    // Phase 1 of the first round: trivial leaves, outside the budget (not
-    // under the default level, which embeds only what carries `#[inline]`).
-    let trivial_done = if !hot_only && !requested_only && std::env::var_os("FIRNC_NO_TRIVIAL").is_none() {
-        let t = inline_trivial_leaves(m, dbg, changed);
-        if dbg {
-            eprintln!("inline: {} trivial leaf sites", t);
-        }
-        t
-    } else {
-        0
-    };
-    n += trivial_done;
-    // Phase 2: the size-ordered embedding (`inline_by_size`); the first-come
-    // loop below then mops up what is left (explicit `#[inline]` requests of
-    // bodies above the size bound, sites that only appeared through earlier
-    // embeddings) with its own budget.
-    let size_done = if !hot_only && !requested_only && std::env::var_os("FIRNC_INLINE_OLD").is_none() {
-        inline_by_size(m, dbg, changed)
-    } else {
-        0
-    };
-    n += size_done;
-    // the second round only embeds leaves: small bodies without any call
-    let leaves: Option<HashSet<String>> = if hot_only {
-        Some(
-            m.funcs
-                .iter()
-                .filter(|g| {
-                    inlinable(g)
-                        && !g.blocks.iter().any(|b| {
-                            b.insts.iter().any(|i| {
-                                matches!(i.op, Op::Call { .. } | Op::CallIndirect { .. } | Op::Syscall { .. })
-                            })
-                        })
-                })
-                .map(|g| g.name.clone())
-                .collect(),
-        )
-    } else {
-        None
-    };
-    // Determined once: it hangs off the body of the callee only, which never
-    // changes through embeddings (only the caller is mutated).
-    // A leaf calls nothing and cannot recurse -- the second round embeds
-    // leaves only and skips this walk over the whole call graph (it was the
-    // bigger half of that round's cost on `bin/firnc1.fi`).
-    let idx = name_index(m);
-    let cg = CallGraph::new(m, &idx);
-    let self_rec: Vec<bool> = if hot_only {
-        vec![false; m.funcs.len()]
-    } else {
-        self_recursive_all(&cg, m.funcs.len())
-    };
-    // TEMPO 15: an embedding changes the CALLER only, so a caller that had
-    // no site left keeps having none -- the scan stays at `ci` until it is
-    // exhausted instead of starting again at function 0 after every
-    // embedding. Same result, but linear instead of quadratic in the number
-    // of embeddings (measured on `bin/firnc1.fi` with the bound lifted: the
-    // restart made it run for minutes).
-    let mut start = 0usize;
-    let mut budgeted = 0usize;
-    let nf = m.funcs.len();
-    let nthreads = crate::parfn::threads();
-    let parallel = nthreads > 1 && nf >= 128;
-    let mut cache: Vec<Option<Option<(usize, usize, usize)>>> = Vec::new();
-    let mut callers_of: Vec<Vec<usize>> = Vec::new();
-    if parallel {
-        let all: Vec<usize> = (0..nf).collect();
-        let shared: &Module = m;
-        let ctx = crate::target::state();
-        cache = crate::parfn::map_slice_with(nthreads, &all, |&ci| {
-            crate::target::set_state(ctx);
-            Some(find_site_x(shared, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, 0, &cg))
-        });
-        callers_of = cg.callers();
-    }
-    let mut resume: Vec<usize> = vec![0; nf];
-    'outer: loop {
-        for ci in start..m.funcs.len() {
-            let found = if parallel {
-                match cache[ci] {
-                    Some(r) => r,
-                    None => {
-                        let r = find_site_x(m, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, resume[ci], &cg);
-                        cache[ci] = Some(r);
-                        r
-                    }
-                }
-            } else {
-                find_site_x(m, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, 0, &cg)
-            };
-            if let Some((bi, ii, gi)) = found {
-                if parallel {
-                    cache[ci] = None;
-                    resume[ci] = if hot_only { 0 } else { bi };
-                    for &cj in &callers_of[ci] {
-                        if cj > ci {
-                            cache[cj] = None;
-                            resume[cj] = 0;
-                        }
-                    }
-                }
-                if dbg {
-                    eprintln!("inline: {} <- {} ({} insts, {} blocks)",
-                        m.funcs[ci].name, m.funcs[gi].name,
-                        m.funcs[gi].inst_count(), m.funcs[gi].blocks.len());
-                }
-                let requested = m.funcs[gi].inline_hint == Some(true);
-                inline_one(m, ci, bi, ii, gi);
-                changed.push(ci);
-                n += 1;
-                if !requested {
-                    budgeted += 1;
-                    if budgeted >= max_inlines() {
-                        break 'outer;
-                    }
-                }
-                start = ci;
-                continue 'outer;
-            }
-        }
-        break;
-    }
-    n
+    let allowance = env_usize("FIRNC_INLINE_HOT", HOT_LEAF_ALLOWANCE);
+    crate::inline_local::run(m, Policy::HotLeaves { allowance })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fir::{BinOp, CmpOp, Term};
 
@@ -1875,7 +1375,7 @@ mod tests {
 
     /// A straight-line function of `n` instructions (`n` adds of the
     /// parameter), one block, no calls: a leaf of a size we choose.
-    fn chain_fn(name: &str, n: usize) -> Func {
+    pub(crate) fn chain_fn(name: &str, n: usize) -> Func {
         let mut g = Func::new(name, vec![FTy::I32], FTy::I32);
         let mut v: Val = 0;
         for _ in 0..n {
@@ -1886,7 +1386,7 @@ mod tests {
     }
 
     /// A caller that calls each of `callees` once per entry, in order.
-    fn caller_of(name: &str, callees: &[&str]) -> Func {
+    pub(crate) fn caller_of(name: &str, callees: &[&str]) -> Func {
         let mut f = Func::new(name, vec![], FTy::I32);
         let mut acc = f.push(0, FTy::I32, Op::Const(1));
         for c in callees {
@@ -1896,14 +1396,14 @@ mod tests {
         f
     }
 
-    fn calls_to_func(f: &Func, callee: &str) -> usize {
+    pub(crate) fn calls_to_func(f: &Func, callee: &str) -> usize {
         f.blocks
             .iter()
             .map(|b| b.insts.iter().filter(|i| matches!(&i.op, Op::Call { name, .. } if name == callee)).count())
             .sum()
     }
 
-    fn calls_to(m: &Module, caller: &str, callee: &str) -> usize {
+    pub(crate) fn calls_to(m: &Module, caller: &str, callee: &str) -> usize {
         calls_to_func(m.funcs.iter().find(|f| f.name == caller).expect("caller"), callee)
     }
 
@@ -1951,136 +1451,11 @@ mod tests {
     }
 
     #[test]
-    fn size_ordered_phase_takes_the_smallest_bodies_first() {
-        // budget of ONE site: the 8 instruction body must win against the 30
-        // instruction body although the big one is called first.
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("big", 30));
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("user", &["big", "small"]));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1, 100, 0, 0);
-        assert_eq!(n, 1);
-        assert_eq!(calls_to(&m, "user", "small"), 0);
-        assert_eq!(calls_to(&m, "user", "big"), 1);
-        assert_eq!(changed, vec![2]);
-    }
-
-    #[test]
-    fn size_ordered_phase_stops_at_the_growth_guard() {
-        // The guard is a percentage of the module size before the phase: a
-        // module of 1 203 instructions (8 + 5 + a filler of 1 190) at 1 % lets
-        // 12 instructions be copied. The guard is checked BEFORE each
-        // embedding: 8 copied < 12 embeds a second one, 16 >= 12 stops.
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("user", &["small", "small", "small", "small"]));
-        m.funcs.push(chain_fn("filler", 1190));
-        assert_eq!(m.inst_count(), 1203);
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 1, 0, 0);
-        assert_eq!(n, 2);
-        assert_eq!(calls_to(&m, "user", "small"), 2);
-    }
-
-    #[test]
-    fn heat_phase_spends_the_extra_budget_after_the_growth_guard() {
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("user", &["small", "small", "small", "small"]));
-        m.funcs.push(chain_fn("filler", 1190));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 1, 100, 0);
-        assert_eq!(n, 4);
-        assert_eq!(calls_to(&m, "user", "small"), 0);
-    }
-
-    #[test]
-    fn heat_phase_respects_its_own_budget() {
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("user", &["small"; 8]));
-        m.funcs.push(chain_fn("filler", 1190));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 1, 1, 0);
-        assert_eq!(n, 4);
-        assert_eq!(calls_to(&m, "user", "small"), 4);
-    }
-
-    #[test]
-    fn size_ordered_phase_gives_a_recursive_caller_nothing() {
-        // `rec` calls itself and a small body: its frame must not grow, so
-        // the small body stays a call (the trivial-leaf phase is separate).
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("rec", &["small", "rec"]));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 100, 0, 0);
-        assert_eq!(n, 0);
-        assert_eq!(calls_to(&m, "rec", "small"), 1);
-    }
-
-    /// The tables of the frame budget are process wide, so the tests that
-    /// use them take turns.
-    static REC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn size_ordered_phase_keeps_the_original_of_a_recursive_caller() {
-        // mode 2: `rec` takes the small body, and its body as it was before is
-        // kept for the frame budget; the middle version (after the small
-        // tiers) is kept too because the body is below REC_CALLER_TIER.
-        let _guard = REC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = rec_originals_take();
-        let _ = rec_small_take();
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("rec_k", &["small", "rec_k"]));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 100, 0, 2);
-        assert_eq!(n, 1);
-        assert_eq!(calls_to(&m, "rec_k", "small"), 0);
-        let kept = rec_originals_take();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(calls_to_func(&kept["rec_k"], "small"), 1, "the original still calls the body");
-        let mid = rec_small_take();
-        assert_eq!(mid.len(), 1);
-        assert_eq!(calls_to_func(&mid["rec_k"], "small"), 0, "the middle version has the small body in");
-    }
-
-    #[test]
-    fn size_ordered_phase_mode_one_takes_only_one_block_bodies() {
-        let _guard = REC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = rec_originals_take();
-        let _ = rec_small_take();
-        let mut m = Module::new();
-        m.funcs.push(chain_fn("small", 8));
-        m.funcs.push(caller_of("rec_1", &["small", "rec_1"]));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 100, 0, 1);
-        // `chain_fn` is a single block without an alloca: taken, and nothing
-        // is kept in mode 1
-        assert_eq!(n, 1);
-        assert!(rec_originals_take().is_empty());
-        assert!(rec_small_take().is_empty());
-    }
-
-    #[test]
     fn the_frame_budget_is_sixty_four_octets_or_an_eighth() {
         assert!(rec_frame_within_budget(112, 112));
         assert!(rec_frame_within_budget(176, 112)); // 112 + 64
         assert!(!rec_frame_within_budget(177, 112));
         assert!(rec_frame_within_budget(1_150, 1_024)); // 1_024 + 128
         assert!(!rec_frame_within_budget(1_153, 1_024));
-    }
-
-    #[test]
-    fn size_ordered_phase_leaves_recursion_alone() {
-        // the callee reaches the caller again: embedding would unroll a level
-        let mut m = Module::new();
-        m.funcs.push(caller_of("a", &["b"]));
-        m.funcs.push(caller_of("b", &["a"]));
-        let mut changed = Vec::new();
-        let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 100, 0, 0);
-        assert_eq!(n, 0);
     }
 }

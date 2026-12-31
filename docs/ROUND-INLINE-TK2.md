@@ -28,22 +28,20 @@ recursive function pays every octet of frame growth once per recursion level.
    no calls, no allocas, at most `MAX_TRIVIAL_INSTS = 6` instructions. A leaf
    cannot reach any caller (no recursion check) and its body is never bigger
    than the call sequence it replaces.
-2. **The size-ordered phase** (`inline_by_size`). One pass per callee size, 7 to
-   40; in each pass every caller embeds every eligible site of that size. The
-   smallest bodies (where the call costs as much as the body) come first. Budget
-   `MAX_PRIO_INLINES = 200 000` sites and a growth guard of
-   `MAX_GROWTH_PCT = 40` per cent of the module (when it stops the phase it
-   stops at a size boundary: everything smaller is in). The call graph is built
-   once with an index and memoised reachability.
-3. **The first-come loop** as before, for what is left (explicit `#[inline]`
-   requests above the size bound, sites that only appeared through earlier
-   embeddings), with its own budget.
+2. **The size rule, per caller** (`inline_local.rs`, since 31.12.2026). Every
+   function embeds the smallest eligible bodies first until it has copied in
+   `max(64, own size * 60 %)` instructions; call sites in a loop may use 150
+   more. `#[inline]` bodies are outside of the budget. The bodies are taken as
+   they were before the round, so the result of one caller depends on nothing
+   but itself and what it reaches: no module order, no shared budget, and the
+   callers are worked on in parallel. It replaced the module-wide tiers, the
+   growth guard, the heat phase and the first-come loop.
+3. **Hot leaves** (second round, after the clean-up) and **requested only**
+   (`dev-fast`) are the same per caller walk with another `Policy`.
 
-Knobs (A/B and measuring): `FIRNC_NO_TRIVIAL=1`, `FIRNC_INLINE_OLD=1` (skip
-phase 2), `FIRNC_INLINE_BUDGET=<n>`, `FIRNC_INLINE_GROWTH=<percent>` (a smaller
-guard such as 10 or 20 builds faster and keeps most of the gain),
-`FIRNC_INLINE_STATS=1` (numbers per tier and the frame budget decisions),
-`FIRNC_INLINE_REC=0|1|2` (below).
+Knobs (A/B and measuring): `FIRNC_NO_TRIVIAL=1`, `FIRNC_INLINE_FLOOR=<n>`,
+`FIRNC_INLINE_PCT=<percent>`, `FIRNC_INLINE_LOOP=<n>`, `FIRNC_INLINE_HOT=<n>`, `FIRNC_INLINE_REC=0|1`
+(below).
 
 ## Recursive callers and the frame budget
 
@@ -58,7 +56,7 @@ the regexp backtracker's frame grew from 7.8 to 10.5 KiB and `/(a|b)*c/` over
   sharing; a value that lives in a caller-saved register across a call keeps a
   slot of its own (`call_saves`); a function with a `v128` value keeps the old
   layout. `FIRN_RA_COMPACT=0` gives the old layout.
-* **The frame budget** (`FIRNC_INLINE_REC=2`, the default on x86-64). A
+* **The frame budget** (`FIRNC_INLINE_REC=1`, the default on x86-64). A
   recursive caller takes the same sites as everybody else. Its body as it was
   before is kept (`REC_ORIGINALS`), and so is a middle version with the small
   bodies only (`REC_SMALL`); both go through the optimiser and phi
@@ -67,8 +65,7 @@ the regexp backtracker's frame grew from 7.8 to 10.5 KiB and `/(a|b)*c/` over
   embedded body only if its frame is at most `max(64, kept / 8)` octets larger
   than the kept one; otherwise the middle version under the same rule;
   otherwise the function goes out as it was. `FIRNC_INLINE_REC=0` is round INLGZ
-  (nothing into recursive callers), `=1` embeds one-block bodies up to ten
-  instructions.
+  (nothing into recursive callers).
 
 On aarch64 and for the browser target the budget is not used
 (`FIRNC_INLINE_REC` defaults to 0 there): the A64 allocator has its own,

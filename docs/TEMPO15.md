@@ -43,7 +43,8 @@ all general, none of them specific to the decoder.
    the MP3 functions were reached, and the first round is not bottom-up --
    `scale_pcm4` got three copies of `bcast` first and was then, unoptimized,
    above the size bound when `synth` asked for it. `FIRN_NO_INLINE2=1`,
-   `FIRN_MAX_INLINES=<n>`.
+   `FIRN_MAX_INLINES=<n>` (both rounds are per caller since 31.12.2026,
+   see `ROUND-INLINE-TK2.md`; that knob is gone).
 4. **`licm`/`cse`/`dce` and constants.** Loads from an IMMUTABLE `static`
    (`.rodata`, `statics::rodata_size`) are loop invariant and cannot fault
    inside the object: `licm` moves them, `cse` merges them. `licm` also
