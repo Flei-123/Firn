@@ -56,6 +56,8 @@ ERLAUBT = {'lang', 'kernel', 'start', 'core', 'min', 'max', 'lib', 'bin', 'src',
            'grab',
            # R602: English words in path names (kerning, fall damage, version, altered ground, art).
            'kern', 'fall', 'vers', 'alter', 'art',
+           # `rot` = rotation (lib/mc/gen/structure/st_rot.fi).
+           'rot',
            # English "element" (Vec element tests under tests/stable).
            'element'}
 # Runde 65: englische GANZE Woerter, in denen ein deutsches Morphem als
