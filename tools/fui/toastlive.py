@@ -25,8 +25,8 @@ def shot():
     return live.xlive.capture(live.disp, live.proof, "toast-probe")
 
 
-def await_screen(name, pred):
-    img, _ = live.xlive.wait_until(shot, pred, None, 20.0, 5.0)
+def await_screen(name, pred, hold=2):
+    img, _ = live.xlive.wait_until(shot, pred, None, 20.0, 5.0, hold)
     img.save(os.path.join(live.proof, name + ".png"))
     return img
 
@@ -112,7 +112,8 @@ G = await_screen("toast-6-empty", lambda i: live.diff(A, i, left) < 50)
 chk("dismissed toasts leave no window behind", live.diff(A, G, left) < 50)
 
 xdo("key", "t")
-H = await_screen("toast-7-brief", lambda i: live.diff(A, i, left) > 500)
+# one capture proves it: on a loaded machine a second one may come after the toast has left
+H = await_screen("toast-7-brief", lambda i: live.diff(A, i, left) > 500, hold=1)
 chk("a timed toast appears", live.diff(A, H, left) > 500)
 I = await_screen("toast-8-timed-out", lambda i: live.diff(A, i, left) < 50)
 chk("... and goes by itself", live.diff(A, I, left) < 50)
