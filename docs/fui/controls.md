@@ -489,7 +489,7 @@ A virtual list: only visible rows are built, for thousands of rows.
 app.vlist_new(a, "Rows", 300, 200, 1000, fill_row, 0 as u64)
 ```
 
-Related: `app.vlist_model`, `app.vlist_set_count`, `app.vlist_changed`, `app.vlist_selected`, `app.vlist_select`, `app.vlist_set_row_pt`, `app.vlist_set_bar_pt`, `app.vlist_tap_rel_x`, `app.vlist_on_pick`, `app.vlist_on_activate`, `app.vlist_on_long`, `app.vlist_on_sort`, `app.vlist_moving`, `app.vlist_forget_click`
+Related: `app.vlist_model`, `app.vlist_set_count`, `app.vlist_changed`, `app.vlist_selected`, `app.vlist_select`, `app.vlist_set_row_pt`, `app.vlist_set_bar_pt`, `app.vlist_tap_rel_x`, `app.vlist_on_pick`, `app.vlist_on_activate`, `app.vlist_on_long`, `app.vlist_on_sort`, `app.vlist_moving`, `app.tick_flings`, `app.vlist_forget_click`
 
 ### `appctl.table`
 

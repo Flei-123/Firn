@@ -52,6 +52,10 @@ POINTERS AND GESTURES. `on(a, node, kinds, handler)` lets `handler` hear the eve
 
 true while a list is still running out (a fling, a wheel tween): the window has to paint again
 
+### `fn tick_flings(a: *mut App, now: i64) -> bool`
+
+Run-outs are advanced by the window timer, never by the paint: a widget that is covered (on-screen keyboard) or scrolled away is not painted and would otherwise stay "moving" for ever. True = something moved, paint again.
+
 ### `fn set_extra_wake(a: *mut App, ud: u64, tick: fn(u64, i64) -> bool, wait: fn(u64, i64) -> i64)`
 
 a63: register an extra timer (after the window exists). The window repaints when `tick` says so and wakes every `wait` ms. The same `tick` again replaces its entry; up to WAKES_MAX run side by side.
