@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/piston/pn_resolve.fi -- which blocks a piston moves and breaks (vanilla PistonStructureResolver). The
+// order of the two lists is the order of the block updates afterwards.
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { Cell, Plan, plan_new, resolve, pushable, PUSH_LIMIT }
+
+const PUSH_LIMIT: usize = 12
+const MAX_DESTROY: usize = 64
+
+struct Cell {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+struct Plan {
+    push: [Cell; 12],
+    npush: usize,
+    destroy: [Cell; 64],
+    ndestroy: usize,
+    piston: Cell,
+    dir: i32,
+}
+
+fn plan_new(x: i32, y: i32, z: i32, dir: i32) -> Plan {
+    let c: Cell = Cell { x: 0, y: 0, z: 0 }
+    return Plan { push: [c; 12], npush: 0, destroy: [c; 64], ndestroy: 0, piston: Cell { x: x, y: y, z: z }, dir: dir }
+}
+
+fn step(c: Cell, d: i32, n: i32) -> Cell {
+    return Cell { x: c.x + n * rs_dir.dir_dx(d), y: c.y + n * rs_dir.dir_dy(d), z: c.z + n * rs_dir.dir_dz(d) }
+}
+
+fn state_of(rs: *mut rs_core.Rs, c: Cell) -> i32 { return bk_query.state_at(rs, c.x, c.y, c.z) }
+
+fn anchored(rs: *mut rs_core.Rs, state: i32) -> bool {
+    return bk_query.is_named(rs, state, "obsidian") || bk_query.is_named(rs, state, "crying_obsidian") ||
+    bk_query.is_named(rs, state, "respawn_anchor") || bk_query.is_named(rs, state, "reinforced_deepslate")
+}
+
+// Vanilla PistonBaseBlock.isPushable: `dir` is the way of the movement, `from` the side the push comes from.
+fn pushable(rs: *mut rs_core.Rs, c: Cell, dir: i32, may_break: bool, from: i32) -> bool {
+    var min: i32 = 0
+    var max: i32 = 0
+    unsafe {
+        min = (*rs).min_y
+        max = (*rs).max_y
+    }
+    if c.y < min || c.y >= max { return false }
+    let state: i32 = state_of(rs, c)
+    if bk_query.is_air(rs, state) { return true }
+    if anchored(rs, state) || (dir == rs_dir.DOWN && c.y == min) || (dir == rs_dir.UP && c.y == max - 1) { return false }
+    if bk_query.family(rs, state) == mc_bfamily.FAM_PISTON_BASE {
+        if bk_query.flag_of(rs, state, "extended") { return false }
+    } else {
+        var reaction: i32 = 0
+        unsafe {
+            if mc_bdata.bd_hardness(&(*rs).facts, bk_query.block_of(rs, state)) < 0.0 { return false }
+            reaction = mc_bdata.bd_push(&(*rs).facts, state)
+        }
+        if reaction == mc_bdata.PUSH_BLOCK { return false }
+        if reaction == mc_bdata.PUSH_DESTROY { return may_break }
+        if reaction == mc_bdata.PUSH_ONLY { return dir == from }
+    }
+    return !bk_query.has_flag(rs, state, mc_bdata.BF_BLOCK_ENTITY)
+}
+
+fn breaks(rs: *mut rs_core.Rs, state: i32) -> bool {
+    unsafe { return mc_bdata.bd_push(&(*rs).facts, state) == mc_bdata.PUSH_DESTROY }
+}
+
+fn sticky(rs: *mut rs_core.Rs, state: i32) -> bool {
+    let f: i32 = bk_query.family(rs, state)
+    return f == mc_bfamily.FAM_SLIME || f == mc_bfamily.FAM_HONEY
+}
+
+// Slime and honey do not hold each other.
+fn holds(rs: *mut rs_core.Rs, a: i32, b: i32) -> bool {
+    if sticky(rs, a) && sticky(rs, b) { return bk_query.family(rs, a) == bk_query.family(rs, b) }
+    return sticky(rs, a) || sticky(rs, b)
+}
+
+fn index_of(p: *mut Plan, c: Cell) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < (*p).npush {
+            let o: Cell = (*p).push[i]
+            if o.x == c.x && o.y == c.y && o.z == c.z { return i as i32 }
+            i += 1
+        }
+    }
+    return 0 - 1
+}
+
+fn append(p: *mut Plan, c: Cell) {
+    unsafe {
+        (*p).push[(*p).npush] = c
+        (*p).npush = (*p).npush + 1
+    }
+}
+
+fn is_piston(p: *mut Plan, c: Cell) -> bool {
+    unsafe { return (*p).piston.x == c.x && (*p).piston.y == c.y && (*p).piston.z == c.z }
+}
+
+// Sticky blocks drag what hangs behind them; returns the length of the dragged run including `from`, 0 when too long.
+fn run_behind(rs: *mut rs_core.Rs, p: *mut Plan, from: Cell, state: i32) -> i32 {
+    var dir: i32 = 0
+    var taken: usize = 0
+    unsafe {
+        dir = (*p).dir
+        taken = (*p).npush
+    }
+    var n: i32 = 1
+    var last: i32 = state
+    while sticky(rs, last) {
+        let back: Cell = step(from, rs_dir.dir_opposite(dir), n)
+        let next: i32 = state_of(rs, back)
+        if bk_query.is_air(rs, next) || !holds(rs, last, next) || !pushable(rs, back, dir, false, rs_dir.dir_opposite(dir)) || is_piston(p, back) { break }
+        n += 1
+        if n as usize + taken > PUSH_LIMIT { return 0 }
+        last = next
+    }
+    return n
+}
+
+// The last `count` entries ran into the block at `hit`: they go in front of it.
+fn reorder(p: *mut Plan, count: usize, hit: usize) {
+    unsafe {
+        var old: [Cell; 12] = (*p).push
+        let n: usize = (*p).npush
+        var at: usize = hit
+        var i: usize = n - count
+        while i < n {
+            (*p).push[at] = old[i]
+            at += 1
+            i += 1
+        }
+        i = hit
+        while i < n - count {
+            (*p).push[at] = old[i]
+            at += 1
+            i += 1
+        }
+    }
+}
+
+fn branches_of(rs: *mut rs_core.Rs, p: *mut Plan, upto: usize) -> bool {
+    var i: usize = 0
+    while i < upto {
+        var c: Cell = Cell { x: 0, y: 0, z: 0 }
+        unsafe { c = (*p).push[i] }
+        if sticky(rs, state_of(rs, c)) && !add_branches(rs, p, c) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Extends the list forward until it meets air, a block that breaks or one of its own entries.
+fn add_ahead(rs: *mut rs_core.Rs, p: *mut Plan, from: Cell, taken: usize) -> bool {
+    var dir: i32 = 0
+    unsafe { dir = (*p).dir }
+    var added: usize = taken
+    var n: i32 = 1
+    while true {
+        let c: Cell = step(from, dir, n)
+        let hit: i32 = index_of(p, c)
+        if hit >= 0 {
+            reorder(p, added, hit as usize)
+            return branches_of(rs, p, hit as usize + added + 1)
+        }
+        let state: i32 = state_of(rs, c)
+        if bk_query.is_air(rs, state) { return true }
+        if !pushable(rs, c, dir, true, dir) || is_piston(p, c) { return false }
+        unsafe {
+            if breaks(rs, state) {
+                if (*p).ndestroy >= MAX_DESTROY { return false }
+                (*p).destroy[(*p).ndestroy] = c
+                (*p).ndestroy = (*p).ndestroy + 1
+                return true
+            }
+            if (*p).npush >= PUSH_LIMIT { return false }
+        }
+        append(p, c)
+        added += 1
+        n += 1
+    }
+    return true
+}
+
+fn add_line(rs: *mut rs_core.Rs, p: *mut Plan, from: Cell, side: i32) -> bool {
+    var dir: i32 = 0
+    var taken: usize = 0
+    unsafe {
+        dir = (*p).dir
+        taken = (*p).npush
+    }
+    let state: i32 = state_of(rs, from)
+    if bk_query.is_air(rs, state) || !pushable(rs, from, dir, false, side) || is_piston(p, from) || index_of(p, from) >= 0 { return true }
+    if taken + 1 > PUSH_LIMIT { return false }
+    let n: i32 = run_behind(rs, p, from, state)
+    if n == 0 { return false }
+    var i: i32 = n - 1
+    while i >= 0 {
+        append(p, step(from, rs_dir.dir_opposite(dir), i))
+        i -= 1
+    }
+    return add_ahead(rs, p, from, n as usize)
+}
+
+// Vanilla Direction.values() order is down, up, north, south, west, east, the same as ours.
+fn add_branches(rs: *mut rs_core.Rs, p: *mut Plan, from: Cell) -> bool {
+    var dir: i32 = 0
+    unsafe { dir = (*p).dir }
+    let state: i32 = state_of(rs, from)
+    var d: i32 = 0
+    while d < 6 {
+        if d / 2 != dir / 2 {
+            let c: Cell = step(from, d, 1)
+            if holds(rs, state_of(rs, c), state) && !add_line(rs, p, c, d) { return false }
+        }
+        d += 1
+    }
+    return true
+}
+
+// `start` is the first cell to move; `from` is the side the piston faces.
+fn resolve(rs: *mut rs_core.Rs, p: *mut Plan, start: Cell, from: i32, extending: bool) -> bool {
+    var dir: i32 = 0
+    unsafe { dir = (*p).dir }
+    if !pushable(rs, start, dir, false, from) {
+        if !extending || !breaks(rs, state_of(rs, start)) { return false }
+        unsafe {
+            (*p).destroy[0] = start
+            (*p).ndestroy = 1
+        }
+        return true
+    }
+    if !add_line(rs, p, start, dir) { return false }
+    var i: usize = 0
+    while true {
+        var c: Cell = Cell { x: 0, y: 0, z: 0 }
+        unsafe {
+            if i >= (*p).npush { break }
+            c = (*p).push[i]
+        }
+        if sticky(rs, state_of(rs, c)) && !add_branches(rs, p, c) { return false }
+        i += 1
+    }
+    return true
+}

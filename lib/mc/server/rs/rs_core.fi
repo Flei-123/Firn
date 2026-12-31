@@ -6,6 +6,7 @@ import mc.mc_bdata
 import mc.mc_registry
 import mc.server.block.place.pl_ctx
 import mc.server.rs.rs_dir
+import mc.server.rs.rs_piston_state
 import mc.server.tick.tick_sched
 
 export {
@@ -15,7 +16,7 @@ export {
     rs_update_at, rs_update_except, rs_notify, rs_is_conductor, rs_schedule, rs_schedule_fluid, rs_random, rs_unit, rs_block_at, rs_facts_open, rs_break, rs_alias_suffix, rs_block_name_ends, rs_block_without_suffix, rs_pending, rs_will_tick_this_tick,
     rs_run_ticks,
     rs_comp_at, rs_alias, rs_shape_update, rs_use, rs_same_block, block_default_state, rs_register_family, rs_family_alias,
-    REPLACE_DEFAULT, REPLACE_NO, REPLACE_YES, AuxEntry, MAX_AUX, rs_settle_wires }
+    REPLACE_DEFAULT, REPLACE_NO, REPLACE_YES, AuxEntry, MAX_AUX, rs_settle_wires, rs_survives, rs_reshape }
 
 const TAG_NONE: i32 = 0
 const TAG_WIRE: i32 = 1
@@ -68,7 +69,6 @@ struct Comp {
     // Which neighbour changes make the state look again whether it survives (rs_watch), and vanilla's delay before it breaks.
     watch: fn(*mut Rs, i32) -> i32,
     break_delay: i32,
-    random_tick: fn(*mut Rs, i32, i32, i32, i32),
 }
 
 struct AuxEntry {
@@ -112,6 +112,17 @@ struct Rs {
     max_y: i32,
     nether: bool,
     seed: u64,
+    // Refreshed before every round of random ticks.
+    sky_darken: i32,
+    raining: bool,
+    vines_spread: bool,
+    // Horizontal direction the player using a block looks in.
+    user_facing: i32,
+    pistons: rs_piston_state.PistonState,
+    // A ripe sapling: position and state.
+    grow_tree: fn(*mut Rs, i32, i32, i32, i32),
+    // Random ticks by block family: blocks sharing one kind (flowers, saplings) grow differently.
+    random_ticks: [fn(*mut Rs, i32, i32, i32, i32); 256],
     aux: [AuxEntry; 128],
     naux: usize,
 }
@@ -138,7 +149,7 @@ fn nop_analog(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 { return 0 - 1 }
 fn comp_default(tag: i32) -> Comp {
     return Comp { tag: tag, conductor: false, source: false, neighbor_changed: nop_cb, tick: nop_cb, signal: nop_sig, direct: nop_sig,
         use_block: nop_use, placed: nop_cb, removed: nop_cb, place_state: nop_place, survives: nop_survives,
-        replaceable: nop_replaceable, placed_by: nop_cb, shape: nop_shape, watch: nop_watch, break_delay: 0, random_tick: nop_cb }
+        replaceable: nop_replaceable, placed_by: nop_cb, shape: nop_shape, watch: nop_watch, break_delay: 0 }
 }
 
 fn rs_new(reg: mc_registry.Registry) -> Rs {
@@ -152,7 +163,7 @@ fn rs_new(reg: mc_registry.Registry) -> Rs {
     let a: AuxEntry = AuxEntry { x: 0, y: 0, z: 0, val: 0 }
     return Rs { enabled: false, reg: reg, ctx: 0, world_get: nop_get, world_set: nop_set, column_top: nop_top, shapes: nop_shapes, kind_of: ko, nblocks: nb,
         comps: [comp_default(0); 160], ncomp: 0, wires_give_power: true, prev: 0, sched: tick_sched.sched_new(),
-        facts: mc_bdata.bdata_open(""), fluids: tick_sched.sched_new(), fluid_tick: nop_cb, fluid_shape: nop_shape, fluid_left: nop_left, event: nop_event, drop: nop_set, emptied: nop_cb, analog: nop_analog, fall: nop_set, min_y: 0, max_y: 256, nether: false, seed: 25214903917, aux: [a; 128], naux: 0 }
+        facts: mc_bdata.bdata_open(""), fluids: tick_sched.sched_new(), fluid_tick: nop_cb, fluid_shape: nop_shape, fluid_left: nop_left, event: nop_event, drop: nop_set, emptied: nop_cb, analog: nop_analog, fall: nop_set, min_y: 0, max_y: 256, nether: false, seed: 25214903917, sky_darken: 0, raining: false, vines_spread: true, user_facing: 2, pistons: rs_piston_state.piston_state_new(), grow_tree: nop_cb, random_ticks: [nop_cb; 256], aux: [a; 128], naux: 0 }
 }
 
 fn rs_free(rs: *mut Rs) {
@@ -477,6 +488,31 @@ fn rs_break(rs: *mut Rs, x: i32, y: i32, z: i32, drops: bool) {
         if drops { (*rs).drop((*rs).ctx, x, y, z, s) }
         let leave: fn(*mut Rs, i32) -> i32 = (*rs).fluid_left
         rs_set(rs, x, y, z, leave(rs, s), 3)
+    }
+}
+
+// Vanilla canSurvive of a state that may not stand there yet.
+fn rs_survives(rs: *mut Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let k: i32 = rs_kind_of_state(rs, state)
+    if k < 0 { return true }
+    unsafe {
+        let f: fn(*mut Rs, i32, i32, i32, i32) -> bool = (*rs).comps[k as usize].survives
+        return f(rs, x, y, z, state)
+    }
+}
+
+// Vanilla updateFromNeighbourShapes: a block that just arrived looks at all of its neighbours.
+fn rs_reshape(rs: *mut Rs, x: i32, y: i32, z: i32) {
+    var d: i32 = 0
+    while d < 6 {
+        let s: i32 = rs_get(rs, x, y, z)
+        let k: i32 = rs_kind_of_state(rs, s)
+        if k < 0 { return }
+        unsafe {
+            let f: fn(*mut Rs, i32, i32, i32, i32, i32) = (*rs).comps[k as usize].shape
+            f(rs, x, y, z, s, d)
+        }
+        d += 1
     }
 }
 

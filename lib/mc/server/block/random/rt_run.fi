@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/random/rt_run.fi -- vanilla ServerLevel.tickChunk for blocks: every loaded chunk near a player gets
+// randomTickSpeed random positions per 16^3 section.
+
+import std.rt
+import std.math
+import mc.mc_bdata
+import mc.server.block.random.rt_registry
+import mc.server.rs.rs_core
+import mc.server.sv_blocks
+import mc.server.sv_state
+import mc.server.vitals.gamerules
+import mc.server.vitals.world.daylight
+import mc.server.vitals.world.weather
+
+export { random_phase }
+
+// Vanilla: a chunk ticks when a player that is not spectating is within 128 blocks of its centre.
+const RANGE_BLOCKS: f64 = 128.0
+const RANGE_CHUNKS: i32 = 8
+const SPECTATOR: i32 = 3
+
+fn ticks_here(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    unsafe {
+        return (*s).used && (*s).joined && !(*s).closing && (*s).gamemode != SPECTATOR && sv_state.srv_dim(sv_state.srv_root(srv), s) == srv
+    }
+}
+
+fn in_range(s: *mut sv_state.Session, cx: i32, cz: i32) -> bool {
+    unsafe {
+        let dx: f64 = (cx * 16 + 8) as f64 - (*s).x
+        let dz: f64 = (cz * 16 + 8) as f64 - (*s).z
+        return dx * dx + dz * dz < RANGE_BLOCKS * RANGE_BLOCKS
+    }
+}
+
+// Chunks near two players tick once: the player with the lowest slot owns them.
+fn owned_earlier(srv: *mut sv_state.Server, slot: usize, cx: i32, cz: i32) -> bool {
+    let root: *mut sv_state.Server = sv_state.srv_root(srv)
+    var i: usize = 0
+    while i < slot {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        if ticks_here(srv, s) && in_range(s, cx, cz) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn tick_section(srv: *mut sv_state.Server, cx: i32, cz: i32, section: i32, speed: i32) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        var col: u64 = sv_blocks.blocks_loaded(srv, cx, cz)
+        var k: i32 = 0
+        while k < speed && col != 0 as u64 {
+            let lx: i32 = rs_core.rs_random(rs, 16)
+            let ly: i32 = rs_core.rs_random(rs, 16)
+            let lz: i32 = rs_core.rs_random(rs, 16)
+            let state: i32 = rt.ld16(col, (((section * 16 + ly) * 16 + lz) * 16 + lx) as usize) as i32
+            if state > 0 && mc_bdata.bd_has(&(*rs).facts, state, mc_bdata.BF_RANDOM_TICKS) {
+                rt_registry.rt_dispatch(rs, cx * 16 + lx, (*srv).world.min_y + section * 16 + ly, cz * 16 + lz, state)
+                // The tick may have loaded other columns, which can move this one in the cache.
+                col = sv_blocks.blocks_loaded(srv, cx, cz)
+            }
+            k += 1
+        }
+    }
+}
+
+fn tick_chunk(srv: *mut sv_state.Server, cx: i32, cz: i32, speed: i32) {
+    if !sv_blocks.chunk_present(srv, cx, cz) { return }
+    var section: i32 = 0
+    unsafe {
+        while section < (*srv).world.height / 16 {
+            tick_section(srv, cx, cz, section, speed)
+            section += 1
+        }
+    }
+}
+
+fn tick_around(srv: *mut sv_state.Server, slot: usize, s: *mut sv_state.Session, speed: i32) {
+    var px: i32 = 0
+    var pz: i32 = 0
+    unsafe {
+        px = math.floor((*s).x / 16.0) as i32
+        pz = math.floor((*s).z / 16.0) as i32
+    }
+    var cx: i32 = px - RANGE_CHUNKS
+    while cx <= px + RANGE_CHUNKS {
+        var cz: i32 = pz - RANGE_CHUNKS
+        while cz <= pz + RANGE_CHUNKS {
+            if in_range(s, cx, cz) && !owned_earlier(srv, slot, cx, cz) { tick_chunk(srv, cx, cz, speed) }
+            cz += 1
+        }
+        cx += 1
+    }
+}
+
+// What the block ticks need to know about the world above them.
+fn read_conditions(srv: *mut sv_state.Server, root: *mut sv_state.Server) {
+    unsafe {
+        (*srv).rs.sky_darken = daylight.sky_darkening(srv)
+        (*srv).rs.raining = weather.is_raining(root) && !(*srv).rs.nether
+        (*srv).rs.vines_spread = gamerules.on(&(*root).rules, gamerules.DO_VINES_SPREAD)
+    }
+}
+
+fn random_phase(srv: *mut sv_state.Server) {
+    let root: *mut sv_state.Server = sv_state.srv_root(srv)
+    var speed: i32 = 0
+    unsafe { speed = gamerules.get(&(*root).rules, gamerules.RANDOM_TICK_SPEED) as i32 }
+    if speed <= 0 { return }
+    read_conditions(srv, root)
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(root, i)
+        if ticks_here(srv, s) { tick_around(srv, i, s, speed) }
+        i += 1
+    }
+}
