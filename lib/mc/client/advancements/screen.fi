@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/advancements/screen.fi -- the advancements window: a tab per root, the tree dragged with the mouse, a tooltip on
+// hover (AdvancementsScreen 1.20.1).
+
+import input.raw
+import std.rt
+import mc.advance.adv_data
+import mc.client.advancements.title
+import mc.client.cl_ctx
+import mc.mc_gui_tex
+import mc.mc_hud
+import mc.mc_inv_ui
+import mc.mc_item_icon
+import mc.mc_item_src
+import mc.mc_raster
+
+export { frame, root_at, root_count }
+
+const WIN_W: i32 = 252
+const WIN_H: i32 = 140
+const AREA_X: i32 = 9
+const AREA_Y: i32 = 18
+const AREA_W: i32 = 234
+const AREA_H: i32 = 113
+const STEP_X: i32 = 28
+const STEP_Y: i32 = 27
+const NODE: i32 = 26
+const TAB_W: i32 = 28
+const TAB_H: i32 = 32
+const WHITE: u32 = 0xFFFFFFFF
+const DARK: u32 = 0xFF404040
+const LINE: u32 = 0xFFFFFFFF
+
+fn is_root(a: *mut adv_data.Adv) -> bool {
+    unsafe { return (*a).parent.len == 0 && (*a).display }
+}
+
+fn root_count(c: *mut cl_ctx.Ctx) -> i32 {
+    var n: i32 = 0
+    var i: usize = 0
+    unsafe {
+        while i < adv_data.count(&(*c).st.adv.tree) {
+            if is_root(adv_data.at(&(*c).st.adv.tree, i)) { n += 1 }
+            i += 1
+        }
+    }
+    return n
+}
+
+// Tree index of root number `k`, -1 when there is none.
+fn root_at(c: *mut cl_ctx.Ctx, k: i32) -> i32 {
+    var n: i32 = 0
+    var i: usize = 0
+    unsafe {
+        while i < adv_data.count(&(*c).st.adv.tree) {
+            if is_root(adv_data.at(&(*c).st.adv.tree, i)) {
+                if n == k { return i as i32 }
+                n += 1
+            }
+            i += 1
+        }
+    }
+    return 0 - 1
+}
+
+fn root_of(c: *mut cl_ctx.Ctx, i: i32) -> i32 {
+    var at: i32 = i
+    var hops: i32 = 0
+    unsafe {
+        while at >= 0 && hops < 100 {
+            let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, at as usize)
+            if (*a).parent.len == 0 { return at }
+            at = adv_data.find(&(*c).st.adv.tree, &(*a).parent)
+            hops += 1
+        }
+    }
+    return 0 - 1
+}
+
+fn tex(c: *mut cl_ctx.Ctx, path: str, out: *mut mc_gui_tex.GuiTex) {
+    unsafe { let _ = mc_item_src.isrc_tex_full(mc_item_icon.icons_src(&(*c).icons), path.p as u64, path.n, out) }
+}
+
+fn load(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).st.adv.tex_tried { return }
+        (*c).st.adv.tex_tried = true
+        tex(c, "assets/minecraft/textures/gui/advancements/window.png", &(*c).st.adv.window)
+        tex(c, "assets/minecraft/textures/gui/advancements/widgets.png", &(*c).st.adv.widgets)
+        tex(c, "assets/minecraft/textures/gui/advancements/tabs.png", &(*c).st.adv.tabs)
+    }
+}
+
+// The tiled picture behind the tree, named by the root ("minecraft:textures/...").
+fn load_background(c: *mut cl_ctx.Ctx, root: i32) {
+    unsafe {
+        if (*c).st.adv.background_of == root { return }
+        (*c).st.adv.background_of = root
+        mc_gui_tex.gtex_free(&(*c).st.adv.background)
+        let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, root as usize)
+        var skip: usize = 0
+        while skip < (*a).background.len && rt.ld8((*a).background.ptr, skip) != ':' as u8 { skip += 1 }
+        if skip >= (*a).background.len { return }
+        var path: rt.Buf = rt.buf_new()
+        var head: str = "assets/minecraft/"
+        rt.buf_push_bytes(&path, head.p as u64, head.n)
+        rt.buf_push_bytes(&path, (*a).background.ptr + (skip + 1) as u64, (*a).background.len - skip - 1)
+        let _ = mc_item_src.isrc_tex_full(mc_item_icon.icons_src(&(*c).icons), path.ptr, path.len, &(*c).st.adv.background)
+        rt.buf_free(&path)
+    }
+}
+
+// Screen position of the node of entry `a`, relative to the area origin at (ox, oy).
+fn node_xy(c: *mut cl_ctx.Ctx, a: *mut adv_data.Adv, ox: i32, oy: i32, s: i32, x: *mut i32, y: *mut i32) {
+    unsafe {
+        *x = ox + (((*a).x * (STEP_X as f32)) as i32 + (*c).st.adv.scroll_x) * s
+        *y = oy + (((*a).y * (STEP_Y as f32)) as i32 + (*c).st.adv.scroll_y) * s
+    }
+}
+
+// A one pixel horizontal or vertical line, cut to the area.
+fn line(r: *mut mc_raster.Raster, ox: i32, oy: i32, s: i32, x0: i32, y0: i32, x1: i32, y1: i32) {
+    var ax: i32 = x0
+    var ay: i32 = y0
+    var bx: i32 = x1
+    var by: i32 = y1
+    if ax > bx { ax = x1; bx = x0 }
+    if ay > by { ay = y1; by = y0 }
+    if ax < ox { ax = ox }
+    if ay < oy { ay = oy }
+    if bx > ox + AREA_W * s - s { bx = ox + AREA_W * s - s }
+    if by > oy + AREA_H * s - s { by = oy + AREA_H * s - s }
+    if bx < ax || by < ay { return }
+    mc_hud.hud_rect(r, ax, ay, bx - ax + s, by - ay + s, LINE)
+}
+
+fn draw_links(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, root: i32, ox: i32, oy: i32, s: i32) {
+    var i: usize = 0
+    unsafe {
+        while i < adv_data.count(&(*c).st.adv.tree) {
+            let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, i)
+            let p: i32 = adv_data.find(&(*c).st.adv.tree, &(*a).parent)
+            if p >= 0 && adv_data.shown(a) && root_of(c, i as i32) == root {
+                var x: i32 = 0
+                var y: i32 = 0
+                var px: i32 = 0
+                var py: i32 = 0
+                node_xy(c, a, ox, oy, s, &x, &y)
+                node_xy(c, adv_data.at(&(*c).st.adv.tree, p as usize), ox, oy, s, &px, &py)
+                let mid: i32 = x - 2 * s
+                line(r, ox, oy, s, px + 13 * s, py + 13 * s, mid, py + 13 * s)
+                line(r, ox, oy, s, mid, py + 13 * s, mid, y + 13 * s)
+                line(r, ox, oy, s, mid, y + 13 * s, x + 13 * s, y + 13 * s)
+            }
+            i += 1
+        }
+    }
+}
+
+// Draws the nodes that lie fully inside the area; returns the one under the mouse, -1 = none.
+fn draw_nodes(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, root: i32, ox: i32, oy: i32, s: i32) -> i32 {
+    var hover: i32 = 0 - 1
+    var i: usize = 0
+    unsafe {
+        let mx: i32 = raw.mouse_x(&(*c).rw) as i32
+        let my: i32 = raw.mouse_y(&(*c).rw) as i32
+        while i < adv_data.count(&(*c).st.adv.tree) {
+            let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, i)
+            var x: i32 = 0
+            var y: i32 = 0
+            node_xy(c, a, ox, oy, s, &x, &y)
+            let inside: bool = x >= ox && y >= oy && x + NODE * s <= ox + AREA_W * s && y + NODE * s <= oy + AREA_H * s
+            if inside && adv_data.shown(a) && root_of(c, i as i32) == root {
+                var v: i32 = 128 + NODE
+                if adv_data.is_done(a) { v = 128 }
+                var u: i32 = 0
+                if (*a).frame == 1 { u = NODE }
+                if (*a).frame == 2 { u = 2 * NODE }
+                mc_gui_tex.gtex_draw(r, &(*c).st.adv.widgets, x, y, NODE * s, NODE * s, u, v, NODE, NODE, WHITE)
+                if (*a).icon >= 0 { let _ = mc_item_icon.icons_draw(&(*c).icons, r, &(*c).reg, (*a).icon, x + 5 * s, y + 5 * s, s) }
+                if mx >= x && my >= y && mx < x + NODE * s && my < y + NODE * s { hover = i as i32 }
+            }
+            i += 1
+        }
+    }
+    return hover
+}
+
+fn draw_tooltip(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, i: i32, s: i32) {
+    var head: rt.Buf = rt.buf_new()
+    var body: rt.Buf = rt.buf_new()
+    unsafe {
+        let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, i as usize)
+        title.plain(&(*a).title, &head)
+        title.plain(&(*a).desc, &body)
+        var mx: i32 = raw.mouse_x(&(*c).rw) as i32 + 8 * s
+        let my: i32 = raw.mouse_y(&(*c).rw) as i32
+        var w: i32 = mc_hud.hud_text_width(head.len, s)
+        if mc_hud.hud_text_width(body.len, s) > w { w = mc_hud.hud_text_width(body.len, s) }
+        if mx + w + 8 * s > (*c).w { mx = (*c).w - w - 8 * s }
+        mc_hud.hud_rect(r, mx, my, w + 8 * s, 26 * s, 0xF0100010)
+        mc_inv_ui.iui_text(r, mx + 4 * s, my + 4 * s, s, str { p: head.ptr as *u8, n: head.len }, WHITE, true)
+        mc_inv_ui.iui_text(r, mx + 4 * s, my + 15 * s, s, str { p: body.ptr as *u8, n: body.len }, 0xFF55FF55, true)
+    }
+    rt.buf_free(&head)
+    rt.buf_free(&body)
+}
+
+fn draw_tabs(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32) {
+    var k: i32 = 0
+    let n: i32 = root_count(c)
+    unsafe {
+        while k < n {
+            let tx: i32 = x + k * TAB_W * s
+            let ty: i32 = y - (TAB_H - 4) * s
+            var v: i32 = 0
+            if k == (*c).st.adv.tab { v = TAB_H }
+            mc_gui_tex.gtex_draw(r, &(*c).st.adv.tabs, tx, ty, TAB_W * s, TAB_H * s, 0, v, TAB_W, TAB_H, WHITE)
+            let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, root_at(c, k) as usize)
+            if (*a).icon >= 0 { let _ = mc_item_icon.icons_draw(&(*c).icons, r, &(*c).reg, (*a).icon, tx + 6 * s, ty + 9 * s, s) }
+            let mx: i32 = raw.mouse_x(&(*c).rw) as i32
+            let my: i32 = raw.mouse_y(&(*c).rw) as i32
+            if raw.mouse_pressed(&(*c).rw, raw.MB_LEFT) && mx >= tx && my >= ty && mx < tx + TAB_W * s && my < y {
+                (*c).st.adv.tab = k
+                (*c).st.adv.scroll_x = 0
+                (*c).st.adv.scroll_y = 0
+            }
+            k += 1
+        }
+    }
+}
+
+fn drag(c: *mut cl_ctx.Ctx, s: i32) {
+    unsafe {
+        let mx: i32 = raw.mouse_x(&(*c).rw) as i32 / s
+        let my: i32 = raw.mouse_y(&(*c).rw) as i32 / s
+        let down: bool = raw.mouse_down(&(*c).rw, raw.MB_LEFT)
+        if down && (*c).st.adv.dragging {
+            (*c).st.adv.scroll_x += mx - (*c).st.adv.drag_x
+            (*c).st.adv.scroll_y += my - (*c).st.adv.drag_y
+        }
+        (*c).st.adv.dragging = down
+        (*c).st.adv.drag_x = mx
+        (*c).st.adv.drag_y = my
+    }
+}
+
+fn draw_area(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, root: i32, ox: i32, oy: i32, s: i32) {
+    load_background(c, root)
+    mc_hud.hud_rect(r, ox, oy, AREA_W * s, AREA_H * s, 0xFF000000)
+    unsafe {
+        var ty: i32 = 0
+        while ty + 16 <= AREA_H + 15 {
+            var tx: i32 = 0
+            while tx + 16 <= AREA_W + 15 {
+                var w: i32 = AREA_W - tx
+                var h: i32 = AREA_H - ty
+                if w > 16 { w = 16 }
+                if h > 16 { h = 16 }
+                mc_gui_tex.gtex_draw(r, &(*c).st.adv.background, ox + tx * s, oy + ty * s, w * s, h * s, 0, 0, w, h, WHITE)
+                tx += 16
+            }
+            ty += 16
+        }
+    }
+}
+
+fn frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    load(c)
+    var s: i32 = 1
+    var x: i32 = 0
+    var y: i32 = 0
+    unsafe {
+        s = mc_hud.hud_scale((*c).w, (*c).h)
+        x = ((*c).w - WIN_W * s) / 2
+        y = ((*c).h - WIN_H * s) / 2
+        mc_hud.hud_rect(r, 0, 0, (*c).w, (*c).h, 0x80101010)
+    }
+    drag(c, s)
+    draw_tabs(c, r, x, y, s)
+    var tab: i32 = 0
+    unsafe { tab = (*c).st.adv.tab }
+    let root: i32 = root_at(c, tab)
+    let ox: i32 = x + AREA_X * s
+    let oy: i32 = y + AREA_Y * s
+    var hover: i32 = 0 - 1
+    if root >= 0 {
+        draw_area(c, r, root, ox, oy, s)
+        draw_links(c, r, root, ox, oy, s)
+        hover = draw_nodes(c, r, root, ox, oy, s)
+    }
+    unsafe { mc_gui_tex.gtex_draw(r, &(*c).st.adv.window, x, y, WIN_W * s, WIN_H * s, 0, 0, WIN_W, WIN_H, WHITE) }
+    mc_inv_ui.iui_text(r, x + 8 * s, y + 6 * s, s, "Advancements", DARK, false)
+    if hover >= 0 { draw_tooltip(c, r, hover, s) }
+}

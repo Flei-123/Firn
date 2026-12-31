@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/advancements/feature.fi -- collects the advancements, announces completions and opens the window with the
+// advancements key.
+
+import std.bytes
+import std.rt
+import mc.advance.adv_data
+import mc.advance.adv_parse
+import mc.client.advancements.screen
+import mc.client.advancements.state
+import mc.client.advancements.title
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_screen
+import mc.client.toasts.toast_state
+import mc.mc_client
+import mc.mc_keybinds
+import mc.mc_raster
+import mc.mc_sem
+import mc.mc_version
+
+export { install }
+
+const TAB_OPENED: i32 = 0
+const TAB_CLOSED: i32 = 1
+const FLAG_TOAST: i32 = 2
+
+fn announce(c: *mut cl_ctx.Ctx, done: *mut adv_parse.Done) {
+    var i: usize = 0
+    var name: rt.Buf = rt.buf_new()
+    unsafe {
+        while i < (*done).n {
+            let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, (*done).index[i] as usize)
+            if (*a).display && ((*a).flags & FLAG_TOAST) != 0 {
+                title.plain(&(*a).title, &name)
+                toast_state.toast_push(&(*c).st.toasts, toast_state.KIND_ADVANCEMENT, (*a).frame, (*a).icon, &name)
+                cl_env.say(f"mcplay: advancement toast {str { p: name.ptr as *u8, n: name.len }}\n")
+            }
+            i += 1
+        }
+    }
+    rt.buf_free(&name)
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        // the layout read here is the one of 1.20.1
+        if (*cl).ver.protocol != 763 || !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_ADVANCEMENTS) { return }
+        let body: *mut bytes.Bytes = mc_client.client_body(cl)
+        let at: usize = (*body).pos
+        var done: adv_parse.Done = adv_parse.Done { index: [0; 32], n: 0 }
+        let ok: bool = adv_parse.parse_update(&(*c).st.adv.tree, body, &done)
+        bytes.bytes_set_pos(body, at)
+        cl_env.say(f"mcplay: advancements ok={ok} count={adv_data.count(&(*c).st.adv.tree) as i32}\n")
+        announce(c, &done)
+    }
+}
+
+// Seen Advancements: the server remembers the tab for the next time.
+fn send_tab(c: *mut cl_ctx.Ctx, action: i32) {
+    var b: bytes.Bytes = bytes.bytes_new()
+    bytes.put_varint(&b, action)
+    unsafe {
+        var tab: i32 = (*c).st.adv.tab
+        let root: i32 = screen.root_at(c, tab)
+        if action == TAB_OPENED {
+            if root < 0 {
+                bytes.bytes_free(&b)
+                return
+            }
+            let a: *mut adv_data.Adv = adv_data.at(&(*c).st.adv.tree, root as usize)
+            bytes.put_string(&b, (*a).id.ptr, (*a).id.len)
+        }
+        let _ = mc_client.client_send(&(*c).cl, mc_version.ST_PLAY, mc_sem.SEM_PLAY_C2S_ADVANCEMENT_TAB, &b)
+    }
+    bytes.bytes_free(&b)
+}
+
+fn on_input(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_ADVANCEMENTS) { return }
+        if cl_screen.screen_active(c) == cl_screen.SCR_ADVANCEMENTS {
+            cl_screen.screen_close(c)
+            return
+        }
+        if cl_screen.panel_open(c) || (*c).chat.open { return }
+    }
+    cl_screen.screen_open(c, cl_screen.SCR_ADVANCEMENTS)
+    send_tab(c, TAB_OPENED)
+    cl_env.say(f"mcplay: advancements screen tabs={screen.root_count(c)}\n")
+}
+
+fn on_frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) { screen.frame(c, r) }
+
+fn on_closed(c: *mut cl_ctx.Ctx) { send_tab(c, TAB_CLOSED) }
+
+fn close(c: *mut cl_ctx.Ctx) {
+    unsafe { state.state_free(&(*c).st.adv) }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.input = on_input
+    f.close = close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+    cl_screen.screen_register(c, cl_screen.SCR_ADVANCEMENTS, cl_screen.Screen { frame: on_frame, char: cl_screen.no_char, closed: on_closed })
+}

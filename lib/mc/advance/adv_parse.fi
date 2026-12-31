@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/advance/adv_parse.fi -- Update Advancements of 1.20.1.
+
+import std.bytes
+import std.nbt
+import std.rt
+import mc.advance.adv_data
+
+export { parse_update, Done }
+
+const MAX_LIST: i32 = 100000
+
+// The advancements this packet completed: indices into the tree.
+struct Done {
+    index: [i32; 32],
+    n: usize,
+}
+
+fn count_of(b: *mut bytes.Bytes) -> i32 {
+    let n: i32 = bytes.get_varint(b) catch (0 - 1)
+    if n > MAX_LIST { return 0 - 1 }
+    return n
+}
+
+fn text(b: *mut bytes.Bytes, out: *mut rt.Buf) -> bool {
+    var n: usize = 0
+    let p: u64 = bytes.get_string(b, &n) catch (0 as u64)
+    if p == 0 as u64 { return false }
+    unsafe { rt.buf_push_bytes(out, p, n) }
+    return true
+}
+
+fn skip_item(b: *mut bytes.Bytes, item: *mut i32) -> bool {
+    unsafe { *item = 0 - 1 }
+    if !(bytes.get_bool(b) catch false) { return true }
+    let id: i32 = bytes.get_varint(b) catch (0 - 1)
+    let stack: i8 = bytes.get_i8(b) catch (0 as i8)
+    let tag: u8 = bytes.get_u8(b) catch (255 as u8)
+    if id < 0 || stack < 0 || tag == 255 as u8 { return false }
+    unsafe { *item = id }
+    if tag == nbt.TAG_END { return true }
+    var n: usize = 0
+    let _ = nbt.nbt_read_name(b, &n) catch (0 as u64)
+    return nbt.nbt_skip_payload(b, tag) catch false
+}
+
+fn read_display(b: *mut bytes.Bytes, a: *mut adv_data.Adv) -> bool {
+    unsafe {
+        if !text(b, &(*a).title) || !text(b, &(*a).desc) || !skip_item(b, &(*a).icon) { return false }
+        (*a).frame = bytes.get_varint(b) catch 0
+        (*a).flags = bytes.get_i32(b) catch 0
+        if ((*a).flags & 1) != 0 && !text(b, &(*a).background) { return false }
+        (*a).x = bytes.get_f32(b) catch (0.0 as f32)
+        (*a).y = bytes.get_f32(b) catch (0.0 as f32)
+        (*a).display = true
+    }
+    return true
+}
+
+// Criterion names (the groups repeat them, so the first list is only skipped), then the requirement groups.
+fn read_requirements(b: *mut bytes.Bytes, a: *mut adv_data.Adv) -> bool {
+    var scratch: rt.Buf = rt.buf_new()
+    var n: i32 = count_of(b)
+    var ok: bool = n >= 0
+    var i: i32 = 0
+    while ok && i < n {
+        rt.buf_clear(&scratch)
+        ok = text(b, &scratch)
+        i += 1
+    }
+    rt.buf_free(&scratch)
+    n = count_of(b)
+    i = 0
+    while ok && i < n {
+        let names: i32 = count_of(b)
+        var k: i32 = 0
+        while ok && k < names {
+            unsafe {
+                if k > 0 { rt.buf_push(&(*a).reqs, ' ' as u8) }
+                ok = text(b, &(*a).reqs)
+            }
+            k += 1
+        }
+        unsafe { rt.buf_push(&(*a).reqs, 10) }
+        i += 1
+    }
+    return ok && n >= 0
+}
+
+fn read_added(t: *mut adv_data.Tree, b: *mut bytes.Bytes) -> bool {
+    var id: rt.Buf = rt.buf_new()
+    if !text(b, &id) { return false }
+    let old: i32 = adv_data.find(t, &id)
+    if old >= 0 { adv_data.remove(t, old as usize) }
+    let a: *mut adv_data.Adv = adv_data.add(t)
+    if a == 0 as *mut adv_data.Adv { return false }
+    var ok: bool = true
+    unsafe {
+        rt.buf_push_bytes(&(*a).id, id.ptr, id.len)
+        if bytes.get_bool(b) catch false { ok = text(b, &(*a).parent) }
+        if ok && (bytes.get_bool(b) catch false) { ok = read_display(b, a) }
+    }
+    rt.buf_free(&id)
+    ok = ok && read_requirements(b, a)
+    let _ = bytes.get_bool(b) catch false // sends telemetry
+    return ok
+}
+
+// Progress of one advancement: the obtained criteria replace the old ones.
+fn read_progress(t: *mut adv_data.Tree, b: *mut bytes.Bytes, done: *mut Done) -> bool {
+    var id: rt.Buf = rt.buf_new()
+    if !text(b, &id) { return false }
+    let at: i32 = adv_data.find(t, &id)
+    rt.buf_free(&id)
+    var a: *mut adv_data.Adv = 0 as *mut adv_data.Adv
+    var was: bool = false
+    if at >= 0 {
+        a = adv_data.at(t, at as usize)
+        was = adv_data.is_done(a)
+        unsafe { rt.buf_clear(&(*a).got) }
+    }
+    let n: i32 = count_of(b)
+    var i: i32 = 0
+    var name: rt.Buf = rt.buf_new()
+    while i < n {
+        rt.buf_clear(&name)
+        if !text(b, &name) { return false }
+        if bytes.get_bool(b) catch false {
+            let _ = bytes.get_i64(b) catch (0 as i64)
+            unsafe {
+                if at >= 0 {
+                    rt.buf_push_bytes(&(*a).got, name.ptr, name.len)
+                    rt.buf_push(&(*a).got, 10)
+                }
+            }
+        }
+        i += 1
+    }
+    rt.buf_free(&name)
+    unsafe {
+        if at >= 0 && !was && adv_data.is_done(a) && (*done).n < 32 {
+            (*done).index[(*done).n] = at
+            (*done).n += 1
+        }
+    }
+    return n >= 0
+}
+
+fn remove_listed(t: *mut adv_data.Tree, b: *mut bytes.Bytes) -> bool {
+    let n: i32 = count_of(b)
+    var i: i32 = 0
+    var id: rt.Buf = rt.buf_new()
+    while i < n {
+        rt.buf_clear(&id)
+        if !text(b, &id) { return false }
+        let at: i32 = adv_data.find(t, &id)
+        if at >= 0 { adv_data.remove(t, at as usize) }
+        i += 1
+    }
+    rt.buf_free(&id)
+    return n >= 0
+}
+
+// Applies one packet body. `done` gets what a later (non reset) packet completed. false = broken body.
+fn parse_update(t: *mut adv_data.Tree, b: *mut bytes.Bytes, done: *mut Done) -> bool {
+    unsafe { (*done).n = 0 }
+    let reset: bool = bytes.get_bool(b) catch false
+    if reset { adv_data.tree_clear(t) }
+    var n: i32 = count_of(b)
+    var i: i32 = 0
+    while i < n {
+        if !read_added(t, b) { return false }
+        i += 1
+    }
+    if n < 0 || !remove_listed(t, b) { return false }
+    n = count_of(b)
+    i = 0
+    while i < n {
+        if !read_progress(t, b, done) { return false }
+        i += 1
+    }
+    // the first packet after joining reports what was done long ago
+    if reset { unsafe { (*done).n = 0 } }
+    return n >= 0
+}
