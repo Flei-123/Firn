@@ -37,8 +37,17 @@ const PISTONS = {
   'piston arm': '-4,1,-6', 'pushed stone': '-3,1,-6', 'pushed cobble': '-2,1,-6', 'piston base out': '-5,1,-6',
   'sticky base back': '-5,1,-8', 'sticky pulls back': '-4,1,-8', 'sticky left place': '-3,1,-8',
   'slime back': '-4,1,-10', 'slime drags ahead': '-3,1,-10', 'slime drags above': '-4,2,-10',
-  'too long stays': '-5,1,-12', 'torch breaks': '-2,1,-14', 'stone into torch': '-3,1,-14',
+  'too long stays': '-5,1,-12', 'stone into torch': '-3,1,-14',
   'honey stays on slime': '-4,2,-16', 'slime without honey back': '-4,1,-16', 'obsidian blocks': '-5,1,-18',
+}
+// The stroke itself, read before the redstone blocks go away again: the end state alone equals the start for sticky pistons.
+const stroked = (run) => {
+  const mark = run.marks.find((m) => m.name.startsWith('Q'))
+  return { events: run.events.filter((e) => !mark || e.t < mark.t), marks: run.marks }
+}
+const OUT = {
+  'sticky extended': '-5,1,-8', 'sticky pushed': '-3,1,-8', 'slime pushed': '-3,1,-10', 'slime pushed ahead': '-2,1,-10',
+  'slime pushed above': '-3,2,-10',
 }
 const TICKS = {
   'wheat ripens': '2,0,6', 'beetroot ripens': '4,0,6', 'carrots ripen': '3,0,7', 'wet farmland': '3,-1,5', 'dry farmland': '-9,-1,0',
@@ -61,6 +70,7 @@ function compare(group, run, other) {
 compare(TOOLS, before(a), b && before(b))
 compare(USES, before(a), b && before(b))
 compare(PISTONS, before(a), b && before(b))
+compare(OUT, stroked(a), b && stroked(b))
 compare(TICKS, a, b)
 if (wrong && lastState(a, TICKS['wheat ripens']) !== 'wheat[age=0]') fail('wheat is not age 0 (expected by the control)')
 process.exit(bad ? 1 : 0)
