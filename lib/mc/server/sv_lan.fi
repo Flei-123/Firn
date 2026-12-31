@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_lan.fi -- "Open to LAN": on request the integrated server moves its listener from loopback to every
+// interface and announces itself the way the vanilla client does (LanServerPinger). Connected players stay connected.
+
+import std.rt
+import std.net
+import net.udp
+import net.mcast
+import mc.server.sv_state
+
+export { lan_step }
+
+const ANNOUNCE_PORT: u16 = 4445 as u16
+const ANNOUNCE_EVERY_MS: i64 = 1500
+const LOOPBACK_IF: u32 = 0x7F000001 as u32
+const BACKLOG: i32 = 64
+
+fn reopen(srv: *mut sv_state.Server) {
+    unsafe {
+        let old: u16 = sv_state.shared_get((*srv).shared, sv_state.SH_PORT_BOUND) as u16
+        net.close_listener(&(*srv).listener)
+        (*srv).listener = net.listener_new_nb(0 as u32, 0 as u16, BACKLOG) catch net.listener_from_fd(0 - 1)
+        if !net.listener_is_open(&(*srv).listener) {
+            (*srv).listener = net.listener_new_nb((*srv).cfg.bind_addr, old, BACKLOG) catch net.listener_from_fd(0 - 1)
+            sv_state.shared_set((*srv).shared, sv_state.SH_LAN_WANT, 0 as u64)
+            return
+        }
+        sv_state.shared_set((*srv).shared, sv_state.SH_LAN_PORT, net.listener_port(&(*srv).listener) as u64)
+    }
+}
+
+fn send_from(fd: i64, iface: u32, packet: *mut rt.Buf) {
+    mcast.mcast_set_iface(fd, iface)
+    udp.udp_sendto(fd, rt.buf_ptr(packet), rt.buf_len(packet), mcast.mcast_group_v4(224 as u8, 0 as u8, 2 as u8, 60 as u8), ANNOUNCE_PORT)
+}
+
+fn push_s(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn announce(srv: *mut sv_state.Server) {
+    var packet: rt.Buf = rt.buf_new()
+    push_s(&packet, "[MOTD]Firn LAN World[/MOTD][AD]")
+    unsafe { rt.buf_push_dec_i64(&packet, sv_state.shared_get((*srv).shared, sv_state.SH_LAN_PORT) as i64) }
+    push_s(&packet, "[/AD]")
+    let fd: i64 = udp.udp_open()
+    if fd >= 0 {
+        send_from(fd, 0 as u32, &packet)
+        // some hosts do not loop multicast back over the network card
+        send_from(fd, LOOPBACK_IF, &packet)
+        udp.udp_close(fd)
+    }
+    rt.buf_free(&packet)
+}
+
+fn lan_step(srv: *mut sv_state.Server, now_ms: i64) {
+    unsafe {
+        if sv_state.shared_get((*srv).shared, sv_state.SH_LAN_WANT) == 0 as u64 { return }
+        if sv_state.shared_get((*srv).shared, sv_state.SH_LAN_PORT) == 0 as u64 { reopen(srv) }
+        if sv_state.shared_get((*srv).shared, sv_state.SH_LAN_PORT) == 0 as u64 { return }
+        if now_ms - (sv_state.shared_get((*srv).shared, sv_state.SH_LAN_SENT) as i64) < ANNOUNCE_EVERY_MS { return }
+        sv_state.shared_set((*srv).shared, sv_state.SH_LAN_SENT, now_ms as u64)
+        announce(srv)
+    }
+}
