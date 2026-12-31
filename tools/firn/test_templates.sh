@@ -25,7 +25,7 @@ check "new --list names every template" bash -c "$FI new --list | grep -c . | gr
 check "new rejects an invalid name" bash -c "! $FI new cli bad-name 2>/dev/null"
 check "new refuses an existing directory" bash -c "$FI new cli dup >/dev/null && ! $FI new cli dup 2>/dev/null"
 
-for tpl in console cli lib web-api game; do
+for tpl in console cli lib web-api game desktop-app; do
     name=t_${tpl//-/_}
     check "$tpl: new" "$FI" new "$tpl" "$name"
     check "$tpl: manifest, README and a test exist" bash -c "cd $name && test -f firn.package && test -f README.md && ls tests/*.fi >/dev/null && ! grep -rq __NAME__ ."
@@ -49,9 +49,6 @@ check "lib: usable as a dependency" bash -c "
     $FI new cli user >/dev/null && cd user && $FI add t_lib ../t_lib >/dev/null &&
     printf 'import std.io\nimport t_lib\nfn main() -> i32 {\n    io.print_line(io.fmt_string(f\"{t_lib.clamp(99, 0, 7)}\"))\n    return 0\n}\n' > src/main.fi &&
     $FI build . -o user && ./user | grep >/dev/null -cx 7"
-
-check "desktop-app: new makes a fUi app" bash -c "$FI new desktop-app t_desk | tail -1 | grep >/dev/null -c 'firn build' && test -f t_desk/fui.app && test -f t_desk/main.fi"
-check "desktop-app: native build" bash -c "cd t_desk && $FI build main.fi -o desk && test -x desk"
 
 echo "firn templates: $PASS ok, $FAIL errors"
 [ "$FAIL" -eq 0 ]

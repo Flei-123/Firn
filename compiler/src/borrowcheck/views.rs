@@ -1,7 +1,7 @@
 //! Which owners the value of an expression looks into.
 
 use super::flow::Flow;
-use super::path::{arg_path, covers, place_path, root_of, ELEMENT};
+use super::path::{arg_path, covers, element_path, place_path, root_of, ELEMENT};
 use super::state::{Origin, State, Target};
 use super::summary::parameter_of;
 use crate::ast::{BinOp, Expr, ExprKind, LambdaDecl, UnOp};
@@ -217,7 +217,8 @@ impl Flow<'_> {
             return self.contents(&paths, e.span, st);
         }
         let owns = self.ty.owns_buffer(base);
-        match place_path(base) {
+        // `v[0][1]`: the inner container is "some element" of the outer one.
+        match element_path(base) {
             Some(p) if owns => self.stored_elements(&p, e.span, st),
             Some(p) => self.read(&p, true, st),
             None => {
@@ -251,7 +252,11 @@ impl Flow<'_> {
                 out = unite(out, vec![o]);
             }
         }
-        let viewed = self.elements_of(views, take, st);
+        let mut viewed = self.elements_of(views.clone(), take, st);
+        // An element that is itself a container holds what it was given flat.
+        if viewed.is_empty() && path.contains(ELEMENT) {
+            viewed = views;
+        }
         unite(out, viewed)
     }
 

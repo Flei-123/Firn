@@ -2,7 +2,7 @@
 //! in places the caller can see and returns a view into some of them.
 
 use super::flow::Flow;
-use super::path::{arg_path, place_path, prefixes, root_of, ELEMENT};
+use super::path::{arg_path, element_path, place_path, prefixes, root_of, ELEMENT};
 use super::state::{Cause, Entry, Origin, State, Target};
 use super::summary::parameter_of;
 use super::views::unite;
@@ -28,12 +28,12 @@ impl Flow<'_> {
     fn reached_by(&mut self, a: &Expr, st: &State) -> Vec<String> {
         match &a.kind {
             ExprKind::Cast(inner, _) => self.reached_by(inner, st),
-            ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => match place_path(inner) {
+            ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => match element_path(inner) {
                 Some(p) => vec![self.owner_of(&p, st)],
                 None => self.pointees(a, st),
             },
             _ if matches!(self.ty.of(a), Some(Type::Ptr { .. })) => self.pointees(a, st),
-            _ => place_path(a).map(|p| self.owner_of(&p, st)).into_iter().collect(),
+            _ => element_path(a).map(|p| self.owner_of(&p, st)).into_iter().collect(),
         }
     }
 

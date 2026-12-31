@@ -32,6 +32,7 @@ mod shape;
 use crate::fir::{BlockId, Func, Inst, Op, Val};
 use crate::fx::{HashMap, HashSet};
 use crate::loadcse::{has_memory_effect, Facts, Root};
+use crate::mem2reg::untouchable_uses;
 use cell::{Cell, Content};
 use linear::Forms;
 use shape::Shape;
@@ -46,10 +47,11 @@ pub(crate) fn wants_rotation(f: &Func) -> HashSet<usize> {
         return heads;
     }
     let forms = Forms::new(f);
+    let kept = kept_values(f);
     let mut facts = None;
     for s in shape::innermost(f) {
         let facts = facts.get_or_insert_with(|| crate::loadcse::analyse(f));
-        let body = Body::new(f, &s, &forms, facts);
+        let body = Body::new(f, &s, &forms, facts, &kept);
         if body.loads().any(|l| !body.runs_first(&l) && body.below_the_test(&l) && body.carried(&l).is_some()) {
             heads.insert(s.head);
         }
@@ -80,6 +82,13 @@ pub(crate) fn run(f: &mut Func) -> usize {
     done
 }
 
+/// Values `replace_uses` leaves alone: a load that yields one has to stay.
+fn kept_values(f: &Func) -> HashSet<Val> {
+    let mut kept = untouchable_uses(f);
+    kept.extend(f.secret.iter().copied());
+    kept
+}
+
 fn has_loads(f: &Func) -> bool {
     f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::Load { .. }))
 }
@@ -91,8 +100,9 @@ fn plans(f: &Func, shapes: &[Shape]) -> Vec<Plan> {
     }
     let forms = Forms::new(f);
     let facts = crate::loadcse::analyse(f);
+    let kept = kept_values(f);
     let plan = |s: &Shape| {
-        let body = Body::new(f, s, &forms, &facts);
+        let body = Body::new(f, s, &forms, &facts, &kept);
         let found = body.loads().find_map(|load| {
             let entry = body.entry_address(&load)?;
             let (cell, content) = body.carried(&load)?;
@@ -113,6 +123,7 @@ struct LoadAt {
 
 struct Body<'a, 'f> {
     f: &'f Func,
+    kept: &'a HashSet<Val>,
     s: &'a Shape,
     forms: &'a Forms<'f>,
     facts: &'a Facts,
@@ -120,9 +131,9 @@ struct Body<'a, 'f> {
 }
 
 impl<'a, 'f> Body<'a, 'f> {
-    fn new(f: &'f Func, s: &'a Shape, forms: &'a Forms<'f>, facts: &'a Facts) -> Body<'a, 'f> {
+    fn new(f: &'f Func, s: &'a Shape, forms: &'a Forms<'f>, facts: &'a Facts, kept: &'a HashSet<Val>) -> Body<'a, 'f> {
         let insts = s.order.iter().flat_map(|b| &f.blocks[*b].insts);
-        Body { f, s, forms, facts, inside: insts.filter_map(|i| Some((i.dst?, i))).collect() }
+        Body { f, kept, s, forms, facts, inside: insts.filter_map(|i| Some((i.dst?, i))).collect() }
     }
 
     /// The loads no write of the same iteration precedes.
@@ -130,7 +141,7 @@ impl<'a, 'f> Body<'a, 'f> {
         self.untouched_blocks().into_iter().flat_map(move |block| {
             let insts = self.f.blocks[block].insts.iter().enumerate();
             insts.take_while(|(_, i)| !has_memory_effect(&i.op)).filter_map(move |(index, i)| match (&i.op, i.dst) {
-                (Op::Load { addr }, Some(dst)) if cell::fits(i.ty) => Some(LoadAt { block, index, addr: *addr, dst }),
+                (Op::Load { addr }, Some(dst)) if cell::fits(i.ty) && !self.kept.contains(&dst) => Some(LoadAt { block, index, addr: *addr, dst }),
                 _ => None,
             })
         })
