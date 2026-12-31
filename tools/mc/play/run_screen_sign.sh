@@ -23,9 +23,24 @@ server_data "front text line 2" "data get block 0 -59 2 front_text.messages[1]" 
 
 click_at $((WIN_W / 2)) $((WIN_H / 2)) 3 # right click the sign again
 wait_log "$W/client.out" 'sign editor open known=true' 15 || bad "editor did not prefill the sign"
+sleep 2 # a loaded machine draws the editor a few frames late
 xdotool type --delay 80 "!"
 shot sign_again
 click_at $((WIN_W / 2)) $(( (WIN_H / GUI_S / 4 + 154) * GUI_S )) 1 # Done
 server_data "appended to the stored line" "data get block 0 -59 2 front_text.messages[0]" 'Hello!'
 server_data "other line kept" "data get block 0 -59 2 front_text.messages[1]" 'Firn'
+
+# a hanging sign of another wood: the editor shows its own board and keeps the text (screenshot for the look)
+cmd "clear $NAME"
+cmd "setblock 0 -58 3 minecraft:stone"
+cmd "setblock 0 -59 3 minecraft:air"
+cmd "give $NAME minecraft:cherry_hanging_sign 1"
+cmd "tp $NAME 0.5 -60 1.5 0 -10"
+sleep 3
+click_at $((WIN_W / 2)) $((WIN_H / 2)) 3
+if wait_log "$W/client.out" 'sign editor wood=cherry hanging=true' 15; then ok "the hanging sign's board is cherry"; else bad "the hanging sign's board is cherry"; fi
+xdotool type --delay 80 "Hang"
+sleep 1
+shot sign_hanging
+key Escape
 finish

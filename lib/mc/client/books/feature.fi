@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/books/feature.fi -- when the book screen opens: Open Book from the server (written books), a right click with a
+// writable book, or a lectern window.
+
+import input.raw
+import std.bytes
+import std.rt
+import mc.client.books.book_edit
+import mc.client.books.book_screen
+import mc.client.books.book_state
+import mc.client.books.book_text
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_screen
+import mc.client.cl_ui_input
+import mc.mc_client
+import mc.mc_inv
+import mc.mc_menu
+import mc.mc_raster
+import mc.mc_registry
+import mc.mc_sem
+
+export { install }
+
+fn item_is(c: *mut cl_ctx.Ctx, item: i32, name: str) -> bool {
+    unsafe { return item >= 0 && mc_registry.reg_item_by_name(&(*c).reg, name.p as u64, name.n) == item }
+}
+
+fn held_slot(c: *mut cl_ctx.Ctx) -> i32 { unsafe { return mc_inv.INV_HOTBAR0 + (*c).pl.slot } }
+
+// Loads the book in inventory slot `k`; false when it is no book.
+fn load_slot(c: *mut cl_ctx.Ctx, k: i32) -> bool {
+    unsafe {
+        if k < 0 || mc_inv.inv_count(&(*c).inv, k) <= 0 { return false }
+        let item: i32 = mc_inv.inv_item(&(*c).inv, k)
+        let written: bool = item_is(c, item, "written_book")
+        if !written && !item_is(c, item, "writable_book") { return false }
+        var p: u64 = 0
+        var n: usize = 0
+        if !mc_inv.inv_slot_meta(&(*c).inv, k, &p, &n) { n = 0 }
+        book_text.pages_from_meta(&(*c).st.books.pages, p, n, written, &(*c).st.books.title, &(*c).st.books.author)
+        return true
+    }
+}
+
+fn open_screen(c: *mut cl_ctx.Ctx, mode: i32) {
+    unsafe {
+        (*c).st.books.mode = mode
+        (*c).st.books.page = 0
+        (*c).st.books.cursor = 0
+    }
+    cl_screen.screen_open(c, cl_screen.SCR_BOOK)
+    unsafe { cl_env.say(f"mcplay: book screen mode={mode} pages={book_text.page_count(&(*c).st.books.pages) as i32}\n") }
+}
+
+fn open_editor(c: *mut cl_ctx.Ctx) {
+    if !load_slot(c, held_slot(c)) { return }
+    unsafe {
+        let b: *mut book_state.OpenBook = &(*c).st.books
+        (*b).slot = (*c).pl.slot
+        rt.buf_clear(&(*b).title)
+        if book_text.page_count(&(*b).pages) == 0 { let _ = book_text.pages_add(&(*b).pages) }
+    }
+    open_screen(c, book_state.MODE_EDIT)
+    unsafe {
+        let first: *mut rt.Buf = book_text.page_text(&(*c).st.books.pages, 0)
+        (*c).st.books.cursor = (*first).len
+    }
+}
+
+// Open Book: the server says which hand holds the written book.
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        if !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_OPEN_BOOK) { return }
+        if load_slot(c, held_slot(c)) { open_screen(c, book_state.MODE_READ) }
+    }
+}
+
+// Using a writable book opens the editor on the client; the server is not asked.
+fn right_click(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !raw.mouse_pressed(&(*c).rw, raw.MB_RIGHT) || !(*c).grab || cl_screen.panel_open(c) { return }
+        let k: i32 = held_slot(c)
+        if mc_inv.inv_count(&(*c).inv, k) <= 0 || !item_is(c, mc_inv.inv_item(&(*c).inv, k), "writable_book") { return }
+    }
+    open_editor(c)
+}
+
+// The lectern's window is shown as the book itself; its one property is the page.
+fn lectern(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let window: i32 = mc_inv.inv_window(&(*c).inv)
+        let here: bool = window != 0 && mc_inv.inv_window_mk(&(*c).inv) == mc_menu.MK_LECTERN
+        let reading: bool = cl_screen.screen_active(c) == cl_screen.SCR_BOOK && (*c).st.books.mode == book_state.MODE_LECTERN
+        if !here {
+            if reading { cl_screen.screen_close(c) }
+            return
+        }
+        if reading {
+            (*c).st.books.page = mc_inv.inv_prop(&(*c).inv, 0) as usize
+            return
+        }
+        if (*c).st.books.window == window { return }
+        if !load_slot(c, mc_inv.inv_win_to_int(&(*c).inv, 0)) { return }
+        (*c).st.books.window = window
+        cl_ui_input.ui_set_open(c, false)
+    }
+    open_screen(c, book_state.MODE_LECTERN)
+}
+
+fn tick(c: *mut cl_ctx.Ctx) { lectern(c) }
+
+fn on_frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) { book_screen.frame(c, r) }
+
+fn on_char(c: *mut cl_ctx.Ctx, code: u32) {
+    unsafe { book_edit.type_char(&(*c).st.books, code) }
+}
+
+// Leaving the lectern screen closes its window on the server.
+fn on_closed(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).st.books.mode != book_state.MODE_LECTERN { return }
+        if mc_inv.inv_window(&(*c).inv) == (*c).st.books.window { let _ = mc_inv.inv_close_window(&(*c).cl, &(*c).inv) }
+        (*c).st.books.window = 0
+    }
+}
+
+fn close(c: *mut cl_ctx.Ctx) {
+    unsafe { book_state.open_book_free(&(*c).st.books) }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.input = right_click
+    f.tick = tick
+    f.close = close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+    cl_screen.screen_register(c, cl_screen.SCR_BOOK, cl_screen.Screen { frame: on_frame, char: on_char, closed: on_closed })
+}

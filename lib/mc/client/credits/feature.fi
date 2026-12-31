@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/credits/feature.fi -- the end credits (game event 4). The server keeps the player in the End until the client asks
+// to respawn, which happens when the screen ends or is closed.
+
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_screen
+import mc.client.credits.poem
+import mc.client.credits.state as credits_state
+import mc.mc_client
+import mc.mc_hud
+import mc.mc_inv_ui
+import mc.mc_item_icon
+import mc.mc_item_src
+import mc.mc_play
+import mc.mc_raster
+import mc.mc_sem
+
+export { install }
+
+const EVENT_WIN_GAME: u8 = 4
+const MS_PER_PIXEL: u64 = 50
+const LINE_H: i32 = 12
+const WHITE: u32 = 0xFFFFFFFF
+
+// colours are 0xAABBGGRR, as the raster expects
+const DARK_GREEN: u32 = 0xFF00AA00
+const DARK_AQUA: u32 = 0xFFAAAA00
+const COLUMN_W: i32 = 256
+
+fn colour_of(code: u8) -> u32 {
+    if code == '2' as u8 { return DARK_GREEN }
+    if code == '3' as u8 { return DARK_AQUA }
+    return WHITE
+}
+
+fn load_text(c: *mut cl_ctx.Ctx) {
+    var raw_text: rt.Buf = rt.buf_new()
+    unsafe {
+        let src: *mut mc_item_src.ItemSrc = mc_item_icon.icons_src(&(*c).icons)
+        if !mc_item_src.isrc_read_str(src, "assets/minecraft/texts/end.txt", &raw_text) {
+            let fallback: str = "The End"
+            rt.buf_push_bytes(&raw_text, fallback.p as u64, fallback.n)
+        }
+        rt.buf_clear(&(*c).st.credits.text)
+        let name: u64 = (*c).st.credits.player
+        poem.layout(raw_text.ptr, raw_text.len, name, rt.c_length(name), &(*c).st.credits.text)
+    }
+    rt.buf_free(&raw_text)
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        if !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_GAME_STATE_CHANGE) { return }
+        let body: *mut bytes.Bytes = mc_client.client_body(cl)
+        if bytes.bytes_len(body) <= (*body).pos || rt.ld8(bytes.bytes_ptr(body) + (*body).pos as u64, 0) != EVENT_WIN_GAME { return }
+        load_text(c)
+        (*c).st.credits.since = cl_env.now_ms()
+    }
+    cl_screen.screen_open(c, cl_screen.SCR_CREDITS)
+    cl_env.say(f"mcplay: credits screen\n")
+}
+
+// Draws the lines that are on screen; returns false once the last one has left at the top.
+fn draw_lines(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32, scrolled: i32) -> bool {
+    var at: usize = 0
+    var line: i32 = 0
+    var y: i32 = 0
+    unsafe {
+        let n: usize = (*c).st.credits.text.len
+        while at < n {
+            var end: usize = at
+            while end < n && rt.ld8((*c).st.credits.text.ptr, end) != 10 as u8 { end += 1 }
+            y = (*c).h + (line * LINE_H - scrolled) * s
+            if y > 0 - LINE_H * s && y < (*c).h && end > at {
+                let text: str = str { p: ((*c).st.credits.text.ptr + (at + 1) as u64) as *u8, n: end - at - 1 }
+                let x: i32 = ((*c).w - COLUMN_W * s) / 2
+                mc_inv_ui.iui_text(r, x, y, s, text, colour_of(rt.ld8((*c).st.credits.text.ptr, at)), true)
+            }
+            line += 1
+            at = end + 1
+        }
+    }
+    return y + LINE_H * s > 0
+}
+
+fn frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    var more: bool = false
+    unsafe {
+        let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
+        mc_hud.hud_rect(r, 0, 0, (*c).w, (*c).h, 0xFF000000)
+        more = draw_lines(c, r, s, ((cl_env.now_ms() - (*c).st.credits.since) / MS_PER_PIXEL) as i32)
+    }
+    if !more { cl_screen.screen_close(c) }
+}
+
+fn on_closed(c: *mut cl_ctx.Ctx) {
+    unsafe { let _ = mc_play.send_client_command(&(*c).cl, 0) }
+    cl_env.say(f"mcplay: credits closed, respawn requested\n")
+}
+
+fn close(c: *mut cl_ctx.Ctx) {
+    unsafe { credits_state.credits_free(&(*c).st.credits) }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.close = close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+    cl_screen.screen_register(c, cl_screen.SCR_CREDITS, cl_screen.Screen { frame: frame, char: cl_screen.no_char, closed: on_closed })
+}

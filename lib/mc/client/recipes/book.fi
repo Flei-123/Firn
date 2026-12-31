@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/recipes/book.fi -- the recipe book as the inventory and container panels see it: draw, click, type.
+
+import input.raw
+import std.vec
+import mc.client.cl_ctx
+import mc.client.recipes.book_draw
+import mc.client.recipes.book_ghost
+import mc.client.recipes.book_model
+import mc.client.recipes.book_send
+import mc.client.recipes.book_state
+import mc.client.recipes.book_where
+import mc.client.recipes.list_box
+import mc.mc_inv
+import mc.mc_raster
+import mc.recipebook.rb_book
+
+export { panel_draw, panel_click, type_char, type_keys, panel_closed }
+
+const KEY_BACKSPACE: u32 = 14
+const KEY_RIGHTSHIFT: u32 = 54
+
+// Toggle button, book and ghost recipe; `px` is the panel's left edge, cell_x / cell_y locate a window slot.
+fn panel_draw(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32, px: i32, cell_x: fn(*mut cl_ctx.Ctx, i32, i32) -> i32,
+    cell_y: fn(*mut cl_ctx.Ctx, i32, i32) -> i32) {
+    let book: i32 = book_where.book_of(c)
+    if book < 0 { return }
+    book_draw.draw_button(c, r, s, px)
+    book_ghost.draw_ghost(c, r, s, book, cell_x, cell_y)
+    if !book_where.book_shown(c) { return }
+    book_model.refresh(c, book)
+    book_draw.draw_book(c, r, s, book)
+}
+
+fn flip_open(c: *mut cl_ctx.Ctx, book: i32) {
+    unsafe {
+        (*c).st.recipes.book_ui.unlocked.open[book as usize] = !(*c).st.recipes.book_ui.unlocked.open[book as usize]
+        (*c).st.recipes.book_ui.focus = false
+        (*c).st.recipes.book_ui.dirty = true
+    }
+    book_send.send_settings(c, book)
+}
+
+fn flip_filter(c: *mut cl_ctx.Ctx, book: i32) {
+    unsafe {
+        (*c).st.recipes.book_ui.unlocked.filtering[book as usize] = !(*c).st.recipes.book_ui.unlocked.filtering[book as usize]
+        (*c).st.recipes.book_ui.page = 0
+        (*c).st.recipes.book_ui.dirty = true
+    }
+    book_send.send_settings(c, book)
+}
+
+fn click_tab(c: *mut cl_ctx.Ctx, s: i32, book: i32) -> bool {
+    var row: i32 = 0
+    var tab: i32 = 0
+    while tab < rb_book.tab_count(book as usize) {
+        unsafe {
+            if (*c).st.recipes.book_ui.tabs_used[tab as usize] {
+                let x: i32 = book_draw.origin_x(c, s) - 32 * s
+                let y: i32 = book_draw.origin_y(c, s) + (3 + book_draw.TAB_STEP * row) * s
+                if list_box.mouse_in(c, x, y, book_draw.TAB_W * s, book_draw.TAB_H * s) {
+                    (*c).st.recipes.book_ui.tab = tab
+                    (*c).st.recipes.book_ui.page = 0
+                    (*c).st.recipes.book_ui.dirty = true
+                    return true
+                }
+                row += 1
+            }
+        }
+        tab += 1
+    }
+    return false
+}
+
+fn click_pager(c: *mut cl_ctx.Ctx, s: i32) -> bool {
+    let y: i32 = book_draw.origin_y(c, s) + 137 * s
+    var step: i32 = 0
+    if list_box.mouse_in(c, book_draw.origin_x(c, s) + 38 * s, y, 12 * s, 17 * s) { step = 0 - 1 }
+    if list_box.mouse_in(c, book_draw.origin_x(c, s) + 93 * s, y, 12 * s, 17 * s) { step = 1 }
+    if step == 0 { return false }
+    unsafe {
+        let n: i32 = vec.vec_len[rb_book.Shown](&(*c).st.recipes.book_ui.shown) as i32
+        let next: i32 = (*c).st.recipes.book_ui.page + step
+        if next >= 0 && next * book_model.PAGE < n { (*c).st.recipes.book_ui.page = next }
+    }
+    return true
+}
+
+// A click on button `i` of the page: ask the server to put the ingredients into the grid.
+fn place(c: *mut cl_ctx.Ctx, i: i32) {
+    unsafe {
+        let ui: *mut book_state.BookState = &(*c).st.recipes.book_ui
+        let at: i32 = (*ui).page * book_model.PAGE + i
+        if at >= vec.vec_len[rb_book.Shown](&(*ui).shown) as i32 { return }
+        let one: rb_book.Shown = rb_book.shown_at(&(*ui).shown, at as usize)
+        // a second click on an uncraftable recipe would only repeat the ghost
+        if !one.craftable && (*ui).ghost == one.recipe { return }
+        (*ui).ghost = 0 - 1
+        let all: bool = raw.key_down(&(*c).rw, raw.KEY_LEFTSHIFT) || raw.key_down(&(*c).rw, KEY_RIGHTSHIFT)
+        let _ = book_send.send_place(c, one.recipe, all)
+    }
+}
+
+fn click_recipe(c: *mut cl_ctx.Ctx, s: i32) -> bool {
+    var i: i32 = 0
+    while i < book_model.PAGE {
+        let x: i32 = book_draw.origin_x(c, s) + (11 + i % book_draw.COLS * book_draw.CELL) * s
+        let y: i32 = book_draw.origin_y(c, s) + (31 + i / book_draw.COLS * book_draw.CELL) * s
+        if list_box.mouse_in(c, x, y, book_draw.CELL * s, book_draw.CELL * s) {
+            place(c, i)
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn click_book(c: *mut cl_ctx.Ctx, s: i32, book: i32) -> bool {
+    let x: i32 = book_draw.origin_x(c, s)
+    let y: i32 = book_draw.origin_y(c, s)
+    let search: bool = list_box.mouse_in(c, x + 25 * s, y + 13 * s, 81 * s, 14 * s)
+    unsafe { (*c).st.recipes.book_ui.focus = search }
+    if search || click_tab(c, s, book) { return true }
+    if list_box.mouse_in(c, x + 110 * s, y + 12 * s, 26 * s, 16 * s) {
+        flip_filter(c, book)
+        return true
+    }
+    if click_pager(c, s) || click_recipe(c, s) { return true }
+    // the rest of the panel swallows the click: it is not "outside", which would drop the carried stack
+    return list_box.mouse_in(c, x, y, book_where.BOOK_W * s, book_where.BOOK_H * s)
+}
+
+// true = the click belonged to the book.
+fn panel_click(c: *mut cl_ctx.Ctx, s: i32, px: i32) -> bool {
+    let book: i32 = book_where.book_of(c)
+    if book < 0 { return false }
+    var x: i32 = 0
+    var y: i32 = 0
+    book_where.button_at(c, s, px, &x, &y)
+    if list_box.mouse_in(c, x, y, book_where.BUTTON_W * s, book_where.BUTTON_H * s) {
+        flip_open(c, book)
+        return true
+    }
+    if book_where.book_shown(c) && click_book(c, s, book) { return true }
+    // any click on the panel itself removes the ghost recipe
+    unsafe { (*c).st.recipes.book_ui.ghost = 0 - 1 }
+    return false
+}
+
+fn type_char(c: *mut cl_ctx.Ctx, code: u32) {
+    if !book_where.book_focus(c) || code < 32 || code > 126 { return }
+    unsafe {
+        let n: usize = (*c).st.recipes.book_ui.search_n
+        if n >= book_state.SEARCH_CAP { return }
+        (*c).st.recipes.book_ui.search[n] = code as u8
+        (*c).st.recipes.book_ui.search_n = n + 1
+    }
+    book_model.rebuild_matches(c)
+}
+
+fn type_keys(c: *mut cl_ctx.Ctx) {
+    if !book_where.book_focus(c) { return }
+    unsafe {
+        if !raw.key_pressed(&(*c).rw, KEY_BACKSPACE) || (*c).st.recipes.book_ui.search_n == 0 { return }
+        (*c).st.recipes.book_ui.search_n -= 1
+    }
+    book_model.rebuild_matches(c)
+}
+
+// The panel went away: vanilla starts the next one with an empty search field.
+fn panel_closed(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).show_inv { return }
+        (*c).st.recipes.book_ui.ghost = 0 - 1
+        (*c).st.recipes.book_ui.focus = false
+        if (*c).st.recipes.book_ui.search_n == 0 { return }
+        (*c).st.recipes.book_ui.search_n = 0
+    }
+    book_model.rebuild_matches(c)
+}

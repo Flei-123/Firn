@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/recipebook/rb_book.fi -- what one tab of a recipe book shows: ClientRecipeBook's categories and groups and
+// RecipeBookComponent's filters (known, fits the grid, search text, craftable).
+
+import std.vec
+import mc.recipebook.rb_craftable
+import mc.recipebook.rb_data
+import mc.recipebook.rb_unlock
+
+export { Query, Shown, book_view, tab_count, shown_at }
+
+struct Query {
+    book: usize, // rb_unlock.BOOK_*
+    tab: i32, // 0 = everything, else the category tab
+    grid_w: i32,
+    grid_h: i32,
+    // Item names matching the search field, one byte per item id (0 = no search).
+    matches: u64,
+    matches_n: usize,
+    craftable_only: bool,
+}
+
+// One button of the book: a recipe group, shown by one of its recipes.
+struct Shown {
+    recipe: i32,
+    group_at: u32,
+    group_n: u32,
+    tab: i32,
+    craftable: bool,
+    found: bool,
+}
+
+fn tab_count(book: usize) -> i32 {
+    if book == rb_unlock.BOOK_CRAFTING { return 5 }
+    if book == rb_unlock.BOOK_FURNACE { return 4 }
+    if book == rb_unlock.BOOK_BLAST { return 3 }
+    return 2
+}
+
+// The category tab of a recipe in `book`, 0 when the book does not hold it. Packet categories: crafting building, redstone,
+// equipment, misc; cooking food, blocks, misc.
+fn tab_of(book: usize, one: rb_data.Recipe) -> i32 {
+    let k: i32 = one.kind
+    if book == rb_unlock.BOOK_CRAFTING {
+        if k != rb_data.KIND_SHAPED && k != rb_data.KIND_SHAPELESS { return 0 }
+        if one.category == 0 { return 2 }
+        if one.category == 1 { return 4 }
+        if one.category == 2 { return 1 }
+        return 3
+    }
+    if book == rb_unlock.BOOK_FURNACE {
+        if k != rb_data.KIND_SMELTING { return 0 }
+        return one.category + 1
+    }
+    if book == rb_unlock.BOOK_BLAST {
+        if k != rb_data.KIND_BLASTING { return 0 }
+        if one.category == 1 { return 1 }
+        return 2
+    }
+    if k != rb_data.KIND_SMOKING { return 0 }
+    return 1
+}
+
+fn fits(q: *mut Query, one: rb_data.Recipe) -> bool {
+    unsafe {
+        if one.kind == rb_data.KIND_SHAPED { return one.width <= (*q).grid_w && one.height <= (*q).grid_h }
+        if one.kind == rb_data.KIND_SHAPELESS { return one.ing_n as i32 <= (*q).grid_w * (*q).grid_h }
+    }
+    return true
+}
+
+fn text_hit(q: *mut Query, item: i32) -> bool {
+    unsafe {
+        if (*q).matches == 0 as u64 { return true }
+        if item < 0 || item as usize >= (*q).matches_n { return false }
+        return *(((*q).matches + item as u64) as *mut u8) != 0 as u8
+    }
+}
+
+fn group_of(r: *mut rb_data.Recipes, out: *mut vec.Vec[Shown], one: rb_data.Recipe, tab: i32) -> i32 {
+    if one.group_n == 0 { return 0 - 1 }
+    var i: usize = 0
+    while i < vec.vec_len[Shown](out) {
+        let g: Shown = shown_at(out, i)
+        if g.tab == tab && g.group_n == one.group_n && rb_data.same_text(r, g.group_at, one.group_at, one.group_n) { return i as i32 }
+        i += 1
+    }
+    return 0 - 1
+}
+
+fn shown_at(out: *mut vec.Vec[Shown], i: usize) -> Shown {
+    unsafe { return *((vec.vec_ptr[Shown](out) + i as u64 * size_of[Shown]() as u64) as *mut Shown) }
+}
+
+fn shown_set(out: *mut vec.Vec[Shown], i: usize, one: Shown) {
+    unsafe { *((vec.vec_ptr[Shown](out) + i as u64 * size_of[Shown]() as u64) as *mut Shown) = one }
+}
+
+// Adds recipe `at` to its button; the button shows the first craftable recipe of the group.
+fn take(r: *mut rb_data.Recipes, q: *mut Query, stock: *mut rb_craftable.Stock, at: usize, tab: i32, out: *mut vec.Vec[Shown]) {
+    let one: rb_data.Recipe = rb_data.recipe_of(r, at)
+    let can: bool = rb_craftable.craftable(r, one, stock)
+    let found: bool = text_hit(q, one.item)
+    let g: i32 = group_of(r, out, one, tab)
+    if g < 0 {
+        vec.vec_push[Shown](out, Shown { recipe: at as i32, group_at: one.group_at, group_n: one.group_n, tab: tab, craftable: can, found: found })
+        return
+    }
+    var cur: Shown = shown_at(out, g as usize)
+    if can && !cur.craftable {
+        cur.recipe = at as i32
+        cur.craftable = true
+    }
+    cur.found = cur.found || found
+    shown_set(out, g as usize, cur)
+}
+
+fn collect(r: *mut rb_data.Recipes, u: *mut rb_unlock.Unlocked, q: *mut Query, stock: *mut rb_craftable.Stock, tab: i32, out: *mut vec.Vec[Shown]) {
+    var i: usize = 0
+    while i < rb_data.count_of(r) {
+        let one: rb_data.Recipe = rb_data.recipe_of(r, i)
+        unsafe {
+            if rb_unlock.is_known(u, i) && tab_of((*q).book, one) == tab && fits(q, one) { take(r, q, stock, i, tab, out) }
+        }
+        i += 1
+    }
+}
+
+// Drops the buttons the search text or the craftable filter hides, keeping the order.
+fn filter(q: *mut Query, out: *mut vec.Vec[Shown]) {
+    var kept: usize = 0
+    var i: usize = 0
+    while i < vec.vec_len[Shown](out) {
+        let one: Shown = shown_at(out, i)
+        var only: bool = false
+        unsafe { only = (*q).craftable_only }
+        if one.found && (one.craftable || !only) {
+            shown_set(out, kept, one)
+            kept += 1
+        }
+        i += 1
+    }
+    vec.vec_shorten[Shown](out, kept)
+}
+
+// Fills `out` with the buttons of the asked tab, in vanilla's order.
+fn book_view(r: *mut rb_data.Recipes, u: *mut rb_unlock.Unlocked, q: *mut Query, stock: *mut rb_craftable.Stock, out: *mut vec.Vec[Shown]) {
+    vec.vec_clear[Shown](out)
+    var tab: i32 = 1
+    unsafe {
+        while tab < tab_count((*q).book) {
+            if (*q).tab == 0 || (*q).tab == tab { collect(r, u, q, stock, tab, out) }
+            tab += 1
+        }
+    }
+    filter(q, out)
+}

@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/recipes/book_model.fi -- rebuilds the book's buttons when the inventory, tab or search text changed.
+
+import std.vec
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.recipes.book_state
+import mc.client.recipes.book_where
+import mc.mc_inv
+import mc.mc_registry
+import mc.recipebook.rb_book
+import mc.recipebook.rb_craftable
+import mc.recipebook.rb_unlock
+
+export { refresh, rebuild_matches, PAGE }
+
+const PAGE: i32 = 20
+const PLAYER_MAIN: i32 = 27
+const PLAYER_HOTBAR: i32 = 9
+
+fn add_slot(c: *mut cl_ctx.Ctx, s: *mut rb_craftable.Stock, k: i32) {
+    unsafe { if k >= 0 && mc_inv.inv_count(&(*c).inv, k) > 0 { rb_craftable.stock_add(s, mc_inv.inv_item(&(*c).inv, k), mc_inv.inv_count(&(*c).inv, k)) } }
+}
+
+// What can go into a grid: the main inventory, the hotbar and what already lies in the grid.
+fn stock_now(c: *mut cl_ctx.Ctx) -> rb_craftable.Stock {
+    var s: rb_craftable.Stock = rb_craftable.stock_new()
+    var i: i32 = 0
+    while i < PLAYER_MAIN {
+        add_slot(c, &s, mc_inv.INV_MAIN0 + i)
+        i += 1
+    }
+    i = 0
+    while i < PLAYER_HOTBAR {
+        add_slot(c, &s, mc_inv.INV_HOTBAR0 + i)
+        i += 1
+    }
+    var cells: i32 = 0
+    unsafe {
+        let side: i32 = book_where.grid_of(c)
+        if book_where.book_of(c) == rb_unlock.BOOK_CRAFTING as i32 { cells = side * side }
+    }
+    i = 1
+    while i <= cells {
+        unsafe { add_slot(c, &s, mc_inv.inv_win_to_int(&(*c).inv, i)) }
+        i += 1
+    }
+    return s
+}
+
+fn same_stock(a: *mut rb_craftable.Stock, b: *mut rb_craftable.Stock) -> bool {
+    unsafe {
+        if (*a).n != (*b).n { return false }
+        var i: usize = 0
+        while i < (*a).n {
+            if (*a).item[i] != (*b).item[i] || (*a).count[i] != (*b).count[i] { return false }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= 'A' as u8 && b <= 'Z' as u8 { return b + 32 }
+    return b
+}
+
+// The name as the player reads it ("oak_planks" -> "oak planks") contains the typed text.
+fn name_has(c: *mut cl_ctx.Ctx, p: u64, n: usize) -> bool {
+    unsafe {
+        let want: usize = (*c).st.recipes.book_ui.search_n
+        var at: usize = 0
+        while at + want <= n {
+            var i: usize = 0
+            while i < want {
+                var have: u8 = *((p + (at + i) as u64) as *mut u8)
+                if have == '_' as u8 { have = ' ' as u8 }
+                if have != lower((*c).st.recipes.book_ui.search[i]) { break }
+                i += 1
+            }
+            if i == want { return true }
+            at += 1
+        }
+    }
+    return false
+}
+
+fn rebuild_matches(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        vec.vec_clear[u8](&(*c).st.recipes.book_ui.matches)
+        let n: i32 = mc_registry.reg_item_count(&(*c).reg)
+        var i: i32 = 0
+        while i < n && (*c).st.recipes.book_ui.search_n > 0 {
+            var len: usize = 0
+            let p: u64 = mc_registry.reg_item_name(&(*c).reg, i, &len)
+            var hit: u8 = 0
+            if name_has(c, p, len) { hit = 1 }
+            vec.vec_push[u8](&(*c).st.recipes.book_ui.matches, hit)
+            i += 1
+        }
+        (*c).st.recipes.book_ui.page = 0
+        (*c).st.recipes.book_ui.dirty = true
+    }
+}
+
+fn query(c: *mut cl_ctx.Ctx, book: i32) -> rb_book.Query {
+    unsafe {
+        let side: i32 = book_where.grid_of(c)
+        return rb_book.Query { book: book as usize, tab: 0, grid_w: side, grid_h: side, matches: 0, matches_n: 0, craftable_only: false }
+    }
+}
+
+// Which tabs have at least one known recipe; vanilla hides the others.
+fn mark_tabs(c: *mut cl_ctx.Ctx, book: i32) {
+    var q: rb_book.Query = query(c, book)
+    unsafe {
+        var tab: i32 = 0
+        while tab < 5 {
+            var used: bool = tab == 0
+            if tab > 0 && tab < rb_book.tab_count(book as usize) {
+                q.tab = tab
+                rb_book.book_view(&(*c).st.recipes.recipes, &(*c).st.recipes.book_ui.unlocked, &q, &(*c).st.recipes.book_ui.stock, &(*c).st.recipes.book_ui.shown)
+                used = vec.vec_len[rb_book.Shown](&(*c).st.recipes.book_ui.shown) > 0
+            }
+            (*c).st.recipes.book_ui.tabs_used[tab as usize] = used
+            tab += 1
+        }
+    }
+}
+
+fn rebuild(c: *mut cl_ctx.Ctx, book: i32) {
+    mark_tabs(c, book)
+    var q: rb_book.Query = query(c, book)
+    unsafe {
+        let ui: *mut book_state.BookState = &(*c).st.recipes.book_ui
+        if !(*ui).tabs_used[(*ui).tab as usize] { (*ui).tab = 0 }
+        q.tab = (*ui).tab
+        q.craftable_only = (*ui).unlocked.filtering[book as usize]
+        if (*ui).search_n > 0 {
+            q.matches = vec.vec_ptr[u8](&(*ui).matches)
+            q.matches_n = vec.vec_len[u8](&(*ui).matches)
+        }
+        rb_book.book_view(&(*c).st.recipes.recipes, &(*ui).unlocked, &q, &(*ui).stock, &(*ui).shown)
+        let n: i32 = vec.vec_len[rb_book.Shown](&(*ui).shown) as i32
+        if (*ui).page * PAGE >= n { (*ui).page = 0 }
+        (*ui).dirty = false
+        cl_env.say(f"mcplay: recipe book={book} tab={(*ui).tab} buttons={n} filter={q.craftable_only}\n")
+    }
+}
+
+// Once per frame while the book is open.
+fn refresh(c: *mut cl_ctx.Ctx, book: i32) {
+    var stock: rb_craftable.Stock = stock_now(c)
+    unsafe {
+        let ui: *mut book_state.BookState = &(*c).st.recipes.book_ui
+        if !same_stock(&stock, &(*ui).stock) || book != (*ui).book {
+            (*ui).stock = stock
+            (*ui).book = book
+            (*ui).dirty = true
+        }
+        if (*ui).dirty { rebuild(c, book) }
+    }
+}

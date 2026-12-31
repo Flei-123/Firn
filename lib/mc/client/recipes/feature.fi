@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/recipes/feature.fi -- collects the recipes and banner pattern tags of the server and installs the windows that
+// show them.
+
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.recipes.book
+import mc.client.recipes.loom
+import mc.client.recipes.state
+import mc.client.recipes.stonecutter
+import mc.client.toasts.toast_state
+import mc.mc_client
+import mc.mc_registry
+import mc.mc_sem
+import mc.recipebook.rb_data
+import mc.recipebook.rb_parse
+import mc.recipebook.rb_tags
+import mc.recipebook.rb_unlock
+
+export { install }
+
+fn on_recipes(c: *mut cl_ctx.Ctx, body: *mut bytes.Bytes) {
+    unsafe {
+        var fresh: rb_data.Recipes = rb_data.recipes_new()
+        let ok: bool = rb_parse.parse_recipes(inout fresh, body)
+        rb_data.recipes_free(&(*c).st.recipes.recipes)
+        (*c).st.recipes.recipes = fresh
+        (*c).st.recipes.list_item = 0 - 2
+        cl_env.say(f"mcplay: recipes ok={ok} count={rb_data.recipes_count(&(*c).st.recipes.recipes) as i32}\n")
+    }
+}
+
+// `start` is where the fields begin: each tag is searched from there again.
+fn on_tags(c: *mut cl_ctx.Ctx, body: *mut bytes.Bytes, start: usize) {
+    let tags: [str; 7] = ["minecraft:no_item_required", "minecraft:pattern_item/flower", "minecraft:pattern_item/creeper",
+        "minecraft:pattern_item/skull", "minecraft:pattern_item/mojang", "minecraft:pattern_item/globe", "minecraft:pattern_item/piglin"]
+    var i: i32 = 0
+    while i < 7 {
+        unsafe {
+            bytes.bytes_set_pos(body, start)
+            let n: i32 = rb_tags.tag_ids(body, "minecraft:banner_pattern", tags[i as usize], &(*c).st.recipes.loom_tags[i as usize].ids)
+            if n >= 0 { (*c).st.recipes.loom_tags[i as usize].n = n }
+        }
+        i += 1
+    }
+}
+
+fn on_unlock(c: *mut cl_ctx.Ctx, body: *mut bytes.Bytes) {
+    unsafe {
+        let state: i32 = (rt.ld8(bytes.bytes_ptr(body) + (*body).pos as u64, 0)) as i32
+        let ok: bool = rb_unlock.parse_unlock(&(*c).st.recipes.book_ui.unlocked, &(*c).st.recipes.recipes, body)
+        (*c).st.recipes.book_ui.dirty = true
+        // state 1 adds recipes: vanilla announces them
+        if ok && state == 1 { toast_state.toast_push(&(*c).st.toasts, toast_state.KIND_RECIPE, 0, mc_registry.reg_item_by_name(&(*c).reg, "crafting_table".p as u64, "crafting_table".n), 0 as *mut rt.Buf) }
+        if !ok { cl_env.say(f"mcplay: recipe book packet broken\n") }
+    }
+}
+
+// Place Ghost Recipe: window id, recipe id.
+fn on_ghost(c: *mut cl_ctx.Ctx, body: *mut bytes.Bytes) {
+    let window: i32 = (bytes.get_i8(body) catch (0 as i8)) as i32
+    var n: usize = 0
+    let p: u64 = bytes.get_string(body, &n) catch (0 as u64)
+    if p == 0 as u64 { return }
+    unsafe {
+        (*c).st.recipes.book_ui.ghost = rb_data.find_by_id(&(*c).st.recipes.recipes, p, n)
+        (*c).st.recipes.book_ui.ghost_window = window
+    }
+}
+
+fn wanted(cl: *mut mc_client.Client, id: i32) -> usize {
+    let sems: [usize; 4] = [mc_sem.SEM_PLAY_S2C_DECLARE_RECIPES, mc_sem.SEM_PLAY_S2C_TAGS, mc_sem.SEM_PLAY_S2C_UNLOCK_RECIPES,
+        mc_sem.SEM_PLAY_S2C_CRAFT_RECIPE_RESPONSE]
+    var i: usize = 0
+    while i < 4 {
+        if mc_client.client_is(cl, id, sems[i]) { return sems[i] }
+        i += 1
+    }
+    return 0
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        // the layouts read here are the ones of 1.20.1
+        if (*cl).ver.protocol != 763 { return }
+        let sem: usize = wanted(cl, id)
+        if sem == 0 { return }
+        let body: *mut bytes.Bytes = mc_client.client_body(cl)
+        let at: usize = (*body).pos
+        if sem == mc_sem.SEM_PLAY_S2C_DECLARE_RECIPES { on_recipes(c, body) }
+        if sem == mc_sem.SEM_PLAY_S2C_TAGS { on_tags(c, body, at) }
+        if sem == mc_sem.SEM_PLAY_S2C_UNLOCK_RECIPES { on_unlock(c, body) }
+        if sem == mc_sem.SEM_PLAY_S2C_CRAFT_RECIPE_RESPONSE { on_ghost(c, body) }
+        bytes.bytes_set_pos(body, at)
+    }
+}
+
+fn close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        rb_data.recipes_free(&(*c).st.recipes.recipes)
+        rb_unlock.unlocked_free(&(*c).st.recipes.book_ui.unlocked)
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.tick = book.panel_closed
+    f.close = close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+    stonecutter.install(c)
+    loom.install(c)
+}
