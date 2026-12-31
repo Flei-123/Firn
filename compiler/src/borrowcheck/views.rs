@@ -42,8 +42,14 @@ impl Flow<'_> {
     /// name of a pointer is stored in the object it points at: that is no target
     /// of the pointer, and taking it for one invents paths that nest without end.
     fn value_at(&self, e: &Expr, path: &str, holds_view: bool, st: &State) -> Vec<Origin> {
-        let is_pointer = matches!(self.ty.of(e), Some(Type::Ptr { .. }));
+        // A `Gc` handle stands for its whole object.
+        let is_pointer = matches!(self.ty.of(e), Some(Type::Ptr { .. })) && !self.ty.is_gc_handle(e);
         self.read_parts(path, holds_view, !is_pointer, st)
+    }
+
+    /// The value at `path` itself, without what is stored below it.
+    pub(super) fn read_exact(&self, path: &str, st: &State) -> Vec<Origin> {
+        self.read_parts(path, true, false, st)
     }
 
     fn read_parts(&self, path: &str, holds_view: bool, with_parts: bool, st: &State) -> Vec<Origin> {
@@ -51,7 +57,7 @@ impl Flow<'_> {
         for en in &st.entries {
             if en.name == path || (with_parts && covers(path, &en.name)) {
                 out = unite(out, vec![en.origin.clone()]);
-            } else if holds_view && covers(&en.name, path) {
+            } else if holds_view && en.origin.target != Target::Object && covers(&en.name, path) {
                 let mut o = en.origin.clone();
                 if o.symbolic() {
                     o.owner.push_str(&path[en.name.len()..]);
@@ -72,6 +78,7 @@ impl Flow<'_> {
         let found = self.origins(e, st);
         found
             .into_iter()
+            .filter(|o| o.target != Target::Object)
             .map(|o| match o.target {
                 Target::Buffer => format!("{}{ELEMENT}", o.owner),
                 _ => o.owner,

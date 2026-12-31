@@ -35,13 +35,26 @@ pub(super) enum Target {
     Value,
     /// Only in summaries: whatever is stored in what the argument points at.
     Content,
+    /// The collector object a handle holds (`handles.rs`): it never ends, and
+    /// every handle of it sees what is written through one of them.
+    Object,
 }
 
 impl Target {
     fn of_byte(b: u8) -> Option<Target> {
-        const ALL: [Target; 4] = [Target::Place, Target::Buffer, Target::Value, Target::Content];
+        const ALL: [Target; 5] =
+            [Target::Place, Target::Buffer, Target::Value, Target::Content, Target::Object];
         ALL.get(usize::from(b)).copied()
     }
+}
+
+/// Class graphs are cyclic (`n.next.next..`): a longer name is cut here, which
+/// makes the whole prefix look where its part does.
+const MAX_SEGMENTS: usize = 8;
+
+/// `name` cut after `MAX_SEGMENTS` segments, or None when it is short enough.
+fn cut(name: &str) -> Option<&str> {
+    name.match_indices('.').nth(MAX_SEGMENTS - 1).map(|(i, _)| &name[..i])
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -105,6 +118,12 @@ impl State {
     }
 
     pub fn add(&mut self, name: &str, origin: Origin) {
+        let name = match cut(name) {
+            // The prefix is not the object the longer name holds.
+            Some(_) if origin.target == Target::Object => return,
+            Some(prefix) => prefix,
+            None => name,
+        };
         // A value does not look into itself: nothing could end such an entry.
         if covers(name, &origin.owner) {
             return;

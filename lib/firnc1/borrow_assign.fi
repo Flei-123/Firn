@@ -10,6 +10,7 @@ import borrow_types
 import borrow_views
 import borrow_scope
 import borrow_cx
+import borrow_handles
 
 export { declare, bind, store }
 
@@ -44,6 +45,28 @@ fn bind(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64]) {
 
 // The entries a value gives to the name `name` and its parts.
 fn parts(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    contained(x, name, value, st, out)
+    identify(x, name, value, out)
+}
+
+// A handle that nothing names an object for gets one of its own.
+fn identify(x: *mut borrow_cx.Cx, name: u32, value: u32, out: *mut Vec[u64]) {
+    var known: bool = false
+    for i in 0 as usize..borrow_state.state_count(out) {
+        if borrow_state.state_field(out, i, borrow_state.R_NAME) == name as u64
+        && borrow_state.state_field(out, i, borrow_state.R_TARGET) == borrow_state.T_OBJECT as u64 {
+            known = true
+        }
+    }
+    let object: u32 = borrow_handles.new_object(x, value, known)
+    if object != borrow_state.NOTHING {
+        var o: borrow_state.Origin = borrow_state.origin_new(object, borrow_state.T_OBJECT,
+            ast.expr_pos(borrow_cx.cx_tree(x), value))
+        borrow_state.state_push(out, name, &o)
+    }
+}
+
+fn contained(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
     let b: *mut ast.Tree = borrow_cx.cx_tree(x)
     let k: u32 = ast.e_kind(b, value)
     if k == ast.E_SLIT && !borrow_types.is_str(x, value) {
@@ -168,7 +191,8 @@ fn of_the_whole(x: *mut borrow_cx.Cx, name: u32, source: u32, st: *mut Vec[u64],
         var i: usize = 0
         while i < borrow_state.state_count(st) {
             let held: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
-            if held != source && borrow_state.covers(&(*x).c, held, source) {
+            let identity: bool = borrow_state.state_field(st, i, borrow_state.R_TARGET) == borrow_state.T_OBJECT as u64
+            if held != source && !identity && borrow_state.covers(&(*x).c, held, source) {
                 var o: borrow_state.Origin = borrow_state.state_origin(st, i)
                 if borrow_state.is_symbolic(&(*x).c, o.owner) {
                     o.owner = borrow_views.suffixed(x, o.owner, source, borrow_types.name_length(x, held))
@@ -225,6 +249,7 @@ fn field_places(x: *mut borrow_cx.Cx, target: u32, st: *mut Vec[u64], names: *mu
         // A field of a `Gc` handle keeps the handle's name; aliases rule out replacing.
         if borrow_types.is_gc_handle(x, base) {
             places(x, base, st, names)
+            borrow_handles.extend_places(x, st, names)
         } else if borrow_types.is_pointer_expr(x, base) {
             through_pointer(x, base, st, names)
         } else {
@@ -281,10 +306,12 @@ fn store(x: *mut borrow_cx.Cx, target: u32, value: u32, st: *mut Vec[u64]) {
         // Behind a pointer only what safe code may read is followed: raw pointers and
         // addresses in integers are answered for with `unsafe`. Following them
         // too multiplies without end in pointer-rich programs.
-        let raw: bool = leaves_through_pointer(x, target) && !borrow_types.holds_safe_view(x, value)
+        let hidden: bool = !borrow_types.holds_safe_view(x, value) && !borrow_types.is_tracked_handle(x, value)
+        let raw: bool = leaves_through_pointer(x, target) && hidden
         if !raw && !is_handed_over(x, target, value) {
             borrow_views.origins(x, value, st, &found)
         }
+        identify_found(x, value, &found)
         var names: Vec[u32] = vec_new[u32]()
         let strong: bool = places(x, target, st, &names)
         var i: usize = 0
@@ -302,6 +329,22 @@ fn store(x: *mut borrow_cx.Cx, target: u32, value: u32, st: *mut Vec[u64]) {
         }
         vec_free[u32](&names)
         vec_free[u64](&found)
+    }
+}
+
+// The same for a set of origins: what is stored through a place.
+fn identify_found(x: *mut borrow_cx.Cx, value: u32, found: *mut Vec[u64]) {
+    var known: bool = false
+    for i in 0 as usize..borrow_state.state_count(found) {
+        if borrow_state.state_field(found, i, borrow_state.R_TARGET) == borrow_state.T_OBJECT as u64 {
+            known = true
+        }
+    }
+    let object: u32 = borrow_handles.new_object(x, value, known)
+    if object != borrow_state.NOTHING {
+        var o: borrow_state.Origin = borrow_state.origin_new(object, borrow_state.T_OBJECT,
+            ast.expr_pos(borrow_cx.cx_tree(x), value))
+        borrow_state.state_add_origin(found, &o)
     }
 }
 

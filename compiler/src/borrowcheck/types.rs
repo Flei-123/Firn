@@ -75,20 +75,27 @@ impl<'a> Types<'a> {
 
     /// Can a value of this type hold a pointer: a view, a reference, a closure?
     pub fn holds_view(&self, t: &Type) -> bool {
-        self.holds_view_at(t, 0, false)
+        self.holds_view_at(t, 0, &mut Vec::new())
     }
 
-    /// `in_object`: `t` is part of a collector object already.
-    fn holds_view_at(&self, t: &Type, depth: u32, in_object: bool) -> bool {
+    /// `objects`: the classes on the way here; a cycle adds nothing new.
+    fn holds_view_at(&self, t: &Type, depth: u32, objects: &mut Vec<usize>) -> bool {
         match t {
             // The collector keeps the object alive, not the buffers its fields look
-            // into (docs/SAFETY.md, N8). One level: class graphs are cyclic.
-            _ if crate::gc::is_gc_ptr(t) => match t {
-                Type::Ptr { inner, .. } => !in_object && self.holds_view_at(inner, depth, true),
-                _ => false,
-            },
+            // into (docs/SAFETY.md, N8).
+            _ if crate::gc::is_gc_ptr(t) => {
+                let Type::Ptr { inner, .. } = t else { return false };
+                let Type::Struct(i) = &**inner else { return self.holds_view_at(inner, depth, objects) };
+                if objects.contains(i) {
+                    return false;
+                }
+                objects.push(*i);
+                let found = self.holds_view_at(inner, depth, objects);
+                objects.pop();
+                found
+            }
             Type::Ptr { .. } | Type::Fn { .. } => true,
-            Type::Array(e, _) => self.holds_view_at(e, depth, in_object),
+            Type::Array(e, _) => self.holds_view_at(e, depth, objects),
             Type::Struct(i) => {
                 let Some(s) = self.tcx.structs.get(*i) else { return true };
                 // `Vec`, `rt.Buf` and `str` keep their address in an integer or
@@ -96,10 +103,15 @@ impl<'a> Types<'a> {
                 depth >= MAX_DEPTH
                     || is_buffer_struct(&s.name)
                     || crate::strtype::is_str_like(t)
-                    || s.fields.iter().any(|f| self.holds_view_at(&f.ty, depth + 1, in_object))
+                    || s.fields.iter().any(|f| self.holds_view_at(&f.ty, depth + 1, objects))
             }
             _ => false,
         }
+    }
+
+    /// Is `e` a `Gc` handle whose object can hold views?
+    pub fn is_tracked_handle(&self, e: &Expr) -> bool {
+        self.of(e).is_some_and(|t| crate::gc::is_gc_ptr(t) && self.holds_view(t))
     }
 
     /// Where the buffers of a value of type `t` sit, as paths below it: `.v`, `.a.b`.
