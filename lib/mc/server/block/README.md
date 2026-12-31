@@ -25,6 +25,8 @@ vanilla's scheduled ticks. Put new support rules there instead of into a `shape`
 | `bk_stack.fi` | slabs, candles, snow layers and other blocks that stack in one cell |
 | `bk_connect.fi`, `bk_wall.fi`, `bk_stairs.fi` | shapes that follow the neighbours |
 | `bk_door.fi`, `bk_tall.fi`, `bk_chest.fi` | two-part blocks |
+| `bk_open.fi` | opening doors, trapdoors and gates, by hand or redstone |
+| `random/`, `tool/`, `use/`, `piston/` | random ticks; tools and bone meal; cake and cauldrons; pistons |
 | `bk_partner.fi` | the second half of doors, beds and tall plants: following and breaking together |
 | `bk_plant.fi`, `bk_growth.fi`, `bk_vine.fi`, `bk_dripleaf.fi`, `bk_chorus.fi` | plants |
 | `bk_coral.fi` | corals, including death out of water |

@@ -5,7 +5,8 @@ the browser. Callers: lib/fui and the fUi programs. The variants of a module
 live in `lib/@android`, `lib/@web` and `lib/@windows` under the same name.
 
 - `fontfile.fi` — the one way an installed font file becomes a font set
-  (mapped, not copied). Gate: `tools/fui/ram_gate.sh`.
+  (system fonts mapped on Linux, Android and Windows; fonts elsewhere
+  are copied). Gates: `tools/fui/ram_gate.sh`, `tools/fui/fontfile_gate.sh`.
 - `fontpick.fi`, `sysfont.fi`, `uifont.fi`, `uifallback.fi` — which font files
   a program uses.
 - `assetio.fi` — bundled assets.

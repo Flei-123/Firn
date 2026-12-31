@@ -6,7 +6,7 @@ const mc = require(path.join(root, 'minecraft-protocol'))
 
 const VERSION = '1.20.1'
 // `wool` means something on a sheep only: colour and the shorn bit.
-const KEY = { flags: 0, item: 8, health: 9, baby: 16, wool: 17 }
+const KEY = { flags: 0, item: 8, health: 9, baby: 16, size: 16, wool: 17 }
 const FLAG_ON_FIRE = 1
 const TICK_MS = 50
 const TICKS_PER_BEAT = 20
@@ -24,6 +24,8 @@ function tracker(client, data, state) {
   const meta = (e, m) => {
     if (m.key === KEY.health) { push('health', e.id, m.value); e.health = m.value }
     else if (m.key === KEY.baby && m.value === true) e.baby = true
+    // The same index holds the size of a slime.
+    else if (m.key === KEY.size && typeof m.value === 'number') e.size = m.value
     else if (m.key === KEY.wool && typeof m.value === 'number') e.wool = m.value
     else if (m.key === KEY.item && m.value && m.value.present && !e.item) {
       e.item = { name: data.items[m.value.itemId].name, count: m.value.itemCount }

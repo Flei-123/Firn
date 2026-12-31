@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/gen/structure/st_rings.fi -- concentric ring positions (strongholds), vanilla generateRingPositions.
+import std.cpus
 import std.math
+import std.rt
+import jobs.jobs
+import mc.gen.wgdf_graph
 import mc.gen.mg_random
 import mc.gen.structure.st_set
 import mc.gen.structure.st_biomes
@@ -10,6 +14,23 @@ export { ring_positions }
 
 // findBiomeHorizontal searches a square of 112 blocks = 28 biome quarts around the ideal spot.
 const SEARCH_QUARTS: i32 = 28
+const MAX_SEARCHERS: usize = 16
+
+// One ring position: the ideal chunk and the random that picks among the matching biomes around it.
+struct Spot {
+    cx: i32,
+    cz: i32,
+    rng: mg_random.Rng,
+}
+
+struct Search {
+    w: *mut st_world.World,
+    preferred: *st_biomes.BiomeMask,
+    spots: u64,
+    count: usize,
+    searchers: usize,
+    seed: i64,
+}
 
 #[allow_fp]
 fn java_round(v: f64) -> i32 {
@@ -17,10 +38,11 @@ fn java_round(v: f64) -> i32 {
 }
 
 // Reservoir choice over every matching quart; leaves the ideal chunk when none matches.
-fn snap_to_biome(w: *mut st_world.World, preferred: *st_biomes.BiomeMask, rng: *mut mg_random.Rng, cx: *mut i32, cz: *mut i32) {
+fn snap_to_biome(w: *mut st_world.World, preferred: *st_biomes.BiomeMask, spot: *mut Spot) {
     unsafe {
-        let qx: i32 = ((*cx) * 16 + 8) >> 2
-        let qz: i32 = ((*cz) * 16 + 8) >> 2
+        let rng: *mut mg_random.Rng = &(*spot).rng
+        let qx: i32 = ((*spot).cx * 16 + 8) >> 2
+        let qz: i32 = ((*spot).cz * 16 + 8) >> 2
         var seen: i32 = 0
         var bx: i32 = 0
         var bz: i32 = 0
@@ -41,43 +63,99 @@ fn snap_to_biome(w: *mut st_world.World, preferred: *st_biomes.BiomeMask, rng: *
             dz = dz + 1
         }
         if seen > 0 {
-            *cx = (bx * 4) >> 4
-            *cz = (bz * 4) >> 4
+            (*spot).cx = (bx * 4) >> 4
+            (*spot).cz = (bz * 4) >> 4
         }
     }
 }
 
-// Writes (x, z) chunk pairs for the first `limit` positions of the set into out; returns how many.
+fn spot_at(spots: u64, i: usize) -> *mut Spot {
+    return (spots + ((i * wgdf_graph.wg_size_of[Spot]()) as u64)) as *mut Spot
+}
+
+// Searcher k takes every searchers-th position with noise state of its own; the graph and biome tables are read only.
+fn search_body(ctx: u64, lo: u64, hi: u64) {
+    unsafe {
+        let s: *Search = ctx as *Search
+        var k: usize = lo as usize
+        while k < (hi as usize) {
+            let w: *mut st_world.World = st_world.world_sampler((*s).w, (*s).seed)
+            var i: usize = k
+            while i < (*s).count {
+                snap_to_biome(w, (*s).preferred, spot_at((*s).spots, i))
+                i = i + (*s).searchers
+            }
+            st_world.world_sampler_free(w)
+            k = k + 1
+        }
+    }
+}
+
+// The search of one position only depends on its own spot, so they run side by side as in vanilla.
+fn snap_all(q: *mut Search) {
+    unsafe {
+        var n: usize = cpus.cpu_count() as usize
+        if n > MAX_SEARCHERS { n = MAX_SEARCHERS }
+        if n < 1 { n = 1 }
+        (*q).searchers = n
+        var pool: jobs.Jobs = jobs.create((n - 1) as u64)
+        jobs.parallel_for(&pool, 0 as u64, n as u64, 1 as u64, search_body, q as u64)
+        jobs.destroy(&pool)
+    }
+}
+
+// The ideal spots come from one random sequence and have to be drawn in order.
 #[allow_fp]
-fn ring_positions(s: *st_set.StructureSet, seed: i64, w: *mut st_world.World, preferred: *st_biomes.BiomeMask, out: *mut i32, limit: i32) -> i32 {
+fn draw_spots(s: *st_set.StructureSet, seed: i64, spots: u64, count: usize) {
     unsafe {
         let distance: i32 = (*s).ring_distance
-        var count: i32 = (*s).ring_count
+        let total: i32 = (*s).ring_count
         var spread: i32 = (*s).ring_spread
         var rng: mg_random.Rng = mg_random.rng_legacy(seed)
         var angle: f64 = mg_random.rng_next_double(&rng) * math.PI() * 2.0
         var in_ring: i32 = 0
         var ring: i32 = 0
         var i: i32 = 0
-        while i < count && i < limit {
+        while (i as usize) < count {
             let radius: f64 = ((4 * distance + distance * ring * 6) as f64) + (mg_random.rng_next_double(&rng) - 0.5) * ((distance as f64) * 2.5)
-            var cx: i32 = java_round(math.cos(angle) * radius)
-            var cz: i32 = java_round(math.sin(angle) * radius)
-            var fork: mg_random.Rng = mg_random.rng_fork(&rng)
-            snap_to_biome(w, preferred, &fork, &cx, &cz)
-            *(((out as u64) + ((i * 8) as u64)) as *mut i32) = cx
-            *(((out as u64) + ((i * 8 + 4) as u64)) as *mut i32) = cz
+            let spot: *mut Spot = spot_at(spots, i as usize)
+            (*spot).cx = java_round(math.cos(angle) * radius)
+            (*spot).cz = java_round(math.sin(angle) * radius)
+            (*spot).rng = mg_random.rng_fork(&rng)
             angle = angle + math.PI() * 2.0 / (spread as f64)
             in_ring = in_ring + 1
             if in_ring == spread {
                 ring = ring + 1
                 in_ring = 0
                 spread = spread + 2 * spread / (ring + 1)
-                if spread > count - i { spread = count - i }
+                if spread > total - i { spread = total - i }
                 angle = angle + mg_random.rng_next_double(&rng) * math.PI() * 2.0
             }
             i = i + 1
         }
-        return i
+    }
+}
+
+// Writes (x, z) chunk pairs for the first `limit` positions of the set into out; returns how many.
+// The search state lives on this frame; the searchers are joined before it returns.
+#[allow_escape]
+fn ring_positions(s: *st_set.StructureSet, seed: i64, w: *mut st_world.World, preferred: *st_biomes.BiomeMask, out: *mut i32, limit: i32) -> i32 {
+    unsafe {
+        var count: i32 = (*s).ring_count
+        if count > limit { count = limit }
+        if count <= 0 { return 0 }
+        let bytes: usize = (count as usize) * wgdf_graph.wg_size_of[Spot]()
+        let spots: u64 = rt.heap_alloc(bytes)
+        draw_spots(s, seed, spots, count as usize)
+        var q: Search = Search { w: w, preferred: preferred, spots: spots, count: count as usize, searchers: 1, seed: seed }
+        snap_all(&q)
+        var i: i32 = 0
+        while i < count {
+            *(((out as u64) + ((i * 8) as u64)) as *mut i32) = (*spot_at(spots, i as usize)).cx
+            *(((out as u64) + ((i * 8 + 4) as u64)) as *mut i32) = (*spot_at(spots, i as usize)).cz
+            i = i + 1
+        }
+        rt.heap_free(spots, bytes)
+        return count
     }
 }

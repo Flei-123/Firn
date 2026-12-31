@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/random/rt_crop.fi -- crops, stems, farmland, nether wart and sweet berries: vanilla's randomTick, plus the
+// growth steps bone meal shares with it.
+
+import mc.mc_bfamily
+import mc.mc_registry
+import mc.server.block.bk_query
+import mc.server.block.random.rt_light
+import mc.server.block.random.rt_registry
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { crop_bind, crop_max_age, crop_grow, stem_grow }
+
+const GROWTH_LIGHT: i32 = 9
+const WET: i32 = 7
+const WATER_REACH: i32 = 4
+const STEM_RIPE: i32 = 7
+const BERRY_RIPE: i32 = 3
+const WART_RIPE: i32 = 3
+const WART_CHANCE: i32 = 10
+const BERRY_CHANCE: i32 = 5
+
+fn age_of(rs: *mut rs_core.Rs, state: i32) -> i32 { return bk_query.int_of(rs, state, "age") }
+
+fn aged(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, age: i32) {
+    rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, state, "age", age), 2)
+}
+
+// Torchflowers have two crop stages and turn into the flower on the third.
+fn crop_max_age(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    let family: i32 = bk_query.family(rs, state)
+    if family == mc_bfamily.FAM_BEETROOT { return 3 }
+    if family == mc_bfamily.FAM_TORCHFLOWER_CROP { return 2 }
+    return 7
+}
+
+// Sets the crop to `age`, capped at its last stage.
+fn crop_grow(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, age: i32) {
+    let last: i32 = crop_max_age(rs, state)
+    var next: i32 = age
+    if next > last { next = last }
+    if next == 2 && bk_query.family(rs, state) == mc_bfamily.FAM_TORCHFLOWER_CROP {
+        rs_core.rs_set(rs, x, y, z, bk_query.default_of(rs, "torchflower"), 2)
+        return
+    }
+    aged(rs, x, y, z, state, next)
+}
+
+fn farm_weight(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> f32 {
+    let s: i32 = bk_query.state_at(rs, x, y, z)
+    if bk_query.family(rs, s) != mc_bfamily.FAM_FARM { return 0.0f }
+    if bk_query.int_of(rs, s, "moisture") > 0 { return 3.0f }
+    return 1.0f
+}
+
+fn same_block_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let other: i32 = bk_query.state_at(rs, x, y, z)
+    return other > 0 && rs_core.rs_same_block(rs, other, state)
+}
+
+// Vanilla CropBlock.getGrowthSpeed: farmland around helps, the same crop crowding it halves.
+fn growth_speed(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> f32 {
+    var speed: f32 = 1.0f
+    var dx: i32 = 0 - 1
+    while dx <= 1 {
+        var dz: i32 = 0 - 1
+        while dz <= 1 {
+            var w: f32 = farm_weight(rs, x + dx, y - 1, z + dz)
+            if dx != 0 || dz != 0 { w = w / 4.0f }
+            speed = speed + w
+            dz += 1
+        }
+        dx += 1
+    }
+    let row_x: bool = same_block_at(rs, x - 1, y, z, state) || same_block_at(rs, x + 1, y, z, state)
+    let row_z: bool = same_block_at(rs, x, y, z - 1, state) || same_block_at(rs, x, y, z + 1, state)
+    if row_x && row_z { return speed / 2.0f }
+    let diagonal: bool = same_block_at(rs, x - 1, y, z - 1, state) || same_block_at(rs, x + 1, y, z - 1, state) ||
+    same_block_at(rs, x + 1, y, z + 1, state) || same_block_at(rs, x - 1, y, z + 1, state)
+    if diagonal { return speed / 2.0f }
+    return speed
+}
+
+fn grows_now(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return rs_core.rs_random(rs, (25.0f / growth_speed(rs, x, y, z, state)) as i32 + 1) == 0
+}
+
+fn tick_crop(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if rt_light.raw_light(rs, x, y, z, GROWTH_LIGHT) < GROWTH_LIGHT { return }
+    let age: i32 = age_of(rs, state)
+    if age >= crop_max_age(rs, state) || !grows_now(rs, x, y, z, state) { return }
+    crop_grow(rs, x, y, z, state, age + 1)
+}
+
+// Beetroots and torchflowers skip one tick in three.
+fn tick_slow_crop(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if rs_core.rs_random(rs, 3) != 0 { tick_crop(rs, x, y, z, state) }
+}
+
+fn fruit_name(rs: *mut rs_core.Rs, stem: i32) -> str {
+    if bk_query.is_named(rs, stem, "pumpkin_stem") { return "pumpkin" }
+    return "melon"
+}
+
+// A ripe stem puts its fruit on a free neighbouring cell with soil below.
+fn bear_fruit(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let dir: i32 = rs_dir.NORTH + rs_core.rs_random(rs, 4)
+    let fx: i32 = bk_query.side_x(x, dir)
+    let fz: i32 = bk_query.side_z(z, dir)
+    let under: i32 = bk_query.state_at(rs, fx, y - 1, fz)
+    let soil: bool = bk_query.family(rs, under) == mc_bfamily.FAM_FARM || bk_query.tagged(rs, under, mc_bfamily.TAG_DIRT)
+    if !soil || !bk_query.is_air(rs, bk_query.state_at(rs, fx, y, fz)) { return }
+    let fruit: str = fruit_name(rs, state)
+    var attached: str = "attached_melon_stem"
+    if fruit == "pumpkin" { attached = "attached_pumpkin_stem" }
+    rs_core.rs_set(rs, fx, y, fz, bk_query.default_of(rs, fruit), 3)
+    rs_core.rs_set(rs, x, y, z, bk_query.with_dir(rs, bk_query.default_of(rs, attached), "facing", dir), 3)
+}
+
+fn stem_grow(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if rt_light.raw_light(rs, x, y, z, GROWTH_LIGHT) < GROWTH_LIGHT || !grows_now(rs, x, y, z, state) { return }
+    let age: i32 = age_of(rs, state)
+    if age < STEM_RIPE {
+        aged(rs, x, y, z, state, age + 1)
+        return
+    }
+    bear_fruit(rs, x, y, z, state)
+}
+
+fn water_near(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    var dx: i32 = 0 - WATER_REACH
+    while dx <= WATER_REACH {
+        var dz: i32 = 0 - WATER_REACH
+        while dz <= WATER_REACH {
+            if bk_query.water_at(rs, x + dx, y, z + dz) || bk_query.water_at(rs, x + dx, y + 1, z + dz) { return true }
+            dz += 1
+        }
+        dx += 1
+    }
+    return false
+}
+
+fn rained_on(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return (*rs).raining && rs_core.rs_column_top(rs, x, z) < y }
+}
+
+fn tick_farmland(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let moisture: i32 = bk_query.int_of(rs, state, "moisture")
+    if water_near(rs, x, y, z) || rained_on(rs, x, y + 1, z) {
+        if moisture < WET { rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, state, "moisture", WET), 2) }
+        return
+    }
+    if moisture > 0 {
+        rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, state, "moisture", moisture - 1), 2)
+        return
+    }
+    if !bk_query.tagged_at(rs, x, y + 1, z, mc_bfamily.TAG_MAINTAINS_FARMLAND) {
+        rs_core.rs_set(rs, x, y, z, bk_query.default_of(rs, "dirt"), 3)
+    }
+}
+
+fn tick_wart(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let age: i32 = age_of(rs, state)
+    if age < WART_RIPE && rs_core.rs_random(rs, WART_CHANCE) == 0 { aged(rs, x, y, z, state, age + 1) }
+}
+
+fn tick_berries(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let age: i32 = age_of(rs, state)
+    if age >= BERRY_RIPE || rs_core.rs_random(rs, BERRY_CHANCE) != 0 { return }
+    if rt_light.raw_light(rs, x, y + 1, z, GROWTH_LIGHT) >= GROWTH_LIGHT { aged(rs, x, y, z, state, age + 1) }
+}
+
+fn crop_bind(rs: *mut rs_core.Rs) {
+    rt_registry.rt_register(rs, mc_bfamily.FAM_CROP, tick_crop)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_CARROT, tick_crop)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_POTATO, tick_crop)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_BEETROOT, tick_slow_crop)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_TORCHFLOWER_CROP, tick_slow_crop)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_STEM, stem_grow)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_FARM, tick_farmland)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_NETHER_WART, tick_wart)
+    rt_registry.rt_register(rs, mc_bfamily.FAM_SWEET_BERRY_BUSH, tick_berries)
+}

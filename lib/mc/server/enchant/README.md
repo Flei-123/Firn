@@ -1,0 +1,11 @@
+# enchant
+
+The one place that knows what an enchantment does (1.20.1). Callers ask here instead of reading tags or naming enchantments.
+
+- `registry.fi`: registry order, max levels, which ones loot can roll.
+- `levels.fi`: the level on a stack, in a hand or summed over the armor.
+- `effects.fi`: protection, weapon damage, sweeping, fortune-free numbers as pure functions.
+- `attach.fi`: writes an enchantment or a goat horn instrument onto a stack (1.20.1 NBT; a 777 process keeps the stack plain).
+
+Callers: `vitals/damage.fi`, `vitals/dig/`, `mob/combat/player_attack.fi`, `mob/mob_loot.fi`, `item/wear.fi`, `ent/ent_drop.fi`,
+`loot/chest_table.fi`. Gate: `tools/mc/server/enchant_test.fi` (`firnc --test`).

@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/transfer.fi -- moving items between containers (vanilla HopperBlockEntity.addItem and the sided slots of
+// WorldlyContainer). A double chest is one container of 54 slots.
+
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.item.fuel
+import mc.server.mob.mob_items
+import mc.server.rs.rs_dir
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.be_access
+import mc.server.be.chest_pair
+
+export { Box, box_at, box_of, found, size, get, put, accepts, gives, is_full, is_empty, insert }
+
+const HALF: i32 = 27
+const FURNACE_INPUT: i32 = 0
+const FURNACE_FUEL: i32 = 1
+const FURNACE_OUTPUT: i32 = 2
+
+struct Box {
+    first: *mut be_store.Record,
+    // The other half of a double chest, else null.
+    second: *mut be_store.Record,
+}
+
+fn box_of(r: *mut be_store.Record) -> Box {
+    return Box { first: r, second: 0 as *mut be_store.Record }
+}
+
+// Brewing stands have their own slot rules, which are not modelled: hoppers leave them alone.
+fn box_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> Box {
+    var b: Box = box_of(be_access.record_at(srv, x, y, z))
+    if b.first as u64 == 0 as u64 { return b }
+    unsafe { if (*b.first).kind == be_kind.BE_BREWING { return box_of(0 as *mut be_store.Record) } }
+    var px: i32 = 0
+    var pz: i32 = 0
+    if !chest_pair.partner(srv, x, y, z, &px, &pz) { return b }
+    let other: *mut be_store.Record = be_access.record_at(srv, px, y, pz)
+    if other as u64 == 0 as u64 { return b }
+    var reg_state: i32 = sv_blocks.block_get(srv, x, y, z)
+    var right: bool = false
+    unsafe { right = chest_pair.type_of(&(*srv).rs.reg, reg_state) == chest_pair.TYPE_RIGHT }
+    // The right half comes first (vanilla ChestBlock.getBlockType).
+    if right {
+        b.second = other
+    } else {
+        b.second = b.first
+        b.first = other
+    }
+    return b
+}
+
+fn found(b: Box) -> bool { return b.first as u64 != 0 as u64 }
+
+fn size(b: Box) -> i32 {
+    unsafe {
+        var n: i32 = be_kind.slots_of((*b.first).kind)
+        if b.second as u64 != 0 as u64 { n = n + HALF }
+        return n
+    }
+}
+
+fn record(b: Box, slot: i32) -> *mut be_store.Record {
+    if b.second as u64 != 0 as u64 && slot >= HALF { return b.second }
+    return b.first
+}
+
+fn local(b: Box, slot: i32) -> usize {
+    if b.second as u64 != 0 as u64 && slot >= HALF { return (slot - HALF) as usize }
+    return slot as usize
+}
+
+fn get(b: Box, slot: i32) -> stack.Stack {
+    unsafe { return (*record(b, slot)).items[local(b, slot)] }
+}
+
+fn put(b: Box, slot: i32, st: stack.Stack) {
+    let r: *mut be_store.Record = record(b, slot)
+    unsafe { (*r).items[local(b, slot)] = st }
+    be_access.touch(r)
+}
+
+fn named(srv: *mut sv_state.Server, st: stack.Stack, name: str) -> bool {
+    return st.item == mob_items.item_named(srv, name)
+}
+
+fn is_shulker(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    return mob_items.ends_with(mob_items.item_name(srv, st.item), "shulker_box")
+}
+
+// May `st` enter `slot` through the face `side` of the container (a rs_dir direction)?
+fn accepts(srv: *mut sv_state.Server, b: Box, slot: i32, st: stack.Stack, side: i32) -> bool {
+    var kind: i32 = 0
+    unsafe { kind = (*b.first).kind }
+    if kind == be_kind.BE_SHULKER { return !is_shulker(srv, st) }
+    if !be_kind.is_furnace(kind) { return true }
+    if side == rs_dir.UP { return slot == FURNACE_INPUT }
+    if side == rs_dir.DOWN { return slot == FURNACE_FUEL && named(srv, st, "bucket") }
+    if slot != FURNACE_FUEL { return false }
+    if fuel.burn_ticks(srv, st.item) > 0 { return true }
+    return named(srv, st, "bucket") && !named(srv, get(b, slot), "bucket")
+}
+
+// May a hopper below take `slot` out? Furnaces only give their result and an emptied fuel bucket.
+fn gives(srv: *mut sv_state.Server, b: Box, slot: i32) -> bool {
+    var kind: i32 = 0
+    unsafe { kind = (*b.first).kind }
+    if !be_kind.is_furnace(kind) { return true }
+    if slot == FURNACE_OUTPUT { return true }
+    if slot != FURNACE_FUEL { return false }
+    let st: stack.Stack = get(b, slot)
+    return named(srv, st, "bucket") || named(srv, st, "water_bucket")
+}
+
+fn is_full(srv: *mut sv_state.Server, b: Box) -> bool {
+    for i in 0..size(b) {
+        let st: stack.Stack = get(b, i as i32)
+        if stack.is_none(st) || st.count < sv_inv.stack_max(srv, st.item) { return false }
+    }
+    return true
+}
+
+fn is_empty(b: Box) -> bool {
+    for i in 0..size(b) {
+        if !stack.is_none(get(b, i as i32)) { return false }
+    }
+    return true
+}
+
+// What is left of `st` after filling the slots in order, as far as the face allows.
+fn insert(srv: *mut sv_state.Server, b: Box, st: stack.Stack, side: i32) -> stack.Stack {
+    var left: stack.Stack = st
+    for i in 0..size(b) {
+        let slot: i32 = i as i32
+        if stack.is_none(left) { break }
+        if !accepts(srv, b, slot, left, side) { continue }
+        let have: stack.Stack = get(b, slot)
+        let max: i32 = sv_inv.stack_max(srv, left.item)
+        if !stack.is_none(have) && !stack.same_kind(have, left) { continue }
+        var held: i32 = 0
+        if !stack.is_none(have) { held = have.count }
+        var moved: i32 = max - held
+        if moved > left.count { moved = left.count }
+        if moved <= 0 { continue }
+        var next: stack.Stack = left
+        next.count = held + moved
+        put(b, slot, next)
+        left = stack.with_count(left, left.count - moved)
+    }
+    return left
+}

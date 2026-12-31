@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_persist_rules.fi -- game rules on disk, as vanilla's "GameRules" compound of strings. A saved world keeps it in
+// level.dat (Data.GameRules); a generated world has no level.dat and keeps the same compound in firn_rules.nbt.
+
+import std.rt
+import std.bytes
+import std.nbt
+import std.text
+import mc.mc_nbt
+import mc.save.save_world
+import mc.server.sv_state
+import mc.server.vitals.gamerules
+
+export { load_rules, store_rules, save_rules_file }
+
+const RULES_FILE: str = "firn_rules.nbt"
+
+fn rules_of(srv: *mut sv_state.Server) -> *mut gamerules.Rules {
+    unsafe { return &(*sv_state.srv_root(srv)).rules }
+}
+
+fn parse_value(rule: usize, v: str) -> i32 {
+    if !gamerules.is_bool(rule) { return text.int32(v) }
+    if v == "true" { return 1 }
+    return 0
+}
+
+fn apply_compound(srv: *mut sv_state.Server, d: *mut mc_nbt.Doc, list: u32) {
+    let rules: *mut gamerules.Rules = rules_of(srv)
+    for i in 0..gamerules.COUNT {
+        let name: str = gamerules.name(i as usize)
+        let n: u32 = mc_nbt.nbt_get(d, list, name.p as u64, name.n)
+        if n != 0 as u32 {
+            var len: usize = 0
+            let p: u64 = mc_nbt.nbt_str(d, n, &len)
+            unsafe { gamerules.set(rules, i as usize, parse_value(i as usize, str { p: p as *mut u8, n: len })) }
+        }
+    }
+}
+
+fn value_text(rules: *mut gamerules.Rules, rule: usize, out: *mut rt.Buf) {
+    let v: i32 = gamerules.get(rules, rule)
+    if gamerules.is_bool(rule) {
+        var word: str = "false"
+        if v != 0 { word = "true" }
+        unsafe { rt.buf_push_bytes(out, word.p as u64, word.n) }
+        return
+    }
+    var n: i64 = v as i64
+    if n < 0 {
+        rt.buf_push(out, 45 as u8)
+        n = 0 - n
+    }
+    var digits: [u8; 12] = [0 as u8; 12]
+    var k: usize = 0
+    while k == 0 || n > 0 {
+        digits[k] = 48 as u8 + (n % 10) as u8
+        n = n / 10
+        k = k + 1
+    }
+    while k > 0 {
+        k = k - 1
+        rt.buf_push(out, digits[k])
+    }
+}
+
+// Writes the current values into an existing GameRules compound; entries the file lacks stay absent.
+fn store_rules(srv: *mut sv_state.Server, d: *mut mc_nbt.Doc, data: u32) {
+    let list: u32 = mc_nbt.nbt_get(d, data, "GameRules".p as u64, 9)
+    if list == 0 as u32 { return }
+    let rules: *mut gamerules.Rules = rules_of(srv)
+    for i in 0..gamerules.COUNT {
+        let name: str = gamerules.name(i as usize)
+        let n: u32 = mc_nbt.nbt_get(d, list, name.p as u64, name.n)
+        if n != 0 as u32 {
+            var out: rt.Buf = rt.buf_new()
+            value_text(rules, i as usize, &out)
+            unsafe { mc_nbt.nbt_set_str(d, n, out.ptr, out.len) }
+            rt.buf_free(&out)
+        }
+    }
+}
+
+fn file_path(srv: *mut sv_state.Server, name: str, path: *mut rt.Buf) {
+    unsafe { save_world.path_c(path, str { p: (*srv).world_dir.ptr as *mut u8, n: (*srv).world_dir.len }, name) }
+}
+
+fn save_rules_file(srv: *mut sv_state.Server) -> bool {
+    var b: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_root_begin(&b, "".p as u64, 0)
+    nbt.nbt_compound_begin(&b, "GameRules".p as u64, 9)
+    let rules: *mut gamerules.Rules = rules_of(srv)
+    for i in 0..gamerules.COUNT {
+        let name: str = gamerules.name(i as usize)
+        var out: rt.Buf = rt.buf_new()
+        value_text(rules, i as usize, &out)
+        unsafe { nbt.nbt_string(&b, name.p as u64, name.n, out.ptr, out.len) }
+        rt.buf_free(&out)
+    }
+    nbt.nbt_end(&b)
+    nbt.nbt_end(&b)
+    var path: rt.Buf = rt.buf_new()
+    file_path(srv, RULES_FILE, &path)
+    let ok: bool = rt.write_file(path.ptr, bytes.bytes_ptr(&b), bytes.bytes_len(&b))
+    rt.buf_free(&path)
+    bytes.bytes_free(&b)
+    return ok
+}
+
+// `gen_world` picks the file; a missing file leaves the defaults.
+fn load_rules(srv: *mut sv_state.Server, gen_world: bool) {
+    var name: str = "level.dat"
+    if gen_world { name = RULES_FILE }
+    var path: rt.Buf = rt.buf_new()
+    file_path(srv, name, &path)
+    var raw: rt.Buf = rt.buf_new()
+    let got: usize = save_world.read_nbt_file(path.ptr, &raw) catch 99999999999
+    rt.buf_free(&path)
+    if got == 99999999999 {
+        rt.buf_free(&raw)
+        return
+    }
+    var doc: mc_nbt.Doc = mc_nbt.doc_new()
+    var view: bytes.Bytes = bytes.Bytes { data: raw.ptr, cap: got, len: got, pos: 0, bad: false }
+    let ok: bool = mc_nbt.doc_parse(&doc, &view, false, false) catch false
+    if ok {
+        var parent: u32 = mc_nbt.doc_root(&doc)
+        if !gen_world { parent = mc_nbt.nbt_get(&doc, parent, "Data".p as u64, 4) }
+        let list: u32 = mc_nbt.nbt_get(&doc, parent, "GameRules".p as u64, 9)
+        if list != 0 as u32 { apply_compound(srv, &doc, list) }
+    }
+    mc_nbt.doc_free(&doc)
+    rt.buf_free(&raw)
+}

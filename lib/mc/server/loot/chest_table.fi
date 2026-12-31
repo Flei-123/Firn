@@ -7,6 +7,9 @@ import mc.mc_registry
 import mc.gen.mg_random
 import mc.gen.structure.st_json
 import mc.server.item.stack
+import mc.server.enchant.registry
+import mc.gen.wgdf_load
+import mc.server.enchant.attach
 import mc.server.inv.sv_inv
 import mc.server.sv_state
 
@@ -48,14 +51,26 @@ fn number(r: *mut Roll, node: u32, key: str) -> i32 {
     }
 }
 
-// Max level of every discoverable enchantment in registry order (what enchant_randomly picks from for a book).
-fn enchant_max(k: i32) -> i32 {
-    let max: [i32; 37] = [4, 4, 4, 4, 4, 3, 1, 3, 3, 2, 1, 5, 5, 5, 2, 2, 3, 3, 5, 1, 3, 3, 5, 2, 1, 1, 3, 3, 3, 5, 3, 1, 1, 3, 4, 1, 1]
-    return max[k as usize]
+// What the item functions of an entry decided besides the count.
+struct Extras {
+    enchantment: i32,
+    level: i32,
+    horn: i32,
 }
 
-// The draws of the item functions. Only the count changes the stack; enchantment and instrument data are not attached yet.
-fn apply_functions(r: *mut Roll, entry: u32, count: i32) -> i32 {
+// enchant_randomly picks from its own list when the table names one, else from every discoverable enchantment.
+fn pick_enchantment(r: *mut Roll, f: u32) -> i32 {
+    unsafe {
+        let listed: u32 = st_json.field(&(*r).doc, f, "enchantments")
+        let n: usize = st_json.count(&(*r).doc, listed)
+        if n == 0 { return registry.loot_nth(mg_random.rng_next_int_bound((*r).rng, registry.loot_count())) }
+        let k: i32 = mg_random.rng_next_int_bound((*r).rng, n as i32)
+        let id: str = st_json.string_of(&(*r).doc, st_json.item(&(*r).doc, listed, k as usize))
+        return registry.find(wgdf_load.strip_ns(id))
+    }
+}
+
+fn apply_functions(r: *mut Roll, entry: u32, count: i32, extras: *mut Extras) -> i32 {
     unsafe {
         var left: i32 = count
         let list: u32 = st_json.field(&(*r).doc, entry, "functions")
@@ -65,19 +80,27 @@ fn apply_functions(r: *mut Roll, entry: u32, count: i32) -> i32 {
             let kind: str = st_json.bare_field(&(*r).doc, f, "function")
             if kind == "set_count" { left = number(r, f, "count") }
             if kind == "enchant_randomly" {
-                let pick: i32 = mg_random.rng_next_int_bound((*r).rng, 37)
-                between(r, 1, enchant_max(pick))
+                (*extras).enchantment = pick_enchantment(r, f)
+                if (*extras).enchantment >= 0 { (*extras).level = between(r, 1, registry.max_level((*extras).enchantment)) }
             }
             // The regular goat horns are four.
-            if kind == "set_instrument" { mg_random.rng_next_int_bound((*r).rng, 4) }
+            if kind == "set_instrument" { (*extras).horn = mg_random.rng_next_int_bound((*r).rng, 4) }
             i = i + 1
         }
         return left
     }
 }
 
+fn dressed(r: *mut Roll, st: stack.Stack, extras: Extras) -> stack.Stack {
+    unsafe {
+        if extras.enchantment >= 0 { return attach.enchanted((*r).srv, st, extras.enchantment, extras.level) }
+        if extras.horn >= 0 { return attach.horn((*r).srv, st, extras.horn) }
+    }
+    return st
+}
+
 // Appends the item, split into stacks no larger than it allows.
-fn give(r: *mut Roll, name: str, count: i32) {
+fn give(r: *mut Roll, name: str, count: i32, extras: Extras) {
     unsafe {
         let item: i32 = mc_registry.reg_item_by_name(&(*(*r).srv).ents.reg, name.p as u64, name.n)
         if item <= 0 { return }
@@ -86,7 +109,7 @@ fn give(r: *mut Roll, name: str, count: i32) {
         while left > 0 && (*(*r).haul).n < MAX_STACKS {
             var part: i32 = left
             if part > max { part = max }
-            (*(*r).haul).stacks[(*(*r).haul).n] = stack.of(item, part)
+            (*(*r).haul).stacks[(*(*r).haul).n] = dressed(r, stack.of(item, part), extras)
             (*(*r).haul).n = (*(*r).haul).n + 1
             left = left - part
         }
@@ -101,8 +124,9 @@ fn produce(r: *mut Roll, entry: u32) {
     unsafe {
         // "empty" entries only take their share of the weight.
         if st_json.bare_field(&(*r).doc, entry, "type") != "item" { return }
-        let count: i32 = apply_functions(r, entry, 1)
-        give(r, st_json.bare_field(&(*r).doc, entry, "name"), count)
+        var extras: Extras = Extras { enchantment: 0 - 1, level: 0, horn: 0 - 1 }
+        let count: i32 = apply_functions(r, entry, 1, &extras)
+        give(r, st_json.bare_field(&(*r).doc, entry, "name"), count, extras)
     }
 }
 

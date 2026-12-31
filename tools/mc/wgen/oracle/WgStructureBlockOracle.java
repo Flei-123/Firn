@@ -40,7 +40,8 @@ public class WgStructureBlockOracle {
             "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
             "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
-            "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold");
+            "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold",
+            "mineshaft", "mineshaft_mesa");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -131,6 +132,7 @@ public class WgStructureBlockOracle {
                     var features = region.rnd;
                     region.rnd = WgCodePieces.levelRandom(vanilla, seed, at);
                     for (var piece : start.getPieces()) settle(piece, region, index, step);
+                    region.codeEntities = start.getPieces().get(0).getClass().getName().contains("MineshaftPieces");
                     region.placingStructure = true;
                     if (WgOceanRuins.matches(start)) WgOceanRuins.place(start, level, manager, generator, rnd, area, at, region, seed);
                     else start.placeInChunk(level, manager, generator, rnd, area, at);
@@ -248,7 +250,9 @@ public class WgStructureBlockOracle {
 
     static void compareBlock(Dump dump, WgFeatures.Region region, ProtoChunk chunk, BlockPos pos, String name,
             Totals totals) {
-        BlockState want = chunk.getBlockState(pos);
+        // The stored state: ProtoChunk.getBlockState answers air for a section of nothing but cave_air.
+        BlockState want = chunk.getSection(chunk.getSectionIndex(pos.getY()))
+                .getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
         boolean structure = region.structureCells.contains(pos);
         totals.blocks++;
         if (structure) totals.structureBlocks++;
@@ -277,6 +281,10 @@ public class WgStructureBlockOracle {
             if (!tag.contains("LootTable")) continue;
             want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + tag.getLong("LootTableSeed") + " "
                     + new ResourceLocation(tag.getString("LootTable")).getPath());
+        }
+        for (String cart : region.cartLoot) {
+            String[] p = cart.split(" ");
+            if (Integer.parseInt(p[0]) >> 4 == dump.cx && Integer.parseInt(p[2]) >> 4 == dump.cz) want.add(cart);
         }
         Set<String> got = new TreeSet<>();
         // Spawners travel along as "x y z type", containers as "x y z seed table".

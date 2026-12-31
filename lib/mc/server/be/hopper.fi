@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/hopper.fi -- the hopper's tick (vanilla HopperBlockEntity.pushItemsTick): push one item on, then pull one.
+
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.item.stack
+import mc.server.ent.ent_table
+import mc.server.ent.ent_index
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_state
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.transfer
+
+export { hopper_tick }
+
+// Ticks between two transfers; a hopper that just received into its empty self waits one less.
+const COOLDOWN: i32 = 8
+const ITEM_HALF: f64 = 0.125
+const ITEM_SIZE: f64 = 0.25
+// Bottom of the pickup shape above the hopper's floor (vanilla SUCK_AABB, 11/16).
+const SUCK_FLOOR: f64 = 0.6875
+
+// An empty hopper that receives items is put on cooldown so that one item does not cross a whole chain in one tick.
+fn arrived(to: transfer.Box, was_empty: bool) {
+    unsafe {
+        if was_empty && (*to.first).kind == be_kind.BE_HOPPER && (*to.first).data[0] <= COOLDOWN { (*to.first).data[0] = COOLDOWN - 1 }
+    }
+}
+
+// Moves a single item of `from`'s slot into `to`; false leaves both unchanged.
+fn move_one(srv: *mut sv_state.Server, from: transfer.Box, slot: i32, to: transfer.Box, side: i32) -> bool {
+    let st: stack.Stack = transfer.get(from, slot)
+    if stack.is_none(st) { return false }
+    let was_empty: bool = transfer.is_empty(to)
+    if !stack.is_none(transfer.insert(srv, to, stack.with_count(st, 1), side)) { return false }
+    transfer.put(from, slot, stack.with_count(st, st.count - 1))
+    arrived(to, was_empty)
+    return true
+}
+
+fn push_out(srv: *mut sv_state.Server, r: *mut be_store.Record, facing: i32) -> bool {
+    var to: transfer.Box = transfer.box_of(0 as *mut be_store.Record)
+    unsafe { to = transfer.box_at(srv, (*r).x + rs_dir.dir_dx(facing), (*r).y + rs_dir.dir_dy(facing), (*r).z + rs_dir.dir_dz(facing)) }
+    if !transfer.found(to) || transfer.is_full(srv, to) { return false }
+    let own: transfer.Box = transfer.box_of(r)
+    for i in 0..transfer.size(own) {
+        if move_one(srv, own, i as i32, to, rs_dir.dir_opposite(facing)) { return true }
+    }
+    return false
+}
+
+fn overlaps_mouth(e: *mut ent_table.Entity, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        if (*e).x + ITEM_HALF <= x as f64 || (*e).x - ITEM_HALF >= x as f64 + 1.0 { return false }
+        if (*e).z + ITEM_HALF <= z as f64 || (*e).z - ITEM_HALF >= z as f64 + 1.0 { return false }
+        return (*e).y < y as f64 + 2.0 && (*e).y + ITEM_SIZE > y as f64 + SUCK_FLOOR
+    }
+}
+
+// A dropped stack goes in as a whole; only one that fits completely counts as a transfer.
+fn take_entity(srv: *mut sv_state.Server, own: transfer.Box, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let left: stack.Stack = transfer.insert(srv, own, (*e).stack, rs_dir.UP)
+        if stack.is_none(left) {
+            (*e).dead = true
+            return true
+        }
+        if left.count != (*e).stack.count {
+            (*e).stack = left
+            (*e).meta_dirty = true
+        }
+        return false
+    }
+}
+
+fn collect(srv: *mut sv_state.Server, r: *mut be_store.Record) -> bool {
+    unsafe {
+        let x: i32 = (*r).x
+        let y: i32 = (*r).y
+        let z: i32 = (*r).z
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, x as f64, z as f64, x as f64 + 1.0, z as f64 + 1.0)
+        while true {
+            let e: *mut ent_table.Entity = ent_index.query_next(&q)
+            if e as u64 == 0 as u64 { break }
+            if !(*e).used || (*e).dead || (*e).kind != ent_table.KIND_ITEM || !overlaps_mouth(e, x, y, z) { continue }
+            if take_entity(srv, transfer.box_of(r), e) { return true }
+        }
+        return false
+    }
+}
+
+fn pull_in(srv: *mut sv_state.Server, r: *mut be_store.Record) -> bool {
+    var from: transfer.Box = transfer.box_of(0 as *mut be_store.Record)
+    unsafe { from = transfer.box_at(srv, (*r).x, (*r).y + 1, (*r).z) }
+    if !transfer.found(from) { return collect(srv, r) }
+    for i in 0..transfer.size(from) {
+        let slot: i32 = i as i32
+        if !transfer.gives(srv, from, slot) { continue }
+        if move_one(srv, from, slot, transfer.box_of(r), rs_dir.UP) { return true }
+    }
+    return false
+}
+
+fn hopper_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        (*r).data[0] = (*r).data[0] - 1
+        if (*r).data[0] > 0 { return }
+        (*r).data[0] = 0
+        let state: i32 = sv_blocks.block_get(srv, (*r).x, (*r).y, (*r).z)
+        // A redstone signal locks the hopper.
+        if state <= 0 || !rs_state.sbool(&(*srv).rs.reg, state, "enabled") { return }
+        let own: transfer.Box = transfer.box_of(r)
+        var moved: bool = false
+        if !transfer.is_empty(own) { moved = push_out(srv, r, rs_state.sdir(&(*srv).rs.reg, state, "facing")) }
+        if !transfer.is_full(srv, own) && pull_in(srv, r) { moved = true }
+        if moved { (*r).data[0] = COOLDOWN }
+    }
+}

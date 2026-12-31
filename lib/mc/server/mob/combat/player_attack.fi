@@ -5,6 +5,8 @@ import std.math
 import mc.mc_mobdata
 import mc.server.ent.ent_hurt
 import mc.server.item.wear
+import mc.server.enchant.levels
+import mc.server.enchant.effects
 import mc.server.vitals.hunger
 import mc.server.ent.ent_index
 import mc.server.ent.ent_table
@@ -27,8 +29,7 @@ const BASE_SPEED: f64 = 4.0
 const TICKS_PER_SECOND: f64 = 20.0
 const STRONG: f64 = 0.9
 const CRIT_FACTOR: f64 = 1.5
-const SPRINT_KNOCKBACK: f64 = 0.5
-const SWEEP_DAMAGE: f32 = 1.0f
+const KNOCKBACK_PER_LEVEL: f64 = 0.5
 const SWEEP_KNOCKBACK: f64 = 0.4
 const SWEEP_SIDE: f64 = 1.0
 const SWEEP_REACH_SQ: f64 = 9.0
@@ -37,6 +38,8 @@ struct Blow {
     damage: f64,
     strength: f64,
     sword: bool,
+    knockback: i32,
+    sweeping: i32,
 }
 
 // Vanilla ServerPlayer.swing: every swing of the arm starts the cooldown over, hit or miss.
@@ -75,9 +78,24 @@ fn recharge(srv: *mut sv_state.Server, s: *mut sv_state.Session, speed: f64) -> 
     }
 }
 
+// Vanilla MobType of a victim, as far as smite and bane of arthropods care.
+fn class_of(victim: *mut ent_table.Entity) -> i32 {
+    if !mob_rec.is_mob(victim) { return effects.OTHER }
+    let name: str = (*mob_world.species_of(victim)).name
+    if name == "zombie" || name == "skeleton" { return effects.UNDEAD }
+    if name == "spider" { return effects.ARTHROPOD }
+    return effects.OTHER
+}
+
+fn enchant_bonus(srv: *mut sv_state.Server, s: *mut sv_state.Session, victim: *mut ent_table.Entity) -> f64 {
+    let hand: i32 = use_hand.hand_slot(s, use_hand.HAND_MAIN)
+    return effects.damage_bonus(levels.of_slot(srv, s, hand, "sharpness"), levels.of_slot(srv, s, hand, "smite"),
+        levels.of_slot(srv, s, hand, "bane_of_arthropods"), class_of(victim))
+}
+
 fn weigh(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> Blow {
     unsafe {
-        var blow: Blow = Blow { damage: BASE_DAMAGE, strength: 1.0, sword: false }
+        var blow: Blow = Blow { damage: BASE_DAMAGE, strength: 1.0, sword: false, knockback: 0, sweeping: 0 }
         var speed: f64 = BASE_SPEED
         let item: i32 = sv_inv.slot_item(s, use_hand.hand_slot(s, use_hand.HAND_MAIN))
         if item > 0 {
@@ -93,12 +111,15 @@ fn weigh(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> Blow {
         }
         blow.strength = recharge(srv, s, speed)
         blow.damage = blow.damage * (0.2 + blow.strength * blow.strength * 0.8)
+        let hand: i32 = use_hand.hand_slot(s, use_hand.HAND_MAIN)
+        blow.knockback = levels.of_slot(srv, s, hand, "knockback")
+        blow.sweeping = levels.of_slot(srv, s, hand, "sweeping")
         return blow
     }
 }
 
 // Everything next to the victim gets a little of a full sword swing.
-fn sweep(srv: *mut sv_state.Server, s: *mut sv_state.Session, me: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+fn sweep(srv: *mut sv_state.Server, s: *mut sv_state.Session, me: *mut ent_table.Entity, victim: *mut ent_table.Entity, damage: f32) {
     unsafe {
         let reach: f64 = SWEEP_SIDE + (*victim).width
         var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*victim).x - reach, (*victim).z - reach, (*victim).x + reach,
@@ -111,7 +132,7 @@ fn sweep(srv: *mut sv_state.Server, s: *mut sv_state.Session, me: *mut ent_table
             let dz: f64 = (*o).z - (*s).z
             if math.fabs((*o).x - (*victim).x) > reach || math.fabs((*o).z - (*victim).z) > reach || dx * dx + dz * dz > SWEEP_REACH_SQ { continue }
             mob_damage.knockback(o, SWEEP_KNOCKBACK, (*s).x, (*s).z)
-            mob_damage.hurt_mob(srv, o, damage_kind.PLAYER_ATTACK, SWEEP_DAMAGE, me)
+            mob_damage.hurt_mob(srv, o, damage_kind.PLAYER_ATTACK, damage, me)
         }
     }
 }
@@ -123,12 +144,14 @@ fn follow_through(srv: *mut sv_state.Server, s: *mut sv_state.Session, me: *mut 
         use_hand.hand_wear(srv, s, slot, wear.attack_cost(srv, sv_inv.slot_item(s, slot)))
         let strong: bool = blow.strength > STRONG
         let sprinting: bool = (*s).vit.sprinting
-        if sprinting && strong {
+        var push: i32 = blow.knockback
+        if sprinting && strong { push = push + 1 }
+        if push > 0 {
             // Pushed along the look direction of the attacker.
             let yaw: f64 = (*s).yaw as f64 * math.PI() / 180.0
-            mob_damage.knockback(victim, SPRINT_KNOCKBACK, (*victim).x + math.sin(yaw), (*victim).z - math.cos(yaw))
+            mob_damage.knockback(victim, push as f64 * KNOCKBACK_PER_LEVEL, (*victim).x + math.sin(yaw), (*victim).z - math.cos(yaw))
         }
-        if blow.sword && strong && !crit && !sprinting && (*s).on_ground { sweep(srv, s, me, victim) }
+        if blow.sword && strong && !crit && !sprinting && (*s).on_ground { sweep(srv, s, me, victim, effects.sweep_damage(blow.damage as f32, blow.sweeping)) }
     }
 }
 
@@ -140,6 +163,8 @@ fn attack(srv: *mut sv_state.Server, s: *mut sv_state.Session, victim: *mut ent_
         var blow: Blow = weigh(srv, s)
         let crit: bool = blow.strength > STRONG && !(*s).vit.sprinting && !(*s).on_ground && (*s).vit.fall_distance > 0.0
         if crit { blow.damage = blow.damage * CRIT_FACTOR }
+        // Added after the critical factor, and recharging linearly, as vanilla does.
+        blow.damage = blow.damage + enchant_bonus(srv, s, victim) * blow.strength
         let living: bool = mob_rec.is_mob(victim)
         if !ent_hurt.hurt_entity(srv, victim, damage_kind.PLAYER_ATTACK, blow.damage as f32, me) { return }
         hunger.add_exhaustion(s, ATTACK_EXHAUSTION)

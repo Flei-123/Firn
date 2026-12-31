@@ -68,6 +68,10 @@ public class WgFeatures {
         // Positions a structure wrote and no feature overwrote since.
         Set<BlockPos> structureCells = new java.util.HashSet<>();
         boolean placingStructure;
+        // Set while a code piece is placed that adds entities itself (mineshaft chest carts).
+        boolean codeEntities;
+        // Their loot, as "x y z seed table".
+        final List<String> cartLoot = new java.util.ArrayList<>();
         // Set while a template piece is placed whose processors ask the level for the world seed.
         Long templateSeed;
         ChunkAccess empty;
@@ -84,6 +88,14 @@ public class WgFeatures {
                 boolean frozen = en.getKey() == Heightmap.Types.WORLD_SURFACE_WG || en.getKey() == Heightmap.Types.OCEAN_FLOOR_WG;
                 if (!frozen) en.getValue().update(p.getX() & 15, p.getY(), p.getZ() & 15, st);
             }
+        }
+
+        void addCart(net.minecraft.world.entity.vehicle.AbstractMinecartContainer cart) {
+            var tag = new net.minecraft.nbt.CompoundTag();
+            cart.saveWithoutId(tag);
+            var at = cart.blockPosition();
+            cartLoot.add(at.getX() + " " + at.getY() + " " + at.getZ() + " " + tag.getLong("LootTableSeed") + " "
+                    + new net.minecraft.resources.ResourceLocation(tag.getString("LootTable")).getPath());
         }
 
         ChunkAccess chunk(int x, int z) {
@@ -178,10 +190,12 @@ public class WgFeatures {
                 case "setCurrentlyGenerating": return null;
                 case "getLevel":
                     // Template placement skips an entity it cannot create; mobs do not change any block.
-                    if (r.placingStructure && r.templateSeed == null) throw new IllegalStateException("no entities");
+                    if (r.placingStructure && r.templateSeed == null && !r.codeEntities) throw new IllegalStateException("no entities");
                     if (r.templateSeed != null) fakeSeed = r.templateSeed;
                     return fakeLevel();
-                case "addFreshEntity": return true;
+                case "addFreshEntity":
+                    if (args[0] instanceof net.minecraft.world.entity.vehicle.AbstractMinecartContainer cart) r.addCart(cart);
+                    return true;
                 case "getRandom": return r.rnd;
                 case "getBrightness": return 0;
                 case "getRawBrightness": return 0;

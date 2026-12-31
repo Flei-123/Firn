@@ -83,6 +83,9 @@ async function tempt(bot, facts) {
 }
 
 // A calf made next to its mother, which then dies: it has to walk to the only other cow, penned seven blocks away.
+// Longer than the hundred ticks an animal remembers who hurt it.
+const PANIC_TICKS = 120
+
 async function follow(bot, facts) {
   const z = -30
   await bot.goto(30, z)
@@ -98,6 +101,10 @@ async function follow(bot, facts) {
   if (!calf) return
   await bot.hold('netherite_sword')
   await bot.kill(mother)
+  // The calf ran along with its fleeing mother or panics from a sweep, maybe out of the eight blocks in which it looks for the next cow.
+  await bot.ticks(PANIC_TICKS)
+  await bot.goto(calf.x, calf.z)
+  await bot.cmd(`tp @e[type=cow,limit=1,sort=nearest] 30.5 ${bot.state.ground} ${z + 0.5}`, 200)
   facts.follow.before = dist(calf, penned)
   await bot.ticks(240)
   facts.follow.after = dist(calf, penned)

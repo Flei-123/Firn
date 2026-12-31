@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/piston/pn_move.fi -- vanilla PistonBaseBlock.moveBlocks: the writes and their update order.
+
+import mc.server.block.bk_query
+import mc.server.block.piston.pn_moving
+import mc.server.block.piston.pn_resolve
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_piston_state
+
+export { move_blocks }
+
+// Vanilla write flags: 18 send without shape updates, 68 silent move, 20 silent without shapes, 82 send as moved.
+const FLAGS_BROKEN: i32 = 18
+const FLAGS_MOVED: i32 = 68
+const FLAGS_HEAD_GONE: i32 = 20
+const FLAGS_VACATED: i32 = 82
+const EVENT_BLOCK_BROKEN: i32 = 2001
+
+struct Move {
+    plan: pn_resolve.Plan,
+    states: [i32; 12],
+    broken: [i32; 64],
+    facing: i32,
+    extending: bool,
+}
+
+fn moving_state(rs: *mut rs_core.Rs, facing: i32, sticky: bool) -> i32 {
+    var s: i32 = bk_query.with_dir(rs, bk_query.default_of(rs, "moving_piston"), "facing", facing)
+    var kind: str = "normal"
+    if sticky { kind = "sticky" }
+    return bk_query.with_text(rs, s, "type", kind)
+}
+
+fn carry(rs: *mut rs_core.Rs, c: pn_resolve.Cell, block: i32, moved: i32, facing: i32, extending: bool, source: bool) {
+    rs_core.rs_set(rs, c.x, c.y, c.z, block, FLAGS_MOVED)
+    pn_moving.start(rs, rs_piston_state.Mover { live: true, x: c.x, y: c.y, z: c.z, moved: moved, dir: facing, extending: extending, source: source, age: 0 })
+}
+
+fn destroy_marked(rs: *mut rs_core.Rs, m: *mut Move) {
+    var i: i32 = 0
+    unsafe { i = (*m).plan.ndestroy as i32 - 1 }
+    while i >= 0 {
+        unsafe {
+            let c: pn_resolve.Cell = (*m).plan.destroy[i as usize]
+            let s: i32 = bk_query.state_at(rs, c.x, c.y, c.z)
+            (*m).broken[i as usize] = s
+            let drop: fn(u64, i32, i32, i32, i32) = (*rs).drop
+            drop((*rs).ctx, c.x, c.y, c.z, s)
+            rs_core.rs_set(rs, c.x, c.y, c.z, 0, FLAGS_BROKEN)
+            let event: fn(u64, i32, i32, i32, i32, i32) = (*rs).event
+            event((*rs).ctx, EVENT_BLOCK_BROKEN, c.x, c.y, c.z, s)
+        }
+        i -= 1
+    }
+}
+
+fn ahead(c: pn_resolve.Cell, d: i32) -> pn_resolve.Cell {
+    return pn_resolve.Cell { x: c.x + rs_dir.dir_dx(d), y: c.y + rs_dir.dir_dy(d), z: c.z + rs_dir.dir_dz(d) }
+}
+
+// Every pushed block starts travelling, the front one first.
+fn carry_pushed(rs: *mut rs_core.Rs, m: *mut Move) {
+    var i: i32 = 0
+    var facing: i32 = 0
+    var extending: bool = false
+    var way: i32 = 0
+    unsafe {
+        i = (*m).plan.npush as i32 - 1
+        facing = (*m).facing
+        extending = (*m).extending
+        way = (*m).plan.dir
+    }
+    while i >= 0 {
+        unsafe {
+            let to: pn_resolve.Cell = ahead((*m).plan.push[i as usize], way)
+            carry(rs, to, moving_state(rs, facing, false), (*m).states[i as usize], facing, extending, false)
+        }
+        i -= 1
+    }
+}
+
+// Whether a pushed block moved into the cell, or the piston head will.
+fn refilled(m: *mut Move, c: pn_resolve.Cell) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*m).plan.npush {
+            let to: pn_resolve.Cell = ahead((*m).plan.push[i], (*m).plan.dir)
+            if to.x == c.x && to.y == c.y && to.z == c.z { return true }
+            i += 1
+        }
+        if !(*m).extending { return false }
+        let head: pn_resolve.Cell = ahead((*m).plan.piston, (*m).facing)
+        return head.x == c.x && head.y == c.y && head.z == c.z
+    }
+}
+
+fn vacate(rs: *mut rs_core.Rs, m: *mut Move) {
+    var i: usize = 0
+    while true {
+        unsafe {
+            if i >= (*m).plan.npush { break }
+            let c: pn_resolve.Cell = (*m).plan.push[i]
+            if !refilled(m, c) { rs_core.rs_set(rs, c.x, c.y, c.z, 0, FLAGS_VACATED) }
+        }
+        i += 1
+    }
+    i = 0
+    while true {
+        unsafe {
+            if i >= (*m).plan.npush { break }
+            let c: pn_resolve.Cell = (*m).plan.push[i]
+            if !refilled(m, c) { rs_core.rs_shape_update(rs, c.x, c.y, c.z) }
+        }
+        i += 1
+    }
+}
+
+// Neighbour updates follow once every block is in place.
+fn update_around(rs: *mut rs_core.Rs, m: *mut Move) {
+    var i: i32 = 0
+    unsafe { i = (*m).plan.ndestroy as i32 - 1 }
+    while i >= 0 {
+        unsafe {
+            let c: pn_resolve.Cell = (*m).plan.destroy[i as usize]
+            rs_core.rs_shape_update(rs, c.x, c.y, c.z)
+            rs_core.rs_update_at(rs, c.x, c.y, c.z)
+        }
+        i -= 1
+    }
+    unsafe { i = (*m).plan.npush as i32 - 1 }
+    while i >= 0 {
+        unsafe {
+            let c: pn_resolve.Cell = (*m).plan.push[i as usize]
+            rs_core.rs_update_at(rs, c.x, c.y, c.z)
+        }
+        i -= 1
+    }
+}
+
+fn read_pushed(rs: *mut rs_core.Rs, m: *mut Move) {
+    var i: usize = 0
+    while true {
+        unsafe {
+            if i >= (*m).plan.npush { break }
+            let c: pn_resolve.Cell = (*m).plan.push[i]
+            (*m).states[i] = bk_query.state_at(rs, c.x, c.y, c.z)
+        }
+        i += 1
+    }
+}
+
+fn head_state(rs: *mut rs_core.Rs, facing: i32, sticky: bool) -> i32 {
+    var s: i32 = bk_query.with_dir(rs, bk_query.default_of(rs, "piston_head"), "facing", facing)
+    var kind: str = "normal"
+    if sticky { kind = "sticky" }
+    return bk_query.with_text(rs, s, "type", kind)
+}
+
+// (x, y, z) is the piston; false when something in the way cannot move.
+fn move_blocks(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, facing: i32, extending: bool, sticky: bool) -> bool {
+    let front: pn_resolve.Cell = ahead(pn_resolve.Cell { x: x, y: y, z: z }, facing)
+    if !extending && bk_query.is_named(rs, bk_query.state_at(rs, front.x, front.y, front.z), "piston_head") {
+        rs_core.rs_set(rs, front.x, front.y, front.z, 0, FLAGS_HEAD_GONE)
+    }
+    var way: i32 = facing
+    var start: pn_resolve.Cell = front
+    if !extending {
+        way = rs_dir.dir_opposite(facing)
+        start = ahead(front, facing)
+    }
+    var m: Move = Move { plan: pn_resolve.plan_new(x, y, z, way), states: [0; 12], broken: [0; 64], facing: facing, extending: extending }
+    if !pn_resolve.resolve(rs, &m.plan, start, facing, extending) { return false }
+    read_pushed(rs, &m)
+    destroy_marked(rs, &m)
+    carry_pushed(rs, &m)
+    if extending { carry(rs, front, moving_state(rs, facing, sticky), head_state(rs, facing, sticky), facing, true, true) }
+    vacate(rs, &m)
+    update_around(rs, &m)
+    if extending { rs_core.rs_update_at(rs, front.x, front.y, front.z) }
+    return true
+}

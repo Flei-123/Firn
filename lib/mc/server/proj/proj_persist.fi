@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_persist.fi -- an arrow as a record of the entity file (caller: ent/ent_record.fi). Snowballs and eggs
+// live for seconds only and are not saved.
+
+import std.rt
+import mc.server.ent.ent_codec as codec
+import mc.server.ent.ent_table
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+
+export { arrow_saved, arrow_write, arrow_restore, ARROW_NAME }
+
+// First word of the record, where a mob record has its species name.
+const ARROW_NAME: str = "arrow"
+const POS_SCALE: f64 = 4096.0
+const FINE_SCALE: f64 = 1024.0
+const MOTION_SCALE: f64 = 1000000.0
+const FLAG_PICKUP: i32 = 1
+const FLAG_STUCK: i32 = 2
+const FLAG_CRITICAL: i32 = 4
+
+fn arrow_saved(e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*e).used && !(*e).dead && (*e).kind == proj_rec.KIND_ARROW }
+}
+
+fn flags_of(shot: *mut proj_rec.Shot) -> i32 {
+    unsafe {
+        var f: i32 = 0
+        if (*shot).pickup { f = f | FLAG_PICKUP }
+        if (*shot).stuck { f = f | FLAG_STUCK }
+        if (*shot).critical { f = f | FLAG_CRITICAL }
+        return f
+    }
+}
+
+// Words 4-6 position (where every record keeps it), 7 yaw and pitch, 8 damage, 9 flags and ticks stuck, 10-12 motion, 13 age.
+// The record must be zeroed; the shooter is not kept, entity ids do not survive.
+fn arrow_write(out: u64, at: usize, e: *mut ent_table.Entity) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        rt.mem_copy(out + (at * 8) as u64, ARROW_NAME.p as u64, ARROW_NAME.n)
+        rt.st64(out, at + 4, codec.enc_fixed((*e).x, POS_SCALE))
+        rt.st64(out, at + 5, codec.enc_fixed((*e).y, POS_SCALE))
+        rt.st64(out, at + 6, codec.enc_fixed((*e).z, POS_SCALE))
+        rt.st64(out, at + 7, codec.pack(((*e).yaw as f64 * FINE_SCALE) as i32, ((*e).pitch as f64 * FINE_SCALE) as i32))
+        rt.st64(out, at + 8, codec.enc_fixed((*shot).damage, FINE_SCALE))
+        rt.st64(out, at + 9, codec.pack(flags_of(shot), (*shot).stuck_ticks))
+        rt.st64(out, at + 10, codec.enc_fixed((*e).vx, MOTION_SCALE))
+        rt.st64(out, at + 11, codec.enc_fixed((*e).vy, MOTION_SCALE))
+        rt.st64(out, at + 12, codec.enc_fixed((*e).vz, MOTION_SCALE))
+        rt.st64(out, at + 13, codec.pack((*e).age, 0))
+    }
+}
+
+// False while the entity table is full.
+fn arrow_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
+    let flags: i32 = codec.unpack_high(rt.ld64(p, at + 9))
+    let shot: proj_rec.Shot = proj_rec.Shot { owner_eid: 0 - 1, damage: codec.dec_fixed(rt.ld64(p, at + 8), FINE_SCALE),
+        critical: (flags & FLAG_CRITICAL) != 0, pickup: (flags & FLAG_PICKUP) != 0, stuck: (flags & FLAG_STUCK) != 0,
+        stuck_ticks: codec.unpack_low(rt.ld64(p, at + 9)) }
+    let from: [f64; 3] = [codec.dec_fixed(rt.ld64(p, at + 4), POS_SCALE), codec.dec_fixed(rt.ld64(p, at + 5), POS_SCALE),
+        codec.dec_fixed(rt.ld64(p, at + 6), POS_SCALE)]
+    let up: [f64; 3] = [0.0, 1.0, 0.0]
+    let e: *mut ent_table.Entity = proj_launch.launch(srv, proj_rec.KIND_ARROW, from, up, 0.0, 0.0, shot)
+    if e as u64 == 0 as u64 { return false }
+    unsafe {
+        (*e).vx = codec.dec_fixed(rt.ld64(p, at + 10), MOTION_SCALE)
+        (*e).vy = codec.dec_fixed(rt.ld64(p, at + 11), MOTION_SCALE)
+        (*e).vz = codec.dec_fixed(rt.ld64(p, at + 12), MOTION_SCALE)
+        (*e).yaw = (codec.unpack_high(rt.ld64(p, at + 7)) as f64 / FINE_SCALE) as f32
+        (*e).pitch = (codec.unpack_low(rt.ld64(p, at + 7)) as f64 / FINE_SCALE) as f32
+        (*e).sent_yaw = (*e).yaw
+        (*e).sent_pitch = (*e).pitch
+        (*e).on_ground = shot.stuck
+        (*e).age = codec.unpack_high(rt.ld64(p, at + 13))
+    }
+    return true
+}

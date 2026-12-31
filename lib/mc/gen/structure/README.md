@@ -20,7 +20,7 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
 ## Limits
 
 - Ported: villages, pillager outpost (jigsaw), buried treasure, desert pyramid, jungle temple, swamp hut
-  (`code/`), stronghold (`code/stronghold/`), igloo, shipwreck, ocean ruin, ruined portal (`tmpl/`). The other structure types do not start and end the weighted draw.
+  (`code/`), stronghold (`code/stronghold/`), mineshafts (`code/mineshaft/`), igloo, shipwreck, ocean ruin, ruined portal (`tmpl/`). The other structure types do not start and end the weighted draw.
 - Archaeology loot of suspicious sand and gravel is not recorded, so brushing finds nothing.
 - Stair, fence and wall connection rules exist twice: here (`tmpl/tp_connect`, `tp_wall`) and in the server (`block/bk_stairs`,
   `block/bk_connect`), which works on its own state table.

@@ -210,8 +210,9 @@ async function run() {
 function describe(id, body) {
   const name = NAMES[id] || ('id' + id)
   if (SKIP.has(name)) return null
-  // the status of animals nearby is not part of what the server does to this player
+  // what happens to animals nearby is not part of what the server does to this player
   if (name === 'entity_status' && body.readInt32BE(0) !== ownId) return null
+  if (name === 'damage_event' && new Cur(body).varint() !== ownId) return null
   if (id === S2C.position) return 'position'
   if (name === 'game_state_change') return 'game_state_change ' + body[0] + ' ' + body.readFloatBE(1)
   if (id === S2C.respawn) return 'respawn ' + body.toString('latin1').match(/minecraft:[a-z_]+/g).slice(0, 2).join(' ')

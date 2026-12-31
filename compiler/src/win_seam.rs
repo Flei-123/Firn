@@ -42,6 +42,8 @@
 //! onto the negative Linux error numbers the standard library already
 //! checks for (`r < 0 && r > -4096`).
 
+mod filemap;
+
 /// The imports the seam always needs — registered even if the program
 /// itself never says `syscall`, because `_start` has to be able to stop.
 pub const BASELINE: &[&str] = &[
@@ -58,6 +60,9 @@ pub const BASELINE: &[&str] = &[
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
+    "CreateFileMappingW",
+    "MapViewOfFile",
+    "UnmapViewOfFile",
     "GetLastError",
     "QueryPerformanceCounter",
     "QueryPerformanceFrequency",
@@ -109,7 +114,7 @@ pub const INIT_SYM_ASM: &str = "_F0.__win_init";
 
 /// The source text of the seam.
 pub fn source() -> String {
-    SEAM.to_string()
+    [SEAM, filemap::SOURCE].concat()
 }
 
 const SEAM: &str = r####"
@@ -1572,7 +1577,9 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
         return __win_read(a1, a2 as u64, a3)
     }
     if nr == 9 {
-        // mmap: anonymous private only.
+        if (a4 & 32) == 0 && a5 >= 0 {    // no MAP_ANONYMOUS: a file
+            return __win_map_file(a5, a2, a3, a4, a6)
+        }
         let p: u64 = VirtualAlloc(0, a2 as u64, 12288, __win_prot(a3))
         if p == 0 {
             return 0 - 12
@@ -1580,6 +1587,10 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
         return p as i64
     }
     if nr == 11 {
+        let view: i64 = __win_unmap_view(a1)
+        if view != 0 - 1 {
+            return view
+        }
         if __win_covers_allocation(a1, a2) {
             VirtualFree(a1 as u64, 0, 32768)
         } else {

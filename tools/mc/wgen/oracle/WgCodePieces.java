@@ -32,6 +32,7 @@ final class WgCodePieces {
         // for the next target.
         forget(piece, "StrongholdPieces$ChestCorridor", "hasPlacedChest");
         forget(piece, "StrongholdPieces$PortalRoom", "hasPlacedSpawner");
+        forget(piece, "MineshaftPieces$MineShaftCorridor", "hasPlacedSpider");
         if (piece instanceof SwampHutPiece) {
             // Mobs do not change blocks; entities() lists them.
             set(SwampHutPiece.class, piece, "spawnedWitch", true);

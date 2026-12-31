@@ -42,7 +42,7 @@ for i in $(seq 1 180); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null &
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
 # Before the bot joins: slimes of the flat world would kill it.
 printf 'gamerule doMobSpawning false\nkill @e[type=!player]\n' >&3
-"$W/mcsrv" --port "$FPORT" --spawning 1 --mode 1 --ticks 40000 > "$W/f.out" 2>&1 &
+"$W/mcsrv" --port "$FPORT" --spawning 2 --mode 1 --ticks 40000 > "$W/f.out" 2>&1 &
 FPID=$!
 sleep 2
 node "$TOOLS/bot_mobai.cjs" 127.0.0.1 "$VPORT" "$@" > "$W/vanilla.json" 2>"$W/vbot.err" &

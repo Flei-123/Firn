@@ -37,7 +37,7 @@ for i in $(seq 1 120); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null &
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
 # Firn starts in daylight and has no time command, so vanilla is put at noon; no natural spawns, no stray animals.
 printf 'gamerule doMobSpawning false\ngamerule doDaylightCycle false\ntime set noon\nkill @e[type=!player]\n' >&3
-"$W/mcsrv" --port "$FPORT" --spawning 1 --mode 1 --ticks 1600 > "$W/f.out" 2>&1 &
+"$W/mcsrv" --port "$FPORT" --spawning 2 --mode 1 --ticks 1600 > "$W/f.out" 2>&1 &
 FPID=$!
 sleep 2
 node "$TOOLS/bot_mob.cjs" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
