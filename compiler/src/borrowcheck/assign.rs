@@ -3,9 +3,10 @@
 
 use super::flow::Flow;
 use super::path::{covers, place_path, ELEMENT};
-use super::state::{Origin, State, Target};
+use super::state::{Cause, Origin, State, Target};
 use super::views::unite;
 use crate::ast::{Expr, ExprKind, UnOp};
+use crate::diag::Span;
 use crate::types::Type;
 
 /// Is `value` a `gc C { .. }`, possibly behind `try` or `catch`?
@@ -102,6 +103,11 @@ impl Flow<'_> {
     }
 
     pub(super) fn bind(&mut self, name: &str, value: &Expr, st: &mut State) {
+        self.rebind(name, value, None, st)
+    }
+
+    /// `dropped_at`: where the old value of `name` is destroyed by this write.
+    fn rebind(&mut self, name: &str, value: &Expr, dropped_at: Option<Span>, st: &mut State) {
         let mut found = Vec::new();
         // An address kept as a number in a `static` is unsafe's business, like
         // one written through a pointer.
@@ -109,6 +115,9 @@ impl Flow<'_> {
             self.parts(name, value, st, &mut found);
         }
         st.forget(name);
+        if let Some(at) = dropped_at {
+            st.end(name, at, Cause::Freed, false);
+        }
         st.owner_replaced(name);
         for (at, o) in found {
             st.add(&at, o);
@@ -162,8 +171,10 @@ impl Flow<'_> {
 
     pub(super) fn assign(&mut self, target: &Expr, value: &Expr, st: &mut State) {
         self.expr(value, st);
+        // Writing over a value with a `drop` destroys it and what it owns.
+        let dropped_at = self.ty.of(target).filter(|t| self.ty.is_dropped(t)).map(|_| target.span);
         if let ExprKind::Ident(n) = &target.kind {
-            return self.bind(n, value, st);
+            return self.rebind(n, value, dropped_at, st);
         }
         // Overwriting a stale field is fine; only what leads there is read.
         match &target.kind {
@@ -193,7 +204,11 @@ impl Flow<'_> {
             }
         }
         if let Some(path) = place_path(target) {
-            st.owner_replaced(&self.owner_of(&path, st));
+            let owner = self.owner_of(&path, st);
+            if let Some(at) = dropped_at {
+                st.end(&owner, at, Cause::Freed, false);
+            }
+            st.owner_replaced(&owner);
         }
     }
 }
