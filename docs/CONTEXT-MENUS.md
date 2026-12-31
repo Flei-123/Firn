@@ -166,8 +166,8 @@ fUi) and the vendor jump r61**; the order that makes sense:
 1. Task manager process list -> `FAM_PROC` + `StdOps` (End task = critical).
 2. Task bar entries -> `FAM_TASK`; the desktop -> a global provider (New, View, Refresh) + `FAM_FILE` on icons.
 3. Explorer -> `FAM_FILE` + `FAM_LIST` + `ctx_extension_add` for "Open with"; editor -> `FAM_EDIT`.
-4. The popup of the **OrientOS window backend** (`lib/window/osum.fi`) = a wm window on `L_POPUP` -- the
-   popup-surface hook of section 9, which also removes "menus cut off by the window".
+4. Windows of their own on OrientOS are not a Firn backend: OrientOS programs run on the system's `fuiscene`
+   host, which opens menus that do not fit their window in its popup window (`fuiscene/fspopout.fi` there).
 5. `act_manifest` -> the ACTIONS file of each app, `act_run_bus` -> the app's bus handler.
 
 The OrientOS chat (explorer / task manager / list rows / command bar in fUi) was told the interface; to avoid
@@ -235,11 +235,6 @@ conflicts it should not edit `action.fi`, `ctxmenu.fi`, `menuview.fi`, `ctxstd.f
 
 ## 9. Not done yet (on the roadmap, not hidden)
 
-* **The popup as a window of its own on Win32 and OrientOS** (r168 rest): X11 is done and tested live under
-  Xvfb (section 10); Win32 needs `WS_POPUP | WS_EX_TOPMOST | WS_EX_NOACTIVATE` + `SetCapture` in `win32.fi`
-  (`r_popup` answers false there, so menus stay in the page), OrientOS a window on layer `L_POPUP` in
-  `lib/window/osum.fi`. Both only fill in the same four backend functions (`r_popup`, `r_popup_place`,
-  `r_origin`, `r_is_popup`).
 * **Dragging an over-tall menu with a finger** (it scrolls by presses on the hint strips).
 * **The mnemonic underline under right-to-left script**: it is measured in logical order, not visual.
 * **F-keys on Android** as shortcuts: the desktop and web hosts map F1-F12 (`editor.fkey_code`), Android

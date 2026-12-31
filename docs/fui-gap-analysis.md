@@ -155,7 +155,7 @@ Vorgänger: `docs/GAP-ANALYSE-0710.md` (07.10.). Diese Datei ersetzt sie nicht, 
 | Drag & Drop: Datei als Ziel | **vorhanden** | x11 XDND; win32 WM_DROPFILES | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | - | desktop-Tests |
 | Drag & Drop: Quelle/innerhalb der App | **teilweise** | lib/fui/dnd.fi (Zustandsmaschine, Effekt-Regeln, Listen-Slot, Rand-Scroll, Tastatur); dnd_main (56 Checks); keine Host-/Szenenanbindung (r144) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ~ | ✓ | P1 (r144) | Ziehen Zeile→Zeile, Text→Feld in 3 Hosts |
 | Zwischenablage Text/Bild/Formate (Desktop) | **vorhanden** | window.clipboard_*; X11/Win32; Web webclip.fi | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | - | desktop-Tests |
-| Zwischenablage OrientOS/Android | **fehlt** | osum.fi:990, android.fi:1652 (interner Fallback) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | P1 (neu) | Kopieren in App A, Einfügen in App B (Text+PNG) |
+| Zwischenablage OrientOS/Android | **fehlt** | android.fi:1652 (interner Fallback) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | P1 (neu) | Kopieren in App A, Einfügen in App B (Text+PNG) |
 | Tastaturlayouts, AltGr, Totasten | **teilweise** | x11.fi keymap_*; Totasten unbelegt | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | P2 | Test mit de/fr/ru-Layout |
 | Bildschirmtastatur | **teilweise** | Android (Emulator); Web; Windows/OrientOS fehlt | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | P3 | - |
 
@@ -232,7 +232,7 @@ Vorgänger: `docs/GAP-ANALYSE-0710.md` (07.10.). Diese Datei ersetzt sie nicht, 
 | iOS | **fehlt** | nicht gefunden | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ~ | ~ | P3 | - |
 | Android | **teilweise** | lib/window/android.fi; Emulator; r122 | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ~ | P1 (r122) | Echtes Handy: Tastatur, Touch, Lebenszyklus |
 | Web/WASM | **vorhanden** | lib/plat/web.fi; appcheck.py 0 px | ✓ | ✓ | ✗ | ✗ | ~ | ✗ | ✓ | ✓ | - | appcheck |
-| OrientOS | **teilweise** | lib/window/osum.fi; Migration r41/r42/r61/r170 | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | P0 (r41) | wlib ersetzt; Explorer+Editor laufen auf fUi |
+| OrientOS | **teilweise** | OrientOS `fuiscene` host; Migration r41/r42/r61/r170 | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | P0 (r41) | wlib ersetzt; Explorer+Editor laufen auf fUi |
 | Mehrfenster | **teilweise** | fuiwin.fi kann; fui.app 1 Fenster (r89) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | P1 (r89) | 2 Fenster in fui.app, getrennte Eingabe |
 | Tray + Benachrichtigungen in der fUi-App | **teilweise** | lib/desktop/tray.fi, notify.fi (SNI, Shell_NotifyIcon) als Bibliothek; keine fui.app-API | ✓ | ~ | ~ | ✗ | ✓ | ✓ | ✗ | ~ | P1 (neu) | Beispiel mit Tray-Menü unter SNI-Mock + Wine |
 | Benachrichtigungen mit Aktionsknöpfen/Bildern | **teilweise** | Windows nur Balloon; r154 | ✓ | ~ | ✓ | ✓ | ~ | ✓ | ✗ | ~ | P2 (r154) | - |
@@ -269,7 +269,7 @@ Maßstab: Wirkung für die vier Ziel-Apps gegen Aufwand (S ≤ 3 Tage · M ≤ 3
 3. **fUi-Standardtexte lokalisierbar** — OK/Cancel/Dialoge/Picker über `i18n`/`appkit.texts`; Gate: Audit 0 feste UI-Strings, de/en/ar-Dump.
 4. **Splitter im Szenenbaum + fui.app** — aus `fuishell/dock.fi` `split_*`; Gate: Zug/Tastatur/a11y-Test, Mindestgrößen.
 5. **Tray/Notify/Autostart in fui.app** — `lib/desktop` anbinden; Gate: Beispiel unter SNI-Mock + Wine.
-6. **Zwischenablage OrientOS/Android** — heute interner Fallback (`osum.fi:990`, `android.fi:1652`); Gate: Kopieren App A → Einfügen App B (Text+PNG).
+6. **Zwischenablage OrientOS/Android** — heute interner Fallback (`android.fi:1652`); Gate: Kopieren App A → Einfügen App B (Text+PNG).
 7. **Fuzz/Soak für fUi** — Zufallsereignisse + Zufallsbäume durch Router/Szene/Textarea/vlist; Gate: 10^6 Ereignisse, 0 Absturz/OOB, Abschnitt in `run.sh`.
 
 Alle anderen P0/P1-Zeilen verweisen auf **bestehende offene Punkte** (r19, r89, r102, r103, r121, r122, r127, r134, r139–r146, r148–r150, r152, r158–r160, r172, r175, r219–r222, r229) — dort keine Dopplung angelegt.
