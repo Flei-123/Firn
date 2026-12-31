@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_shapes.fi -- the neighbour updates vanilla runs after placing a template: waterlogging
+// from adjacent water, stair corners, fence and wall connections, door halves, snowy ground.
+// A neighbour inside the template is read from the template, so the result does not depend on the chunk order
+// (beached wrecks excepted).
+import mc.gen.wgft_region
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_state
+import mc.gen.structure.st_text
+import mc.gen.structure.st_tpl
+import mc.gen.structure.tmpl.tp_connect
+import mc.gen.structure.tmpl.tp_edges
+import mc.gen.structure.tmpl.tp_place
+import mc.gen.structure.tmpl.tp_variants
+import mc.gen.structure.tmpl.tp_wall
+
+export { Shapes, shapes_load, update_neighbours, soak_state, reshape }
+
+struct Shapes {
+    snowy_grass: i32,
+    snowy_podzol: i32,
+    snowy_mycelium: i32,
+}
+
+// Call after every template of the pieces is loaded: placement may only look states up, never register them.
+fn shapes_load(lib: *mut st_pool.Lib, out: *mut Shapes) -> bool {
+    unsafe {
+        (*out).snowy_grass = st_state.state_intern((*lib).states, "grass_block[snowy=true]")
+        (*out).snowy_podzol = st_state.state_intern((*lib).states, "podzol[snowy=true]")
+        (*out).snowy_mycelium = st_state.state_intern((*lib).states, "mycelium[snowy=true]")
+        tp_variants.register_shapes(lib)
+        return !(*(*lib).states).failed
+    }
+}
+
+fn snowy_state(k: *Shapes, ground: str) -> i32 {
+    unsafe {
+        if ground == "grass_block" { return (*k).snowy_grass }
+        if ground == "podzol" { return (*k).snowy_podzol }
+        if ground == "mycelium" { return (*k).snowy_mycelium }
+        return st_state.NO_STATE
+    }
+}
+
+// SnowyDirtBlock: ground under snow turns snowy.
+fn snow_ground(k: *Shapes, p: *tp_place.Placement, x: i32, y: i32, z: i32) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        let above: str = st_state.block_of_code(states, wgft_region.block_at((*p).region, x, y, z))
+        if above != "snow_block" && above != "snow" && above != "powder_snow" { return }
+        if !tp_place.may_write(p, x, y - 1, z) { return }
+        let turned: i32 = snowy_state(k, st_state.block_of_code(states, wgft_region.block_at((*p).region, x, y - 1, z)))
+        if turned != st_state.NO_STATE { wgft_region.set_block((*p).region, x, y - 1, z, st_state.state_code(states, turned)) }
+    }
+}
+
+// Index of the template block at local (bx, by, bz), -1 if it has none; blocks are sorted by y, x, z.
+fn block_index(t: *st_tpl.Tpl, bx: i32, by: i32, bz: i32) -> i32 {
+    unsafe {
+        var low: usize = 0
+        var high: usize = (*t).nblocks
+        while low < high {
+            let mid: usize = (low + high) / 2
+            let b: *st_tpl.TBlock = st_tpl.tpl_block(t, mid)
+            if (*b).y == by && (*b).x == bx && (*b).z == bz { return mid as i32 }
+            let before: bool = (*b).y < by || ((*b).y == by && ((*b).x < bx || ((*b).x == bx && (*b).z < bz)))
+            if before { low = mid + 1 } else { high = mid }
+        }
+        return 0 - 1
+    }
+}
+
+// The turned template state id of block b.
+fn placed_state(p: *tp_place.Placement, b: *st_tpl.TBlock) -> i32 {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        return st_state.state_at(states, st_tpl.tpl_state((*p).tpl, b, (*p).palette)).rot[(*p).rot as usize]
+    }
+}
+
+fn state_text(p: *tp_place.Placement, id: i32) -> str {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        return st_state.text_of_code(states, st_state.state_code(states, id))
+    }
+}
+
+fn text_at(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) -> str {
+    unsafe {
+        let dx: i32 = x - tp_place.cell_x(p, 0, 0)
+        let dz: i32 = z - tp_place.cell_z(p, 0, 0)
+        // Turning back is turning the rest of the circle.
+        let back: i32 = (4 - (*p).rot) & 3
+        let at: i32 = block_index((*p).tpl, tp_place.turned_x(back, dx, dz), y - (*p).y, tp_place.turned_z(back, dx, dz))
+        // Where the other chunk may sit at another height, only what is really there counts.
+        if at >= 0 && !(*p).whole && ((*p).level_across_chunks || tp_place.may_write(p, x, y, z)) {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, at as usize)
+            if tp_place.kept(p, b, skip_air) { return state_text(p, placed_state(p, b)) }
+        }
+        let states: *mut st_state.States = (*(*p).lib).states
+        return st_state.text_of_code(states, wgft_region.block_at((*p).region, x, y, z))
+    }
+}
+
+fn set_registered(p: *tp_place.Placement, x: i32, y: i32, z: i32, text: str) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        let id: i32 = tp_variants.registered(states, text)
+        if id != st_state.NO_STATE { wgft_region.set_block((*p).region, x, y, z, st_state.state_code(states, id)) }
+    }
+}
+
+// DoorBlock.updateShape: the lower half takes everything but its half from the upper one.
+fn sync_door(p: *tp_place.Placement, x: i32, y: i32, z: i32, me: str, above: str) {
+    if !tp_connect.same_door(me, above) { return }
+    var next: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+    st_text.with_prop(above, "half", "lower", &next)
+    set_registered(p, x, y, z, st_text.text_str(&next))
+}
+
+fn reshape(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        let me: str = st_state.text_of_code(states, wgft_region.block_at((*p).region, x, y, z))
+        if tp_connect.is_lower_door(me) {
+            sync_door(p, x, y, z, me, text_at(p, x, y + 1, z, skip_air))
+            return
+        }
+        let stairs: bool = tp_connect.is_stairs(me)
+        let wall: bool = tp_wall.is_wall(me)
+        if !stairs && !wall && !tp_connect.is_fence(me) && !tp_connect.is_pane(me) { return }
+        var around: tp_connect.Around = tp_connect.Around { side: [""; 4] }
+        around.side[0] = text_at(p, x, y, z - 1, skip_air)
+        around.side[1] = text_at(p, x + 1, y, z, skip_air)
+        around.side[2] = text_at(p, x, y, z + 1, skip_air)
+        around.side[3] = text_at(p, x - 1, y, z, skip_air)
+        var next: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        if stairs { st_text.with_prop(me, "shape", tp_connect.stair_shape(me, &around), &next) }
+        if wall { tp_wall.wall_shape(me, &around, text_at(p, x, y + 1, z, skip_air), &next) }
+        if !stairs && !wall { tp_connect.fence_shape(me, &around, &next) }
+        set_registered(p, x, y, z, st_text.text_str(&next))
+    }
+}
+
+fn is_water(p: *tp_place.Placement, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return (*(*(*p).region).ft).water_source[wgft_region.block_at((*p).region, x, y, z) as usize] }
+}
+
+fn water_beside(p: *tp_place.Placement, x: i32, y: i32, z: i32) -> bool {
+    return is_water(p, x, y + 1, z) || is_water(p, x, y, z - 1) || is_water(p, x + 1, y, z)
+    || is_water(p, x, y, z + 1) || is_water(p, x - 1, y, z)
+}
+
+// Water next to a placed waterloggable block (state `id`) runs into it; true if it did.
+fn soak_state(p: *tp_place.Placement, id: i32, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        let wet: i32 = st_state.state_at(states, id).wet
+        if wet == id || wgft_region.block_at((*p).region, x, y, z) != st_state.state_code(states, id) { return false }
+        if !water_beside(p, x, y, z) { return false }
+        wgft_region.set_block((*p).region, x, y, z, st_state.state_code(states, wet))
+        return true
+    }
+}
+
+// placeInWorld's second pass, repeated while water keeps spreading through the placed blocks.
+fn soak_all(p: *tp_place.Placement, skip_air: bool) {
+    unsafe {
+        var spread: bool = true
+        while spread {
+            spread = false
+            var i: usize = 0
+            while i < (*(*p).tpl).nblocks {
+                let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+                i = i + 1
+                let x: i32 = tp_place.cell_x(p, (*b).x, (*b).z)
+                let y: i32 = (*p).y + (*b).y
+                let z: i32 = tp_place.cell_z(p, (*b).x, (*b).z)
+                if tp_place.may_write(p, x, y, z) && tp_place.kept(p, b, skip_air) && soak_state(p, placed_state(p, b), x, y, z) { spread = true }
+            }
+        }
+    }
+}
+
+// updateShapeAtEdge: blocks across the chunk border are updated by the chunk placed next to them.
+fn reshape_outside(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) {
+    unsafe {
+        let r: *wgft_region.Region = (*p).region
+        if (x & 15) == 0 && wgft_region.can_read(r, x - 1, z) { reshape(p, x - 1, y, z, skip_air) }
+        if (x & 15) == 15 && wgft_region.can_read(r, x + 1, z) { reshape(p, x + 1, y, z, skip_air) }
+        if (z & 15) == 0 && wgft_region.can_read(r, x, z - 1) { reshape(p, x, y, z - 1, skip_air) }
+        if (z & 15) == 15 && wgft_region.can_read(r, x, z + 1) { reshape(p, x, y, z + 1, skip_air) }
+    }
+}
+
+fn update_neighbours(k: *Shapes, p: *tp_place.Placement, skip_air: bool) {
+    unsafe {
+        soak_all(p, skip_air)
+        var i: usize = 0
+        while i < (*(*p).tpl).nblocks {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+            i = i + 1
+            let x: i32 = tp_place.cell_x(p, (*b).x, (*b).z)
+            let y: i32 = (*p).y + (*b).y
+            let z: i32 = tp_place.cell_z(p, (*b).x, (*b).z)
+            if !tp_place.may_write(p, x, y, z) || !tp_place.kept(p, b, skip_air) { continue }
+            reshape(p, x, y, z, skip_air)
+            reshape_outside(p, x, y, z, skip_air)
+            tp_edges.drop_unsupported_around(p, x, y, z)
+            snow_ground(k, p, x, y, z)
+        }
+    }
+}

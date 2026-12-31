@@ -8,7 +8,7 @@ Vanilla 1.20.1 structures: which chunks start one, how its pieces are assembled,
    `<data_root>`, and registers every block state they can place. Must run before the feature tables are built.
 2. Starts: `st_set`, `st_load`, `st_place` (random spread, exclusion zones), `st_rings` (strongholds),
    `st_start` (weighted choice, cache, references), `st_generate` and `st_jigsaw` (assembly), with
-   `st_def`, `st_biomes`, `st_world` (column heights), `st_pool`, `st_element`, `st_tpl`, `st_nbt`,
+   `st_def` (with `st_portal_setup`), `st_biomes`, `st_world` (column heights), `st_pool`, `st_element`, `st_tpl`, `st_nbt`,
    `st_piece`, `st_free`, `st_rot`.
 3. Terrain: `st_beard` adds the structure density in `wgdf_fill`.
 4. Blocks: `st_apply` runs per decoration step, `st_stamp` writes a piece, `st_process` and `st_proc` are the
@@ -19,9 +19,13 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
 
 ## Limits
 
-- Only the five villages and the pillager outpost start; other structure types end the weighted draw.
+- Ported: villages, pillager outpost (jigsaw), buried treasure, desert pyramid, jungle temple, swamp hut
+  (`code/`), stronghold (`code/stronghold/`), igloo, shipwreck, ocean ruin, ruined portal (`tmpl/`). The other structure types do not start and end the weighted draw.
+- Archaeology loot of suspicious sand and gravel is not recorded, so brushing finds nothing.
+- Stair, fence and wall connection rules exist twice: here (`tmpl/tp_connect`, `tp_wall`) and in the server (`block/bk_stairs`,
+  `block/bk_connect`), which works on its own state table.
 - Beardifier and placement run in the feature pipeline, so a world needs features to show structures.
-- The `capped` processor, position predicates and block entity modifiers are not supported.
+- For jigsaw templates the `capped` processor, position predicates and block entity modifiers are not supported.
 - Residents of a kind the server has no mob for (villagers, golems, cats) are named in its log and not spawned.
 
 ## Data and gates
@@ -31,4 +35,6 @@ The data is extracted from the user's own jar (`tools/mc/wgen/extract_struct_dat
 - `tools/mc/wgen/structure_gate.sh`: which chunks may start a structure.
 - `tools/mc/wgen/start_gate.sh`: starts, pieces, junctions and ring positions.
 - `tools/mc/wgen/village_gate.sh`: generated village chunks block by block.
+- `tools/mc/wgen/landmark_gate.sh`, `stronghold_gate.sh`, `template_gate.sh`, `ruined_portal_gate.sh`: the code-built and the template
+  structures block by block.
 - `tools/mc/wgen/village_server_gate.sh`: the same village as the server delivers it, with its chests, against the real server.

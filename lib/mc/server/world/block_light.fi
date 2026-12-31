@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/world/block_light.fi -- the light lamps, torches, lava and the like throw on one cell. The server keeps no light
+// engine: this searches outward from the cell through everything that is not opaque, one level lost per step (vanilla block light,
+// without the occlusion by partial shapes).
+
+import std.rt
+import mc.mc_bdata
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { Scratch, scratch_new, scratch_free, block_light }
+
+// No block shines brighter, so nothing farther than 14 steps can add light.
+const MAX_LIGHT: i32 = 15
+const REACH: i32 = 14
+const SIDE: usize = 29
+const CELLS: usize = 24389
+
+struct Scratch {
+    // u32 per cell: the search that visited it last.
+    seen: u64,
+    // u16 per entry: cells in the order of their distance.
+    queue: u64,
+    search: u32,
+}
+
+struct Search {
+    srv: *mut sv_state.Server,
+    scratch: *mut Scratch,
+    x: i32,
+    y: i32,
+    z: i32,
+    tail: usize,
+}
+
+fn scratch_new() -> Scratch {
+    let s: Scratch = Scratch { seen: rt.heap_alloc(CELLS * 4), queue: rt.heap_alloc(CELLS * 2), search: 0 as u32 }
+    rt.mem_set(s.seen, 0 as u8, CELLS * 4)
+    return s
+}
+
+fn scratch_free(s: *mut Scratch) {
+    unsafe {
+        rt.heap_free((*s).seen, CELLS * 4)
+        rt.heap_free((*s).queue, CELLS * 2)
+    }
+}
+
+// Queues the cell at these offsets once.
+fn visit(q: *mut Search, dx: i32, dy: i32, dz: i32) {
+    if dx < 0 - REACH || dx > REACH || dy < 0 - REACH || dy > REACH || dz < 0 - REACH || dz > REACH { return }
+    let at: usize = (dx + REACH) as usize + SIDE * ((dy + REACH) as usize + SIDE * (dz + REACH) as usize)
+    unsafe {
+        let s: *mut Scratch = (*q).scratch
+        if rt.ld32((*s).seen, at) == (*s).search { return }
+        rt.st32((*s).seen, at, (*s).search)
+        rt.st16((*s).queue, (*q).tail, at as u16)
+        (*q).tail = (*q).tail + 1
+    }
+}
+
+// Light the cell `at` adds after `steps`, and its neighbours queued when light passes through it.
+fn expand(q: *mut Search, at: usize, steps: i32) -> i32 {
+    unsafe {
+        let dx: i32 = (at % SIDE) as i32 - REACH
+        let dy: i32 = (at / SIDE % SIDE) as i32 - REACH
+        let dz: i32 = (at / SIDE / SIDE) as i32 - REACH
+        let state: i32 = sv_blocks.block_get((*q).srv, (*q).x + dx, (*q).y + dy, (*q).z + dz)
+        var light: i32 = 0
+        var opaque: bool = false
+        if state > 0 {
+            let facts: *mut mc_bdata.BlockData = &(*(*q).srv).rs.facts
+            light = mc_bdata.bd_emission(facts, state) - steps
+            opaque = mc_bdata.bd_light_block(facts, state) >= MAX_LIGHT
+        }
+        if !opaque {
+            visit(q, dx + 1, dy, dz)
+            visit(q, dx - 1, dy, dz)
+            visit(q, dx, dy + 1, dz)
+            visit(q, dx, dy - 1, dz)
+            visit(q, dx, dy, dz + 1)
+            visit(q, dx, dy, dz - 1)
+        }
+        return light
+    }
+}
+
+// Block light 0..15 at the cell; the search stops as soon as it is above `enough`.
+fn block_light(srv: *mut sv_state.Server, s: *mut Scratch, x: i32, y: i32, z: i32, enough: i32) -> i32 {
+    unsafe { (*s).search = (*s).search + 1 as u32 }
+    var q: Search = Search { srv: srv, scratch: s, x: x, y: y, z: z, tail: 0 }
+    visit(&q, 0, 0, 0)
+    var best: i32 = 0
+    var head: usize = 0
+    var steps: i32 = 0
+    while head < q.tail && steps <= REACH && MAX_LIGHT - steps > best && best <= enough {
+        let level_end: usize = q.tail
+        while head < level_end && best <= enough {
+            var at: usize = 0
+            unsafe { at = rt.ld16((*s).queue, head) as usize }
+            let light: i32 = expand(&q, at, steps)
+            if light > best { best = light }
+            head = head + 1
+        }
+        steps = steps + 1
+    }
+    return best
+}

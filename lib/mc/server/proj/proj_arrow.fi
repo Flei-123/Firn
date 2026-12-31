@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_arrow.fi -- the arrow (vanilla 1.20.1 AbstractArrow): hurts what it hits, sticks in blocks, can be
+// picked up again and disappears after a minute on the ground.
+
+import std.math
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_inv
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.item.stack
+import mc.server.mob.mob_items
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.world.ray
+
+export { arrow_kind }
+
+const SIZE: f64 = 0.5
+const RANGE_CHUNKS: i32 = 4
+const INTERVAL: i32 = 20
+const GRAVITY: f64 = 0.05
+const WATER_DRAG: f64 = 0.6
+const STUCK_TICKS: i32 = 1200
+const SHAKE_TICKS: i32 = 7
+// A stuck arrow sits this far before the surface.
+const BACK_OFF: f64 = 0.05
+const PICKUP_REACH: f64 = 1.3
+const PLAYER_HEIGHT: f64 = 1.8
+const SPECTATOR: i32 = 3
+
+fn speed_of(e: *mut ent_table.Entity) -> f64 {
+    unsafe { return math.sqrt((*e).vx * (*e).vx + (*e).vy * (*e).vy + (*e).vz * (*e).vz) }
+}
+
+fn damage_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> f32 {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        var dealt: i32 = math.ceil(speed_of(e) * (*shot).damage) as i32
+        if (*shot).critical { dealt = dealt + (ent_table.rng_next(&(*srv).ents) % ((dealt / 2 + 2) as u64)) as i32 }
+        return dealt as f32
+    }
+}
+
+// A hit ends the arrow; one that could not hurt bounces off and falls.
+fn strike(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+    unsafe {
+        let owner: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*proj_rec.shot_of(e)).owner_eid)
+        var source: *mut ent_table.Entity = owner
+        if source as u64 == 0 as u64 { source = e }
+        if ent_hurt.hurt_entity(srv, victim, damage_kind.ARROW, damage_of(srv, e), source) {
+            (*e).dead = true
+            return
+        }
+        (*e).vx = (*e).vx * (0.0 - 0.1)
+        (*e).vy = (*e).vy * (0.0 - 0.1)
+        (*e).vz = (*e).vz * (0.0 - 0.1)
+        (*e).impulse = true
+    }
+}
+
+fn stick(e: *mut ent_table.Entity, t: f64) {
+    let speed: f64 = speed_of(e)
+    var at: f64 = t
+    if speed > 0.000001 { at = math.fmax(0.0, t - BACK_OFF / speed) }
+    unsafe {
+        (*e).x = (*e).x + (*e).vx * at
+        (*e).y = (*e).y + (*e).vy * at
+        (*e).z = (*e).z + (*e).vz * at
+        (*e).vx = 0.0
+        (*e).vy = 0.0
+        (*e).vz = 0.0
+        (*e).on_ground = true
+        (*e).impulse = true
+        (*proj_rec.shot_of(e)).stuck = true
+        (*proj_rec.shot_of(e)).critical = false
+        (*proj_rec.shot_of(e)).stuck_ticks = 0
+    }
+}
+
+fn near(s: *mut sv_state.Session, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        return math.fabs((*s).x - (*e).x) < PICKUP_REACH && math.fabs((*s).z - (*e).z) < PICKUP_REACH
+        && (*e).y < (*s).y + PLAYER_HEIGHT + 0.5 && (*e).y > (*s).y - 0.5
+    }
+}
+
+fn pick_up(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    var j: usize = 0
+    while j < sv_state.MAX_SESSIONS {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, j)
+        j = j + 1
+        unsafe {
+            if !sv_state.session_in(srv, s) || (*s).gamemode == SPECTATOR || (*s).health <= 0.0f || !near(s, e) { continue }
+            if ent_inv.inv_add(srv, s, stack.of(mob_items.item_named(srv, "arrow"), 1)) == 0 { continue }
+        }
+        ent_track.track_collect(srv, e, s, 1)
+        unsafe { (*e).dead = true }
+        return
+    }
+}
+
+// Whether the block the arrow stuck in is still there: a short probe along where it points.
+fn still_held(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let at: [f64; 3] = [(*e).x, (*e).y, (*e).z]
+        let dir: [f64; 3] = ray.ray_look(0.0f - (*e).yaw, 0.0f - (*e).pitch)
+        return ray.ray_clip_solid(&(*srv).rs, at, dir, BACK_OFF * 2.0).hit
+    }
+}
+
+fn stuck_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        (*shot).stuck_ticks = (*shot).stuck_ticks + 1
+        if !still_held(srv, e) {
+            (*shot).stuck = false
+            (*e).on_ground = false
+            return
+        }
+        if (*shot).pickup && (*shot).stuck_ticks > SHAKE_TICKS { pick_up(srv, e) }
+        if (*shot).stuck_ticks >= STUCK_TICKS { (*e).dead = true }
+    }
+}
+
+fn arrow_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        (*e).age = (*e).age + 1
+        if (*proj_rec.shot_of(e)).stuck {
+            stuck_tick(srv, e)
+            return
+        }
+    }
+    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    if hit.kind == proj_flight.HIT_ENTITY {
+        strike(srv, e, hit.victim)
+    } else if hit.kind == proj_flight.HIT_BLOCK {
+        stick(e, hit.t)
+    } else {
+        proj_flight.advance(srv, e, GRAVITY, WATER_DRAG)
+        unsafe { if proj_flight.strayed(srv, e) { (*e).dead = true } }
+    }
+}
+
+fn arrow_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, SIZE, SIZE)
+    k.range_chunks = RANGE_CHUNKS
+    k.interval = INTERVAL
+    k.persist = false
+    k.blocks_building = false
+    k.tick = arrow_tick
+    k.released = proj_rec.shot_released
+    return k
+}

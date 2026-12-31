@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_portal_start.fi -- which ruined portal a start takes, how it is turned and how deep it
+// sits (vanilla RuinedPortalStructure).
+import std.rt
+import mc.gen.mg_random
+import mc.gen.wgdf_fluid
+import mc.gen.wgsr_bio
+import mc.gen.structure.st_biomes
+import mc.gen.structure.st_kinds
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_portal_setup
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_site
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_world
+import mc.gen.structure.tmpl.tp_place
+import mc.gen.structure.tmpl.tp_portal_flags
+
+export { portal_start, preload_portals }
+
+const FOLDER: str = "ruined_portal/"
+const PORTALS: str = "portal_1 portal_2 portal_3 portal_4 portal_5 portal_6 portal_7 portal_8 portal_9 portal_10"
+const GIANTS: str = "giant_portal_1 giant_portal_2 giant_portal_3"
+const GIANT_CHANCE: f32 = 0.05f
+const DEPTH_MARGIN: i32 = 15
+const MOUNTAIN_FLOOR: i32 = 70
+const COLD_BELOW: f32 = 0.15f
+const COLUMN_CELLS: usize = 4096
+
+// Loads the `list` of templates into `out` from slot `at` on.
+fn preload_list(lib: *mut st_pool.Lib, list: str, out: *mut [i32; 13], at: usize) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < tp_place.words(list) {
+            (*out)[at + i] = tp_place.template_named(lib, FOLDER, tp_place.word_at(list, i))
+            if (*out)[at + i] < 0 { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn preload_portals(lib: *mut st_pool.Lib, out: *mut [i32; 13]) -> bool {
+    return preload_list(lib, PORTALS, out, 0) && preload_list(lib, GIANTS, out, tp_place.words(PORTALS))
+}
+
+fn choose_setup(all: *st_portal_setup.Setups, rng: *mut mg_random.Rng) -> usize {
+    unsafe {
+        if (*all).n < 2 { return 0 }
+        var total: f32 = 0.0f
+        var i: usize = 0
+        while i < (*all).n {
+            total = total + (*all).list[i].weight
+            i = i + 1
+        }
+        var left: f32 = mg_random.rng_next_float(rng)
+        i = 0
+        while i + 1 < (*all).n {
+            left = left - (*all).list[i].weight / total
+            if left < 0.0f { return i }
+            i = i + 1
+        }
+        return i
+    }
+}
+
+// Certain outcomes draw nothing.
+fn sample(rng: *mut mg_random.Rng, chance: f32) -> bool {
+    if chance == 0.0f { return false }
+    if chance == 1.0f { return true }
+    return mg_random.rng_next_float(rng) < chance
+}
+
+fn choose_template(lib: *mut st_pool.Lib, rng: *mut mg_random.Rng) -> i32 {
+    var list: str = PORTALS
+    if mg_random.rng_next_float(rng) < GIANT_CHANCE { list = GIANTS }
+    let pick: usize = mg_random.rng_next_int_bound(rng, tp_place.words(list) as i32) as usize
+    return tp_place.template_named(lib, FOLDER, tp_place.word_at(list, pick))
+}
+
+fn between(rng: *mut mg_random.Rng, low: i32, high: i32) -> i32 {
+    return low + mg_random.rng_next_int_bound(rng, high - low + 1)
+}
+
+fn within(rng: *mut mg_random.Rng, low: i32, high: i32) -> i32 {
+    if low < high { return between(rng, low, high) }
+    return high
+}
+
+fn first_guess(rng: *mut mg_random.Rng, placement: i32, air_pocket: bool, surface: i32, height: i32, lowest: i32) -> i32 {
+    if placement == st_portal_setup.IN_NETHER {
+        if air_pocket { return between(rng, 32, 100) }
+        if mg_random.rng_next_float(rng) < 0.5f { return between(rng, 27, 29) }
+        return between(rng, 29, 100)
+    }
+    if placement == st_portal_setup.IN_MOUNTAIN { return within(rng, MOUNTAIN_FLOOR, surface - height) }
+    if placement == st_portal_setup.UNDERGROUND { return within(rng, lowest, surface - height) }
+    if placement == st_portal_setup.PARTLY_BURIED { return surface - height + between(rng, 2, 8) }
+    return surface
+}
+
+// Lowers y until three of the four corner columns are solid there.
+fn settle(s: *st_site.Site, box: st_rot.Box, from: i32, floor_counts: bool, lowest: i32) -> i32 {
+    unsafe {
+        let columns: *mut u8 = rt.heap_alloc(COLUMN_CELLS * 4) as *mut u8
+        var c: i32 = 0
+        while c < 4 {
+            var x: i32 = box.x0
+            if (c & 1) != 0 { x = box.x1 }
+            var z: i32 = box.z0
+            if (c & 2) != 0 { z = box.z1 }
+            st_world.world_column((*s).world, x, z, ((columns as u64) + ((c as usize * COLUMN_CELLS) as u64)) as *mut u8)
+            c = c + 1
+        }
+        let min_y: i32 = st_world.world_min_y((*s).world)
+        var y: i32 = from
+        while y > lowest {
+            var solid: i32 = 0
+            c = 0
+            while c < 4 {
+                let st: u8 = rt.ld8(columns as u64, (c as usize) * COLUMN_CELLS + ((y - min_y) as usize))
+                var opaque: bool = st != wgdf_fluid.STATE_AIR
+                if floor_counts { opaque = opaque && st != wgdf_fluid.STATE_WATER && st != wgdf_fluid.STATE_LAVA }
+                if opaque { solid = solid + 1 }
+                c = c + 1
+            }
+            if solid >= 3 { break }
+            y = y - 1
+        }
+        rt.heap_free(columns as u64, COLUMN_CELLS * 4)
+        return y
+    }
+}
+
+fn is_cold(s: *st_site.Site, x: i32, y: i32, z: i32, biome: usize) -> bool {
+    unsafe {
+        return wgsr_bio.temperature_at((*(*(*s).lib).states).sd, biome as i32, x, y, z) < COLD_BELOW
+    }
+}
+
+fn portal_height(s: *st_site.Site, rng: *mut mg_random.Rng, setup: *st_portal_setup.Setup, air_pocket: bool, box: st_rot.Box, size_y: i32) -> i32 {
+    unsafe {
+        var heights: i32 = st_world.HEIGHT_SURFACE
+        let on_floor: bool = (*setup).placement == st_portal_setup.ON_OCEAN_FLOOR
+        if on_floor { heights = st_world.HEIGHT_FLOOR }
+        let cx: i32 = box.x0 + (box.x1 - box.x0 + 1) / 2
+        let cz: i32 = box.z0 + (box.z1 - box.z0 + 1) / 2
+        let surface: i32 = st_site.occupied(s, cx, cz, heights)
+        let lowest: i32 = st_world.world_min_y((*s).world) + DEPTH_MARGIN
+        let guess: i32 = first_guess(rng, (*setup).placement, air_pocket, surface, size_y, lowest)
+        return settle(s, box, guess, on_floor, lowest)
+    }
+}
+
+fn portal_start(s: *st_site.Site, rng: *mut mg_random.Rng, pieces: *mut st_piece.Pieces) -> bool {
+    unsafe {
+        let setup: *st_portal_setup.Setup = &(*(*s).setups).list[choose_setup((*s).setups, rng)]
+        let air_pocket: bool = sample(rng, (*setup).air_pocket)
+        var p: st_piece.Piece = st_piece.piece_blank()
+        p.kind = st_kinds.RUINED_PORTAL
+        p.element = choose_template((*s).lib, rng)
+        p.rot = mg_random.rng_next_int_bound(rng, 4)
+        let mirrored: bool = mg_random.rng_next_float(rng) >= 0.5f
+        let t: *st_tpl.Tpl = st_tpl.tpl_at((*(*s).lib).tpls, p.element)
+        p.x = (*s).cx * 16
+        p.z = (*s).cz * 16
+        let flat: st_rot.Box = tp_portal_flags.portal_box(t, p.x, 0, p.z, p.rot, mirrored)
+        p.y = portal_height(s, rng, setup, air_pocket, flat, (*t).sy)
+        let biome: usize = st_world.world_biome((*s).world, p.x >> 2, p.y >> 2, p.z >> 2)
+        if !st_biomes.mask_has((*s).biomes, biome) { return false }
+        let cold: bool = (*setup).can_be_cold && is_cold(s, p.x, p.y, p.z, biome)
+        p.dir = tp_portal_flags.encode(setup, mirrored, air_pocket, cold)
+        p.integrity = (*setup).mossiness
+        p.box = tp_portal_flags.portal_box(t, p.x, p.y, p.z, p.rot, mirrored)
+        st_site.add_piece(pieces, p)
+        return true
+    }
+}

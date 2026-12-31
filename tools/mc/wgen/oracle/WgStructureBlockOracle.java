@@ -10,6 +10,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Predicate;
+import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -26,6 +27,7 @@ import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
 import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
 /**
@@ -35,7 +37,10 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  */
 public class WgStructureBlockOracle {
     static final Set<String> SUPPORTED = Set.of(
-            "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
+            "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
+            "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
+            "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
+            "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -104,6 +109,14 @@ public class WgStructureBlockOracle {
             return out;
         }
 
+        private void settle(StructurePiece piece, WgFeatures.Region region, int index, int step) {
+            try {
+                WgCodePieces.settle(piece, region, seed, index, step);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
         /** The structure half of ChunkGenerator.applyBiomeDecoration for one step. */
         void place(int step, WorldgenRandom rnd, long decorationSeed, ChunkPos at, WgFeatures.Region region,
                 WorldGenLevel level, NoiseBasedChunkGenerator generator) {
@@ -115,9 +128,14 @@ public class WgStructureBlockOracle {
                 Structure structure = ofStep.get(index);
                 rnd.setFeatureSeed(decorationSeed, index, step);
                 for (StructureStart start : references(at, s -> s == structure)) {
+                    var features = region.rnd;
+                    region.rnd = WgCodePieces.levelRandom(vanilla, seed, at);
+                    for (var piece : start.getPieces()) settle(piece, region, index, step);
                     region.placingStructure = true;
-                    start.placeInChunk(level, manager, generator, rnd, area, at);
+                    if (WgOceanRuins.matches(start)) WgOceanRuins.place(start, level, manager, generator, rnd, area, at, region, seed);
+                    else start.placeInChunk(level, manager, generator, rnd, area, at);
                     region.placingStructure = false;
+                    region.rnd = features;
                 }
             }
         }
@@ -161,10 +179,11 @@ public class WgStructureBlockOracle {
 
     static String describe(WgVanilla vanilla, long seed, StructureStart start) {
         var registry = vanilla.access.registryOrThrow(Registries.STRUCTURE);
-        var first = (PoolElementStructurePiece) start.getPieces().get(0);
+        var first = start.getPieces().get(0) instanceof PoolElementStructurePiece jigsaw
+                ? jigsaw.getElement().toString() : start.getPieces().get(0).getClass().getSimpleName();
         ResourceLocation name = registry.getKey(start.getStructure());
         return "start " + seed + " " + name.getPath() + " " + start.getChunkPos().x + " " + start.getChunkPos().z
-                + " " + first.getElement();
+                + " " + first;
     }
 
     static List<Dump> read(Path file) throws Exception {
@@ -178,6 +197,8 @@ public class WgStructureBlockOracle {
                 dumps.add(current);
             } else if (p[0].equals("loot")) {
                 current.loot.add(line.substring(5));
+            } else if (p[0].equals("spawner")) {
+                current.loot.add(line.substring(8));
             } else if (p[0].equals("entity")) {
                 current.entities.add(line.substring(7));
             } else if (current != null) {
@@ -258,7 +279,15 @@ public class WgStructureBlockOracle {
                     + new ResourceLocation(tag.getString("LootTable")).getPath());
         }
         Set<String> got = new TreeSet<>();
-        for (String line : dump.loot) if (line.split(" ").length == 5) got.add(line);
+        // Spawners travel along as "x y z type", containers as "x y z seed table".
+        for (var entry : region.blockEntities.entrySet()) {
+            BlockPos pos = entry.getKey();
+            if (pos.getX() >> 4 != dump.cx || pos.getZ() >> 4 != dump.cz) continue;
+            if (!(entry.getValue() instanceof SpawnerBlockEntity spawner)) continue;
+            var next = spawner.saveWithoutMetadata().getCompound("SpawnData").getCompound("entity").getString("id");
+            want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + new ResourceLocation(next).getPath());
+        }
+        for (String line : dump.loot) got.add(line);
         totals.containers += want.size();
         if (want.equals(got)) return;
         totals.wrongContainers++;
@@ -269,11 +298,15 @@ public class WgStructureBlockOracle {
     static void compareEntities(Dump dump, World world, Totals totals) throws Exception {
         ChunkPos at = new ChunkPos(dump.cx, dump.cz);
         var want = new ArrayList<String>();
+        WgOceanRuins.entities(world.seed, at, want);
         for (StructureStart start : world.references(at, s -> true)) {
             for (var piece : start.getPieces()) {
                 var box = piece.getBoundingBox();
                 if (!box.intersects(at.getMinBlockX(), at.getMinBlockZ(), at.getMaxBlockX(), at.getMaxBlockZ())) continue;
-                var jigsaw = (PoolElementStructurePiece) piece;
+                if (!(piece instanceof PoolElementStructurePiece jigsaw)) {
+                    WgCodePieces.entities(piece, at, want);
+                    continue;
+                }
                 WgTemplateEntities.add(world.vanilla, jigsaw.getElement(), jigsaw.getPosition(), jigsaw.getRotation(), at, want);
             }
         }

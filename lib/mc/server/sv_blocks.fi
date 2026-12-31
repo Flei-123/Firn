@@ -2,12 +2,13 @@
 // lib/mc/server/sv_blocks.fi -- the one way to read and write single blocks of a dimension: loaded columns with the edits applied.
 
 import std.rt
+import mc.mc_bdata
 import mc.server.sv_edits
 import mc.server.sv_state
 import mc.server.sv_world
 import mc.server.world.blk_cache
 
-export { block_get, block_put, block_in_height, blocks_loaded, blocks_keep }
+export { block_get, block_put, block_in_height, blocks_loaded, blocks_keep, chunk_present, top_block_y, biome_at }
 
 fn block_in_height(srv: *mut sv_state.Server, y: i32) -> bool {
     unsafe { return y >= (*srv).world.min_y && y < (*srv).world.min_y + (*srv).world.height }
@@ -17,9 +18,9 @@ fn cell_of(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> usize {
     unsafe { return (((y - (*srv).world.min_y) as usize) * 16 + ((z & 15) as usize)) * 16 + ((x & 15) as usize) }
 }
 
-// `blocks` already carries the edits of the column.
-fn blocks_keep(srv: *mut sv_state.Server, cx: i32, cz: i32, blocks: u64) -> u64 {
-    unsafe { return blk_cache.cache_store(&(*srv).loaded, cx, cz, blocks) }
+// The blocks already carry the edits of the column.
+fn blocks_keep(srv: *mut sv_state.Server, cx: i32, cz: i32, col: *mut sv_world.Column) -> u64 {
+    unsafe { return blk_cache.cache_store(&(*srv).loaded, cx, cz, (*col).blocks, (*col).biomes) }
 }
 
 fn blocks_loaded(srv: *mut sv_state.Server, cx: i32, cz: i32) -> u64 {
@@ -28,7 +29,7 @@ fn blocks_loaded(srv: *mut sv_state.Server, cx: i32, cz: i32) -> u64 {
         if hit != 0 as u64 { return hit }
         if !sv_world.world_fill(&(*srv).world, cx, cz, &(*srv).peek) { return 0 as u64 }
         sv_edits.edits_apply_column(&(*srv).edits, cx, cz, (*srv).world.min_y, (*srv).world.height, (*srv).peek.blocks)
-        return blocks_keep(srv, cx, cz, (*srv).peek.blocks)
+        return blocks_keep(srv, cx, cz, &(*srv).peek)
     }
 }
 
@@ -45,6 +46,45 @@ fn block_put(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
         if !block_in_height(srv, y) { return }
         sv_edits.edits_set(&(*srv).edits, x, y, z, state)
         let col: u64 = blk_cache.cache_find(&(*srv).loaded, x >> 4, z >> 4)
-        if col != 0 as u64 { rt.st16(col, cell_of(srv, x, y, z), state as u16) }
+        if col == 0 as u64 { return }
+        let cell: usize = cell_of(srv, x, y, z)
+        rt.st16(col, cell, state as u16)
+        if state != 0 { blk_cache.cache_raise(&(*srv).loaded, col, cell) }
+    }
+}
+
+// Whether the column can be read without generating terrain. A flat world sends one cached packet for every column and keeps
+// no blocks, so it is filled here: that costs next to nothing.
+fn chunk_present(srv: *mut sv_state.Server, cx: i32, cz: i32) -> bool {
+    unsafe {
+        if (*srv).world.uniform { return blocks_loaded(srv, cx, cz) != 0 as u64 }
+        return blk_cache.cache_find(&(*srv).loaded, cx, cz) != 0 as u64
+    }
+}
+
+// Height of the highest block that is not air, one below the world when the column is empty or not loaded.
+fn top_block_y(srv: *mut sv_state.Server, x: i32, z: i32) -> i32 {
+    unsafe {
+        let min: i32 = (*srv).world.min_y
+        let col: u64 = blk_cache.cache_find(&(*srv).loaded, x >> 4, z >> 4)
+        if col == 0 as u64 { return min - 1 }
+        var y: i32 = min + blk_cache.cache_roof(&(*srv).loaded, col, ((z & 15) * 16 + (x & 15)) as usize) - 1
+        while y >= min {
+            let state: i32 = rt.ld16(col, cell_of(srv, x, y, z)) as i32
+            if state != 0 && !mc_bdata.bd_has(&(*srv).rs.facts, state, mc_bdata.BF_AIR) { return y }
+            y = y - 1
+        }
+        return y
+    }
+}
+
+// Registry id of the biome at a block, -1 outside the loaded world.
+fn biome_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        if !block_in_height(srv, y) { return 0 - 1 }
+        let col: u64 = blk_cache.cache_find(&(*srv).loaded, x >> 4, z >> 4)
+        if col == 0 as u64 { return 0 - 1 }
+        let cell: usize = ((((y - (*srv).world.min_y) >> 2) as usize) * 4 + (((z & 15) >> 2) as usize)) * 4 + (((x & 15) >> 2) as usize)
+        return rt.ld16(col + (blk_cache.cache_block_bytes(&(*srv).loaded) as u64), cell) as i32
     }
 }

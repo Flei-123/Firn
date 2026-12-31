@@ -24,6 +24,7 @@ class PlaceBot {
     // Resolves with the spawn position.
     this.joined = new Promise((resolve) => { this.onJoin = resolve })
     this.client.on('error', (e) => errors.push(String(e.message)))
+    this.client.on('end', () => { if (!this.here) errors.push(`${username} lost its connection before it joined`) })
     this.client.on('kick_disconnect', (p) => errors.push('kicked ' + p.reason))
     this.client.on('packet', (d, meta) => this.receive(d, meta.name))
     // The player ticks (which turns the head towards the last rotation) right after the acknowledgement.

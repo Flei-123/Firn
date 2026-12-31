@@ -68,13 +68,16 @@ public class WgFeatures {
         // Positions a structure wrote and no feature overwrote since.
         Set<BlockPos> structureCells = new java.util.HashSet<>();
         boolean placingStructure;
+        // Set while a template piece is placed whose processors ask the level for the world seed.
+        Long templateSeed;
         ChunkAccess empty;
 
         void set(BlockPos p, BlockState st) {
             if (placingStructure) structureCells.add(p.immutable());
             else structureCells.remove(p);
-            if (blockEntities != null) blockEntities.remove(p);
             ChunkAccess c = chunk(p.getX() >> 4, p.getZ() >> 4);
+            // As in a vanilla chunk, the block entity stays while the block does (water running into a chest).
+            if (blockEntities != null && !c.getBlockState(p).is(st.getBlock())) blockEntities.remove(p);
             c.setBlockState(p, st, false);
             for (java.util.Map.Entry<Heightmap.Types, Heightmap> en : c.getHeightmaps()) {
                 // Vanilla leaves the worldgen heightmaps as the carvers left them; ores and paths read them.
@@ -167,12 +170,16 @@ public class WgFeatures {
                 }
                 case "scheduleTick": return null;
                 case "blockUpdated": return null;
+                case "isClientSide": return false;
+                case "dimensionType": return registries.registryOrThrow(Registries.DIMENSION_TYPE)
+                        .getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD);
                 case "levelEvent": return null;
                 case "gameEvent": return null;
                 case "setCurrentlyGenerating": return null;
                 case "getLevel":
                     // Template placement skips an entity it cannot create; mobs do not change any block.
-                    if (r.placingStructure) throw new IllegalStateException("no entities");
+                    if (r.placingStructure && r.templateSeed == null) throw new IllegalStateException("no entities");
+                    if (r.templateSeed != null) fakeSeed = r.templateSeed;
                     return fakeLevel();
                 case "addFreshEntity": return true;
                 case "getRandom": return r.rnd;
@@ -197,6 +204,7 @@ public class WgFeatures {
     }
 
     private static net.minecraft.server.level.ServerLevel fakeLevelInstance;
+    private static volatile long fakeSeed;
 
     static synchronized net.minecraft.server.level.ServerLevel fakeLevel() {
         if (fakeLevelInstance != null) return fakeLevelInstance;
@@ -207,7 +215,11 @@ public class WgFeatures {
             Object u = uf.get(null);
             Method alloc = uc.getMethod("allocateInstance", Class.class);
             net.minecraft.server.MinecraftServer server = (net.minecraft.server.MinecraftServer) alloc.invoke(u, net.minecraft.server.dedicated.DedicatedServer.class);
-            net.minecraft.world.level.storage.WorldData wd = (net.minecraft.world.level.storage.WorldData) Proxy.newProxyInstance(WgFeatures.class.getClassLoader(), new Class<?>[]{net.minecraft.world.level.storage.WorldData.class}, (px, mm, aa) -> mm.getName().equals("enabledFeatures") ? net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS : null);
+            net.minecraft.world.level.storage.WorldData wd = (net.minecraft.world.level.storage.WorldData) Proxy.newProxyInstance(WgFeatures.class.getClassLoader(), new Class<?>[]{net.minecraft.world.level.storage.WorldData.class}, (px, mm, aa) -> switch (mm.getName()) {
+                case "enabledFeatures" -> net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
+                case "worldGenOptions" -> new net.minecraft.world.level.levelgen.WorldOptions(fakeSeed, true, false);
+                default -> null;
+            });
             java.lang.reflect.Field wf = net.minecraft.server.MinecraftServer.class.getDeclaredField("worldData");
             wf.setAccessible(true);
             wf.set(server, wd);

@@ -1,0 +1,12 @@
+# lib/mc/server/proj
+
+Flying things: arrows, snowballs and eggs, after vanilla 1.20.1. Each is an `ent_table.Entity` with a `proj_rec.Shot` in `data`.
+
+- Entry points: `proj_launch.launch` (used by `use/use_bow.fi`, `use/use_throw.fi` and the skeleton), `proj_kinds.proj_kinds_bind`
+  (called by `ent/ent_kinds.fi`).
+- `proj_flight.fi` moves them and finds what they hit; `proj_arrow.fi` and `proj_thrown.fi` say what a hit does.
+- A new projectile is a kind id in `proj_rec.fi`, its hooks in a file of its own and one block in `proj_kinds.fi`.
+- Gate: `tools/mc/server/mob_arms_run.sh` (same bot against vanilla).
+
+Not simulated: arrows are not saved, no enchantments or tipped arrows, no critical particles beyond the metadata flag, victims are
+searched in the whole entity table.

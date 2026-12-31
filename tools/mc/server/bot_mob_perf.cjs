@@ -26,6 +26,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function run() {
   while (!pos) await sleep(100)
   await sleep(2000)
+  // MOB_PERF_NO_SPAWN=1 measures the mobs alone, without the natural spawner.
+  if (process.env.MOB_PERF_NO_SPAWN) c.chat('/gamerule doMobSpawning false')
   const ground = Math.floor(pos.y) - 1
   for (let i = 0; i < want; i++) {
     const item = data.itemsByName[SPECIES[i % SPECIES.length] + '_spawn_egg'].id

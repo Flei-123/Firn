@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/plat/fontfile.fi -- the one way an installed font file becomes a font set. The file is mapped, not copied:
+// only the pages the text engine touches take memory (a colour emoji face is over 10 MB, most screens need none
+// of it). Callers: plat.fontpick, plat.sysfont, plat.uifallback, the Android plat.uifont.
+// A mapping relies on fonts being replaced by rename; truncating a mapped file in place would fault.
+
+import std.rt
+import font.metrics
+
+export { load }
+
+const SYS_OPEN: i64 = 2
+const SYS_CLOSE: i64 = 3
+const SYS_LSEEK: i64 = 8
+const SYS_MMAP: i64 = 9
+const SYS_MUNMAP: i64 = 11
+const SEEK_END: i64 = 2
+const PROT_READ: i64 = 1
+const MAP_PRIVATE: i64 = 2
+const MIN_FONT_BYTES: i64 = 1024
+const MAX_FONT_BYTES: i64 = 40000000
+
+// The font keeps pointing into the mapping, so a successful load is never unmapped.
+fn parse(addr: i64, len: i64, fs: *mut metrics.FontSet) -> bool {
+    unsafe {
+        *fs = metrics.fontset_new()
+        if metrics.fontset_load(fs, addr as u64 as *mut u8, len as usize) { return true }
+        *fs = metrics.fontset_new()
+        syscall(SYS_MUNMAP, addr, len, 0, 0, 0, 0)
+        return false
+    }
+}
+
+// Hosts without file mappings answer with an error; the file is then read as a whole.
+fn read_copy(path: u64, fs: *mut metrics.FontSet) -> bool {
+    var data: rt.Buf = rt.buf_new()
+    let n: usize = if_read(path, &data)
+    if n > 0 {
+        unsafe {
+            *fs = metrics.fontset_new()
+            if metrics.fontset_load(fs, rt.buf_ptr(&data) as *mut u8, n) { return true }
+            *fs = metrics.fontset_new()
+        }
+    }
+    rt.buf_free(&data)
+    return false
+}
+
+fn if_read(path: u64, data: *mut rt.Buf) -> usize {
+    if !rt.read_file(path, data) { return 0 }
+    let n: usize = rt.buf_len(data)
+    if (n as i64) < MIN_FONT_BYTES || (n as i64) > MAX_FONT_BYTES { return 0 }
+    return n
+}
+
+// Loads the TrueType file at the NUL-terminated `path` into `fs`. False = unreadable, too small/big, or not a font.
+fn load(path: u64, fs: *mut metrics.FontSet) -> bool {
+    let fd: i64 = syscall(SYS_OPEN, path as i64, 0, 0, 0, 0, 0)
+    if fd < 0 { return false }
+    let len: i64 = syscall(SYS_LSEEK, fd, 0, SEEK_END, 0, 0, 0)
+    var addr: i64 = 0 - 1
+    if len >= MIN_FONT_BYTES && len <= MAX_FONT_BYTES {
+        addr = syscall(SYS_MMAP, 0, len, PROT_READ, MAP_PRIVATE, fd, 0)
+    }
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if len < MIN_FONT_BYTES || len > MAX_FONT_BYTES { return false }
+    // mmap reports errors as -4095..-1
+    if addr < 0 && addr > 0 - 4096 { return read_copy(path, fs) }
+    return parse(addr, len, fs)
+}

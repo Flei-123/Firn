@@ -13,37 +13,16 @@ ERR=0
 
 struct_probe village_probe
 struct_data
-struct_oracle WgStructureBlockOracle WgTemplateEntities WgSurfaceOracle WgCarve WgFeatures WgVanilla
+struct_block_oracle
 
-# run_probe <data> <terrain|full> <out>
-run_probe() {
-    "$W/village_probe" "$1" "$2" $CHUNKS >"$3" || { echo "  FAIL  village_probe"; head -5 "$3"; exit 1; }
-}
-# check <stage> <label>
-check() {
-    run_probe "$W/data" "$1" "$W/got_$1.txt"
-    if oracle_blocks "$W/got_$1.txt" "$1" >"$W/report_$1.txt"; then
-        grep ']: chunks \|^chunks ' "$W/report_$1.txt" | sed "s/.*chunks /  ok    $2: chunks /"
-    else
-        echo "  FAIL  $2"; grep -E "Exception|Caused|KIND |chunks " "$W/report_$1.txt" | head -20 | cut -c1-200; ERR=1
-    fi
-    [ -z "${KEEP:-}" ] || cp "$W/got_$1.txt" "$W/report_$1.txt" "$KEEP"/
-}
-
-check terrain "village terrain (beardifier, surface, carvers) identical"
-check full "village blocks identical"
+check_blocks "village terrain (beardifier, surface, carvers) identical" terrain $CHUNKS
+check_blocks "village blocks identical" full $CHUNKS
 [ $ERR = 0 ] && echo "  ok    starts covered: $(grep -c ']: start \|^start ' "$W/report_full.txt") ($(grep -c zombie "$W/report_full.txt") zombie)"
 
 # Negative control: without the village processors (mossy, cracked, crops) the comparison must fail.
 cp -r "$W/data" "$W/bad"
 for f in "$W"/bad/processor_list/*.json; do echo '{"processors":[]}' >"$f"; done
-run_probe "$W/bad" full "$W/bad.txt"
-# Red only counts with reported differences: a crashing oracle is not a detected change.
-if ! oracle_blocks "$W/bad.txt" full >"$W/bad_report.txt" && grep -q 'WRONG ' "$W/bad_report.txt"; then
-    echo "  ok    negative control goes red ($(grep -c 'WRONG ' "$W/bad_report.txt") reported differences)"
-else
-    echo "  FAIL  negative control shows no difference"; ERR=1
-fi
+expect_red "$W/bad" $CHUNKS
 
 [ $ERR = 0 ] && echo "mc/wgen villages: all ok" || echo "mc/wgen villages: FAILED"
 exit $ERR

@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_portal_build.fi -- places a ruined portal (vanilla RuinedPortalPiece). The chunk holding
+// its middle places all of it, neighbours included; the portal's surroundings follow in tp_portal_spread.
+import std.rt
+import mc.gen.wgft_region
+import mc.gen.structure.st_names
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_state
+import mc.gen.structure.st_text
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_mirror
+import mc.gen.structure.tmpl.tp_edges
+import mc.gen.structure.tmpl.tp_place
+import mc.gen.structure.tmpl.tp_portal_flags
+import mc.gen.structure.tmpl.tp_portal_rules
+import mc.gen.structure.tmpl.tp_portal_spread
+import mc.gen.structure.tmpl.tp_portal_states
+import mc.gen.structure.tmpl.tp_shapes
+import mc.gen.structure.tmpl.tp_variants
+
+export { Portals, portals_load, portal_build }
+
+struct Portals {
+    templates: [i32; 13],
+    spread: tp_portal_spread.Spread,
+}
+
+// A block that went in: where, and as what (the state id before turning).
+struct Put {
+    block: i32,
+    state: i32,
+}
+
+fn portals_load(lib: *mut st_pool.Lib, names: *[i32; 13], out: *mut Portals) -> bool {
+    unsafe {
+        (*out).templates = *names
+        tp_portal_states.register_portal_states(lib, &(*out).templates)
+        return tp_portal_spread.spread_load(lib, &(*out).spread)
+    }
+}
+
+fn put_at(list: *mut Put, i: usize) -> *mut Put {
+    unsafe { return ((list as u64) + ((i * 8) as u64)) as *mut Put }
+}
+
+// The registered id of what block b becomes, mirrored; NO_STATE if the processors drop it.
+fn processed(p: *tp_place.Placement, b: *st_tpl.TBlock, flags: i32, mossiness: f32) -> i32 {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        let x: i32 = tp_place.cell_x(p, (*b).x, (*b).z)
+        let y: i32 = (*p).y + (*b).y
+        let z: i32 = tp_place.cell_z(p, (*b).x, (*b).z)
+        let id: i32 = st_tpl.tpl_state((*p).tpl, b, 0)
+        var ground: tp_portal_rules.Ground = tp_portal_rules.Ground { flags: flags, mossiness: mossiness,
+            world: st_state.text_of_code(states, wgft_region.block_at((*p).region, x, y, z)) }
+        var made: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        if !tp_portal_rules.apply_rules(&ground, st_state.text_of_code(states, st_state.state_code(states, id)), x, y, z, &made) { return st_state.NO_STATE }
+        if !(*p).mirrored { return tp_variants.registered(states, st_text.text_str(&made)) }
+        var flipped: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        st_mirror.mirror_text(st_text.text_str(&made), st_mirror.MIRROR_FRONT_BACK, &flipped)
+        return tp_variants.registered(states, st_text.text_str(&flipped))
+    }
+}
+
+// Processes everything before anything is placed, so the processors see the world as it was.
+fn process_all(p: *tp_place.Placement, flags: i32, mossiness: f32, list: *mut Put) -> usize {
+    unsafe {
+        var n: usize = 0
+        var i: usize = 0
+        while i < (*(*p).tpl).nblocks {
+            let id: i32 = processed(p, st_tpl.tpl_block((*p).tpl, i), flags, mossiness)
+            if id != st_state.NO_STATE {
+                (*put_at(list, n)).block = i as i32
+                (*put_at(list, n)).state = id
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+// Jigsaw blocks turn into their final state, which vanilla neither turns nor mirrors.
+fn resolve_jigsaws(p: *tp_place.Placement) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        var i: usize = 0
+        while i < (*(*p).tpl).njig {
+            let j: *st_tpl.Jig = st_tpl.tpl_jig((*p).tpl, i)
+            let x: i32 = tp_place.cell_x(p, (*j).x, (*j).z)
+            let y: i32 = (*p).y + (*j).y
+            let z: i32 = tp_place.cell_z(p, (*j).x, (*j).z)
+            if tp_place.may_write(p, x, y, z) { wgft_region.set_block((*p).region, x, y, z, st_state.state_code(states, (*j).final_state)) }
+            i = i + 1
+        }
+    }
+}
+
+// placeInWorld's water spreading and shape updates over the placed blocks.
+fn update_shapes(p: *tp_place.Placement, list: *mut Put, n: usize) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        var spread: bool = true
+        while spread {
+            spread = false
+            var i: usize = 0
+            while i < n {
+                let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, (*put_at(list, i)).block as usize)
+                let id: i32 = st_state.state_at(states, (*put_at(list, i)).state).rot[(*p).rot as usize]
+                if tp_shapes.soak_state(p, id, tp_place.cell_x(p, (*b).x, (*b).z), (*p).y + (*b).y, tp_place.cell_z(p, (*b).x, (*b).z)) { spread = true }
+                i = i + 1
+            }
+        }
+        var i: usize = 0
+        while i < n {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, (*put_at(list, i)).block as usize)
+            let x: i32 = tp_place.cell_x(p, (*b).x, (*b).z)
+            let z: i32 = tp_place.cell_z(p, (*b).x, (*b).z)
+            tp_shapes.reshape(p, x, (*p).y + (*b).y, z, false)
+            tp_edges.drop_unsupported_around(p, x, (*p).y + (*b).y, z)
+            i = i + 1
+        }
+    }
+}
+
+fn place_template(p: *tp_place.Placement, flags: i32, mossiness: f32) {
+    unsafe {
+        let bytes: usize = ((*(*p).tpl).nblocks + 1) * 8
+        let list: *mut Put = rt.heap_alloc(bytes) as *mut Put
+        let n: usize = process_all(p, flags, mossiness, list)
+        var i: usize = 0
+        while i < n {
+            tp_place.put_block(p, st_tpl.tpl_block((*p).tpl, (*put_at(list, i)).block as usize), (*put_at(list, i)).state)
+            i = i + 1
+        }
+        update_shapes(p, list, n)
+        rt.heap_free(list as u64, bytes)
+        resolve_jigsaws(p)
+    }
+}
+
+// `p` carries template, position and turn; `box` is the piece's box.
+fn portal_build(k: *Portals, p: *mut tp_place.Placement, flags: i32, mossiness: f32, box: st_rot.Box) {
+    unsafe {
+        let r: *wgft_region.Region = (*p).region
+        let cx: i32 = box.x0 + (box.x1 - box.x0 + 1) / 2
+        let cz: i32 = box.z0 + (box.z1 - box.z0 + 1) / 2
+        if (cx >> 4) != (*r).nx || (cz >> 4) != (*r).nz { return }
+        (*p).pivot_x = (*(*p).tpl).sx / 2
+        (*p).pivot_z = (*(*p).tpl).sz / 2
+        (*p).mirrored = (flags & tp_portal_flags.MIRRORED) != 0
+        (*p).whole = true
+        place_template(p, flags, mossiness)
+        tp_portal_spread.spread_all(&(*k).spread, p, flags, box)
+    }
+}

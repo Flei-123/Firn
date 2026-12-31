@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/code/stronghold/sh_grow.fi -- picks the next piece behind a doorway by weight and limit
+// (generateAndAddPiece / generatePieceFromSmallDoor) and remembers it for growing later.
+import mc.gen.mg_random
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_rot
+import mc.gen.structure.code.stronghold.sh_types
+import mc.gen.structure.code.stronghold.sh_create
+
+export { grow_at }
+
+const MAX_DEPTH: i32 = 50
+const REACH: i32 = 112
+const PICKS: i32 = 5
+
+fn weight_of(type: usize) -> i32 {
+    let weights: [i32; 11] = [40, 5, 20, 20, 10, 5, 5, 5, 5, 10, 20]
+    return weights[type]
+}
+
+// How often a type may appear, 0 for no limit.
+fn limit_of(type: usize) -> i32 {
+    let limits: [i32; 11] = [0, 5, 0, 0, 6, 5, 5, 4, 4, 2, 1]
+    return limits[type]
+}
+
+fn may_place(g: *sh_types.Gen, type: usize, depth: i32) -> bool {
+    unsafe {
+        if limit_of(type) != 0 && (*g).placed[type] >= limit_of(type) { return false }
+        if type == sh_types.LIBRARY as usize { return depth > 4 }
+        if type == sh_types.PORTAL_ROOM as usize { return depth > 5 }
+        return true
+    }
+}
+
+// The total weight of the listed types; false once no limited type is left, which ends the growth.
+fn total_weight(g: *sh_types.Gen, total: *mut i32) -> bool {
+    unsafe {
+        var open: bool = false
+        *total = 0
+        var i: usize = 0
+        while i < 11 {
+            if (*g).listed[i] {
+                if limit_of(i) > 0 && (*g).placed[i] < limit_of(i) { open = true }
+                *total = *total + weight_of(i)
+            }
+            i = i + 1
+        }
+        return open
+    }
+}
+
+fn count_placed(g: *mut sh_types.Gen, type: usize) {
+    unsafe {
+        (*g).placed[type] = (*g).placed[type] + 1
+        (*g).previous = type as i32
+        if limit_of(type) != 0 && (*g).placed[type] >= limit_of(type) { (*g).listed[type] = false }
+    }
+}
+
+// One weighted pick. A type whose box is taken passes the draw on to the next one in the list.
+fn pick(g: *mut sh_types.Gen, at: *sh_create.Doorway, rng: *mut mg_random.Rng, total: i32) -> bool {
+    unsafe {
+        var draw: i32 = mg_random.rng_next_int_bound(rng, total)
+        var i: usize = 0
+        while i < 11 {
+            if (*g).listed[i] {
+                draw = draw - weight_of(i)
+                if draw < 0 {
+                    if !may_place(g, i, (*at).depth) || (*g).previous == i as i32 { return false }
+                    if sh_create.create_piece(g, i as i32, at, rng) {
+                        count_placed(g, i)
+                        return true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// A short dead end against the piece that blocks the doorway.
+fn filler(g: *mut sh_types.Gen, at: *sh_create.Doorway) -> bool {
+    unsafe {
+        let dir: i32 = (*at).dir
+        var box: st_rot.Box = sh_types.orient_box((*at).x, (*at).y, (*at).z, 0 - 1, 0 - 1, 0, 5, 5, 4, dir)
+        let other: i32 = sh_types.collision(g, &box)
+        if other == sh_types.NONE { return false }
+        let block: st_rot.Box = (*st_piece.piece_at((*g).pieces, other as usize)).box
+        if block.y0 != box.y0 { return false }
+        var depth: i32 = 2
+        while depth >= 1 {
+            box = sh_types.orient_box((*at).x, (*at).y, (*at).z, 0 - 1, 0 - 1, 0, 5, 5, depth, dir)
+            if !st_rot.box_intersects(&block, &box) {
+                box = sh_types.orient_box((*at).x, (*at).y, (*at).z, 0 - 1, 0 - 1, 0, 5, 5, depth + 1, dir)
+                if box.y0 <= 1 { return false }
+                sh_create.add_piece(g, sh_types.FILLER, at, &box, sh_types.DOOR_OPENING, 0)
+                return true
+            }
+            depth = depth - 1
+        }
+        return false
+    }
+}
+
+fn place_next(g: *mut sh_types.Gen, at: *sh_create.Doorway, rng: *mut mg_random.Rng) -> bool {
+    unsafe {
+        var total: i32 = 0
+        if !total_weight(g, &total) { return false }
+        let imposed: i32 = (*g).imposed
+        if imposed != sh_types.NONE {
+            (*g).imposed = sh_types.NONE
+            if sh_create.create_piece(g, imposed, at, rng) { return true }
+        }
+        var tries: i32 = 0
+        while tries < PICKS {
+            if pick(g, at, rng, total) { return true }
+            tries = tries + 1
+        }
+        return filler(g, at)
+    }
+}
+
+// Adds a piece behind the doorway, unless the stronghold is too deep or too wide there.
+fn grow_at(g: *mut sh_types.Gen, at: sh_create.Doorway, rng: *mut mg_random.Rng) {
+    unsafe {
+        var door: sh_create.Doorway = at
+        let dx: i32 = door.x - (*g).start_x
+        let dz: i32 = door.z - (*g).start_z
+        if door.depth > MAX_DEPTH || dx > REACH || dx < 0 - REACH || dz > REACH || dz < 0 - REACH { return }
+        door.depth = door.depth + 1
+        if !place_next(g, &door, rng) { return }
+        if (*g).npending < sh_types.MAX_PENDING {
+            (*g).pending[(*g).npending] = ((*(*g).pieces).n - 1) as u32
+            (*g).npending = (*g).npending + 1
+        }
+    }
+}

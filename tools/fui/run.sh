@@ -1080,6 +1080,9 @@ build kitchat
 "$W/kitchat"
 build regioncache
 "$W/regioncache"
+echo
+echo "== THE EXAMPLE APPS STAY SMALL IN MEMORY (tools/fui/ram_gate.sh) =="
+gate_or_skip tools/fui/ram_gate.sh
 build kitfx
 "$W/kitfx"
 build preset

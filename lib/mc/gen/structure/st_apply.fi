@@ -13,8 +13,10 @@ import mc.gen.structure.st_piece
 import mc.gen.structure.st_start
 import mc.gen.structure.st_beard
 import mc.gen.structure.st_stamp
+import mc.gen.structure.st_kinds
+import mc.gen.structure.st_kit
 
-export { Tile, tile_new, tile_free, tile_reset, tile_prepare, tile_beard, tile_place_step, STEP_COUNT }
+export { Tile, tile_new, tile_free, tile_reset, tile_prepare, tile_beard, tile_place_step, STEP_COUNT, Target }
 
 const MAX_CHUNKS: usize = 128
 const MAX_REFS: usize = 16
@@ -34,19 +36,21 @@ struct Tile {
     lib: *mut st_pool.Lib,
     defs: *st_def.Defs,
     starts: *mut st_start.Starts,
+    kit: *mut st_kit.Kit,
     kernel: *[f32; 13824],
     seed: i64,
     n: usize,
     chunks: [Chunk; 128],
 }
 
-fn tile_new(lib: *mut st_pool.Lib, defs: *st_def.Defs, starts: *mut st_start.Starts, kernel: *[f32; 13824], seed: i64) -> *mut Tile {
+fn tile_new(lib: *mut st_pool.Lib, defs: *st_def.Defs, starts: *mut st_start.Starts, kit: *mut st_kit.Kit, kernel: *[f32; 13824], seed: i64) -> *mut Tile {
     unsafe {
         let t: *mut Tile = rt.heap_alloc(wgdf_graph.wg_size_of[Tile]()) as *mut Tile
         rt.mem_set(t as u64, 0 as u8, wgdf_graph.wg_size_of[Tile]())
         (*t).lib = lib
         (*t).defs = defs
         (*t).starts = starts
+        (*t).kit = kit
         (*t).kernel = kernel
         (*t).seed = seed
         return t
@@ -71,6 +75,13 @@ fn tile_reset(t: *mut Tile) {
     }
 }
 
+// The chunk being generated and where its contents go. Per call, not in Tile: several threads share a tile.
+struct Target {
+    out: *mut st_stamp.Contents,
+    x: i32,
+    z: i32,
+}
+
 fn find_chunk(t: *Tile, x: i32, z: i32) -> *Chunk {
     unsafe {
         var i: usize = 0
@@ -85,6 +96,10 @@ fn find_chunk(t: *Tile, x: i32, z: i32) -> *Chunk {
 fn beard_piece(b: *mut st_beard.Beard, l: *st_pool.Lib, p: *st_piece.Piece, adjust: i32, near: *st_rot.Box) {
     unsafe {
         if !st_rot.box_intersects(&(*p).box, near) { return }
+        if (*p).kind != st_kinds.JIGSAW {
+            st_beard.beard_add_rigid(b, (*p).box, adjust, 0)
+            return
+        }
         if !(*st_pool.element_at(l, (*p).element)).terrain { st_beard.beard_add_rigid(b, (*p).box, adjust, (*p).ground_delta) }
         var i: usize = 0
         while i < (*p).njunc {
@@ -140,21 +155,23 @@ fn tile_beard(t: *Tile, cx: i32, cz: i32) -> u64 {
     }
 }
 
-fn place_start(s: *st_stamp.Stamp, st: *st_start.Start) {
+fn place_start(t: *Tile, s: *st_stamp.Stamp, job: *st_kit.Job, st: *st_start.Start) {
     unsafe {
         let r: *wgft_region.Region = (*s).region
         let area: st_rot.Box = st_rot.Box { x0: (*r).nx * 16, y0: 0 - 1000000, z0: (*r).nz * 16, x1: (*r).nx * 16 + 15, y1: 1000000, z1: (*r).nz * 16 + 15 }
         var k: usize = 0
         while k < (*st).pieces.n {
             let p: *st_piece.Piece = st_piece.piece_at(&(*st).pieces, k)
-            if st_rot.box_intersects(&(*p).box, &area) { st_stamp.stamp_piece(s, p) }
+            if st_rot.box_intersects(&(*p).box, &area) {
+                if (*p).kind == st_kinds.JIGSAW { st_stamp.stamp_piece(s, p) } else { st_kit.kit_place((*t).kit, job, p) }
+            }
             k = k + 1
         }
     }
 }
 
 // Places the structures of decoration step `step` into the chunk the region is decorating.
-fn tile_place_step(t: *Tile, r: *mut wgft_region.Region, rng: *mut mg_random.Rng, decoration_seed: i64, step: i32, out: *mut st_stamp.Contents) {
+fn tile_place_step(t: *Tile, r: *mut wgft_region.Region, rng: *mut mg_random.Rng, decoration_seed: i64, step: i32, out: *mut st_stamp.Contents, target: *Target) {
     unsafe {
         let c: *Chunk = find_chunk(t, (*r).nx, (*r).nz)
         if c == (0 as *Chunk) || (*c).n == 0 { return }
@@ -164,12 +181,13 @@ fn tile_place_step(t: *Tile, r: *mut wgft_region.Region, rng: *mut mg_random.Rng
             if (*st_def.def_at((*t).defs, def)).step == step {
                 var seeded: bool = false
                 var i: usize = 0
+                var job: st_kit.Job = st_kit.Job { region: r, rng: rng, out: out, target: (*target).out, target_x: (*target).x, target_z: (*target).z, seed: (*t).seed, index: st_def.step_count_before((*t).defs, def), step: step }
                 while i < (*c).n {
                     let st: *st_start.Start = (*c).refs[i] as *st_start.Start
                     if (*st).def == def {
-                        if !seeded { mg_wgen.set_feature_seed(rng, decoration_seed, st_def.step_count_before((*t).defs, def), step) }
+                        if !seeded { mg_wgen.set_feature_seed(rng, decoration_seed, job.index, step) }
                         seeded = true
-                        place_start(&s, st)
+                        place_start(t, &s, &job, st)
                     }
                     i = i + 1
                 }

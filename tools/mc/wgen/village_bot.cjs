@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // What a 1.20.1 client gets of a village: the block states and block entities of the chunks around VILLAGE_AT="cx cz", and the
-// content of the first chests in them. usage: village_bot.cjs <host> <port>
+// content of the first chests in them and who lives there. usage: village_bot.cjs <host> <port>
 'use strict'
 const { sleep } = require('../server/box_api.cjs')
 const { startBot } = require('../server/box_wire763.cjs')
@@ -15,6 +15,7 @@ const SECTIONS = 24
 const MIN_Y = -64
 const VIEW_Y = 200
 const CHUNK_WAIT_SECONDS = 900
+const RESIDENTS = ['villager', 'iron_golem']
 
 function decode(packet) {
   const buf = packet.chunkData
@@ -65,10 +66,15 @@ async function openChest(bot, at, sequence) {
 async function main() {
   const chunks = new Map()
   const seen = []
+  const residents = new Map()
   // A retry joins where the last attempt stood, so the village can already arrive with the login.
   const bot = await startBot('BoxBot', (client) => {
     client.on('position', (p) => seen.push(`position ${p.x} ${p.y} ${p.z}`))
     client.on('system_chat', (p) => seen.push(`chat ${p.content}`))
+    client.on('spawn_entity', (e) => {
+      const kind = data.entities[e.type].name
+      if (RESIDENTS.includes(kind) && inTarget(Math.floor(e.x / 16), Math.floor(e.z / 16))) residents.set(e.entityId, kind)
+    })
     client.on('map_chunk', (p) => {
       seen.push(`chunk ${p.x},${p.z}`)
       if (!inTarget(p.x, p.z)) return
@@ -87,7 +93,7 @@ async function main() {
   for (const at of chestPositions(chunks).slice(0, MAX_CHESTS)) chests[`${at.x},${at.y},${at.z}`] = await openChest(bot, at, ++sequence)
   const out = {}
   for (const [key, c] of chunks) out[key] = { states: Buffer.from(c.states.buffer).toString('base64'), entities: c.entities }
-  process.stdout.write(JSON.stringify({ chunks: out, chests }), () => process.exit(0))
+  process.stdout.write(JSON.stringify({ chunks: out, chests, residents: [...residents.values()].sort() }), () => process.exit(0))
 }
 
 main().catch((e) => { console.error(String(e.stack || e)); process.exit(1) })
