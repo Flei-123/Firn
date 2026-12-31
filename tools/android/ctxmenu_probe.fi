@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/android/ctxmenu_probe.fi -- what ctxmenu_app.fi saw of the gestures, so that ctxmenu_check.sh can tell an input
+// that never arrived or arrived distorted (a stalled emulator) from an app fault.
+//   downs= ups=  pointer records so far
+//   hold=        ms from the latest down to its up, -1 = not lifted
+//   drag=        ms from the latest down until it left the touch slop, -1 = it did not
+//   opened_ms=   ms from the latest down until a menu appeared, -1 = none did
+//   ticked=      ms from the latest down to the last tick the app had before the lift: below the long press delay the
+//                app was stalled and never had the chance to notice the long press
+// The down is timed by its event (the clock the long press runs on), everything after it by when the app handled it.
+import std.rt
+import std.time
+import fui.event
+import fui.tap
+import plat.fuiwirt
+
+export { probe_pointer, probe_down, probe_menu_opened, probe_push }
+
+const NS_PER_MS: u64 = 1000000
+
+static mut DOWNS: i64 = 0
+static mut UPS: i64 = 0
+static mut DOWN_MS: i64 = 0
+static mut DOWN_X: f64 = 0.0
+static mut DOWN_Y: f64 = 0.0
+static mut HOLD: i64 = -1
+static mut DRAG: i64 = -1
+static mut OPENED: i64 = -1
+static mut TICKED: i64 = -1
+
+fn now_ms() -> i64 { return (time.monotonic_ns() / NS_PER_MS) as i64 }
+
+fn since_down() -> i64 {
+    unsafe { return now_ms() - DOWN_MS }
+}
+
+fn beyond_slop(x: f64, y: f64) -> bool {
+    unsafe {
+        let dx: f64 = x - DOWN_X
+        let dy: f64 = y - DOWN_Y
+        return dx * dx + dy * dy > tap.TOUCH_SLOP * tap.TOUCH_SLOP
+    }
+}
+
+// a pointer sink that consumes nothing; `ud` = the *mut fuiwirt.Host it is set on
+fn probe_pointer(ud: u64, kind: u32, pid: u32, ptype: u32, x: f64, y: f64, pressure: f64) -> bool {
+    unsafe {
+        if kind == fuiwirt.PE_DOWN {
+            DOWNS = DOWNS + 1
+            DOWN_MS = now_ms()
+            DOWN_X = x
+            DOWN_Y = y
+            HOLD = -1
+            DRAG = -1
+            OPENED = -1
+            TICKED = -1
+        } else if kind == fuiwirt.PE_UP {
+            UPS = UPS + 1
+            HOLD = since_down()
+            TICKED = fuiwirt.host_now(ud as *mut fuiwirt.Host) - DOWN_MS
+        }
+        if kind != fuiwirt.PE_DOWN && HOLD < 0 && DRAG < 0 && beyond_slop(x, y) { DRAG = since_down() }
+        if kind == fuiwirt.PE_UP && DRAG < 0 && beyond_slop(x, y) { DRAG = HOLD }
+        return false
+    }
+}
+
+// EV_POINTER_DOWN of the router (after the sink): the event time. A down an open popup takes never gets here.
+fn probe_down(ud: u64, e: *mut event.Ev) -> u32 {
+    unsafe { DOWN_MS = (*e).t }
+    return 0
+}
+
+fn probe_menu_opened() {
+    unsafe { if DOWNS > 0 { OPENED = since_down() } }
+}
+
+fn push_field(b: *mut rt.Buf, name: str, v: i64) {
+    unsafe {
+        rt.buf_push_bytes(b, name.p as u64, name.n)
+        rt.buf_push_dec_i64(b, v)
+    }
+}
+
+fn probe_push(b: *mut rt.Buf) {
+    unsafe {
+        push_field(b, " downs=", DOWNS)
+        push_field(b, " ups=", UPS)
+        push_field(b, " hold=", HOLD)
+        push_field(b, " drag=", DRAG)
+        push_field(b, " opened_ms=", OPENED)
+        push_field(b, " ticked=", TICKED)
+    }
+}
