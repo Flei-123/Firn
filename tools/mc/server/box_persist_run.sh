@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/mc/server/box_persist_run.sh -- inventory and chest contents of the Firn server (protocol 763) survive a restart of a generated world.
-# (Saved vanilla worlds keep the chests too, but the server does not read their playerdata back yet.)
+# (Saved vanilla worlds: player_persist_run.sh.)
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)

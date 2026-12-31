@@ -68,13 +68,17 @@ async function hopperChain(a, out) {
 
 // One item per rising edge, straight into the container it faces.
 async function dropper(a, out) {
-  await a.command(`setblock ${at(-3, 0, 3)} chest`)
-  await a.command(`setblock ${at(-3, 1, 3)} dropper[facing=down]`)
+  await a.command(`setblock ${at(-3, 0, 4)} chest`)
+  await a.command(`setblock ${at(-3, 0, 3)} dropper[facing=south]`)
   await a.give(COBBLE, 'cobblestone', 7)
-  await fill(a, -3, 1, 3, DISPENSER_SIZE, COBBLE)
-  for (let i = 0; i < 3; i++) await pulse(a, -4, 1, 3)
-  out.dropper_rest = await look(a, -3, 1, 3)
-  out.dropper_chest = await look(a, -3, 0, 3)
+  await fill(a, -3, 0, 3, DISPENSER_SIZE, COBBLE)
+  for (let i = 0; i < 3; i++) await pulse(a, -4, 0, 3)
+  out.dropper_rest = await look(a, -3, 0, 3)
+  out.dropper_chest = await look(a, -3, 0, 4)
+  // A dropper is a full block: the chest under it stays shut.
+  await a.command(`setblock ${at(-3, 1, 4)} dropper`)
+  await a.use(-3, 0, 4)
+  out.chest_under_dropper = a.window()
 }
 
 // A dispenser pours its water bucket and takes the water back with the empty one.
