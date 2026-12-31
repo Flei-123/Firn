@@ -31,9 +31,6 @@ async function births(bot, species, ticks) {
 async function clear(bot) {
   await bot.cmd('gamerule doMobSpawning false')
   await bot.cmd('kill @e[type=!player]', 600)
-  // Firn's /kill does not reach mobs yet; peaceful removes the monsters on both, so the cap starts empty.
-  await bot.cmd('difficulty peaceful', 300)
-  await bot.cmd('difficulty easy')
 }
 
 async function measure(bot, ticks) {
@@ -73,8 +70,8 @@ async function rules(bot, facts) {
   facts.gameruleOff = (await births(bot, MONSTERS, 200)).length
 }
 
-// The flat world starts without animals and Firn's /kill does not reach mobs yet, so every animal seen since the start was
-// spawned by the server: whichever phase it appeared in, the cap holds them.
+// The flat world starts without animals, so every animal seen since the start was spawned by the server: whichever phase it
+// appeared in, the cap holds them.
 async function animals(bot, facts) {
   await bot.cmd('time set noon')
   await clear(bot)

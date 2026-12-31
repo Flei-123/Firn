@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_store.fi -- the entities of chunks nobody has loaded (vanilla unloads them with the chunk): kept as records
+// so that exploring does not fill the entity table. Callers: ent/ent_phase.fi (sweep), ent/ent_persist.fi (entity file).
+
+import std.rt
+import mc.server.ent.ent_record
+import mc.server.ent.ent_table
+import mc.server.mob.spawn.spawn_players
+import mc.server.sv_state
+
+export { store_sweep, store_count, store_live_count, store_changed, store_write, store_read }
+
+const SWEEP_EVERY: i64 = 20
+// Chunks beyond the view before an entity is put away; it returns once inside the view, so walking a border does not thrash.
+const UNLOAD_MARGIN: i32 = 2
+const RECORD_BYTES: usize = ent_record.RECORD_WORDS * 8
+
+struct Store {
+    records: rt.Buf,
+    // How many records the entity file held when it was last written.
+    written: usize,
+}
+
+fn store_drop(p: u64) {
+    unsafe { rt.buf_free(&(*(p as *mut Store)).records) }
+    rt.heap_free(p, size_of[Store]())
+}
+
+fn store_of(srv: *mut sv_state.Server) -> *mut Store {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        if (*t).store == 0 as u64 {
+            let p: u64 = rt.heap_alloc(size_of[Store]())
+            *(p as *mut Store) = Store { records: rt.buf_new(), written: 0 }
+            (*t).store = p
+            (*t).store_drop = store_drop
+        }
+        return (*t).store as *mut Store
+    }
+}
+
+fn store_count(srv: *mut sv_state.Server) -> usize {
+    unsafe { return rt.buf_len(&(*store_of(srv)).records) / RECORD_BYTES }
+}
+
+// A zeroed record at the end; returns its first word index.
+fn append(st: *mut Store) -> usize {
+    unsafe {
+        let old: usize = rt.buf_len(&(*st).records)
+        rt.buf_reserve_or_die(&(*st).records, old + RECORD_BYTES)
+        rt.buf_set_len(&(*st).records, old + RECORD_BYTES)
+        rt.mem_set(rt.buf_ptr(&(*st).records) + old as u64, 0 as u8, RECORD_BYTES)
+        return old / 8
+    }
+}
+
+// The last record takes the place of the removed one.
+fn remove(st: *mut Store, index: usize) {
+    unsafe {
+        let last: usize = rt.buf_len(&(*st).records) - RECORD_BYTES
+        let base: u64 = rt.buf_ptr(&(*st).records)
+        if index * RECORD_BYTES != last { rt.mem_copy(base + (index * RECORD_BYTES) as u64, base + last as u64, RECORD_BYTES) }
+        rt.buf_set_len(&(*st).records, last)
+    }
+}
+
+fn put_away(srv: *mut sv_state.Server, st: *mut Store) {
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP {
+        unsafe {
+            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if ent_record.record_saved(e) && !spawn_players.near_view(srv, (*e).x, (*e).z, UNLOAD_MARGIN) {
+                let at: usize = append(st)
+                ent_record.record_write(rt.buf_ptr(&(*st).records), at, e)
+                (*e).dead = true
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn bring_back(srv: *mut sv_state.Server, st: *mut Store) {
+    var i: usize = 0
+    while i < store_count(srv) {
+        unsafe {
+            let p: u64 = rt.buf_ptr(&(*st).records)
+            let at: usize = i * ent_record.RECORD_WORDS
+            let seen: bool = spawn_players.near_view(srv, ent_record.record_x(p, at), ent_record.record_z(p, at), 0)
+            if seen && ent_record.record_restore(srv, p, at) {
+                remove(st, i)
+            } else {
+                i = i + 1
+            }
+        }
+    }
+}
+
+fn store_sweep(srv: *mut sv_state.Server) {
+    unsafe { if (*srv).game_time % SWEEP_EVERY != 0 { return } }
+    let st: *mut Store = store_of(srv)
+    put_away(srv, st)
+    bring_back(srv, st)
+}
+
+fn store_live_count(srv: *mut sv_state.Server) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP {
+        unsafe { if ent_record.record_saved(ent_table.table_at(&(*srv).ents, i)) { n = n + 1 } }
+        i = i + 1
+    }
+    return n
+}
+
+// Saved entities move and age all the time: the file is stale while there are any, or were any when it was written.
+fn store_changed(srv: *mut sv_state.Server) -> bool {
+    unsafe { return (*store_of(srv)).written > 0 || store_count(srv) > 0 || store_live_count(srv) > 0 }
+}
+
+// Writes `count` records (stored ones, then the live ones) from word `at` on.
+fn store_write(srv: *mut sv_state.Server, out: u64, at: usize, count: usize) {
+    let st: *mut Store = store_of(srv)
+    var n: usize = store_count(srv)
+    unsafe { rt.mem_copy(out + (at * 8) as u64, rt.buf_ptr(&(*st).records), n * RECORD_BYTES) }
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP && n < count {
+        unsafe {
+            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if ent_record.record_saved(e) {
+                let slot: usize = at + n * ent_record.RECORD_WORDS
+                rt.mem_set(out + (slot * 8) as u64, 0 as u8, RECORD_BYTES)
+                ent_record.record_write(out, slot, e)
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    unsafe { (*st).written = count }
+}
+
+// Loaded records wait here until a player sees their chunk.
+fn store_read(srv: *mut sv_state.Server, p: u64, at: usize, count: usize) {
+    let st: *mut Store = store_of(srv)
+    var i: usize = 0
+    while i < count {
+        let to: usize = append(st)
+        unsafe { rt.mem_copy(rt.buf_ptr(&(*st).records) + (to * 8) as u64, p + ((at + i * ent_record.RECORD_WORDS) * 8) as u64, RECORD_BYTES) }
+        i = i + 1
+    }
+}

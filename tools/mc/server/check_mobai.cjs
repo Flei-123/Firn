@@ -142,8 +142,31 @@ function bite() {
     (v) => v[0] === 2.5 && v[1] === 2.5 && within(v[2], [15, 45]))
 }
 
+function select() {
+  both('selectors: cows and pigs after each command', (f) => [f.select.start, f.select.pigsKilled, f.select.noneInReach, f.select.nearest, f.select.cleared],
+    (v) => fmt(v) === fmt([[3, 3], [3, 0], [3, 0], [2, 0], [0, 0]]), (a, b) => fmt(a) === fmt(b))
+  both('selectors: /damage reaches a mob', (f) => Math.min(...f.select.hurt), (v) => v === 6, (a, b) => a === b)
+  both('selectors: /tp moves a mob', (f) => f.select.moved, (v) => v === true)
+}
+
+function unload() {
+  both('unload: cow and arrow are gone far away', (f) => [f.unload.away.cows, f.unload.away.arrows], (v) => v[0] === 0 && v[1] === 0)
+  both('unload: the same cow and arrow are back', (f) => [f.unload.before.cows, f.unload.before.arrows, f.unload.after.cows, f.unload.after.arrows,
+    f.unload.after.health], (v) => fmt(v) === fmt([1, 1, 1, 1, 7]), (a, b) => fmt(a) === fmt(b))
+}
+
+function species() {
+  for (const name of ['slime', 'magma']) {
+    both(`${name}: sizes and health`, (f) => [f[name].sizes, f[name].healthFits], (v) => v[1] === true && v[0].every((s) => [1, 2, 4].includes(s)) && v[0].length >= 2)
+    both(`${name}: splits into two to four of half the size`, (f) => f[name].split,
+      (v) => v.children >= 2 && v.children <= 4 && fmt(v.sizes) === fmt([v.parent / 2]))
+  }
+  both('cave spider: health and poison on normal', (f) => [f.caveSpider.health, f.caveSpider.poisoned], (v) => v[1] === true,
+    (a, b) => fmt(a) === fmt(b))
+}
+
 // One entry per scenario of bot_mobai.cjs; a partial run judges only what it measured.
-const CHECKS = { loot, cooldown, critical, sweep, knockback, breed, tempt, follow, eggs, fall, hazards, cooked, sun, bite }
+const CHECKS = { loot, cooldown, critical, sweep, knockback, breed, tempt, follow, eggs, fall, hazards, cooked, sun, bite, select, unload, species }
 const only = flags.filter((f) => !f.startsWith('--'))
 
 for (const [name, run] of Object.entries(runs)) {
