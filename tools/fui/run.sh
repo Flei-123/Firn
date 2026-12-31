@@ -1083,6 +1083,9 @@ build regioncache
 echo
 echo "== THE EXAMPLE APPS STAY SMALL IN MEMORY (tools/fui/ram_gate.sh) =="
 gate_or_skip tools/fui/ram_gate.sh
+echo
+echo "== A FONT FILE CUT SHORT IN USE DOES NOT CRASH THE PROGRAM (tools/fui/fontfile_gate.sh) =="
+gate_or_skip tools/fui/fontfile_gate.sh
 build kitfx
 "$W/kitfx"
 build preset
