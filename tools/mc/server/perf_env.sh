@@ -4,8 +4,7 @@
 . tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 ERR=0
-# Rain keeps the zombies from burning away. Not night: there the random ticks search for lamps around every grass block, a cost
-# of its own that swamps the idle reading.
+# Rain keeps the zombies from burning away.
 WEATHER_SETUP='/gamerule doDaylightCycle false;/gamerule doWeatherCycle false;/weather rain'
 
 fail() { echo "  FAIL  $1"; ERR=1; }

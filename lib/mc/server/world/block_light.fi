@@ -7,43 +7,54 @@ import std.rt
 import mc.mc_bdata
 import mc.server.sv_blocks
 import mc.server.sv_state
+import mc.server.world.light_scratch
+import mc.server.world.section_facts
 
-export { Scratch, scratch_new, scratch_free, block_light }
+export { block_light }
 
-// No block shines brighter, so nothing farther than 14 steps can add light.
 const MAX_LIGHT: i32 = 15
-const REACH: i32 = 14
-const SIDE: usize = 29
-const CELLS: usize = 24389
-
-struct Scratch {
-    // u32 per cell: the search that visited it last.
-    seen: u64,
-    // u16 per entry: cells in the order of their distance.
-    queue: u64,
-    search: u32,
-}
+const REACH: i32 = light_scratch.REACH
+const SIDE: usize = light_scratch.SIDE
 
 struct Search {
     srv: *mut sv_state.Server,
-    scratch: *mut Scratch,
+    scratch: *mut light_scratch.Scratch,
     x: i32,
     y: i32,
     z: i32,
     tail: usize,
 }
 
-fn scratch_new() -> Scratch {
-    let s: Scratch = Scratch { seen: rt.heap_alloc(CELLS * 4), queue: rt.heap_alloc(CELLS * 2), search: 0 as u32 }
-    rt.mem_set(s.seen, 0 as u8, CELLS * 4)
-    return s
+// Whether a loaded section within reach of the cell holds a block that gives light: mostly none does, and then the search,
+// which would walk thousands of cells, has nothing to find.
+fn lamp_near(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let min_y: i32 = (*srv).world.min_y
+        let top: i32 = (*srv).world.height / 16 - 1
+        var low: i32 = (y - REACH - min_y) >> 4
+        var high: i32 = (y + REACH - min_y) >> 4
+        if low < 0 { low = 0 }
+        if high > top { high = top }
+        var cx: i32 = (x - REACH) >> 4
+        while cx <= (x + REACH) >> 4 {
+            var cz: i32 = (z - REACH) >> 4
+            while cz <= (z + REACH) >> 4 {
+                if sv_blocks.chunk_present(srv, cx, cz) && lamp_in_column(srv, sv_blocks.blocks_loaded(srv, cx, cz), low, high) { return true }
+                cz += 1
+            }
+            cx += 1
+        }
+        return false
+    }
 }
 
-fn scratch_free(s: *mut Scratch) {
-    unsafe {
-        rt.heap_free((*s).seen, CELLS * 4)
-        rt.heap_free((*s).queue, CELLS * 2)
+fn lamp_in_column(srv: *mut sv_state.Server, col: u64, low: i32, high: i32) -> bool {
+    var section: i32 = low
+    while section <= high {
+        if section_facts.section_has(srv, col, section as usize, section_facts.HAS_LAMP) { return true }
+        section += 1
     }
+    return false
 }
 
 // Queues the cell at these offsets once.
@@ -51,7 +62,7 @@ fn visit(q: *mut Search, dx: i32, dy: i32, dz: i32) {
     if dx < 0 - REACH || dx > REACH || dy < 0 - REACH || dy > REACH || dz < 0 - REACH || dz > REACH { return }
     let at: usize = (dx + REACH) as usize + SIDE * ((dy + REACH) as usize + SIDE * (dz + REACH) as usize)
     unsafe {
-        let s: *mut Scratch = (*q).scratch
+        let s: *mut light_scratch.Scratch = (*q).scratch
         if rt.ld32((*s).seen, at) == (*s).search { return }
         rt.st32((*s).seen, at, (*s).search)
         rt.st16((*s).queue, (*q).tail, at as u16)
@@ -86,8 +97,13 @@ fn expand(q: *mut Search, at: usize, steps: i32) -> i32 {
 }
 
 // Block light 0..15 at the cell; the search stops as soon as it is above `enough`.
-fn block_light(srv: *mut sv_state.Server, s: *mut Scratch, x: i32, y: i32, z: i32, enough: i32) -> i32 {
-    unsafe { (*s).search = (*s).search + 1 as u32 }
+fn block_light(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, enough: i32) -> i32 {
+    if !lamp_near(srv, x, y, z) { return 0 }
+    var s: *mut light_scratch.Scratch = 0 as u64 as *mut light_scratch.Scratch
+    unsafe {
+        s = &(*srv).light
+        (*s).search = (*s).search + 1 as u32
+    }
     var q: Search = Search { srv: srv, scratch: s, x: x, y: y, z: z, tail: 0 }
     visit(&q, 0, 0, 0)
     var best: i32 = 0

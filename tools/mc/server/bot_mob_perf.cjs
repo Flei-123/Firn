@@ -2,7 +2,7 @@
 // Fills the ground around one creative bot with mobs from spawn eggs, then stays so that the server can measure its ticks.
 // usage: bot_mob_perf.cjs <host> <port> <mobs> <seconds to stay after spawning>
 // Env: MOB_PERF_NAME (player name), MOB_PERF_AT="x z" (teleport there first), MOB_PERF_SETUP="cmd;cmd" (chat before spawning),
-//   MOB_PERF_NO_SPAWN=1 (no natural spawner). The stdin line "census" kills the mobs and prints "census=<how many the server had>".
+//   MOB_PERF_NO_SPAWN=1 (no natural spawner). The stdin line "census" kills the mobs and prints "census=<how many the server had>"; a line starting with / goes to the chat.
 const path = require('path')
 const readline = require('readline')
 const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_modules'
@@ -62,7 +62,10 @@ async function census() {
   console.log('census=' + censusTotal)
 }
 
-readline.createInterface({ input: process.stdin }).on('line', (line) => { if (line === 'census') census() })
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  if (line === 'census') census()
+  if (line.startsWith('/')) c.chat(line)
+})
 
 async function setUp() {
   if (process.env.MOB_PERF_AT) c.chat('/tp @s ' + process.env.MOB_PERF_AT.replace(' ', ` ${Math.floor(pos.y)} `))

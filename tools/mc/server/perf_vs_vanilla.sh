@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/mc/server/perf_vs_vanilla.sh -- server CPU time per tick against vanilla 1.20.1, same bot on both at the same time:
-# idle CPU ms per tick of firnmc-server (limit 1 ms) and CPU per mob (limit a quarter of vanilla's). Negative control: a limit that
+# idle CPU ms per tick of firnmc-server by day and by night (limit 1 ms) and CPU per mob (limit a quarter of vanilla's). Negative control: a limit that
 # must be missed. Vanilla counts its tick and network threads (see vanilla_cpu_ms), firn its whole process.
 # WHY four servers at once (idle and mobs, for both): per mob is the difference of two readings, and CPU time swings by a factor
 # of two with the load of the machine. Only readings of the same window may be subtracted. Vanilla compiles its hot code for
@@ -116,6 +116,15 @@ for side in vanilla firn; do
     kill -0 "${PID[$side-mobs]}" 2>/dev/null || fail "$side died during the measurement"
 done
 
+# At night the growth rules also ask for the light of lamps, at every grass block they pick.
+echo '/time set midnight' >"$W/bot.firn-idle.in"
+sleep 2
+for _ in 1 2 3; do
+    before=$(cpu_ms "${PID[firn-idle]}")
+    sleep "$WINDOW_S"
+    awk -v d="$(cpu_ms "${PID[firn-idle]}")" -v b="$before" -v t="$WINDOW_TICKS" 'BEGIN { printf "%.3f\n", (d - b) / t }' >>"$W/ms.firn-night"
+done
+
 # Both crowds have to be about as large, or the two servers did different work. (Some zombies die on both.)
 declare -A ALIVE
 for side in vanilla firn; do
@@ -132,6 +141,7 @@ RATIO=$(awk -v f="$F_MOB" -v v="$V_MOB" 'BEGIN { printf "%.2f", (v > 0) ? f / v 
 echo "  per mob (median): vanilla $V_MOB us, firn $F_MOB us"
 awk -v v="$V_MOB" 'BEGIN { exit !(v <= 0) }' && fail "vanilla per mob is not positive: the measurement is void, not the server"
 check "idle CPU ms per tick" "$(median "$W/ms.firn-idle")" "$IDLE_LIMIT_MS"
+check "idle CPU ms per tick at night" "$(median "$W/ms.firn-night")" "$IDLE_LIMIT_MS"
 check "CPU per mob, firn / vanilla" "$RATIO" "$MOB_RATIO_LIMIT"
 
 # Negative control: the same check has to reject a server that costs twice the limit.
