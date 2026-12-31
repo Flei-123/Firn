@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/ride/attributes.fi -- speed and jump strength of animals that may be mounted, from Update Attributes (1.20.1).
+// The packet arrives when an entity comes into view, long before anybody mounts it, so the values are cached per id.
+
+import std.bytes
+import std.rt
+
+export { MountAttrs, attrs_new, attrs_read, attrs_find }
+
+const CAP: usize = 128
+const SPEED_KEY: str = "minecraft:generic.movement_speed"
+const JUMP_KEY: str = "minecraft:horse.jump_strength"
+
+struct Row { id: i32, speed: f64, jump: f64 }
+
+struct MountAttrs { rows: [Row; 128], next: usize }
+
+fn row_empty() -> Row { return Row { id: 0 - 1, speed: 0.0, jump: 0.0 } }
+
+fn attrs_new() -> MountAttrs { return MountAttrs { rows: [row_empty(); 128], next: 0 } }
+
+fn attrs_find(a: *mut MountAttrs, id: i32, speed: *mut f64, jump: *mut f64) {
+    var i: usize = 0
+    unsafe {
+        while i < CAP {
+            if (*a).rows[i].id == id {
+                if (*a).rows[i].speed > 0.0 { *speed = (*a).rows[i].speed }
+                if (*a).rows[i].jump > 0.0 { *jump = (*a).rows[i].jump }
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn row_of(a: *mut MountAttrs, id: i32) -> usize {
+    var i: usize = 0
+    unsafe {
+        while i < CAP {
+            if (*a).rows[i].id == id { return i }
+            i = i + 1
+        }
+        // oldest row goes first: far more than 128 rideable animals in view is not a real case
+        let at: usize = (*a).next
+        (*a).next = (at + 1) % CAP
+        (*a).rows[at] = row_empty()
+        (*a).rows[at].id = id
+        return at
+    }
+}
+
+fn key_is(p: u64, n: usize, want: str) -> bool { return n == want.n && rt.mem_eq(p, want.p as u64, n) }
+
+// Vanilla order: add all of op 0 to the base, then op 1 (share of that base), then multiply by each op 2.
+fn read_value(b: *mut bytes.Bytes) -> f64 {
+    let base: f64 = bytes.get_f64(b) catch 0.0
+    let n: i32 = bytes.get_varint(b) catch 0
+    var add: f64 = 0.0
+    var share: f64 = 0.0
+    var factor: f64 = 1.0
+    var i: i32 = 0
+    while i < n && i < 64 {
+        let hi: u64 = bytes.get_u64(b) catch 0
+        let lo: u64 = bytes.get_u64(b) catch 0
+        let amount: f64 = bytes.get_f64(b) catch 0.0
+        let op: i8 = bytes.get_i8(b) catch 0 as i8
+        if op == 0 as i8 {
+            add = add + amount
+        } else if op == 1 as i8 {
+            share = share + amount
+        } else {
+            factor = factor * (1.0 + amount)
+        }
+        i = i + 1
+    }
+    return (base + add) * (1.0 + share) * factor
+}
+
+// `b` = the packet behind its id.
+fn attrs_read(a: *mut MountAttrs, b: *mut bytes.Bytes) {
+    let id: i32 = bytes.get_varint(b) catch 0 - 1
+    let n: i32 = bytes.get_varint(b) catch 0
+    var i: i32 = 0
+    while i < n && i < 64 {
+        let len: i32 = bytes.get_varint(b) catch 0 - 1
+        if len < 0 || len > 256 { return }
+        let key: u64 = cursor_addr(b)
+        // bytes_skip returns the new position; 0 cannot be one here
+        if (bytes.bytes_skip(b, len as usize) catch 0) == 0 { return }
+        let value: f64 = read_value(b)
+        let speed: bool = key_is(key, len as usize, SPEED_KEY)
+        if speed || key_is(key, len as usize, JUMP_KEY) {
+            let at: usize = row_of(a, id)
+            unsafe {
+                if speed { (*a).rows[at].speed = value } else { (*a).rows[at].jump = value }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn cursor_addr(b: *mut bytes.Bytes) -> u64 { return bytes.bytes_ptr(b) + bytes.bytes_pos(b) as u64 }

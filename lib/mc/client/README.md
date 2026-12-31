@@ -13,6 +13,7 @@ Everything `demos/mcplay/main.fi` needs between "connected" and "session ended".
 | Windows and input | `cl_window` (events, keys), `cl_chat`, `cl_inv_view`, `cl_cont_view`, `cl_trade`, `cl_creative`, `cl_ui_input`, `cl_screen` |
 | Sound | `cl_audio_setup`, `cl_audio` |
 | Screens | `cl_beacon` (beacon window buttons), `cl_sign` + `cl_sign_store` (sign editor) |
+| Movement features | `cl_dimension` (world change, Nether/End sky), `cl_riding` (vehicles, `lib/mc/ride`), `cl_elytra` (gliding, `lib/mc/motion`), `cl_push` (knockback, explosions) |
 | Scripted runs of the gates | `cl_scripts`, `cl_script_clicks`, `cl_script_cont` |
 
 ## Adding a feature
