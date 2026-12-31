@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/android/touchinject.fi -- one finger swipe written straight into the emulator's touch device, run on the device as root
+// (a static binary: `--target` stays the host's x86_64 Linux).
+//
+//   touchinject <device> <x0> <y0> <x1> <y1> <ms> <screen w> <screen h>
+//
+// Why not `input swipe`: it injects synchronously, every sample waits for the app, so on a loaded emulator a swipe arrives as
+// one or two moves followed by a finger that rests. Writing the device is asynchronous like a real touch screen.
+profile app
+
+import std.rt
+import std.time
+
+const SYS_OPENAT: i64 = 257
+const AT_FDCWD: i64 = -100
+const O_WRONLY: i64 = 1
+
+const EV_SYN: u64 = 0
+const EV_KEY: u64 = 1
+const EV_ABS: u64 = 3
+const BTN_TOUCH: u64 = 330
+const ABS_MT_SLOT: u64 = 47
+const ABS_MT_POSITION_X: u64 = 53
+const ABS_MT_POSITION_Y: u64 = 54
+const ABS_MT_TRACKING_ID: u64 = 57
+const ABS_MT_PRESSURE: u64 = 58
+
+const AXIS_MAX: i64 = 32767 // the emulator's virtual multi touch screen
+const TRACKING_ID: i64 = 100
+const PRESSURE: i64 = 100
+const SAMPLE_MS: u64 = 10
+const NS_PER_MS: u64 = 1000000
+const EVENT_BYTES: usize = 24 // struct input_event: 16 bytes of time (set by the kernel), type, code, value
+
+static mut FD: i64 = 0
+
+fn emit(kind: u64, code: u64, value: i64) {
+    var ev: [u8; 24] = [0; 24]
+    let v: u64 = value as u64
+    ev[16] = (kind & 255) as u8
+    ev[18] = (code & 255) as u8
+    ev[19] = (code >> 8) as u8
+    ev[20] = (v & 255) as u8
+    ev[21] = ((v >> 8) & 255) as u8
+    ev[22] = ((v >> 16) & 255) as u8
+    ev[23] = ((v >> 24) & 255) as u8
+    unsafe { rt.write_everything(FD, (&ev[0]) as u64, EVENT_BYTES) }
+}
+
+fn sync() { emit(EV_SYN, 0, 0) }
+
+fn move_to(x: i64, y: i64, w: i64, h: i64) {
+    emit(EV_ABS, ABS_MT_POSITION_X, x * AXIS_MAX / w)
+    emit(EV_ABS, ABS_MT_POSITION_Y, y * AXIS_MAX / h)
+}
+
+fn number(start: u64, i: usize) -> i64 {
+    let p: u64 = rt.arg_ptr(start, i)
+    var v: i64 = 0
+    var k: usize = 0
+    while k < rt.c_length(p) {
+        v = v * 10 + (rt.ld8(p, k) as i64 - 48)
+        k = k + 1
+    }
+    return v
+}
+
+// the position follows the clock, so a late sample jumps ahead instead of stretching the swipe
+fn drag(x0: i64, y0: i64, x1: i64, y1: i64, ms: u64, w: i64, h: i64) {
+    let began: u64 = time.monotonic_ns()
+    while true {
+        time.sleep_ms(SAMPLE_MS)
+        var at: u64 = (time.monotonic_ns() - began) / NS_PER_MS
+        if at > ms {
+            at = ms
+        }
+        move_to(x0 + (x1 - x0) * at as i64 / ms as i64, y0 + (y1 - y0) * at as i64 / ms as i64, w, h)
+        sync()
+        if at == ms {
+            return
+        }
+    }
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) != 9 {
+        return 2
+    }
+    let w: i64 = number(start, 7)
+    let h: i64 = number(start, 8)
+    if w <= 0 || h <= 0 || number(start, 6) <= 0 {
+        return 2
+    }
+    unsafe {
+        FD = syscall(SYS_OPENAT, AT_FDCWD, rt.arg_ptr(start, 1) as i64, O_WRONLY, 0, 0, 0)
+        if FD < 0 {
+            return 1
+        }
+    }
+    emit(EV_ABS, ABS_MT_SLOT, 0)
+    emit(EV_ABS, ABS_MT_TRACKING_ID, TRACKING_ID)
+    move_to(number(start, 2), number(start, 3), w, h)
+    emit(EV_ABS, ABS_MT_PRESSURE, PRESSURE)
+    emit(EV_KEY, BTN_TOUCH, 1)
+    sync()
+    drag(number(start, 2), number(start, 3), number(start, 4), number(start, 5), number(start, 6) as u64, w, h)
+    emit(EV_ABS, ABS_MT_TRACKING_ID, -1)
+    emit(EV_KEY, BTN_TOUCH, 0)
+    sync()
+    return 0
+}
