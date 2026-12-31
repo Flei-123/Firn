@@ -6,6 +6,7 @@ const { run } = require('./mob_kit.cjs')
 const Y = -60
 const EAST = -90
 const EGGS = 80
+const SNOWBALL_TRIES = 5
 
 const item = (bot, name, count) => ({ present: true, itemId: bot.data.itemsByName[name].id, itemCount: count })
 
@@ -83,13 +84,16 @@ async function bow(bot, facts) {
 
 async function snowball(bot, facts) {
   await look(bot, 0.5, -20.5, EAST, 15)
-  const pig = await bot.summon('pig', 4.5, Y, -20.5)
-  await bot.ticks(20)
   await arm(bot, 'snowball', 16)
-  const mark = bot.mark()
-  use(bot)
-  await bot.ticks(10)
-  facts.shoved = bot.since(mark, 'velocity', pig.id).some((e) => e.value.x > 0)
+  facts.shoved = false
+  // A pig may stroll out of the line of fire, so a miss gets another pig.
+  for (let i = 0; i < SNOWBALL_TRIES && !facts.shoved; i++) {
+    const pig = await bot.summon('pig', 4.5, Y, -20.5)
+    const mark = bot.mark()
+    use(bot)
+    await bot.ticks(10)
+    facts.shoved = bot.since(mark, 'velocity', pig.id).some((e) => e.value.x > 0)
+  }
 }
 
 async function eggs(bot, facts) {

@@ -54,7 +54,7 @@ client.on('packet', (data, meta) => {
   if (meta.state !== 'play' || SKIP.has(meta.name)) return
   if (meta.name === 'login') ownId = data.entityId
   // the status of animals nearby is not part of what the server does to this player
-  if (meta.name === 'entity_status' && data.entityId !== ownId) return
+  if ((meta.name === 'entity_status' || meta.name === 'damage_event') && data.entityId !== ownId) return
   if (meta.name === 'respawn') arrivals.respawn()
   if (meta.name === 'position') {
     arrivals.position()

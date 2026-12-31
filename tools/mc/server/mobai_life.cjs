@@ -98,6 +98,9 @@ async function follow(bot, facts) {
   if (!calf) return
   await bot.hold('netherite_sword')
   await bot.kill(mother)
+  // The calf ran along with its fleeing mother, maybe out of the eight blocks in which it looks for the next cow.
+  await bot.goto(calf.x, calf.z)
+  await bot.cmd(`tp @e[type=cow,limit=1,sort=nearest] 30.5 ${bot.state.ground} ${z + 0.5}`, 200)
   facts.follow.before = dist(calf, penned)
   await bot.ticks(240)
   facts.follow.after = dist(calf, penned)

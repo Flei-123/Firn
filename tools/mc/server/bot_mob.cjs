@@ -73,10 +73,13 @@ async function place(x, y, z, direction) {
   await sleep(150)
 }
 
-// Newest mob of a type that was announced during the current phase.
+const EGG_REACH = 10
+
+// Newest mob of a type that was announced during the current phase; one that came with a distant chunk is not from the egg.
 function spawned(species) {
   const type = data.entitiesByName[species].id
-  const hit = (res.phases[phase] || []).filter((p) => p.name === 'spawn_entity' && p.d.type === type).pop()
+  const near = (d) => Math.hypot(d.x - pos.x, d.z - pos.z) < EGG_REACH
+  const hit = (res.phases[phase] || []).filter((p) => p.name === 'spawn_entity' && p.d.type === type && near(p.d)).pop()
   return hit ? hit.d.entityId : null
 }
 
