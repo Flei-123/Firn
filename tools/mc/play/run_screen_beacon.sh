@@ -18,8 +18,8 @@ sleep 5 # the beacon counts its levels every 80 ticks
 server_data "pyramid gives 4 levels" "data get block 0 -59 3 Levels" 'data: 4$'
 
 use_target
-gui_click $BW $BH 44 203   # hotbar slot 1
-xdotool keydown shift; gui_click $BW $BH 44 203; xdotool keyup shift; sleep 0.5
+gui_click $BW $BH 44 203   # pick up the emerald in hotbar slot 1
+gui_click $BW $BH 144 118  # put it into the payment slot
 gui_click $BW $BH 64 33    # Speed
 shot picked
 gui_click $BW $BH 201 118  # Cancel
@@ -32,7 +32,7 @@ sleep 1
 
 use_target
 gui_click $BW $BH 44 203
-xdotool keydown shift; gui_click $BW $BH 44 203; xdotool keyup shift; sleep 0.5
+gui_click $BW $BH 144 118
 gui_click $BW $BH 64 33    # Speed
 gui_click $BW $BH 155 58   # Regeneration
 shot confirm
