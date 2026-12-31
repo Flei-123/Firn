@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# tools/mc/play/run_particles.sh [off|gl] -- particles against the official 1.20.1 server: the server's particle packet (dust,
+# tools/mc/play/run_particles.sh [off|gl|vk] -- particles against the official 1.20.1 server: the server's particle packet (dust,
 # flame, heart, block), block ambient particles (torch, portal), a block broken by the player's own client. `off` is the
 # negative control: MCPLAY_PARTICLES=0 must fail the pixel check.
-# `gl` runs the same checks on the OpenGL back end.
+# `gl` / `vk` run the same checks on the OpenGL / Vulkan back end.
 # Prints `RESULT mc-play-particles: ok|FAIL`.
 set -uo pipefail
 GATE=mc-play-particles
@@ -10,6 +10,7 @@ MODE=${1:-on}
 . "$(dirname "$0")/world_env.sh"
 [ "$MODE" = off ] && export MCPLAY_PARTICLES=0
 [ "$MODE" = gl ] && export MCPLAY_GL=1
+[ "$MODE" = vk ] && export MCPLAY_GFX=vk
 export MCPLAY_PARTICLE_LOG=1 MCPLAY_CREATIVE=1
 world_up
 cmd "fill -6 -61 2 6 -61 8 minecraft:smooth_stone"
