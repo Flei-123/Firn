@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_ui_input.fi -- clicks and keys in inventory and container panels.
+
+import input.raw
+import std.rt
+import mc.client.cl_cont_view
+import mc.client.cl_creative
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_hud
+import mc.client.cl_trade
+import mc.client.cl_window
+import mc.mc_cont_act
+import mc.mc_cont_ui
+import mc.mc_hud
+import mc.mc_inv
+import mc.mc_inv_drag
+import mc.mc_inv_multi
+import mc.mc_inv_ui
+import mc.mc_item_tip
+import mc.mc_keybinds
+import mc.mc_pause
+import mc.mc_registry
+
+export { anvil_focus, anvil_char, anvil_keys, ui_set_open, ui_close, ui_sync, ui_click_now, ui_inv_keys, ui_inv_click }
+
+fn anvil_focus(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { if !(*c).show_inv || (*c).chat.open || (*c).health.dead || mc_pause.pause_active() { return false } }
+    return cl_cont_view.cont_kind(c) == mc_cont_ui.KIND_ANVIL
+}
+
+fn anvil_char(c: *mut cl_ctx.Ctx, code: u32) {
+    unsafe {
+        if !anvil_focus(c) || raw.key_down(&(*c).rw, raw.KEY_LEFTCTRL) { return }
+        if mc_cont_act.act_name_char(&(*c).cact, &(*c).cl, code) && cl_cont_view.cont_log(c) {
+            cl_env.say(f"mcplay: anvil name n={mc_cont_act.act_name_len(&(*c).cact)} sent={(*c).cact.sent_name}\n")
+        }
+    }
+}
+
+fn anvil_keys(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if cl_cont_view.cont_kind(c) != mc_cont_ui.KIND_ANVIL || !cl_cont_view.ui_cont_open(c) { return }
+        anvil_sync_name(c)
+        if !anvil_focus(c) { return }
+        if raw.key_pressed(&(*c).rw, 14 as u32) { mc_cont_act.act_name_backspace(&(*c).cact, &(*c).cl) }
+        if raw.key_pressed(&(*c).rw, 111 as u32) { mc_cont_act.act_name_delete(&(*c).cact, &(*c).cl) }
+        if raw.key_pressed(&(*c).rw, 105 as u32) { mc_cont_act.act_name_left(&(*c).cact) }
+        if raw.key_pressed(&(*c).rw, 106 as u32) { mc_cont_act.act_name_right(&(*c).cact) }
+        if raw.key_pressed(&(*c).rw, 102 as u32) { mc_cont_act.act_name_home(&(*c).cact) }
+        if raw.key_pressed(&(*c).rw, 107 as u32) { mc_cont_act.act_name_end(&(*c).cact) }
+        if raw.key_down(&(*c).rw, raw.KEY_LEFTCTRL) && raw.key_pressed(&(*c).rw, raw.KEY_A) { mc_cont_act.act_name_wipe(&(*c).cact, &(*c).cl) }
+    }
+}
+
+fn anvil_sync_name(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let k: i32 = mc_inv.inv_win_to_int(&(*c).inv, 0)
+        var item: i32 = 0 - 1
+        if k >= 0 && mc_inv.inv_count(&(*c).inv, k) > 0 { item = mc_inv.inv_item(&(*c).inv, k) }
+        var name: rt.Buf = rt.buf_new()
+        if item >= 0 {
+            var n: usize = 0
+            let p: u64 = mc_registry.reg_item_name(&(*c).reg, item, &n)
+            var rp: u64 = 0
+            var rn: usize = 0
+            mc_inv.inv_slot_meta(&(*c).inv, k, &rp, &rn)
+            mc_item_tip.tip_name_text(rp, rn, p, n, &name)
+        }
+        let before: i32 = (*c).cact.item
+        mc_cont_act.act_name_sync_named(&(*c).cact, &(*c).cl, mc_inv.inv_window(&(*c).inv), item, rt.buf_ptr(&name), rt.buf_len(&name))
+        if cl_cont_view.cont_log(c) && before != (*c).cact.item && item >= 0 { cl_env.say(f"mcplay: anvil prefill n={mc_cont_act.act_name_len(&(*c).cact)}\n") }
+        rt.buf_free(&name)
+    }
+}
+
+fn enchant_click(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
+        let idx: i32 = mc_cont_ui.cui_enchant_at(cl_cont_view.cont_px(c, s), cl_cont_view.cont_py(c, s), s, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32)
+        if idx < 0 { return false }
+        var lapis: i32 = 0
+        let lk: i32 = mc_inv.inv_win_to_int(&(*c).inv, 1)
+        if lk >= 0 && mc_inv.inv_item(&(*c).inv, lk) >= 0 { lapis = mc_inv.inv_count(&(*c).inv, lk) }
+        let ik: i32 = mc_inv.inv_win_to_int(&(*c).inv, 0)
+        if ik < 0 || mc_inv.inv_item(&(*c).inv, ik) < 0 { return true }
+        let cost: i32 = mc_inv.inv_prop(&(*c).inv, idx)
+        let sent: bool = mc_cont_act.act_enchant_click(&(*c).cact, &(*c).cl, mc_inv.inv_window(&(*c).inv), idx, cost, lapis, (*c).hudp.st.level, (*c).creative)
+        if cl_cont_view.cont_log(c) { cl_env.say(f"mcplay: enchant click idx={idx} cost={cost} lapis={lapis} xp={(*c).hudp.st.level} sent={sent}\n") }
+        return true
+    }
+}
+
+// open / close the panel: the mouse is released while it is open and captured again afterwards
+fn ui_set_open(c: *mut cl_ctx.Ctx, on: bool) {
+    unsafe {
+        if on == (*c).show_inv { return }
+        (*c).show_inv = on
+        (*c).idrag = mc_inv_drag.idrag_new()
+        if on {
+            (*c).ui_regrab = (*c).grab
+            if (*c).grab { cl_window.grab_mouse(c, false) }
+        } else {
+            if (*c).ui_regrab { cl_window.grab_mouse(c, true) }
+            (*c).ui_regrab = false
+        }
+    }
+}
+
+// E / Esc: close the panel (and a container window with a Close Window packet)
+fn ui_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_creative.log_creative_state(c)
+        if cl_env.env_flag("MCPLAY_CHEST_UI", false) && cl_cont_view.ui_cont_open(c) {
+            let v: *mut mc_inv.Inv = &(*c).inv
+            cl_env.say(f"mcplay: chestui state c0={mc_inv.inv_win_item(v, 0)} c1={mc_inv.inv_win_item(v, 1)}x{mc_inv.inv_win_count(v, 1)} c5={mc_inv.inv_win_item(v, 5)}x{mc_inv.inv_win_count(v, 5)} c26={mc_inv.inv_win_item(v, 26)} h0={mc_inv.inv_item(v, 36)}x{mc_inv.inv_count(v, 36)} h1={mc_inv.inv_item(v, 37)} cursor={mc_inv.inv_cursor_item(v)}x{mc_inv.inv_cursor_count(v)} clicks={(*c).inv.n_clicks}\n")
+        }
+        if cl_env.env_int("MCPLAY_CONT_UI", 0) > 0 && cl_cont_view.ui_cont_open(c) {
+            let v: *mut mc_inv.Inv = &(*c).inv
+            cl_env.say(f"mcplay: contui state kind={cl_cont_view.cont_kind(c)} w0={mc_inv.inv_win_item(v, 0)}x{mc_inv.inv_win_count(v, 0)} w1={mc_inv.inv_win_item(v, 1)}x{mc_inv.inv_win_count(v, 1)} w2={mc_inv.inv_win_item(v, 2)}x{mc_inv.inv_win_count(v, 2)} cost={mc_inv.inv_prop(v, 0)} name_n={mc_cont_act.act_name_len(&(*c).cact)} sent_name={(*c).cact.sent_name} sent_button={(*c).cact.sent_button}\n")
+        }
+        if mc_inv.inv_window(&(*c).inv) != 0 { mc_inv.inv_close_window(&(*c).cl, &(*c).inv) }
+        (*c).cont_ui = false
+        ui_set_open(c, false)
+    }
+}
+
+// every frame: a container window opened by the server shows the panel, its Close Window (or a local close) hides it;
+// a window type we cannot model (furnace, anvil ...) is closed right away so the server does not wait for clicks
+fn ui_sync(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let w: i32 = mc_inv.inv_window(&(*c).inv)
+        if w != 0 && mc_inv.inv_window_slots(&(*c).inv) <= 0 {
+            cl_env.say(f"mcplay: window {w} is not supported, closing it\n")
+            mc_inv.inv_close_window(&(*c).cl, &(*c).inv)
+            return
+        }
+        if w != 0 && !(*c).cont_ui {
+            (*c).cont_ui = true
+            ui_set_open(c, true)
+        } else if w == 0 && (*c).cont_ui {
+            (*c).cont_ui = false
+            ui_set_open(c, false)
+        }
+    }
+}
+
+// Inventory panel (same geometry as draw_inventory): slot under the mouse, -1 = on the panel but no slot, CLICK_OUTSIDE (-999) = outside
+fn ui_slot_at(c: *mut cl_ctx.Ctx) -> i32 {
+    unsafe {
+        let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
+        if cl_cont_view.ui_cont_open(c) { return cl_cont_view.ui_cont_slot_at(c, s) }
+        if mc_inv_ui.iui_ok(&(*c).iui) { return mc_inv_ui.iui_slot_at(cl_hud.player_px(c, s), cl_hud.player_py(c, s), s, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32) }
+        let pw: i32 = 9 * 20 * s + 8 * s
+        let ph: i32 = 5 * 20 * s + 20 * s
+        let px: i32 = ((*c).w - pw) / 2
+        let py: i32 = ((*c).h - ph) / 2
+        let mx: i32 = raw.mouse_x(&(*c).rw) as i32
+        let my: i32 = raw.mouse_y(&(*c).rw) as i32
+        if mx < px || my < py || mx >= px + pw || my >= py + ph { return 0 - 999 }
+        var row: i32 = 0
+        while row < 4 {
+            var col: i32 = 0
+            while col < 9 {
+                var slot: i32 = mc_inv.INV_MAIN0 + row * 9 + col
+                var gy: i32 = py + 14 * s + row * 20 * s
+                if row == 3 {
+                    slot = mc_inv.INV_HOTBAR0 + col
+                    gy = gy + 4 * s
+                }
+                let gx: i32 = px + 4 * s + col * 20 * s
+                if mx >= gx && my >= gy && mx < gx + 19 * s && my < gy + 19 * s { return slot }
+                col = col + 1
+            }
+            row = row + 1
+        }
+        return 0 - 1
+    }
+}
+
+fn if_mb(btn: i32) -> u32 {
+    if btn == 1 { return raw.MB_RIGHT }
+    return raw.MB_LEFT
+}
+
+fn plain_container(c: *mut cl_ctx.Ctx) -> bool {
+    let kind: i32 = cl_cont_view.cont_kind(c)
+    return kind == mc_cont_ui.KIND_GENERIC || kind == mc_cont_ui.KIND_DISPENSER || kind == mc_cont_ui.KIND_HOPPER
+}
+
+fn shift_down(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { return raw.key_down(&(*c).rw, 42 as u32) || raw.key_down(&(*c).rw, 54 as u32) }
+}
+
+fn quick_move_all(c: *mut cl_ctx.Ctx, slot: i32) -> bool {
+    var lo: i32 = 0
+    var hi: i32 = 0
+    unsafe { if !mc_inv_multi.imulti_group(&(*c).inv, slot, plain_container(c), &lo, &hi) { return false } }
+    unsafe { mc_inv_multi.imulti_quick_all(&(*c).cl, &(*c).inv, lo, hi, (*c).last_quick_item, (*c).last_quick_sig) }
+    return true
+}
+
+fn remember_quick(c: *mut cl_ctx.Ctx, slot: i32) {
+    unsafe {
+        (*c).last_quick_item = 0 - 1
+        let k: i32 = mc_inv.inv_win_to_int(&(*c).inv, slot)
+        if k < 0 || mc_inv.inv_count(&(*c).inv, k) <= 0 { return }
+        (*c).last_quick_item = mc_inv.inv_item(&(*c).inv, k)
+        (*c).last_quick_sig = mc_inv.inv_sig(&(*c).inv, k)
+    }
+}
+
+fn ui_click_now(c: *mut cl_ctx.Ctx, btn: i32, slot: i32) {
+    unsafe {
+        var mode: i32 = 0
+        let now: u64 = cl_env.now_ms()
+        let twice: bool = btn == 0 && slot >= 0 && slot == (*c).last_click_slot && now - (*c).last_click_t < 250 as u64
+        if shift_down(c) && slot >= 0 {
+            if twice && (*c).last_quick_item >= 0 && quick_move_all(c, slot) {
+                (*c).last_click_t = 0 as u64
+                return
+            }
+            if btn == 0 { remember_quick(c, slot) }
+            mode = 1
+        }
+        if mode == 0 && twice && mc_inv.inv_cursor_item(&(*c).inv) >= 0 {
+            mode = 6
+        }
+        (*c).last_click_slot = slot
+        (*c).last_click_t = now
+        mc_inv.inv_click(&(*c).cl, &(*c).inv, slot, btn, mode)
+    }
+}
+
+fn ui_drag_events(c: *mut cl_ctx.Ctx, slot: i32) {
+    unsafe {
+        let ev: i32 = mc_inv_drag.idrag_hover(&(*c).idrag, slot)
+        let typ: i32 = mc_inv_drag.idrag_type(&(*c).idrag)
+        if ev == mc_inv_drag.EV_BEGIN {
+            mc_inv.inv_drag_begin(&(*c).cl, &(*c).inv, typ)
+            mc_inv.inv_drag_add(&(*c).cl, &(*c).inv, mc_inv_drag.idrag_start_slot(&(*c).idrag), typ)
+            mc_inv.inv_drag_add(&(*c).cl, &(*c).inv, slot, typ)
+        } else if ev == mc_inv_drag.EV_ADD {
+            mc_inv.inv_drag_add(&(*c).cl, &(*c).inv, slot, typ)
+        }
+    }
+}
+
+fn ui_inv_keys(c: *mut cl_ctx.Ctx, slot: i32) {
+    unsafe {
+        if slot < 0 || anvil_focus(c) { return }
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_DROP) && mc_inv.inv_cursor_item(&(*c).inv) < 0 {
+            let all: bool = raw.key_down(&(*c).rw, 29 as u32)
+            mc_inv.inv_drop_slot(&(*c).cl, &(*c).inv, slot, all)
+            return
+        }
+        let hb: i32 = mc_keybinds.kb_hotbar_pressed(&(*c).kb, &(*c).rw)
+        if hb >= 0 {
+            mc_inv.inv_click(&(*c).cl, &(*c).inv, slot, hb, 2)
+            return
+        }
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_SWAP) {
+            mc_inv.inv_click(&(*c).cl, &(*c).inv, slot, 40, 2)
+        }
+    }
+}
+
+// Mouse in the open inventory panel: click on release, drag over slots with a carried stack (left = split evenly, right = one each), Q / number keys on the hovered slot
+fn ui_inv_click(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_trade.trade_frame(c)
+        if cl_creative.cr_active(c) {
+            cl_creative.ui_creative_click(c)
+            return
+        }
+        let slot: i32 = ui_slot_at(c)
+        let d: *mut mc_inv_drag.InvDrag = &(*c).idrag
+        if mc_inv_drag.idrag_held(d) {
+            let b: u32 = if_mb(mc_inv_drag.idrag_button(d))
+            if raw.mouse_down(&(*c).rw, b) {
+                ui_drag_events(c, slot)
+            } else {
+                let rel: i32 = mc_inv_drag.idrag_release(d)
+                if rel == mc_inv_drag.REL_END {
+                    mc_inv.inv_drag_end(&(*c).cl, &(*c).inv, mc_inv_drag.idrag_type(d))
+                } else if rel == mc_inv_drag.REL_CLICK {
+                    ui_click_now(c, mc_inv_drag.idrag_button(d), mc_inv_drag.idrag_start_slot(d))
+                }
+            }
+            return
+        }
+        var btn: i32 = 0 - 1
+        if raw.mouse_pressed(&(*c).rw, raw.MB_LEFT) { btn = 0 }
+        if raw.mouse_pressed(&(*c).rw, raw.MB_RIGHT) { btn = 1 }
+        if btn < 0 {
+            if raw.mouse_pressed(&(*c).rw, raw.MB_MIDDLE) && slot >= 0 && mc_inv.inv_cursor_item(&(*c).inv) < 0 {
+                mc_inv.inv_click(&(*c).cl, &(*c).inv, slot, 2, mc_inv_multi.MODE_CLONE)
+                return
+            }
+            ui_inv_keys(c, slot)
+            return
+        }
+        if cl_cont_view.cont_kind(c) == mc_cont_ui.KIND_ENCHANT && enchant_click(c) { return }
+        if cl_cont_view.cont_kind(c) == mc_cont_ui.KIND_MERCHANT && cl_trade.trade_input(c, btn) { return }
+        if slot == 0 - 1 { return }
+        let shift: bool = shift_down(c)
+        if slot >= 0 && !shift && mc_inv.inv_cursor_item(&(*c).inv) >= 0 {
+            mc_inv_drag.idrag_press(d, btn, slot)
+            return
+        }
+        ui_click_now(c, btn, slot)
+    }
+}

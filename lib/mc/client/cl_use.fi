@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_use.fi -- attack, use and place with the mouse.
+
+import input.raw
+import mc.client.cl_ctx
+import mc.client.cl_dig
+import mc.client.cl_env
+import mc.client.cl_stream
+import mc.client.cl_ui_input
+import mc.client.cl_window
+import mc.mc_audio
+import mc.mc_camera
+import mc.mc_client
+import mc.mc_combat
+import mc.mc_combat_fx
+import mc.mc_dig_progress
+import mc.mc_focus
+import mc.mc_inv
+import mc.mc_keybinds
+import mc.mc_pause
+import mc.mc_play
+import mc.mc_player_draw
+import mc.mc_registry
+import mc.mc_snd_events
+import mc.mc_snd_use
+import mc.mc_use_bar
+
+export { PLACE_WAIT_MS, pick_entity, interact_target, release_held_item, combat_test, handle_mouse }
+
+const PLACE_WAIT_MS: u64 = 1500
+
+fn pick_entity(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).tgt_hit = false
+        if !(*c).have_pos { return }
+        var block_dist: f64 = 0.0 - 1.0
+        if (*c).hit { block_dist = (*c).pk.dist }
+        let cam: *mut mc_camera.Camera = &(*c).cam
+        (*c).tgt_hit = mc_combat.combat_pick(&(*c).ents, &(*c).reg, (*c).fx.own, (*cam).x, (*cam).y, (*cam).z, (*cam).fx, (*cam).fy, (*cam).fz,
+            mc_combat.combat_reach((*c).creative), block_dist, &(*c).tgt)
+    }
+}
+
+fn attack_target(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).seq = (*c).seq + 1
+        let ok: bool = mc_combat.combat_attack(&(*c).combat, &(*c).cl, (*c).tgt.id, (*c).pl.sneaking, (*c).seq, cl_env.now_ms())
+        mc_combat_fx.cfx_attacked(&(*c).cfx, (*c).tgt.id, cl_env.now_ms())
+        if (*c).combat_log { cl_env.say(f"mcplay: combat attack target={(*c).tgt.id} dist_mm={((*c).tgt.dist * 1000.0) as i64} sent={ok} n={(*c).combat.n_attacks}\n") }
+    }
+}
+
+fn interact_target(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).seq = (*c).seq + 1
+        let ok: bool = mc_combat.combat_interact(&(*c).combat, &(*c).cl, &(*c).tgt, (*c).pl.sneaking, (*c).seq)
+        if (*c).combat_log { cl_env.say(f"mcplay: combat interact target={(*c).tgt.id} sent={ok} n={(*c).combat.n_interacts}\n") }
+    }
+}
+
+fn pick_face(c: *mut cl_ctx.Ctx) -> i32 {
+    unsafe {
+        let f: i32 = mc_play.face_of((*c).pk.nx, (*c).pk.ny, (*c).pk.nz)
+        if f < 0 { return 1 }
+        return f
+    }
+}
+
+fn use_held_item(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).seq = (*c).seq + 1
+        if (*c).aud { mc_snd_use.su_bucket((*c).ma, &(*c).su, &(*c).reg, mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot), (*c).pl.x, (*c).pl.y + 1.0, (*c).pl.z) }
+        let ok: bool = mc_combat.combat_use_item(&(*c).combat, &(*c).cl, (*c).seq, (*c).pl.yaw, (*c).pl.pitch)
+        if (*c).combat_log { cl_env.say(f"mcplay: combat use sent={ok} n={(*c).combat.n_uses}\n") }
+    }
+}
+
+fn release_held_item(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        mc_combat_fx.cfx_use_end(&(*c).cfx)
+        let was: bool = (*c).combat.using_item
+        let ok: bool = mc_combat.combat_release_use(&(*c).combat, &(*c).cl)
+        if (*c).combat_log && was { cl_env.say(f"mcplay: combat release sent={ok} n={(*c).combat.n_releases}\n") }
+    }
+}
+
+// MCPLAY_COMBAT_TEST=1 (survival, a cow with NoAI in front of the player, `give <name> snowball 5`): attack twice, interact, use the snowball, release
+fn combat_test(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let now: u64 = cl_env.now_ms()
+        let ph: i32 = (*c).cbt_phase
+        if ph == 0 && !(*c).tgt_hit {
+            var yaw: f64 = 0.0
+            var pitch: f64 = 0.0
+            if mc_combat.aim_nearest(&(*c).ents, &(*c).reg, (*c).fx.own, (*c).cam.x, (*c).cam.y, (*c).cam.z, 6.0, &yaw, &pitch) {
+                (*c).pl.yaw = yaw
+                (*c).pl.pitch = pitch
+            }
+        }
+        if ph >= 6 || !(*c).tgt_hit { return }
+        if ph == 0 {
+            (*c).cbt_phase = 1
+            (*c).cbt_t = now
+            return
+        }
+        if now - (*c).cbt_t < 900 as u64 { return }
+        if ph == 1 || ph == 2 {
+            attack_target(c)
+        } else if ph == 3 {
+            interact_target(c)
+        } else if ph == 4 {
+            let want: str = "snowball"
+            let sn: i32 = mc_registry.reg_item_by_name(&(*c).reg, want.p as u64, want.n)
+            if sn < 0 || mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot) != sn { return }
+            use_held_item(c)
+        } else if ph == 5 {
+            release_held_item(c)
+            cl_env.say(f"mcplay: combat_test done attacks={(*c).combat.n_attacks} interacts={(*c).combat.n_interacts} uses={(*c).combat.n_uses} releases={(*c).combat.n_releases}\n")
+        }
+        (*c).cbt_phase = ph + 1
+        (*c).cbt_t = now
+    }
+}
+
+fn use_hold_due(c: *mut cl_ctx.Ctx, rdown: bool, now: u64) -> bool {
+    unsafe {
+        if !rdown || (*c).tgt_hit { return false }
+        let fx: *mut mc_combat_fx.CombatFx = &(*c).cfx
+        if (*c).hit {
+            let held: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+            let placeable: bool = held >= 0 && mc_combat.held_is_block(&(*c).reg, held)
+            if !placeable && !(*fx).repeats_use { return false }
+            return mc_combat_fx.cfx_hold_due((*fx).place_ms, now, mc_combat_fx.HOLD_INTERVAL_MS)
+        }
+        if !(*fx).repeats_use { return false }
+        return mc_combat_fx.cfx_hold_due((*fx).use_ms, now, mc_combat_fx.HOLD_INTERVAL_MS)
+    }
+}
+
+fn handle_mouse(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if mc_pause.pause_active() { return }
+        if (*c).chat.open || (*c).health.dead { return }
+        if (*c).show_inv && (*c).have_pos {
+            cl_ui_input.ui_inv_click(c)
+            return
+        }
+        let lmb: bool = mc_keybinds.kb_down(&(*c).kb, &(*c).rw, mc_keybinds.KB_ATTACK)
+        let lp: bool = mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_ATTACK)
+        let rp: bool = mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_USE)
+        let rdown: bool = mc_keybinds.kb_down(&(*c).kb, &(*c).rw, mc_keybinds.KB_USE)
+        if !(*c).grab {
+            if lp && mc_focus.may_grab(raw.has_focus(&(*c).rw), mc_pause.pause_active(), (*c).chat.open, (*c).show_inv, (*c).health.dead) { cl_window.grab_mouse(c, true) }
+            return
+        }
+        if !(*c).have_pos { return }
+        if (*c).show_inv { return }
+        let cl: *mut mc_client.Client = &(*c).cl
+        if mc_keybinds.kb_released(&(*c).kb, &(*c).rw, mc_keybinds.KB_USE) { release_held_item(c) }
+        let now: u64 = cl_env.now_ms()
+        let atk_hold: bool = lmb && (*c).tgt_hit && mc_combat_fx.cfx_attack_ready(&(*c).cfx, now)
+        if (lp || atk_hold) && (*c).tgt_hit { attack_target(c) }
+        if lp && !(*c).tgt_hit && (*c).hit && cl_dig.may_break(c) {
+            let face: i32 = pick_face(c)
+            (*c).seq = (*c).seq + 1
+            mc_player_draw.pd_swing(&(*c).pdraw, cl_env.now_ms()); mc_play.send_swing(cl, (*c).seq)
+            mc_play.send_dig(cl, mc_play.DIG_START, (*c).pk.x, (*c).pk.y, (*c).pk.z, face, (*c).seq)
+            if cl_dig.instant_break(c) {
+                cl_dig.break_local(c, (*c).pk.x, (*c).pk.y, (*c).pk.z)
+            } else if cl_dig.dig_time_ms(c, (*c).pk.id) < 0 {
+                // unbreakable (bedrock, barrier): the server answers with the block again
+            } else if cl_dig.dig_time_ms(c, (*c).pk.id) == 0 {
+                (*c).seq = (*c).seq + 1
+                mc_play.send_dig(cl, mc_play.DIG_FINISH, (*c).pk.x, (*c).pk.y, (*c).pk.z, face, (*c).seq)
+                cl_dig.break_local(c, (*c).pk.x, (*c).pk.y, (*c).pk.z)
+            } else {
+                (*c).dig_ms = cl_dig.dig_time_ms(c, (*c).pk.id) as u64
+                (*c).digging = true
+                (*c).dig_x = (*c).pk.x
+                (*c).dig_y = (*c).pk.y
+                (*c).dig_z = (*c).pk.z
+                (*c).dig_t0 = cl_env.now_ms()
+                (*c).dig_state = (*c).pk.id
+                mc_dig_progress.dp_start(&(*c).dp, (*c).dig_t0)
+                mc_snd_events.sev_dig_reset(&(*c).sev)
+            }
+        }
+        if (*c).digging {
+            if (*c).aud {
+                mc_snd_events.sev_dig_tick((*c).ma, &(*c).sev, &(*c).reg, (*c).pk.id, (*c).dig_x, (*c).dig_y, (*c).dig_z, cl_env.now_ms() - (*c).dig_t0)
+            }
+            let tick_now: u64 = cl_env.now_ms()
+            while mc_dig_progress.dp_owed(&(*c).dp, tick_now) > 0 && !mc_dig_progress.dp_done(&(*c).dp) {
+                mc_dig_progress.dp_tick(&(*c).dp, cl_dig.dig_damage_now(c, (*c).dig_state))
+            }
+            let same: bool = (*c).hit && (*c).pk.x == (*c).dig_x && (*c).pk.y == (*c).dig_y && (*c).pk.z == (*c).dig_z
+            let face2: i32 = pick_face(c)
+            if !lmb || !same {
+                (*c).seq = (*c).seq + 1
+                mc_play.send_dig(cl, mc_play.DIG_CANCEL, (*c).dig_x, (*c).dig_y, (*c).dig_z, face2, (*c).seq)
+                (*c).digging = false
+                mc_dig_progress.dp_stop(&(*c).dp)
+            } else if mc_dig_progress.dp_done(&(*c).dp) {
+                if cl_env.env_flag("MCPLAY_DIG_LOG", false) { cl_env.say(f"mcplay: dig finished ticks={(*c).dp.ticks} planned={(*c).dig_total} ground={(*c).pl.on_ground}\n") }
+                (*c).seq = (*c).seq + 1
+                mc_play.send_dig(cl, mc_play.DIG_FINISH, (*c).dig_x, (*c).dig_y, (*c).dig_z, face2, (*c).seq)
+                cl_dig.break_local(c, (*c).dig_x, (*c).dig_y, (*c).dig_z)
+                (*c).digging = false
+                mc_dig_progress.dp_stop(&(*c).dp)
+            }
+        }
+        let rfire: bool = rp || use_hold_due(c, rdown, now)
+        if rp && (*c).tgt_hit { interact_target(c) }
+        let chargeable: bool = (*c).cfx.use_kind != mc_use_bar.USE_NONE
+        if rfire && !(*c).tgt_hit && !(*c).hit {
+            mc_combat_fx.cfx_mark_use(&(*c).cfx, now)
+            use_held_item(c)
+            mc_combat_fx.cfx_use_begin(&(*c).cfx, now)
+        }
+        if rp && !(*c).tgt_hit && (*c).hit && chargeable {
+            mc_combat_fx.cfx_mark_use(&(*c).cfx, now)
+            use_held_item(c)
+            mc_combat_fx.cfx_use_begin(&(*c).cfx, now)
+        }
+        if rfire && !(*c).tgt_hit && (*c).hit {
+            mc_combat_fx.cfx_mark_place(&(*c).cfx, now)
+            let face3: i32 = pick_face(c)
+            (*c).seq = (*c).seq + 1
+            mc_play.send_place(cl, (*c).pk.x, (*c).pk.y, (*c).pk.z, face3, (*c).seq)
+            mc_player_draw.pd_swing(&(*c).pdraw, cl_env.now_ms()); mc_play.send_swing(cl, (*c).seq)
+            (*c).n_place = (*c).n_place + 1 as u64
+            if cl_env.env_flag("MCPLAY_DEBUG", false) { cl_env.say(f"mcplay: dbg place sent at {(*c).pk.x},{(*c).pk.y},{(*c).pk.z} face={face3} player_mm={((*c).pl.x * 1000.0) as i64},{((*c).pl.y * 1000.0) as i64},{((*c).pl.z * 1000.0) as i64} slot={(*c).pl.slot} aud={(*c).aud}\n") }
+            var isnd: bool = false
+            if (*c).aud && !(*c).pl.sneaking { isnd = mc_snd_use.su_interact((*c).ma, &(*c).su, &(*c).reg, (*c).pk.id, (*c).pk.x, (*c).pk.y, (*c).pk.z) }
+            (*c).pend_place = true
+            (*c).pend_x = (*c).pk.x + (*c).pk.nx
+            (*c).pend_y = (*c).pk.y + (*c).pk.ny
+            (*c).pend_z = (*c).pk.z + (*c).pk.nz
+            (*c).pend_t = cl_env.now_ms()
+            if (*c).place_id > 0 {
+                if (*c).aud && !isnd {
+                    if mc_audio.mca_block_sound((*c).ma, &(*c).reg, (*c).place_id, mc_audio.ACT_PLACE, (*c).pk.x + (*c).pk.nx, (*c).pk.y + (*c).pk.ny, (*c).pk.z + (*c).pk.nz) != 0 as u32 {
+                        (*c).n_snd = (*c).n_snd + 1 as u64
+                        (*c).pend_place = false
+                    }
+                }
+                cl_stream.mark_air(c, (*c).pk.x + (*c).pk.nx, (*c).pk.y + (*c).pk.ny, (*c).pk.z + (*c).pk.nz, (*c).place_id)
+            }
+            let held: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+            if held >= 0 && !mc_combat.held_is_block(&(*c).reg, held) { use_held_item(c) }
+        }
+    }
+}

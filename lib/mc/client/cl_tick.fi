@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_tick.fi -- the 20 Hz game tick: movement, held slot, position packets.
+
+import input.raw
+import std.time
+import mc.client.cl_chat
+import mc.client.cl_creative
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_gfx
+import mc.client.cl_inv_view
+import mc.client.cl_light
+import mc.client.cl_options
+import mc.client.cl_scripts
+import mc.client.cl_ui_input
+import mc.client.cl_use
+import mc.client.cl_window
+import mc.mc_audio
+import mc.mc_backend
+import mc.mc_client
+import mc.mc_combat_fx
+import mc.mc_creative
+import mc.mc_effect
+import mc.mc_game_mode
+import mc.mc_hud_play
+import mc.mc_input
+import mc.mc_inv
+import mc.mc_keybinds
+import mc.mc_packs
+import mc.mc_pause
+import mc.mc_play
+import mc.mc_registry
+import mc.mc_snd_events
+import mc.mc_snd_use
+import mc.mc_world
+
+export { handle_hotbar, do_tick, sync_position }
+
+const TP_QUIET_MS: u64 = 60 // > 1 server tick: Teleport Confirm and the following move must not share a server tick
+
+fn track_held(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let item: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+        var n: usize = 0
+        var p: u64 = 0
+        if item >= 0 { p = mc_registry.reg_item_name(&(*c).reg, item, &n) }
+        let before: i32 = (*c).cfx.held_id
+        mc_combat_fx.cfx_set_held(&(*c).cfx, item, p, n, cl_env.now_ms())
+        if before != (*c).cfx.held_id && (*c).combat.using_item { cl_use.release_held_item(c) }
+    }
+}
+
+fn handle_hotbar(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if mc_pause.pause_active() { return }
+        let hb: i32 = mc_keybinds.kb_hotbar_pressed(&(*c).kb, &(*c).rw)
+        if hb >= 0 && !(*c).show_inv { (*c).pl.slot = hb }
+        let wy: i64 = raw.wheel_y(&(*c).rw)
+        if wy != 0 && (*c).grab {
+            (*c).pl.slot = mc_world.floor_mod((*c).pl.slot - (wy as i32), 9)
+        }
+        mc_inv.inv_set_selected(&(*c).inv, (*c).pl.slot)
+        if (*c).pl.slot != (*c).sent_slot {
+            mc_play.send_slot(&(*c).cl, (*c).pl.slot)
+            (*c).sent_slot = (*c).pl.slot
+        }
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_INVENTORY) {
+            if (*c).show_inv && !(cl_creative.cr_active(c) && mc_creative.cr_focus(&(*c).cr)) && !cl_ui_input.anvil_focus(c) { cl_ui_input.ui_close(c) } else if !(*c).show_inv { cl_ui_input.ui_set_open(c, true) }
+        }
+        cl_ui_input.ui_sync(c)
+        cl_ui_input.anvil_keys(c)
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_DROP) && !(*c).show_inv {
+            let all: bool = raw.key_down(&(*c).rw, 29 as u32) || raw.key_released(&(*c).rw, 29 as u32)
+            let hs: i32 = mc_inv.INV_HOTBAR0 + (*c).pl.slot
+            if mc_inv.inv_local_drop(&(*c).inv, hs, all) {
+                let sent: bool = mc_play.send_drop(&(*c).cl, all)
+                if (*c).combat_log { cl_env.say(f"mcplay: combat drop all={all} sent={sent}\n") }
+            }
+        }
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_SWAP) && !(*c).creative && !(*c).show_inv && (*c).have_pos {
+            let sent2: bool = mc_play.send_swap_hands(&(*c).cl)
+            if (*c).combat_log { cl_env.say(f"mcplay: combat swap sent={sent2}\n") }
+        }
+        track_held(c)
+        if (*c).have_pos { cl_inv_view.give_items(c) }
+        if (*c).have_pos { cl_chat.chat_test(c) }
+        if (*c).have_pos { cl_chat.tab_test(c) }
+        if (*c).have_pos {
+            let tf: i32 = cl_scripts.test_flags()
+            if tf != 0 { cl_scripts.run_tests(c, tf) }
+        }
+        if raw.key_pressed(&(*c).rw, cl_window.SC_F as u32) { (*c).want_fly = true }
+        if raw.key_pressed(&(*c).rw, cl_window.SC_N as u32) { (*c).want_noclip = true }
+    }
+}
+
+fn awaiting_loaded(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { return (*c).cl.ver.protocol >= 769 && (*c).loaded_since != 0 as u64 && !(*c).loaded_sent }
+}
+
+fn sync_game_mode(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).creative_fixed { return }
+        let cr: bool = mc_game_mode.gm_creative((*c).health.mode, (*c).creative)
+        if cr == (*c).creative { return }
+        (*c).creative = cr
+        (*c).pl.creative = cr
+        if !cr {
+            (*c).pl.flying = false
+            (*c).pl.noclip = false
+        }
+    }
+}
+
+fn do_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        sync_game_mode(c)
+        var ev: mc_input.InputEvents = mc_input.input_events_new()
+        ev.dx = (*c).acc_dx
+        ev.dy = (*c).acc_dy
+        ev.keys = cl_window.keys_now(c)
+        ev.toggle_fly = (*c).want_fly && (*c).creative
+        ev.toggle_noclip = (*c).want_noclip && (*c).creative
+        (*c).acc_dx = 0.0
+        (*c).acc_dy = 0.0
+        (*c).want_fly = false
+        (*c).want_noclip = false
+        (*c).pl.jump_boost = mc_effect.fx_jump(&(*c).fx)
+        (*c).pl.can_sprint = (*c).health.food > 6 || (*c).creative
+        (*c).pl.using_item = (*c).combat.using_item
+        if !awaiting_loaded(c) { mc_input.player_tick(&(*c).pl, &ev, &(*c).world, &(*c).itb, (*c).dim.min_y) }
+        // Player Loaded once the first chunks are in (1.21.4+): the server ignores sneak packets before that
+        if (*c).have_pos && !(*c).loaded_sent && ((*c).n_chunks >= (*c).loaded_base + 9 as u64 || ((*c).loaded_since != 0 as u64 && cl_env.now_ms() >= (*c).loaded_since + 3000 as u64)) {
+            (*c).loaded_sent = true
+            if mc_play.send_loaded(&(*c).cl) { (*c).n_loaded = (*c).n_loaded + 1 as u32 }
+        }
+        // sneak state: the server decides from it whether a right click uses a block (chest) or places the held item
+        if (*c).have_pos && (*c).loaded_sent && (*c).pl.sneaking != (*c).sneak_sent {
+            (*c).sneak_sent = (*c).pl.sneaking
+            if mc_play.send_sneak_action(&(*c).cl, (*c).fx.own, (*c).sneak_sent) { (*c).n_sneak = (*c).n_sneak + 1 as u32 } else { (*c).n_sneak = (*c).n_sneak + 100 as u32 }
+        }
+        if (*c).have_pos && (*c).loaded_sent && (ev.keys & 127 as u32) != (*c).input_sent {
+            (*c).input_sent = ev.keys & 127 as u32
+            mc_play.send_input(&(*c).cl, (*c).input_sent)
+        }
+        if (*c).have_pos && (*c).loaded_sent && (*c).pl.sprinting != (*c).sprint_sent {
+            (*c).sprint_sent = (*c).pl.sprinting
+            mc_play.send_sprint(&(*c).cl, (*c).fx.own, (*c).sprint_sent)
+        }
+        // the base a relative Synchronize Player Position is resolved against
+        if (*c).have_pos { mc_client.client_note_pos(&(*c).cl, (*c).pl.x, (*c).pl.y, (*c).pl.z, (*c).pl.yaw, (*c).pl.pitch) }
+        if cl_env.now_ms() >= (*c).tp_quiet_until {
+            mc_play.send_pos_look(&(*c).cl, (*c).pl.x, (*c).pl.y, (*c).pl.z, (*c).pl.yaw, (*c).pl.pitch, (*c).pl.on_ground)
+        }
+        if (*c).cl.ver.protocol >= 768 { mc_play.send_tick_end(&(*c).cl) }
+        (*c).n_ticks = (*c).n_ticks + 1 as u64
+        mc_hud_play.hp_tick(&(*c).hudp, &(*c).health, &(*c).inv, &(*c).reg, &(*c).pl, &(*c).world, (*c).dim.min_y)
+        cl_options.sync_view_fov(c)
+        if cl_env.env_flag("MCPLAY_POS_LOG", false) && (*c).n_ticks % 5 as u64 == 0 as u64 {
+            cl_env.say(f"mcplay: poslog tick={(*c).n_ticks} tp={(*c).cl.teleports} x={((*c).pl.x * 1000.0) as i64} y={((*c).pl.y * 1000.0) as i64} z={((*c).pl.z * 1000.0) as i64} vy={((*c).pl.vy * 1000.0) as i64} ground={(*c).pl.on_ground} fly={(*c).pl.flying}\n")
+        }
+        if (*c).aud {
+            let fc: mc_audio.FallCtx = mc_audio.FallCtx { known: true, fall: (*c).pl.fall, exempt: (*c).pl.flying || (*c).pl.noclip || (*c).creative, wet: (*c).pl.wet,
+                jump: mc_effect.fx_jump(&(*c).fx), slow_fall: mc_effect.fx_slow_fall(&(*c).fx) }
+            let st: i32 = mc_audio.mca_walk_ctx((*c).ma, &(*c).wk, &(*c).reg, &(*c).world, (*c).dim.min_y, (*c).pl.x, (*c).pl.y, (*c).pl.z, (*c).pl.on_ground, (*c).pl.sneaking, fc)
+            (*c).n_snd = (*c).n_snd + st as u64
+            mc_snd_events.sev_water_tick((*c).ma, &(*c).sev, (*c).pl.wet, (*c).pl.x, (*c).pl.y, (*c).pl.z)
+            mc_snd_use.su_frame((*c).ma, &(*c).su, &(*c).reg, &(*c).world, (*c).dim.min_y, mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot), (*c).combat.using_item, (*c).health.food < 20, mc_hud_play.hp_under_water(&(*c).hudp), cl_env.now_ms(), (*c).pl.x, (*c).pl.y, (*c).pl.z, (*c).n_ticks % 4 as u64 == 0 as u64)
+        }
+        if !(*c).day_fixed && (*c).n_time > 0 as u64 { (*c).day_time = (*c).day_time + 1 }
+        cl_light.weather_tick(c)
+        if (*c).n_time > 0 as u64 { cl_light.sky_apply(c) }
+        if (*c).g.use_res {
+            var be: mc_backend.Backend = cl_gfx.cur_be(c)
+            mc_packs.res_tick(&(*c).g.res, (*c).n_ticks as i64, &be)
+        }
+    }
+}
+
+// The server moved us (join, teleport): take its position.
+fn sync_position(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        var x: f64 = 0.0
+        var y: f64 = 0.0
+        var z: f64 = 0.0
+        if !mc_client.client_position(&(*c).cl, &x, &y, &z) { return }
+        if !(*c).have_pos || (*c).cl.teleports != (*c).last_tp {
+            if !(*c).have_pos { cl_env.say(f"mcplay: spawn unix_ms={time.now_unix_ms()}\n") }
+            (*c).have_pos = true
+            (*c).last_tp = (*c).cl.teleports
+            if !(*c).cl.pos_reply { (*c).tp_quiet_until = cl_env.now_ms() + TP_QUIET_MS }
+            (*c).pl.x = x
+            (*c).pl.y = y
+            (*c).pl.z = z
+            // look angles (relative flags already resolved by the client) + delta movement (1.21.2+; relative = added to the own velocity)
+            var yaw: f32 = 0.0f
+            var pitch: f32 = 0.0f
+            if mc_client.client_position_look(&(*c).cl, &yaw, &pitch) {
+                (*c).pl.yaw = yaw as f64
+                (*c).pl.pitch = pitch as f64
+            }
+            var fl: i32 = 0
+            var ddx: f64 = 0.0
+            var ddy: f64 = 0.0
+            var ddz: f64 = 0.0
+            mc_client.client_position_delta(&(*c).cl, &fl, &ddx, &ddy, &ddz)
+            if (fl & 64) != 0 { (*c).pl.vy = (*c).pl.vy + ddy } else { (*c).pl.vy = ddy }
+            if cl_env.env_flag("MCPLAY_POS_LOG", false) {
+                cl_env.say(f"mcplay: poslog sync flags={fl} x={(x * 1000.0) as i64} y={(y * 1000.0) as i64} z={(z * 1000.0) as i64} yaw={((*c).pl.yaw * 1000.0) as i64} dy={(ddy * 1000.0) as i64}\n")
+            }
+        }
+    }
+}

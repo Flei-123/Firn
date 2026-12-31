@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_audio_setup.fi -- sound banks and packs, start and stop of the audio engine.
+
+import appkit.platform
+import audio.bank
+import audio.engine
+import audio.sink
+import std.env
+import std.io
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.mc_audio
+import mc.mc_packs
+import mc.mc_packsnd
+import mc.v763.mc_snd_v763
+
+export { AUDIO_RATE, audio_packs_reload, audio_sounds_toggle, audio_start, audio_stop }
+
+const AUDIO_RATE: u32 = 44100
+
+fn audio_chunk() -> usize {
+    return cl_env.env_int("MCPLAY_AUDIO_CHUNK", 256) as usize
+}
+
+fn audio_volumes(c: *mut cl_ctx.Ctx) {
+    let names: [str; 8] = ["MCPLAY_VOL_MASTER", "MCPLAY_VOL_BLOCKS", "MCPLAY_VOL_AMBIENT", "MCPLAY_VOL_PLAYERS", "MCPLAY_VOL_HOSTILE", "MCPLAY_VOL_NEUTRAL", "MCPLAY_VOL_MUSIC", "MCPLAY_VOL_UI"]
+    let cats: [i32; 8] = [mc_audio.CAT_MASTER, mc_audio.CAT_BLOCKS, mc_audio.CAT_AMBIENT, mc_audio.CAT_PLAYERS, mc_audio.CAT_HOSTILE, mc_audio.CAT_NEUTRAL, mc_audio.CAT_MUSIC, mc_audio.CAT_UI]
+    var i: usize = 0
+    while i < 8 {
+        let v: i32 = cl_env.env_pct(names[i])
+        if v >= 0 {
+            var f: f32 = (v as f32) / 100.0
+            if f > 1.0 { f = 1.0 }
+            unsafe { mc_audio.mca_set_category_volume((*c).ma, cats[i], f) }
+        }
+        i = i + 1
+    }
+}
+
+// Loads <dir>/bank.json into the context's bank. Returns bank.BANK_OK or an error code.
+fn bank_load_dir(c: *mut cl_ctx.Ctx, dir: *mut rt.Buf) -> i32 {
+    unsafe {
+        var path: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&path, rt.buf_ptr(dir), rt.buf_len(dir))
+        cl_env.push_str(&path, "/bank.json")
+        rt.buf_push(&path, 0 as u8)
+        let ps: str = str { p: rt.buf_data(&path), n: rt.buf_len(&path) - 1 }
+        let r: i32 = mc_audio.mca_bank_load_file((*c).ma, (*c).bnk, ps)
+        rt.buf_free(&path)
+        return r
+    }
+}
+
+// Sound source: sounds=synth|original|both of the pack manager (config `sounds=` / MC_PACK_SOUNDS); synth when packs are off.
+fn snd_mode(c: *mut cl_ctx.Ctx) -> i32 {
+    unsafe { if !(*c).g.use_res { return mc_packs.SOUNDS_SYNTH } }
+    unsafe { return mc_packs.res_sounds_mode(&(*c).g.res) }
+}
+
+// Pack sounds (sounds.json + OGG of the loaded packs) on top of the bank. Used at start and after every pack hot reload (the bank
+// remembers the OGG hashes, so a reload with unchanged files reuses every sample: no leak). Returns the events made, -1 on error.
+fn audio_packs_apply(c: *mut cl_ctx.Ctx, mode: i32) -> i32 {
+    unsafe {
+        let n: i32 = mc_packsnd.packsnd_apply((*c).ma, (*c).bnk, (*c).eng, &(*c).g.res.stack, mode)
+        if n < 0 {
+            io.eprint_line("mcplay: pack sounds: bank error -- keeping the old sounds")
+        } else {
+            cl_env.say(f"mcplay: pack sounds mode={mode} events={n} samples={engine.engine_sample_count((*c).eng)} total={engine.engine_event_count((*c).eng)}\n")
+        }
+        return n
+    }
+}
+
+// T key: after the packs were re-read, rebuild the pack sound events (no-op for sounds=synth or without sound).
+// Bank loading needs a stopped audio thread (engine rule): stop, apply (unchanged OGG = same sample, changed = old slot), restart.
+fn audio_packs_reload(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let mode: i32 = snd_mode(c)
+        if !(*c).aud || mode == mc_packs.SOUNDS_SYNTH { return }
+        if (*c).aud_thread { engine.engine_audio_stop((*c).eng) }
+        audio_packs_apply(c, mode)
+        if (*c).aud_thread {
+            (*c).aud_thread = engine.engine_audio_start((*c).eng, (*c).snk, audio_chunk())
+            if !(*c).aud_thread { io.eprint_line("mcplay: audio thread did not restart after the pack reload -- running silent") }
+        }
+    }
+}
+
+// O key: pack sounds off (synth) <-> on (config `sounds=` / MC_PACK_SOUNDS, default both). Same rules as the reload: the audio thread is
+// stopped around the bank load. Going back to synth reloads the synth bank (its events replace the pack events one by one; the id pool
+// is reused, see engine_event_replace); pack-only events stay but nothing maps to them. Back to "on" in mode original (config /
+// MC_PACK_SOUNDS=original) clears the event table first (engine_events_clear), so the synth events are really gone: only the pack events
+// play, also after a start with sounds=synth or both.
+fn audio_sounds_toggle(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let mode: i32 = mc_packs.res_toggle_sounds(&(*c).g.res)
+        if (*c).aud_thread { engine.engine_audio_stop((*c).eng) }
+        if mode == mc_packs.SOUNDS_SYNTH {
+            let r: i32 = audio_load_synth(c)
+            if r != bank.BANK_OK { io.eprint_line("mcplay: sounds=synth: synth bank did not load -- keeping the current sounds") }
+        } else if mode == mc_packs.SOUNDS_ORIGINAL {
+            // original = ONLY the pack events: drop every event (synth + old pack ones) first; the samples stay in the engine and the bank
+            // finds them again by hash, so nothing is decoded twice. No pack sound at all -> the synth bank stays (same rule as at start).
+            mc_audio.mca_stop_all((*c).ma, 0.0)
+            if engine.engine_events_clear((*c).eng) {
+                let n: i32 = audio_packs_apply(c, mode)
+                if n <= 0 {
+                    io.eprint_line("mcplay: sounds=original but the packs have no usable sounds -- using the synth bank")
+                    audio_load_synth(c)
+                }
+            } else {
+                audio_packs_apply(c, mc_packs.SOUNDS_BOTH)
+            }
+        } else {
+            audio_packs_apply(c, mode)
+        }
+        cl_env.say(f"mcplay: sounds={mc_packs.res_sounds_name(mode)}\n")
+        if (*c).aud_thread {
+            (*c).aud_thread = engine.engine_audio_start((*c).eng, (*c).snk, audio_chunk())
+            if !(*c).aud_thread { io.eprint_line("mcplay: audio thread did not restart after the sounds switch -- running silent") }
+        }
+    }
+}
+
+// Loads our synth bank (search order below). Returns bank.BANK_OK or an error code.
+fn audio_load_synth(c: *mut cl_ctx.Ctx) -> i32 {
+    // Search order: MCPLAY_SOUNDS (only that), <exe dir>/sounds (the dist package), then the per-user cache dir.
+    var r: i32 = bank.BANK_ERR_FILE
+    if env.has("MCPLAY_SOUNDS") {
+        var dir: rt.Buf = rt.buf_new()
+        cl_env.push_str(&dir, env.get("MCPLAY_SOUNDS"))
+        r = bank_load_dir(c, &dir)
+        rt.buf_free(&dir)
+    } else {
+        var exe: rt.Buf = rt.buf_new()
+        if platform.plat_exe_path(&exe) {
+            // cut the file name: keep everything before the last '/'
+            var cut: usize = rt.buf_len(&exe)
+            while cut > 0 && rt.buf_at(&exe, cut - 1) != 47 as u8 { cut = cut - 1 }
+            if cut > 0 {
+                var dir: rt.Buf = rt.buf_new()
+                rt.buf_push_bytes(&dir, rt.buf_ptr(&exe), cut)
+                cl_env.push_str(&dir, "sounds")
+                r = bank_load_dir(c, &dir)
+                rt.buf_free(&dir)
+            }
+        }
+        rt.buf_free(&exe)
+        if r != bank.BANK_OK {
+            var dir: rt.Buf = rt.buf_new()
+            if env.has("HOME") {
+                cl_env.push_str(&dir, env.get("HOME"))
+                cl_env.push_str(&dir, "/.cache/mcplay/sounds")
+            } else if env.has("LOCALAPPDATA") {
+                // Windows: no HOME; the bank lives under %LOCALAPPDATA%\mcplay\sounds (forward slashes work in Win32 paths)
+                cl_env.push_str(&dir, env.get("LOCALAPPDATA"))
+                cl_env.push_str(&dir, "/mcplay/sounds")
+            } else if env.has("USERPROFILE") {
+                cl_env.push_str(&dir, env.get("USERPROFILE"))
+                cl_env.push_str(&dir, "/.cache/mcplay/sounds")
+            }
+            r = bank_load_dir(c, &dir)
+            rt.buf_free(&dir)
+        }
+    }
+    return r
+}
+
+// Opens the sink + bank. false = no sound (the game runs on). Called once the Ctx is in place (the engine must not move).
+fn audio_start(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        sink.sink_close((*c).snk)
+        *(*c).snk = sink.sink_open("mcplay", AUDIO_RATE, 2 as u32)
+        if !sink.sink_is_open((*c).snk) {
+            io.eprint_line("mcplay: no sound output (no PulseAudio? FIRN_AUDIO=null|file:/x.wav works anywhere) -- running silent")
+            return false
+        }
+        let mode: i32 = snd_mode(c)
+        var r: i32 = bank.BANK_ERR_FILE
+        if mode != mc_packs.SOUNDS_ORIGINAL { r = audio_load_synth(c) }
+        if mode != mc_packs.SOUNDS_SYNTH {
+            let n: i32 = audio_packs_apply(c, mode)
+            if mode == mc_packs.SOUNDS_ORIGINAL {
+                if n > 0 {
+                    r = bank.BANK_OK
+                } else {
+                    io.eprint_line("mcplay: sounds=original but the packs have no usable sounds -- using the synth bank")
+                    r = audio_load_synth(c)
+                }
+            } else if r != bank.BANK_OK && n > 0 {
+                r = bank.BANK_OK
+            }
+        }
+        if r != bank.BANK_OK {
+            io.eprint_line("mcplay: no sound bank (build one: firnc -o gen tools/sounds/gen/main.fi; ./gen tools/sounds/mc.json <dir>; set MCPLAY_SOUNDS=<dir>) -- running silent")
+            sink.sink_close((*c).snk)
+            return false
+        }
+        if (*c).protocol == 763 {
+            mc_audio.mca_sound_table_load((*c).ma, mc_snd_v763.SND_BLOB.p as u64, mc_snd_v763.SND_COUNT, mc_snd_v763.SND_FIRST)
+        }
+        audio_volumes(c)
+        mc_audio.mca_set_log((*c).ma, cl_env.env_flag("MCPLAY_AUDIO_LOG", false))
+        // a real device paces itself: audio thread. file/null sinks never wait, so they are fed by wall clock in audio_pump.
+        if sink.sink_kind((*c).snk) == sink.KIND_DEVICE {
+            (*c).aud_thread = engine.engine_audio_start((*c).eng, (*c).snk, audio_chunk())
+            if !(*c).aud_thread { io.eprint_line("mcplay: audio thread did not start -- running silent"); return false }
+        }
+        (*c).aud_t0 = cl_env.now_ms()
+        return true
+    }
+}
+
+fn audio_stop(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).aud { return }
+        if (*c).aud_thread { engine.engine_audio_stop((*c).eng) }
+        sink.sink_drain((*c).snk)
+        let crc: u32 = sink.sink_crc((*c).snk)
+        let nb: u64 = sink.sink_bytes((*c).snk)
+        let np: u64 = (*(*c).ma).n_played
+        let nm: u64 = (*(*c).ma).n_missing
+        let ncu: u64 = (*(*c).ma).n_culled
+        let ns: u64 = (*c).n_snd
+        let npk: u64 = (*c).n_snd_pkt
+        cl_env.say(f"mcplay: audio bytes={nb} crc={crc} sounds={ns} packets={npk} played={np} missing={nm} culled={ncu}\n")
+        let es: engine.Stats = engine.engine_stats((*c).eng)
+        let pl100: i64 = (es.peak_hold_left * 100.0) as i64
+        let pr100: i64 = (es.peak_hold_right * 100.0) as i64
+        cl_env.say(f"mcplay: audio_stats started={es.started} stolen={es.stolen} dropped={es.dropped} cmd_dropped={es.commands_dropped} underruns={es.stream_underruns} peak_l100={pl100} peak_r100={pr100} ambient={(*c).n_amb} probe={(*c).probe_i}\n")
+        sink.sink_close((*c).snk)
+    }
+}

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_health.fi -- health, death screen and combat feedback.
+
+import input.raw
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_window
+import mc.mc_combat_fx
+import mc.mc_death_ui
+import mc.mc_health
+import mc.mc_health_ui
+import mc.mc_hud_play
+import mc.mc_pause
+import mc.mc_raster
+import mc.mc_snd_events
+
+export { on_health, log_combat_hud, on_combat_fx, death_screen_ready, death_grab_sync, draw_death_screen }
+
+fn health_sig(h: *mut mc_health.Health) -> u64 {
+    unsafe { return (*h).n_updates + (*h).n_deaths * 1000 as u64 + (*h).n_alive * 1000000 as u64 + (mc_health.health_message_len(h) as u64) * 1000000000 as u64 }
+}
+
+fn on_health(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let h: *mut mc_health.Health = &(*c).health
+        let before: u64 = health_sig(h)
+        let hp0: i32 = (*h).hp
+        let dead0: bool = (*h).dead
+        mc_health.health_on_packet(h, &(*c).chat_net, &(*c).cl, id, cl_env.now_ms())
+        if (*c).aud && ((*h).hp < hp0 || (*h).dead != dead0) && hp0 > 0 {
+            mc_snd_events.sev_hurt((*c).ma, &(*c).sev, 16, (*c).cl.ver.protocol, (*h).dead, (*c).pl.x, (*c).pl.y, (*c).pl.z)
+        }
+        if health_sig(h) == before || !cl_env.env_flag("MCPLAY_HEALTH_LOG", false) { return }
+        let msg: str = str { p: mc_health.health_message_ptr(h) as *u8, n: mc_health.health_message_len(h) }
+        cl_env.say(f"mcplay: health hp={(*h).hp} food={(*h).food} dead={(*h).dead} deaths={(*h).n_deaths} alive={(*h).n_alive} respawn_sent={(*h).n_respawn_sent} msg={msg}\n")
+    }
+}
+
+fn log_combat_hud(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).combat_log { return }
+        let sig: i32 = mc_combat_fx.cfx_hud_sig(&(*c).cfx)
+        if sig == (*c).hud_sig { return }
+        (*c).hud_sig = sig
+        cl_env.say(f"mcplay: combat hud tint_frames={(*c).cfx.n_tint_frames} offhand_frames={(*c).cfx.n_offhand_frames} use_max={(*c).cfx.use_max}\n")
+    }
+}
+
+fn on_combat_fx(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let fx: *mut mc_combat_fx.CombatFx = &(*c).cfx
+        let before: u64 = (*fx).n_hurts + (*fx).n_knocks
+        mc_combat_fx.cfx_on_packet(fx, &(*c).cl, (*c).fx.own, id, cl_env.now_ms())
+        if (*fx).n_hurts + (*fx).n_knocks == before || !(*c).combat_log { return }
+        cl_env.say(f"mcplay: combat fx hurts={(*fx).n_hurts} hits={(*fx).n_hits} self_hurts={(*fx).n_self_hurts} knocks={(*fx).n_knocks}\n")
+    }
+}
+
+fn death_screen_ready(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { return (*c).health.dead && mc_hud_play.hp_vanilla(&(*c).hudp) && mc_pause.pause_ready((*c).protocol) }
+}
+
+fn death_grab_sync(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if death_screen_ready(c) {
+            if (*c).grab {
+                (*c).death_regrab = true
+                cl_window.grab_mouse(c, false)
+            }
+        } else if (*c).death_regrab && !(*c).health.dead {
+            (*c).death_regrab = false
+            cl_window.grab_mouse(c, true)
+        }
+    }
+}
+
+fn draw_death_screen(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    unsafe {
+        if !(*c).health.dead {
+            mc_pause.pause_death_reset()
+            return
+        }
+        if !death_screen_ready(c) {
+            mc_health_ui.health_ui_draw_death(&(*c).health, r, s)
+            return
+        }
+        let h: *mut mc_health.Health = &(*c).health
+        let now: u64 = cl_env.now_ms()
+        let a: i32 = mc_pause.pause_death_frame(r, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, raw.mouse_pressed(&(*c).rw, raw.MB_LEFT), now, (*c).hudp.view.hardcore, mc_health.health_message_ptr(h), mc_health.health_message_len(h), 0, now - (*h).died_ms)
+        if a == mc_death_ui.DA_RESPAWN { mc_health.health_respawn(h, &(*c).cl, now) }
+        if a == mc_death_ui.DA_TITLE {
+            (*c).end_kind = cl_ctx.END_DISCONNECT
+            (*c).closed = true
+        }
+    }
+}

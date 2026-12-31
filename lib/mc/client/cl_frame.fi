@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_frame.fi -- one picture on the CPU, and what all back ends share.
+
+import gpu.gl_scene
+import gpu.glwindow
+import std.math
+import window.window
+import mc.client.cl_ctx
+import mc.client.cl_dig
+import mc.client.cl_ents
+import mc.client.cl_env
+import mc.client.cl_frame_gl
+import mc.client.cl_frame_vk
+import mc.client.cl_hud
+import mc.client.cl_inv_view
+import mc.client.cl_light
+import mc.client.cl_shot
+import mc.client.cl_stream
+import mc.mc_backend
+import mc.mc_biome_fog
+import mc.mc_hud
+import mc.mc_input
+import mc.mc_model_pick
+import mc.mc_present
+import mc.mc_prof
+import mc.mc_raster
+import mc.mc_render_world
+import mc.mc_sky
+import mc.mc_stream
+import mc.mc_water_fog
+import mc.mc_weather_fx
+import mc.mc_world_view
+import mc.vk_mc
+
+export { SEL_E, SEL_PX, sel_box, view_fog, fog_clear, draw_frame, present }
+
+const SEL_E: f64 = 0.05 // maximum thickness of the selection box edges on the GL / Vulkan back ends
+const SEL_PX: f64 = 1.0 // wanted thickness of those edges on screen in pixels (CPU lines are 1 px)
+
+// World box of the current pick: model bounds when pack models are on (mc_model_pick), else the unit cube of the block.
+fn sel_box(c: *mut cl_ctx.Ctx) -> mc_model_pick.MpBox {
+    unsafe {
+        var b: mc_model_pick.MpBox = mc_model_pick.MpBox { x0: (*c).pk.x as f64, y0: (*c).pk.y as f64, z0: (*c).pk.z as f64,
+            x1: ((*c).pk.x as f64) + 1.0, y1: ((*c).pk.y as f64) + 1.0, z1: ((*c).pk.z as f64) + 1.0 }
+        if (*c).models_on { mc_model_pick.mp_pick_box(&(*c).ms, &(*c).pk, &b) }
+        return b
+    }
+}
+
+fn camera_water_fog_rgb(c: *mut cl_ctx.Ctx) -> u32 {
+    unsafe {
+        var v: mc_world_view.WorldView = mc_world_view.view_new(&(*c).world, (*c).dim.min_y)
+        let bid: i32 = mc_world_view.view_biome(&v, math.floor((*c).cam.x) as i32, math.floor((*c).cam.y) as i32, math.floor((*c).cam.z) as i32)
+        return mc_water_fog.wfc_step(&(*c).wfc, mc_biome_fog.bfog_color(bid), cl_env.now_ms())
+    }
+}
+
+fn view_fog(c: *mut cl_ctx.Ctx, start: f64, end: f64, r: u32, g: u32, b: u32) -> mc_water_fog.ViewFog {
+    var water_rgb: u32 = mc_biome_fog.BFOG_DEFAULT
+    unsafe { if (*c).hudp.air.under { water_rgb = camera_water_fog_rgb(c) } }
+    unsafe { return mc_water_fog.wfog_view((*c).hudp.air.under, (*c).hudp.air.vision, (*c).sky.daylight, start, end, r, g, b, water_rgb) }
+}
+
+fn fog_clear(vf: *mut mc_water_fog.ViewFog, dflt: u32) -> u32 {
+    unsafe { if !(*vf).under { return dflt } }
+    unsafe { return (255 as u32 << 24 as u32) | ((*vf).b << 16 as u32) | ((*vf).g << 8 as u32) | (*vf).r }
+}
+
+fn draw_frame(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).vk {
+            cl_frame_vk.draw_frame_vk(c)
+            return
+        }
+        if (*c).gl {
+            cl_frame_gl.draw_frame_gl(c)
+            return
+        }
+        let r: *mut mc_raster.Raster = &(*c).g.r
+        let view: f64 = cl_stream.far_view(c) as f64
+        let fog_start: f64 = view * 16.0 * 0.5
+        let fog_end: f64 = view * 16.0 + 8.0
+        var vf: mc_water_fog.ViewFog = view_fog(c, fog_start, fog_end, (*c).sky.fr as u32, (*c).sky.fg as u32, (*c).sky.fb as u32)
+        mc_raster.raster_set_fog(r, true, fog_start, fog_end, cl_ctx.FOG_R, cl_ctx.FOG_G, cl_ctx.FOG_B)
+        let clear: u32 = fog_clear(&vf, (255 as u32 << 24 as u32) | (cl_ctx.FOG_B << 16 as u32) | (cl_ctx.FOG_G << 8 as u32) | cl_ctx.FOG_R)
+        mc_raster.backend_begin(r, &(*c).cam, clear)
+        if !vf.under { mc_sky.sky_draw(&(*c).sky, r) }
+        mc_raster.raster_set_fog(r, true, vf.start, vf.end, vf.r, vf.g, vf.b)
+        if (*c).light {
+            var be: mc_backend.Backend = mc_backend.backend_cpu(r)
+            mc_render_world.wr_set_daylight(&be, cl_light.light_day(c))
+        }
+        if (*c).have_pos {
+            if (*c).stream_on {
+                var sbe: mc_backend.Backend = mc_backend.backend_cpu(r)
+                let ts0: u64 = cl_env.now_ns()
+                let tc: u64 = mc_stream.stream_frame(&(*c).stm, &(*c).world, &sbe, &(*c).cam)
+                cl_stream.stream_time(c, cl_env.now_ns() - ts0)
+            } else {
+                let ts0: u64 = cl_env.now_ns()
+                mc_render_world.wr_render(&(*c).g.wr, &(*c).world, r, &(*c).cam, 0 - 1)
+                cl_stream.stream_time(c, cl_env.now_ns() - ts0)
+            }
+        }
+        var ebe: mc_backend.Backend = mc_backend.backend_cpu(r)
+        cl_ents.ents_draw(c, &ebe)
+        if !(*c).light { mc_sky.sky_tint_frame(&(*c).sky, r) }
+        if (*c).hit {
+            if (*c).models_on {
+                mc_model_pick.mp_draw_box(r, &(*c).ms, &(*c).pk, cl_ctx.BOX_RGBA)
+            } else {
+                mc_input.input_draw_box(r, (*c).pk.x, (*c).pk.y, (*c).pk.z, cl_ctx.BOX_RGBA)
+            }
+        }
+        if cl_ents.hand_draw_pass(c, &ebe) && !(*c).light { mc_sky.sky_tint_frame(&(*c).sky, r) }
+        var d: mc_hud.HudDebug = mc_hud.hud_debug_new()
+        d.fps = (*c).fps
+        d.x = (*c).pl.x
+        d.y = (*c).pl.y
+        d.z = (*c).pl.z
+        d.yaw = (*c).pl.yaw
+        d.pitch = (*c).pl.pitch
+        d.has_block = (*c).hit
+        if (*c).hit {
+            d.bx = (*c).pk.x
+            d.by = (*c).pk.y
+            d.bz = (*c).pk.z
+            d.id = (*c).pk.id
+            d.nx = (*c).pk.nx
+            d.ny = (*c).pk.ny
+            d.nz = (*c).pk.nz
+        }
+        mc_weather_fx.weather_fx_draw(r, mc_hud.hud_scale((*c).w, (*c).h), &(*c).weather, cl_env.now_ms())
+        cl_dig.draw_cracks(c, r)
+        cl_hud.hud_base(c, r, &d)
+        cl_inv_view.draw_inventory(c, r)
+    }
+}
+
+fn present(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_shot.shot_take(c)
+        if (*c).vk {
+            if vk_mc.vkbe_sc_on(&(*c).vbk) { return } // swapchain: end() already presented
+            // read back (RGBA, row 0 = top, waits for the newest frame) -> X11 image
+            let px: u64 = (*c).be.present((*c).be.obj)
+            if px != 0 as u64 {
+                mc_present.rgba_to_bgrx(px, (*c).bg, ((*c).w as usize) * ((*c).h as usize))
+                window.image((*c).wp, (*c).bg, (*c).w as usize, (*c).h as usize, 0, 0)
+            }
+            window.present((*c).wp)
+            return
+        }
+        if (*c).gl {
+            gl_scene.scene_present_window(&(*c).gsc, &(*c).sh, (*c).w, (*c).h)
+            let ps0: u64 = cl_env.now_ns()
+            glwindow.swap(&(*c).gw)
+            mc_prof.prof_add(mc_prof.PH_PRESENT_SWAP, cl_env.now_ns() - ps0)
+            return
+        }
+        mc_present.rgba_to_bgrx((*c).g.r.color, (*c).bg, ((*c).w as usize) * ((*c).h as usize))
+        window.image((*c).wp, (*c).bg, (*c).w as usize, (*c).h as usize, 0, 0)
+        window.present((*c).wp)
+    }
+}

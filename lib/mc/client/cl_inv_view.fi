@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_inv_view.fi -- the inventory panel.
+
+import input.raw
+import std.bytes
+import std.env
+import std.io
+import std.rt
+import mc.client.cl_chat
+import mc.client.cl_cont_view
+import mc.client.cl_creative
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_health
+import mc.client.cl_hud
+import mc.client.cl_options
+import mc.mc_chat_ui
+import mc.mc_client
+import mc.mc_combat_ui
+import mc.mc_dig_progress
+import mc.mc_health_ui
+import mc.mc_hud
+import mc.mc_hud_play
+import mc.mc_hud_text
+import mc.mc_inv
+import mc.mc_inv_player
+import mc.mc_inv_tooltip
+import mc.mc_inv_ui
+import mc.mc_offhand_ui
+import mc.mc_pause
+import mc.mc_raster
+import mc.mc_registry
+
+export { dump_raw_inv, draw_inventory, draw_slot_tooltip, draw_item_tooltip, draw_inv_player, give_items }
+
+// MCPLAY_RAW_INV=1: one `rawinv <items|slot> <protocol> <hex of the packet body>` line per Window Items / Set Slot packet (test fixtures
+// from a real server, see tests/2960_mc_inv_real.fi)
+fn dump_raw_inv(tag: str, protocol: i32, b: *mut bytes.Bytes) {
+    if !cl_env.env_flag("MCPLAY_RAW_INV", false) { return }
+    var o: rt.Buf = rt.buf_new()
+    var i: usize = bytes.bytes_pos(b)
+    let n: usize = bytes.bytes_len(b)
+    while i < n {
+        rt.buf_push_hex_u64(&o, bytes.bytes_at(b, i) as u64, 2)
+        i = i + 1
+    }
+    io.fmt_print(f"rawinv {tag} {protocol} ")
+    io.print_bytes(rt.buf_ptr(&o), rt.buf_len(&o))
+    io.fmt_print(f"\n")
+    rt.buf_free(&o)
+}
+
+fn draw_inventory(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    draw_inventory_body(c, r)
+    if mc_pause.pause_active() { cl_options.pause_tick(c, r) }
+}
+
+fn draw_slot_tooltip(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32, k: i32) {
+    unsafe {
+        if k < 0 || mc_inv.inv_cursor_item(&(*c).inv) >= 0 { return }
+        let item: i32 = mc_inv.inv_item(&(*c).inv, k)
+        if item < 0 || mc_inv.inv_count(&(*c).inv, k) <= 0 { return }
+        draw_item_tooltip(c, r, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, s, item, k)
+    }
+}
+
+fn draw_item_tooltip(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, mx: i32, my: i32, s: i32, item: i32, slot: i32) {
+    unsafe {
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&(*c).reg, item, &n)
+        var rp: u64 = 0
+        var rn: usize = 0
+        if slot >= 0 { mc_inv.inv_slot_meta(&(*c).inv, slot, &rp, &rn) }
+        var en: usize = 0
+        let ep: u64 = mc_client.client_enchant_names(&(*c).cl, &en)
+        mc_inv_tooltip.tip_draw_item(r, mx, my, s, rp, rn, p, n, (*c).cl.ver.protocol, ep, en)
+    }
+}
+
+fn draw_inv_player(c: *mut cl_ctx.Ctx, v: *mut mc_inv_player.InvView, r: *mut mc_raster.Raster, s: i32, px: i32, py: i32) {
+    unsafe {
+        if !(*c).ipl_on { return }
+        mc_inv_player.ip_ensure_default(&(*c).ipl, 0 as u64, 0 as u64)
+        var t: f64 = 0.0
+        if !(*c).ipl_freeze { t = (cl_env.now_ms() as f64) * 0.001 }
+        mc_inv_player.ip_draw(&(*c).ipl, r, v, s, px, py, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, t)
+    }
+}
+
+fn draw_player_panel(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    unsafe {
+        let px: i32 = cl_hud.player_px(c, s)
+        let py: i32 = cl_hud.player_py(c, s)
+        let mx: i32 = raw.mouse_x(&(*c).rw) as i32
+        let my: i32 = raw.mouse_y(&(*c).rw) as i32
+        mc_inv_ui.iui_draw_bg(&(*c).iui, r, px, py, s)
+        var pv: mc_inv_player.InvView = mc_inv_player.view_inventory()
+        draw_inv_player(c, &pv, r, s, px, py)
+        let hover: i32 = mc_inv_ui.iui_slot_at(px, py, s, mx, my)
+        var ws: i32 = 0
+        while ws < 46 {
+            var x: i32 = 0
+            var y: i32 = 0
+            mc_inv_ui.iui_slot_xy(ws, &x, &y)
+            let gx: i32 = px + x * s
+            let gy: i32 = py + y * s
+            if mc_inv.inv_item(&(*c).inv, ws) < 0 || mc_inv.inv_count(&(*c).inv, ws) <= 0 { mc_inv_ui.iui_draw_hint(&(*c).iui, r, ws, gx, gy, s) }
+            cl_hud.draw_win_slot(c, r, s, gx, gy, ws, ws)
+            if ws == hover { mc_hud.hud_rect(r, gx, gy, 16 * s, 16 * s, 0x80FFFFFF as u32) }
+            ws = ws + 1
+        }
+        cl_hud.draw_cursor_stack(c, r, s, mx, my)
+        draw_slot_tooltip(c, r, s, hover)
+    }
+}
+
+fn draw_inventory_body(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
+        let vanilla: bool = mc_hud_play.hp_vanilla(&(*c).hudp)
+        mc_hud_play.hp_draw_underwater(&(*c).hudp, r, (*c).cam.yaw, (*c).cam.pitch, (*c).sky.daylight)
+        if vanilla {
+            cl_health.draw_death_screen(c, r, s)
+        } else {
+            mc_health_ui.health_ui_draw(&(*c).health, r, s)
+        }
+        mc_hud_play.hp_draw_overlay(&(*c).hudp, r, s, cl_env.now_ms())
+        if !mc_hud_play.hp_hidden(&(*c).hudp) {
+            cl_chat.draw_tab_list(c, r, s)
+            mc_chat_ui.chat_ui_draw(&(*c).chat, &(*c).chat_ui, r, s, cl_env.now_ms())
+        }
+        mc_combat_ui.combat_ui_draw(&(*c).cfx, r, s, cl_env.now_ms())
+        cl_health.log_combat_hud(c)
+        var bx: i32 = ((*r).w - 181 * s) / 2
+        var by: i32 = (*r).h - 23 * s
+        if vanilla {
+            bx = mc_hud_play.hp_hotbar_x(&(*c).hudp, r, s)
+            by = mc_hud_play.hp_hotbar_y(&(*c).hudp, r, s)
+        }
+        let off_item: i32 = mc_inv.inv_item(&(*c).inv, mc_offhand_ui.OFFHAND_SLOT)
+        if off_item >= 0 {
+            (*c).cfx.n_offhand_frames = (*c).cfx.n_offhand_frames + 1 as u64
+            cl_hud.arm_slot(c, mc_offhand_ui.OFFHAND_SLOT)
+            if mc_hud_play.hp_draw_offhand(&(*c).hudp, r, s) {
+                cl_hud.draw_slot_label(c, r, mc_hud_play.hp_offhand_item_x(r, s) - 2 * s, mc_hud_play.hp_offhand_item_y(r, s) - 2 * s, s, off_item, mc_inv.inv_count(&(*c).inv, mc_offhand_ui.OFFHAND_SLOT))
+            } else {
+                mc_offhand_ui.offhand_ui_draw(r, s)
+                cl_hud.draw_slot_label(c, r, mc_offhand_ui.offhand_cell_x(r, s) + s, mc_offhand_ui.offhand_cell_y(r, s) + s, s, off_item, mc_inv.inv_count(&(*c).inv, mc_offhand_ui.OFFHAND_SLOT))
+            }
+        }
+        var k: i32 = 0
+        while k < 9 && !mc_hud_play.hp_hidden(&(*c).hudp) {
+            cl_hud.arm_slot(c, mc_inv.INV_HOTBAR0 + k)
+            cl_hud.draw_slot_label(c, r, bx + k * 20 * s + s, by + s, s, mc_inv.inv_hotbar_item(&(*c).inv, k), mc_inv.inv_hotbar_count(&(*c).inv, k))
+            k = k + 1
+        }
+        if (*c).digging && (*c).dig_total > 0 {
+            let frac: f64 = mc_dig_progress.dp_fraction(&(*c).dp)
+            let done: i32 = (frac * ((*c).dig_total as f64)) as i32
+            let w: i32 = 40 * s
+            let x0: i32 = ((*r).w - w) / 2
+            let y0: i32 = (*r).h / 2 + 12 * s
+            mc_hud.hud_rect(r, x0 - s, y0 - s, w + 2 * s, 4 * s, 0x90000000 as u32)
+            mc_hud.hud_rect(r, x0, y0, (w * done) / (*c).dig_total, 2 * s, 0xFFFFFFFF as u32)
+        }
+        if !(*c).show_inv { return }
+        if cl_cont_view.ui_cont_open(c) {
+            cl_cont_view.draw_container(c, r)
+            return
+        }
+        if cl_creative.cr_active(c) {
+            cl_creative.draw_creative(c, r, s)
+            return
+        }
+        if mc_inv_ui.iui_ok(&(*c).iui) {
+            draw_player_panel(c, r, s)
+            return
+        }
+        let pw: i32 = 9 * 20 * s + 8 * s
+        let ph: i32 = 5 * 20 * s + 20 * s
+        let px: i32 = ((*r).w - pw) / 2
+        let py: i32 = ((*r).h - ph) / 2
+        mc_hud.hud_rect(r, px, py, pw, ph, 0xC8000000 as u32)
+        mc_hud_text.htext(r, px + 4 * s, py + 3 * s, s, 0xFFFFFFFF as u32, 0xFF3F3F3F as u32, "Inventory")
+        var row: i32 = 0
+        while row < 4 {
+            var col: i32 = 0
+            while col < 9 {
+                var slot: i32 = mc_inv.INV_MAIN0 + row * 9 + col
+                var gy: i32 = py + 14 * s + row * 20 * s
+                if row == 3 {
+                    slot = mc_inv.INV_HOTBAR0 + col
+                    gy = gy + 4 * s
+                }
+                let gx: i32 = px + 4 * s + col * 20 * s
+                mc_hud.hud_rect(r, gx, gy, 19 * s, 19 * s, 0x60808080 as u32)
+                cl_hud.arm_slot(c, slot)
+                cl_hud.draw_slot_label(c, r, gx - s, gy - s, s, mc_inv.inv_item(&(*c).inv, slot), mc_inv.inv_count(&(*c).inv, slot))
+                col = col + 1
+            }
+            row = row + 1
+        }
+        // the carried stack follows the mouse
+        cl_hud.arm_cursor(c)
+        cl_hud.draw_slot_label(c, r, (raw.mouse_x(&(*c).rw) as i32) - 8 * s, (raw.mouse_y(&(*c).rw) as i32) - 8 * s, s, mc_inv.inv_cursor_item(&(*c).inv), mc_inv.inv_cursor_count(&(*c).inv))
+    }
+}
+
+// Creative: MCPLAY_GIVE="stone:64,diamond_pickaxe:1" fills the hotbar from slot 1 (Set Creative Slot; the server does not echo it).
+fn give_items(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).give_done { return }
+        if (*c).inv.n_updates == 0 as u32 { return } // wait for the server's first Window Items (newer servers send it later than the position)
+        (*c).give_done = true
+        if !(*c).creative { return }
+        if !env.has("MCPLAY_GIVE") { return }
+        let g: str = env.get("MCPLAY_GIVE")
+        var i: usize = 0
+        var slot: i32 = 0
+        while i < g.n && slot < 9 {
+            var j: usize = i
+            while j < g.n && rt.ld8(g.p as u64, j) != 58 as u8 && rt.ld8(g.p as u64, j) != 44 as u8 { j = j + 1 }
+            let item: i32 = mc_registry.reg_item_by_name(&(*c).reg, g.p as u64 + i as u64, j - i)
+            var cnt: i32 = 1
+            var e: usize = j
+            if j < g.n && rt.ld8(g.p as u64, j) == 58 as u8 {
+                e = j + 1
+                var v: i32 = 0
+                while e < g.n && rt.ld8(g.p as u64, e) >= 48 as u8 && rt.ld8(g.p as u64, e) <= 57 as u8 {
+                    v = v * 10 + ((rt.ld8(g.p as u64, e) - 48 as u8) as i32)
+                    e = e + 1
+                }
+                if v > 0 { cnt = v }
+            }
+            if item >= 0 {
+                mc_inv.inv_send_creative(&(*c).cl, mc_inv.INV_HOTBAR0 + slot, item, cnt)
+                mc_inv.inv_set(&(*c).inv, mc_inv.INV_HOTBAR0 + slot, item, cnt)
+                slot = slot + 1
+            }
+            i = e
+            while i < g.n && rt.ld8(g.p as u64, i) == 44 as u8 { i = i + 1 }
+        }
+        cl_env.say(f"mcplay: gave {slot} items\n")
+    }
+}

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_light.fi -- vertex light, daylight and weather.
+
+import std.bytes
+import std.math
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_stream
+import mc.mc_client
+import mc.mc_dimension
+import mc.mc_entity_draw
+import mc.mc_input
+import mc.mc_lightning
+import mc.mc_precip
+import mc.mc_registry
+import mc.mc_render_world
+import mc.mc_sky
+import mc.mc_skylight
+import mc.mc_snowfall
+import mc.mc_splash
+import mc.mc_stream
+import mc.mc_weather
+import mc.mc_weather_snd
+import mc.mc_wlight
+import mc.mc_world
+
+export { on_time, light_setup, light_region_tick, light_day, sky_apply, weather_tick, on_weather }
+
+// update_time: i64 world age, i64 time of day (negative = daylight cycle off, |value| is the fixed time).
+fn on_time(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let b: *mut bytes.Bytes = mc_client.client_body(&(*c).cl)
+        let age: i64 = bytes.get_i64(b) catch 0
+        let tm: i64 = bytes.get_i64(b) catch 0
+        if tm < 0 {
+            (*c).day_fixed = true
+            (*c).day_time = 0 - tm
+        } else {
+            (*c).day_fixed = false
+            (*c).day_time = tm
+        }
+        (*c).n_time = (*c).n_time + 1 as u64
+        sky_apply(c)
+    }
+}
+
+// Vertex light: the lit mesher needs the filter/emit tables of the registry; Chunk.light supplies the server light of every column,
+// the region volume (light_region_tick) makes edits repair the light incrementally.
+fn light_setup(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        mc_wlight.wl_free(&(*c).wl)
+        (*c).wl = mc_wlight.wl_new((*c).dim.min_y, mc_dimension.dim_sections(&(*c).dim) as i32)
+        var reg: mc_registry.Registry = (*c).cl.ver.registry_of()
+        if mc_registry.registry_ok(&reg) { mc_wlight.wl_set_tables_registry(&(*c).wl, &reg) }
+        mc_render_world.wr_set_light(&(*c).g.wr, ((&(*c).wl) as *mut mc_wlight.WorldLight) as u64)
+        if (*c).stream_on && (*c).stm_live { mc_stream.stream_set_light(&(*c).stm, true, ((&(*c).wl) as *mut mc_wlight.WorldLight) as u64) }
+    }
+}
+
+// Once enough columns arrived: a 5x5 column region that FOLLOWS the player (hysteresis 1 column, server light wins) so that block
+// edits repair the light incrementally; memory stays bounded however far the player walks. A move dirties the cached sections of
+// the old and the new region (mc_render_world.wr_region_follow).
+fn light_region_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).light || !(*c).have_pos { return }
+        if !(*c).region_done && (*c).n_chunks < 25 as u64 { return }
+        let cx: i32 = mc_world.block_to_chunk(math.floor((*c).pl.x) as i32)
+        let cz: i32 = mc_world.block_to_chunk(math.floor((*c).pl.z) as i32)
+        var r: i32 = 0
+        if (*c).stream_on {
+            r = cl_stream.stream_region_follow(c, cx, cz)
+        } else {
+            r = mc_render_world.wr_region_follow(&(*c).g.wr, &(*c).world, cx, cz, 5, 5, 1, true)
+        }
+        if r != 0 { (*c).region_done = true }
+        if r == 1 { (*c).n_region_moves = (*c).n_region_moves + 1 as u64 }
+    }
+}
+
+static mut VLIGHT: i32 = 0 - 1
+
+fn light_day(c: *mut cl_ctx.Ctx) -> i32 {
+    unsafe {
+        if VLIGHT < 0 {
+            VLIGHT = 0
+            if cl_env.env_flag("MCPLAY_VLIGHT", true) { VLIGHT = 1 }
+        }
+        if VLIGHT == 0 { return (*c).sky.daylight }
+        let rain: i32 = mc_weather.weather_rain_milli(&(*c).weather) * 256 / 1000
+        let thunder: i32 = mc_weather.weather_thunder_milli(&(*c).weather) * 256 / 1000
+        return mc_skylight.skylight_vanilla_day((*c).day_time, rain, thunder)
+    }
+}
+
+fn sky_apply(c: *mut cl_ctx.Ctx) {
+    unsafe { mc_sky.sky_set_time(&(*c).sky, (*c).day_time, mc_weather.weather_sky_rain(&(*c).weather)) }
+    unsafe { mc_sky.sky_set_thunder(&(*c).sky, mc_weather.weather_thunder_milli(&(*c).weather)) }
+    unsafe { mc_sky.sky_set_flash(&(*c).sky, mc_lightning.lightning_flash_milli(&(*c).lightning, cl_env.now_ms())) }
+}
+
+fn weather_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).have_pos { return }
+        let t: u64 = cl_env.now_ms()
+        if mc_weather.weather_active(&(*c).weather) {
+            mc_precip.precip_update(&(*c).precip, &(*c).world, &(*c).reg, (*c).dim.min_y, (*c).pl.x, (*c).pl.y + mc_input.player_eye(&(*c).pl), (*c).pl.z, t)
+            mc_weather.weather_set_local(&(*c).weather, (*c).precip.kind, (*c).precip.exposure)
+        }
+        mc_splash.splash_update(&(*c).splash, &(*c).precip, &(*c).world, &(*c).reg, (*c).dim.min_y, (*c).pl.x, (*c).pl.y + mc_input.player_eye(&(*c).pl), (*c).pl.z,
+            mc_weather.weather_rain_milli(&(*c).weather), (*c).precip.kind, t)
+        mc_snowfall.snowfall_update(&(*c).snowfall, &(*c).precip, &(*c).world, &(*c).reg, (*c).dim.min_y, (*c).pl.x, (*c).pl.y + mc_input.player_eye(&(*c).pl), (*c).pl.z,
+            mc_weather.weather_rain_milli(&(*c).weather), (*c).precip.kind, t)
+        if t / 1000 as u64 != (*c).snow_log_s && cl_env.env_flag("MCPLAY_SNOW_LOG", false) {
+            (*c).snow_log_s = t / 1000 as u64
+            cl_env.say(f"mcplay: snowlog kind={(*c).precip.kind} rain={mc_weather.weather_rain_milli(&(*c).weather)} live={mc_snowfall.snowfall_live(&(*c).snowfall, t)} spawned={(*c).snowfall.n_spawned}\n")
+        }
+        let nb: usize = mc_lightning.lightning_poll(&(*c).lightning, &(*c).ents, &(*c).reg, t)
+        mc_entity_draw.entlist_set_bolt_type(&(*c).entl, (*c).lightning.bolt_type)
+        if nb > 0 && cl_env.env_flag("MCPLAY_WEATHER_LOG", false) {
+            cl_env.say(f"mcplay: lightning new={nb} total={(*c).lightning.n_bolts}\n")
+        }
+        if !(*c).aud { return }
+        var i: usize = 0
+        while i < nb {
+            mc_weather_snd.wsnd_bolt((*c).ma, &(*c).wsnd, (*c).lightning.nx[i], (*c).lightning.ny[i], (*c).lightning.nz[i])
+            i = i + 1
+        }
+        mc_weather_snd.wsnd_tick((*c).ma, &(*c).wsnd, &(*c).weather, &(*c).precip, 0.05)
+    }
+}
+
+fn on_weather(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if !mc_weather.weather_on_packet(&(*c).weather, &(*c).cl, id) { return }
+        if (*c).n_time > 0 as u64 { sky_apply(c) }
+        if cl_env.env_flag("MCPLAY_WEATHER_LOG", false) {
+            let w: *mut mc_weather.Weather = &(*c).weather
+            cl_env.say(f"mcplay: weather raining={(*w).raining} rain={(*w).rain} thunder={(*w).thunder} kind={(*w).kind} exposure={(*w).exposure} events={(*w).n_events}\n")
+        }
+    }
+}

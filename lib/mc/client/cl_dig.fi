@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_dig.fi -- breaking blocks: time, prediction, crack picture, dig bot.
+
+import std.fs
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_frame
+import mc.client.cl_stream
+import mc.mc_audio
+import mc.mc_crack
+import mc.mc_crack_view
+import mc.mc_dig
+import mc.mc_dig_bot
+import mc.mc_dig_progress
+import mc.mc_effect
+import mc.mc_game_mode
+import mc.mc_hud_play
+import mc.mc_inv
+import mc.mc_model_pick
+import mc.mc_play
+import mc.mc_raster
+import mc.mc_registry
+
+export { dig_bot_tick, instant_break, may_break, draw_cracks, break_local, dig_damage_now, dig_time_ms }
+
+fn dig_bot_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).bot.on || !(*c).have_pos { return }
+        let go: bool = (*c).bot_go.length() == 0 || fs.exists((*c).bot_go)
+        let act: i32 = mc_dig_bot.digbot_step(&(*c).bot, cl_env.now_ms(), go)
+        if act == mc_dig_bot.DIGBOT_NONE { return }
+        var status: i32 = mc_play.DIG_START
+        if act == mc_dig_bot.DIGBOT_CANCEL { status = mc_play.DIG_CANCEL }
+        (*c).seq = (*c).seq + 1
+        let ok: bool = mc_play.send_dig(&(*c).cl, status, (*c).bot.x, (*c).bot.y, (*c).bot.z, 1, (*c).seq)
+        cl_env.say(f"mcplay: dig_bot action={act} sent={ok}\n")
+    }
+}
+
+fn instant_break(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { if (*c).creative_fixed { return (*c).creative } }
+    unsafe { return mc_game_mode.gm_instant_break((*c).health.mode, (*c).creative) }
+}
+
+fn may_break(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { return (*c).creative_fixed || mc_game_mode.gm_may_break((*c).health.mode) }
+}
+
+fn draw_cracks(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        if !(*c).crk_on || !(*c).have_pos { return }
+        if !(*c).crk_tried {
+            (*c).crk_tried = true
+            if !mc_crack.crack_tex_open(&(*c).crk, (*c).protocol) { cl_env.say(f"mcplay: crack textures unavailable\n") }
+        }
+        if !mc_crack.crack_tex_ok(&(*c).crk) { return }
+        let now: u64 = cl_env.now_ms()
+        if (*c).digging {
+            let st: i32 = mc_dig_progress.dp_stage(&(*c).dp)
+            var b: mc_crack.CrackBox = mc_crack_view.crackv_unit_box((*c).dig_x, (*c).dig_y, (*c).dig_z)
+            if (*c).hit && (*c).pk.x == (*c).dig_x && (*c).pk.y == (*c).dig_y && (*c).pk.z == (*c).dig_z && (*c).models_on {
+                var mb: mc_model_pick.MpBox = cl_frame.sel_box(c)
+                b = mc_crack.CrackBox { x0: mb.x0, y0: mb.y0, z0: mb.z0, x1: mb.x1, y1: mb.y1, z1: mb.z1 }
+            }
+            mc_crack_view.crackv_draw_block(r, &(*c).cam, &(*c).crk, &(*c).world, (*c).dim.min_y, &(*c).itb, (*c).dig_x, (*c).dig_y, (*c).dig_z, st, &b)
+            (*c).crk_own = (*c).crk_own + 1 as u64
+        }
+        let n: i32 = mc_crack_view.crackv_draw_anims(r, &(*c).cam, &(*c).crk, &(*c).cra, &(*c).world, (*c).dim.min_y, &(*c).itb, now)
+        (*c).crk_other = (*c).crk_other + (n as u64)
+    }
+}
+
+fn break_local(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32) {
+    unsafe {
+        if (*c).aud {
+            let old: i32 = mc_audio.mca_state_at(&(*c).world, (*c).dim.min_y, x, y, z)
+            if mc_audio.mca_block_sound((*c).ma, &(*c).reg, old, mc_audio.ACT_BREAK, x, y, z) != 0 as u32 { (*c).n_snd = (*c).n_snd + 1 as u64 }
+        }
+        cl_stream.mark_air(c, x, y, z, 0)
+        (*c).n_dig = (*c).n_dig + 1 as u64
+    }
+}
+
+// Break time in ms of the block state `state` with the item in hand (mc_dig): -1 unbreakable, 0 instant. Without a dig table for this
+// protocol (mc_dig_sel: 1.16.5 .. 1.20.2 and 1.21.1 .. 26.1 are generated) the fixed MCPLAY_DIG_MS is used.
+fn dig_damage_now(c: *mut cl_ctx.Ctx, state: i32) -> f64 {
+    unsafe {
+        let fixed: f64 = (mc_dig_progress.TICK_MS as f64) / ((*c).dig_ms as f64)
+        if !mc_dig.dig_ok(&(*c).dg) { return fixed }
+        let blk: i32 = mc_registry.reg_block_of_state(&(*c).reg, state)
+        if blk < 0 { return fixed }
+        let item: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+        let hard: i32 = mc_registry.reg_block_hardness_milli(&(*c).reg, blk)
+        let eff: i32 = mc_inv.inv_held_eff(&(*c).inv, (*c).pl.slot)
+        return mc_dig.dig_damage_fx(&(*c).dg, blk, hard, item, eff, mc_effect.fx_haste(&(*c).fx), mc_effect.fx_fatigue(&(*c).fx), (*c).pl.on_ground, mc_hud_play.hp_under_water(&(*c).hudp))
+    }
+}
+
+fn dig_time_ms(c: *mut cl_ctx.Ctx, state: i32) -> i32 {
+    unsafe {
+        if !mc_dig.dig_ok(&(*c).dg) { return cl_env.env_int("MCPLAY_DIG_MS", 700) }
+        let blk: i32 = mc_registry.reg_block_of_state(&(*c).reg, state)
+        if blk < 0 { return cl_env.env_int("MCPLAY_DIG_MS", 700) }
+        let item: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+        let hard: i32 = mc_registry.reg_block_hardness_milli(&(*c).reg, blk)
+        let eff: i32 = mc_inv.inv_held_eff(&(*c).inv, (*c).pl.slot)
+        let t: i32 = mc_dig.dig_ticks_fx(&(*c).dg, blk, hard, item, eff, mc_effect.fx_haste(&(*c).fx), mc_effect.fx_fatigue(&(*c).fx), (*c).pl.on_ground, mc_hud_play.hp_under_water(&(*c).hudp))
+        (*c).fx_ticks = t
+        (*c).fx_plain = mc_dig.dig_ticks(&(*c).dg, blk, hard, item, 0, (*c).pl.on_ground, mc_hud_play.hp_under_water(&(*c).hudp))
+        if t <= 0 { return t }
+        (*c).dig_total = t
+        return t * 50
+    }
+}

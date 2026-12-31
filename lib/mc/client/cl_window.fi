@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_window.fi -- window events, mouse capture, resize and global keys.
+
+import gpu.gl_mc
+import input.raw
+import std.rt
+import window.window
+import mc.client.cl_audio_setup
+import mc.client.cl_chat
+import mc.client.cl_creative
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_gfx
+import mc.client.cl_shot
+import mc.client.cl_stream
+import mc.client.cl_ui_input
+import mc.mc_audio
+import mc.mc_backend
+import mc.mc_camera
+import mc.mc_camera3p
+import mc.mc_chat_ui
+import mc.mc_creative
+import mc.mc_focus
+import mc.mc_hud_play
+import mc.mc_input
+import mc.mc_keybinds
+import mc.mc_packs
+import mc.mc_pause
+import mc.mc_raster
+import mc.mc_render_world
+import mc.vk_mc
+
+export { SC_F, SC_N, grab_mouse, pump, load_keybinds, keys_now, handle_window }
+
+const SC_ESC: u32 = 1
+const SC_F: u32 = 33
+const SC_N: u32 = 49
+const SC_F1: u32 = 59
+const SC_F3: u32 = 61
+const SC_F5: u32 = 63
+const SC_M: u32 = 50
+const SC_O: u32 = 24
+
+fn grab_mouse(c: *mut cl_ctx.Ctx, on: bool) {
+    unsafe {
+        if on {
+            (*c).grab = window.cursor_mode((*c).wp, window.CURSOR_CAPTURED)
+            if !(*c).grab { cl_env.say(f"mcplay: mouse grab refused\n") }
+        } else {
+            window.cursor_mode((*c).wp, window.CURSOR_NORMAL)
+            (*c).grab = false
+        }
+    }
+}
+
+fn focus_loss_apply(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).focus_lost { return }
+        (*c).focus_lost = false
+        cl_env.say(f"mcplay: window focus lost grab={(*c).grab} pause_active={mc_pause.pause_active()}\n")
+        let plan: u32 = mc_focus.focus_loss_plan((*c).grab, mc_pause.pause_active(), mc_pause.pause_ready((*c).protocol), (*c).chat.open, (*c).show_inv, (*c).health.dead)
+        if (plan & mc_focus.FL_RELEASE) != 0 as u32 { grab_mouse(c, false) }
+        if (plan & mc_focus.FL_PAUSE) != 0 as u32 {
+            mc_pause.pause_bind_keys(&(*c).kb)
+            mc_pause.pause_open()
+        }
+    }
+}
+
+// Own event pump (raw.raw_pump drops EV_CONFIGURE / EV_CLOSED): keys + mouse go to raw_feed, resize / close are noted, the captured
+// pointer's relative movement is accumulated until the next tick.
+fn pump(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        raw.raw_begin(&(*c).rw)
+        var k: u32 = window.next_event((*c).wp)
+        var guard: i32 = 0
+        while k != window.EV_NONE && guard < 20000 {
+            guard = guard + 1
+            if k == window.EV_CHAR {
+                mc_chat_ui.chat_ui_char(&(*c).chat, &(*c).chat_ui, window.ev_a((*c).wp), cl_chat.chat_allowed(c))
+                cl_ui_input.anvil_char(c, window.ev_a((*c).wp))
+                if cl_creative.cr_active(c) { mc_creative.cr_query_push(&(*c).cr, &(*c).reg, window.ev_a((*c).wp)) }
+            }
+            if k == window.EV_FOCUS && window.ev_a((*c).wp) == 0 as u32 {
+                (*c).focus_lost = true
+            }
+            if k == window.EV_CONFIGURE {
+                (*c).resized = true
+            } else if k == window.EV_CLOSED {
+                (*c).closed = true
+            } else {
+                raw.raw_feed(&(*c).rw, k, window.ev_a((*c).wp), window.ev_x((*c).wp), window.ev_y((*c).wp), window.ev_state((*c).wp))
+            }
+            k = window.next_event((*c).wp)
+        }
+        var d: [i64; 2] = [0; 2]
+        if window.cursor_delta((*c).wp, (&d[0]) as u64) {
+            (*c).tot_dx = (*c).tot_dx + (d[0] as f64)
+            (*c).tot_dy = (*c).tot_dy + (d[1] as f64)
+            if (*c).grab {
+                (*c).acc_dx = (*c).acc_dx + (d[0] as f64)
+                (*c).acc_dy = (*c).acc_dy + (d[1] as f64)
+            }
+        }
+        raw.raw_end(&(*c).rw)
+        cl_chat.chat_pump_end(c)
+    }
+}
+
+fn load_keybinds() -> mc_keybinds.Keybinds {
+    var kb: mc_keybinds.Keybinds = mc_keybinds.kb_new()
+    var path: rt.Buf = rt.buf_new()
+    if mc_keybinds.kb_default_path(&path) {
+        unsafe { mc_keybinds.kb_load(str { p: rt.buf_ptr(&path) as *u8, n: rt.buf_len(&path) }, &kb) }
+    }
+    rt.buf_free(&path)
+    return kb
+}
+
+fn keys_now(c: *mut cl_ctx.Ctx) -> u32 {
+    var m: u32 = 0 as u32
+    unsafe { if (*c).chat.open || (*c).health.dead { return m } }
+    if mc_pause.pause_active() { return m }
+    unsafe { if (*c).show_inv { return m } } // an open inventory / container panel takes the keys
+    if cl_env.env_flag("MCPLAY_FORCE_SNEAK", false) { m = m | mc_input.K_SNEAK }
+    unsafe { return m | mc_keybinds.kb_move_mask(&(*c).kb, &(*c).rw) }
+}
+
+fn gfx_resize(c: *mut cl_ctx.Ctx, w: i32, h: i32) {
+    unsafe {
+        cl_stream.stream_release(c)
+        if (*c).vk {
+            mc_render_world.wr_clear_b(&(*c).g.wr, &(*c).be)
+            let rok: bool = vk_mc.vkbe_resize(&(*c).vbk, w, h)
+            (*c).be = vk_mc.vkbe_backend(&(*c).vbk)
+        } else if (*c).gl {
+            mc_render_world.wr_clear_b(&(*c).g.wr, &(*c).be)
+            gl_mc.glbe_resize(&(*c).gb, w, h)
+            (*c).be = gl_mc.glbe_backend(&(*c).gb)
+        } else {
+            mc_render_world.wr_clear(&(*c).g.wr, &(*c).g.r)
+        }
+        mc_raster.raster_free(&(*c).g.r)
+        (*c).g.r = mc_raster.raster_new(w, h)
+        mc_raster.raster_set_edge_expand(&(*c).g.r, cl_env.env_int("MCPLAY_EDGE_EXP", 1) != 0)
+        if !(*c).gl && !(*c).vk {
+            if (*c).g.use_res {
+                var be: mc_backend.Backend = mc_backend.backend_cpu(&(*c).g.r)
+                mc_packs.res_upload(&(*c).g.res, &be)
+            } else {
+                mc_raster.backend_upload_atlas(&(*c).g.r, &(*c).g.atlas)
+            }
+        }
+        if (*c).bg != 0 { rt.heap_free((*c).bg, ((*c).w as usize) * ((*c).h as usize) * 4) }
+        (*c).bg = rt.heap_alloc((w as usize) * (h as usize) * 4)
+        (*c).w = w
+        (*c).h = h
+        mc_camera.camera_resize(&(*c).cam, w, h)
+        if (*c).join { cl_stream.stream_make(c) }
+    }
+}
+
+// Window events that change state: resize, fullscreen, mouse capture, quit key.
+fn handle_window(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        focus_loss_apply(c)
+        if (*c).resized {
+            (*c).resized = false
+            let nw: i32 = window.width((*c).wp) as i32
+            let nh: i32 = window.height((*c).wp) as i32
+            if nw >= 64 && nh >= 48 && (nw != (*c).w || nh != (*c).h) {
+                gfx_resize(c, nw, nh)
+            }
+        }
+        if raw.key_pressed(&(*c).rw, raw.KEY_ESC) {
+            if mc_pause.pause_active() {
+            } else if (*c).show_inv {
+                cl_ui_input.ui_close(c)
+            } else if !(*c).chat.open && !(*c).health.dead && mc_pause.pause_ready((*c).protocol) {
+                grab_mouse(c, false)
+                mc_pause.pause_bind_keys(&(*c).kb)
+                mc_pause.pause_open()
+            } else {
+                grab_mouse(c, !(*c).grab)
+            }
+        }
+        if (*c).aud && raw.key_pressed(&(*c).rw, SC_M) {
+            (*c).aud_muted = !(*c).aud_muted
+            mc_audio.mca_set_muted((*c).ma, (*c).aud_muted)
+        }
+        if (*c).aud && (*c).g.use_res && raw.key_pressed(&(*c).rw, SC_O) { cl_audio_setup.audio_sounds_toggle(c) }
+        let ctrl: bool = raw.key_down(&(*c).rw, 29 as u32) || raw.key_released(&(*c).rw, 29 as u32)
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_PERSPECTIVE) && !ctrl && !mc_pause.pause_active() {
+            (*c).cam3_mode = mc_camera3p.mode_next((*c).cam3_mode)
+        }
+        if (*c).g.use_res && ctrl && raw.key_pressed(&(*c).rw, SC_F5) {
+            var be: mc_backend.Backend = cl_gfx.cur_be(c)
+            let nr: i32 = mc_packs.res_on_key(&(*c).g.res, &be, mc_packs.RES_KEY_RELOAD)
+            if nr >= 0 {
+                cl_audio_setup.audio_packs_reload(c)
+                cl_gfx.models_reload(c)
+            }
+        }
+        if !(*c).chat.open && !mc_pause.pause_active() {
+            if raw.key_pressed(&(*c).rw, SC_F1) { mc_hud_play.hp_toggle_hidden(&(*c).hudp) }
+            if raw.key_pressed(&(*c).rw, SC_F3) { mc_hud_play.hp_toggle_debug(&(*c).hudp) }
+            if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_SCREENSHOT) { cl_shot.shot_request(c) }
+        }
+        if mc_keybinds.kb_pressed(&(*c).kb, &(*c).rw, mc_keybinds.KB_FULLSCREEN) {
+            (*c).n_f11 = (*c).n_f11 + 1
+            (*c).fullscreen = !(*c).fullscreen
+            window.fullscreen((*c).wp, (*c).fullscreen)
+        }
+    }
+}

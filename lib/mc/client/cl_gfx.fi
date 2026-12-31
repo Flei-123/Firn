@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_gfx.fi -- textures, block meshes and packs of a session.
+
+import std.io
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_stream
+import mc.mc_backend
+import mc.mc_input
+import mc.mc_mesh
+import mc.mc_model_mesh
+import mc.mc_packs
+import mc.mc_raster
+import mc.mc_registry
+import mc.mc_render_world
+import mc.mc_shapes
+import mc.mc_texture
+import mc.mc_version
+
+export { gfx_new, gfx_packs_load, pick_tables, flush_nop_draw, cur_be, models_reload }
+
+fn gfx_new(w: i32, h: i32, ver: *mut mc_version.Version, min_y: i32, view: i32, use_res: bool) -> cl_ctx.Gfx {
+    var atlas: mc_texture.Atlas = mc_texture.atlas_default()
+    var tb: mc_mesh.MeshTables = mc_mesh.MeshTables { opaque: 0, tiles: 0 }
+    mc_texture.tex_alloc_tables(&tb)
+    var reg: mc_registry.Registry = ver.registry_of()
+    let ok: bool = mc_registry.registry_ok(&reg)
+    var res: mc_packs.ResMgr = mc_packs.res_new()
+    if ok {
+        if use_res {
+            mc_packs.res_build_tables(&res, &reg, &tb)
+        } else {
+            mc_texture.tex_build_tables(&reg, &tb)
+        }
+    }
+    var r: mc_raster.Raster = mc_raster.raster_new(w, h)
+    mc_raster.raster_set_edge_expand(&r, cl_env.env_int("MCPLAY_EDGE_EXP", 1) != 0)
+    mc_raster.backend_upload_atlas(&r, &atlas)
+    var wr: mc_render_world.WorldRender = mc_render_world.wr_new(min_y, view, &tb)
+    return cl_ctx.Gfx { atlas: atlas, tb: tb, r: r, wr: wr, ok: ok, res: res, use_res: use_res }
+}
+
+// Loads the packs (env) into the manager and uploads the atlas. Warnings go to stderr.
+fn gfx_packs_load(g: *mut cl_ctx.Gfx, protocol: i32) {
+    unsafe { mc_packs.res_use_vanilla(&(*g).res) }
+    unsafe { mc_packs.res_setup_env(&(*g).res, protocol) }
+    gfx_packs_reload(g)
+}
+
+// Hot reload: re-reads the packs, new atlas, upload. Block tile ids do not change, so cached meshes stay valid.
+fn gfx_packs_reload(g: *mut cl_ctx.Gfx) -> i32 {
+    unsafe {
+        var be: mc_backend.Backend = mc_backend.backend_cpu(&(*g).r)
+        let n: i32 = mc_packs.res_reload_upload(&(*g).res, &be)
+        if mc_packs.res_warn_count(&(*g).res) > 0 {
+            let wt: str = mc_packs.res_warn_text(&(*g).res)
+            io.eprint_line(wt)
+        }
+        return n
+    }
+}
+
+// Pick table: a block state is targetable when any face is drawn, solid = registry RF_SOLID (full-box collision, includes glass, ice, slime, leaves).
+fn pick_tables(tb: *mut mc_mesh.MeshTables, reg: *mut mc_registry.Registry) -> mc_input.InputTables {
+    let pk: u64 = rt.heap_alloc(65536)
+    let so: u64 = rt.heap_alloc(131072) // u16 per state (shape codes 128 + k)
+    var id: usize = 0
+    while id < 65536 {
+        var any: u8 = 0 as u8
+        var f: usize = 0
+        while f < 6 {
+            unsafe { if rt.ld16((*tb).tiles, id * 6 + f) != 0 as u16 { any = 1 as u8 } }
+            f = f + 1
+        }
+        if any != 0 as u8 && mc_shapes.is_pure_fluid_state(reg, id as i32) { any = 0 as u8 }
+        rt.st8(pk, id, any)
+        id = id + 1
+    }
+    mc_registry.reg_fill_solid(reg, so, 65536)
+    return mc_input.InputTables { pick: pk, solid: so, n: 65536 }
+}
+
+// The back end that holds the meshes and the atlas: GL or the CPU raster.
+// draw hook of the shot flush frames: nothing is drawn (see main loop end)
+fn flush_nop_draw(o: u64, h: usize, ox: f64, oy: f64, oz: f64) -> u64 { return 0 as u64 }
+
+fn cur_be(c: *mut cl_ctx.Ctx) -> mc_backend.Backend {
+    unsafe { if (*c).gl || (*c).vk { return (*c).be } }
+    unsafe { return mc_backend.backend_cpu(&(*c).g.r) }
+}
+
+// MCPLAY_MODELS after a pack reload (F5): the models / blockstates / texture names may all have changed. Drops every mesh, forgets the baked models
+// and restores the cube tables (ms_prepare took the faces of model states out of them), then the translucent table is derived again.
+fn models_reload(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).models_on { return }
+        var be: mc_backend.Backend = cur_be(c)
+        // stream: stream_release waits for every mesh job (jobs.group_wait) and frees the meshes, so no job reads the ModelSet while it is reset;
+        // stream_make then builds a new stream (models set again, every loaded column announced) after the tables are restored
+        cl_stream.stream_release(c)
+        mc_render_world.wr_clear_b(&(*c).g.wr, &be)
+        mc_model_mesh.ms_reset(&(*c).ms)
+        mc_packs.res_build_tables(&(*c).g.res, &(*c).reg, &(*c).g.tb)
+        if cl_env.env_flag("MCPLAY_TRANS", true) {
+            mc_render_world.wr_set_translucent(&(*c).g.wr, true, mc_texture.T_WATER, mc_texture.T_ICE, mc_texture.T_GLASS)
+        }
+        if (*c).join { cl_stream.stream_make(c) }
+    }
+}

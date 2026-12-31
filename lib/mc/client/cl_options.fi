@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_options.fi -- video and control options applied to the session.
+
+import gpu.glwindow
+import input.raw
+import std.env
+import window.window
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_stream
+import mc.client.cl_window
+import mc.mc_audio
+import mc.mc_camera
+import mc.mc_client
+import mc.mc_frame_limit
+import mc.mc_frame_split
+import mc.mc_hud
+import mc.mc_hud_play
+import mc.mc_keybinds
+import mc.mc_lightmap
+import mc.mc_lod_policy
+import mc.mc_mesh
+import mc.mc_opts
+import mc.mc_pause
+import mc.mc_raster
+import mc.mc_render_world
+import mc.mc_stream
+import mc.mc_view_sync
+import mc.mc_water_fog
+import mc.mc_wlight
+import mc.mc_world
+import mc.vk_mc
+
+export { sync_view_fov, apply_opts, want_vsync, frame_limit_ns, view_poll, pause_tick }
+
+// Hotbar item labels, the dig progress bar and (E) the inventory panel (36 slots: main 3 rows, hotbar row below).
+fn sync_view_fov(c: *mut cl_ctx.Ctx) {
+    let o: *mut mc_opts.Opts = mc_pause.pause_opts()
+    unsafe { mc_camera.camera_set_lens(&(*c).cam, mc_water_fog.wfog_fov((*o).fov as f64, mc_hud_play.hp_under_water(&(*c).hudp)), (*c).cam.near, (*c).cam.far) }
+}
+
+static mut LOOK_FLAGS: u32 = 0xFFFFFFFF as u32
+
+fn apply_look(c: *mut cl_ctx.Ctx, o: *mut mc_opts.Opts, start: bool) {
+    unsafe {
+        let f: u32 = mc_opts.opts_look_flags(o)
+        if LOOK_FLAGS == f { return }
+        let first: bool = LOOK_FLAGS == 0xFFFFFFFF as u32
+        LOOK_FLAGS = f
+        if start || first { return }
+        mc_render_world.wr_set_flags(&(*c).g.wr, mc_mesh.F_GREEDY | f)
+        mc_stream.stream_set_look_flags(&(*c).stm, f)
+        if (*c).stream_on && (*c).light {
+            mc_stream.stream_set_light(&(*c).stm, true, ((&(*c).wl) as *mut mc_wlight.WorldLight) as u64)
+        } else {
+            mc_render_world.wr_clear_b(&(*c).g.wr, &(*c).be)
+        }
+    }
+}
+
+fn apply_opts(c: *mut cl_ctx.Ctx, start: bool) {
+    unsafe {
+        let o: *mut mc_opts.Opts = mc_pause.pause_opts()
+        sync_view_fov(c)
+        mc_hud.hud_set_gui_scale((*o).gui_scale)
+        mc_lightmap.lm_set_gamma(mc_opts.opts_gamma256(o))
+        apply_look(c, o, start)
+        if (*c).aud {
+            var i: i32 = 0
+            while i < mc_opts.OPT_VOLUMES {
+                if !start || (*o).vol[i as usize] != 100 { mc_audio.mca_set_category_volume((*c).ma, i, ((*o).vol[i as usize] as f32) / 100.0) }
+                i = i + 1
+            }
+        }
+        apply_vsync(c, o)
+        if start { return }
+        if ((*o).fullscreen != 0) != (*c).fullscreen {
+            (*c).fullscreen = !(*c).fullscreen
+            window.fullscreen((*c).wp, (*c).fullscreen)
+        }
+    }
+}
+
+fn want_vsync() -> bool {
+    let o: *mut mc_opts.Opts = mc_pause.pause_opts()
+    unsafe { return mc_frame_limit.fl_vsync_on((*o).vsync, env.has("MCPLAY_VSYNC"), cl_env.env_int("MCPLAY_VSYNC", 1)) }
+}
+
+fn apply_vsync(c: *mut cl_ctx.Ctx, o: *mut mc_opts.Opts) {
+    let on: bool = want_vsync()
+    unsafe { if (*c).gl { glwindow.swap_interval(&(*c).gw, on as i32) } }
+    unsafe { if (*c).vk { vk_mc.vkbe_set_vsync(&(*c).vbk, on) } }
+}
+
+fn frame_limit_ns(c: *mut cl_ctx.Ctx) -> u64 {
+    unsafe {
+        let o: *mut mc_opts.Opts = mc_pause.pause_opts()
+        let gpu_present: bool = (*c).gl || ((*c).vk && vk_mc.vkbe_sc_on(&(*c).vbk))
+        return mc_frame_limit.fl_frame_ns((*o).fps_limit, env.has("MCPLAY_FPS"), cl_env.env_int("MCPLAY_FPS", 0), gpu_present)
+    }
+}
+
+fn apply_view(c: *mut cl_ctx.Ctx, requested: i32) {
+    unsafe {
+        let plan: mc_lod_policy.LodPlan = mc_lod_policy.lod_plan(requested, cl_env.env_int("MCPLAY_LOD", mc_lod_policy.LOD_UNSET))
+        (*c).view = plan.view
+        (*c).lod = plan.lod
+        (*c).g.wr.dist = plan.view
+        mc_camera.camera_set_lens(&(*c).cam, (*c).cam.fov, (*c).cam.near, ((cl_stream.wire_view(c) as f64) + 2.0) * 16.0 * 1.5)
+        if (*c).join {
+            cl_stream.stream_make(c)
+            mc_client.client_send_settings(&(*c).cl, cl_stream.wire_view(c))
+        }
+        (*mc_pause.pause_opts()).view_actual = requested
+        mc_frame_split.fs_set(mc_frame_split.FS_VIEW, requested as u64)
+        mc_pause.pause_persist()
+        cl_env.say(f"mcplay: view applied requested={requested} view={plan.view} lod={plan.lod} wire={cl_stream.wire_view(c)} cols={mc_world.world_count(&(*c).world)}\n")
+    }
+}
+
+fn view_poll(c: *mut cl_ctx.Ctx, dragging: bool) {
+    unsafe {
+        let v: i32 = mc_view_sync.vs_poll(&(*c).vsync, (*mc_pause.pause_opts()).view, dragging)
+        if v > 0 { apply_view(c, v) }
+    }
+}
+
+fn pause_tick(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        mc_pause.pause_set_capture(mc_keybinds.kb_capture(&(*c).rw))
+        let a: i32 = mc_pause.pause_frame(r, raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, raw.mouse_pressed(&(*c).rw, raw.MB_LEFT), raw.mouse_down(&(*c).rw, raw.MB_LEFT), raw.wheel_y(&(*c).rw) as i32, cl_env.now_ms(), raw.key_pressed(&(*c).rw, raw.KEY_ESC))
+        if mc_pause.pause_take_changed() { apply_opts(c, false) }
+        if a == mc_pause.PA_RESUME {
+            mc_pause.pause_close()
+            mc_pause.pause_persist()
+            cl_window.grab_mouse(c, true)
+        }
+        if a == mc_pause.PA_DISCONNECT {
+            mc_pause.pause_close()
+            mc_pause.pause_persist()
+            (*c).end_kind = cl_ctx.END_DISCONNECT
+            (*c).closed = true
+        }
+    }
+}

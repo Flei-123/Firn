@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_frame_gl.fi -- one picture with OpenGL.
+
+import gpu.gl_mc
+import gpu.gl_scene
+import gpu.glshow
+import gpu.glwindow
+import std.env
+import std.io
+import std.rt
+import window.window
+import mc.client.cl_ctx
+import mc.client.cl_dig
+import mc.client.cl_ents
+import mc.client.cl_env
+import mc.client.cl_frame
+import mc.client.cl_hud
+import mc.client.cl_inv_view
+import mc.client.cl_light
+import mc.client.cl_options
+import mc.client.cl_stream
+import mc.mc_backend
+import mc.mc_frame_split
+import mc.mc_hud
+import mc.mc_model_pick
+import mc.mc_packs
+import mc.mc_prof
+import mc.mc_render_world
+import mc.mc_stream
+import mc.mc_water_fog
+import mc.mc_weather_fx
+
+export { draw_frame_gl, gl_open_all }
+
+#[allow_escape]
+fn draw_frame_gl(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let view: f64 = cl_stream.far_view(c) as f64
+        let fog_start: f64 = view * 16.0 * 0.5
+        let fog_end: f64 = view * 16.0 + 8.0
+        var vf: mc_water_fog.ViewFog = cl_frame.view_fog(c, fog_start, fog_end, (*c).sky.fr as u32, (*c).sky.fg as u32, (*c).sky.fb as u32)
+        let clear: u32 = cl_frame.fog_clear(&vf, (255 as u32 << 24 as u32) | (cl_ctx.FOG_B << 16 as u32) | (cl_ctx.FOG_G << 8 as u32) | cl_ctx.FOG_R)
+        var dl: u64 = cl_env.now_ns()
+        gl_scene.scene_frame(&(*c).gsc)
+        gl_mc.glbe_set_fog(&(*c).gb, true, vf.start, vf.end, vf.r, vf.g, vf.b)
+        (*c).be.begin((*c).be.obj, ((&(*c).cam) as u64), clear)
+        dl = mc_prof.prof_lap(mc_prof.PH_PRE, dl)
+        if !vf.under { gl_scene.scene_sky(&(*c).gsc, &(*c).cam, &(*c).sky) }
+        gl_scene.scene_pass_begin(&(*c).gsc, 0)
+        if (*c).light { mc_render_world.wr_set_daylight(&(*c).be, cl_light.light_day(c)) }
+        dl = mc_prof.prof_lap(mc_prof.PH_SKY, dl)
+        if (*c).have_pos {
+            if (*c).stream_on {
+                let ts0: u64 = cl_env.now_ns()
+                let tg: u64 = mc_stream.stream_frame(&(*c).stm, &(*c).world, &(*c).be, &(*c).cam)
+                cl_stream.stream_time(c, cl_env.now_ns() - ts0)
+                dl = cl_env.now_ns()
+            } else {
+                let ts0: u64 = cl_env.now_ns()
+                mc_render_world.wr_render_b(&(*c).g.wr, &(*c).world, &(*c).be, &(*c).cam, 0 - 1)
+                cl_stream.stream_time(c, cl_env.now_ns() - ts0)
+            }
+        }
+        (*c).be.end((*c).be.obj)
+        gl_scene.scene_pass_end(&(*c).gsc, 0)
+        dl = mc_prof.prof_lap(mc_prof.PH_END, dl)
+        // entity boxes: ONE instanced call through the scene layer, after end (the world is in the depth buffer)
+        var ebe: mc_backend.Backend = (*c).be
+        gl_scene.scene_attach(&(*c).gsc, &ebe)
+        dl = mc_frame_split.fs_lap(mc_frame_split.FS_NONE, mc_prof.PH_POST, dl)
+        cl_ents.ents_draw(c, &ebe)
+        dl = mc_frame_split.fs_lap(mc_frame_split.FS_ENTD, mc_prof.PH_ENTD, dl)
+        if (*c).hit {
+            // selection box = 12 thin boxes along the edges of the picked box (model bounds with models, else the unit cube)
+            var sb: mc_model_pick.MpBox = cl_frame.sel_box(c)
+            var i: i32 = 0
+            while i < 12 {
+                var se: mc_model_pick.MpEdge = mc_model_pick.MpEdge { cx: 0.0, cy: 0.0, cz: 0.0, sx: 0.0, sy: 0.0, sz: 0.0 }
+                mc_model_pick.mp_sel_edge_cam(&sb, &(*c).cam, cl_frame.SEL_PX, cl_frame.SEL_E, i, &se)
+                var ee: gl_scene.Ent = gl_scene.ent_new(se.cx, se.cy, se.cz, se.sx, se.sy, se.sz, 0.0, 0 as u32, 0 as u32, 0 as u32)
+                gl_scene.scene_ent_add(&(*c).gsc, &ee)
+                i = i + 1
+            }
+        }
+        dl = mc_frame_split.fs_lap(mc_frame_split.FS_SELB, mc_prof.PH_SELB, dl)
+        gl_scene.scene_ent_flush(&(*c).gsc, &(*c).cam)
+        if !(*c).light { gl_scene.scene_tint(&(*c).gsc, &(*c).sky) }
+        if cl_ents.hand_draw_pass(c, &ebe) && !(*c).light { gl_scene.scene_tint(&(*c).gsc, &(*c).sky) }
+        dl = mc_frame_split.fs_lap(mc_frame_split.FS_ENTF, mc_prof.PH_ENTF, dl)
+        var d: mc_hud.HudDebug = mc_hud.hud_debug_new()
+        d.fps = (*c).fps
+        d.x = (*c).pl.x
+        d.y = (*c).pl.y
+        d.z = (*c).pl.z
+        d.yaw = (*c).pl.yaw
+        d.pitch = (*c).pl.pitch
+        d.has_block = (*c).hit
+        if (*c).hit {
+            d.bx = (*c).pk.x
+            d.by = (*c).pk.y
+            d.bz = (*c).pk.z
+            d.id = (*c).pk.id
+            d.nx = (*c).pk.nx
+            d.ny = (*c).pk.ny
+            d.nz = (*c).pk.nz
+        }
+        var rec: rt.Buf = rt.buf_new()
+        mc_hud.hud_record(&rec)
+        mc_weather_fx.weather_fx_draw(&(*c).g.r, mc_hud.hud_scale((*c).w, (*c).h), &(*c).weather, cl_env.now_ms())
+        cl_dig.draw_cracks(c, &(*c).g.r)
+        cl_hud.hud_base(c, &(*c).g.r, &d)
+        cl_inv_view.draw_inventory(c, &(*c).g.r)
+        mc_hud.hud_record(0 as *mut rt.Buf)
+        dl = mc_frame_split.fs_lap(mc_frame_split.FS_HUDB, mc_prof.PH_HUDB, dl)
+        gl_scene.scene_hud(&(*c).gsc, &rec)
+        rt.buf_free(&rec)
+        dl = mc_frame_split.fs_lap(mc_frame_split.FS_HUDS, mc_prof.PH_HUDS, dl)
+    }
+}
+
+fn gl_open_all(c: *mut cl_ctx.Ctx, w0: i32, h0: i32) -> bool {
+    unsafe {
+        var o: glwindow.Opts = glwindow.opts_default()
+        o.vsync = cl_options.want_vsync() as i32
+        o.full_input = true
+        var ok: bool = glwindow.open(&(*c).gw, w0, h0, "mcplay", o)
+        if !ok && o.vsync != 0 {
+            o.vsync = 0
+            ok = glwindow.open(&(*c).gw, w0, h0, "mcplay", o)
+        }
+        if !ok {
+            io.eprint_line("mcplay: GL window failed (no EGL/GLX?)")
+            return false
+        }
+        (*c).wp = &(*c).gw.win
+        window.raw_input((*c).wp, true)
+        (*c).gb = gl_mc.glbe_open_with(glwindow.take_ctx(&(*c).gw), w0, h0)
+        if !(*c).gb.ok {
+            io.eprint_line("mcplay: GL back end failed")
+            glwindow.close(&(*c).gw)
+            return false
+        }
+        if env.has("MCPLAY_GL_MODE") {
+            let gmode: i32 = gl_mc.glbe_set_mode(&(*c).gb, cl_env.env_int("MCPLAY_GL_MODE", 2))
+            cl_env.say(f"mcplay: gl mode {gmode}\n")
+        }
+        gl_mc.glbe_set_facecull(&(*c).gb, cl_env.env_flag("MCPLAY_FACECULL", true))
+        gl_mc.glbe_set_split(cl_env.env_int("MCPLAY_GL_SPLIT", 256))
+        let tex_filter: i32 = cl_env.env_int("MCPLAY_FILTER", 0)
+        if tex_filter == 1 { gl_mc.glbe_set_filter(&(*c).gb, true, 1.0) }
+        if tex_filter >= 2 { gl_mc.glbe_set_filter(&(*c).gb, true, 8.0) }
+        (*c).gsc = gl_scene.scene_open(&(*c).gb)
+        if !(*c).gsc.ok || !glshow.show_init(&(*c).sh, gl_mc.glbe_gl(&(*c).gb)) {
+            io.eprint_line("mcplay: GL scene layer failed")
+            glwindow.close(&(*c).gw)
+            return false
+        }
+        (*c).be = gl_mc.glbe_backend(&(*c).gb)
+        (*c).gl = true
+        if (*c).g.use_res {
+            mc_packs.res_reload_upload(&(*c).g.res, &(*c).be)
+        } else {
+            (*c).be.upload_atlas((*c).be.obj, ((&(*c).g.atlas) as u64))
+        }
+        io.print("mcplay: gl renderer=")
+        io.print_c(gl_mc.glbe_renderer(&(*c).gb))
+        cl_env.say(f" api={glwindow.api_name(&(*c).gw)} vsync={glwindow.swap_interval_get(&(*c).gw)}\n")
+        return true
+    }
+}

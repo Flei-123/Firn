@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_ctx.fi -- the state of one game session, shared by every client module.
+
+import audio.bank
+import audio.engine
+import audio.sink
+import gpu.gl_mc
+import gpu.gl_scene
+import gpu.glshow
+import gpu.glwindow
+import input.raw
+import jobs.jobs
+import std.rt
+import window.window
+import mc.mc_audio
+import mc.mc_backend
+import mc.mc_camera
+import mc.mc_camera3p
+import mc.mc_chat
+import mc.mc_chat_net
+import mc.mc_chat_ui
+import mc.mc_chunk
+import mc.mc_client
+import mc.mc_combat
+import mc.mc_combat_fx
+import mc.mc_cont_act
+import mc.mc_cont_ui
+import mc.mc_crack
+import mc.mc_crack_anim
+import mc.mc_craft
+import mc.mc_creative
+import mc.mc_creative_ui
+import mc.mc_dig
+import mc.mc_dig_bot
+import mc.mc_dig_progress
+import mc.mc_dimension
+import mc.mc_effect
+import mc.mc_entity
+import mc.mc_entity_draw
+import mc.mc_health
+import mc.mc_hud_play
+import mc.mc_input
+import mc.mc_inv
+import mc.mc_inv_drag
+import mc.mc_inv_player
+import mc.mc_inv_ui
+import mc.mc_item_icon
+import mc.mc_keybinds
+import mc.mc_lightning
+import mc.mc_mesh
+import mc.mc_model_mesh
+import mc.mc_packs
+import mc.mc_player_draw
+import mc.mc_precip
+import mc.mc_raster
+import mc.mc_registry
+import mc.mc_render_world
+import mc.mc_sky
+import mc.mc_snd_events
+import mc.mc_snd_use
+import mc.mc_snowfall
+import mc.mc_splash
+import mc.mc_stream
+import mc.mc_tablist
+import mc.mc_texture
+import mc.mc_trade
+import mc.mc_trade_act
+import mc.mc_trade_ui
+import mc.mc_view_sync
+import mc.mc_water_fog
+import mc.mc_weather
+import mc.mc_weather_snd
+import mc.mc_wlight
+import mc.mc_world
+import mc.vk_mc
+
+export { LOGIN_WAITS, END_QUIT, END_DISCONNECT, END_KICK, END_LOST, END_FAIL, FOG_R, FOG_G, FOG_B, BOX_RGBA, TICK_MS, Gfx, Ctx }
+
+const LOGIN_WAITS: i32 = 300 // 30 s of 100 ms waits, the read timeout of the vanilla client: a loaded server stalls that long
+const END_QUIT: i32 = 0
+const END_DISCONNECT: i32 = 1
+const END_KICK: i32 = 2
+const END_LOST: i32 = 3
+const END_FAIL: i32 = 4
+const FOG_R: u32 = 150
+const FOG_G: u32 = 190
+const FOG_B: u32 = 230
+const BOX_RGBA: u32 = 0xFF000000
+const TICK_MS: u64 = 50
+
+struct Gfx {
+    atlas: mc_texture.Atlas,
+    tb: mc_mesh.MeshTables,
+    r: mc_raster.Raster,
+    wr: mc_render_world.WorldRender,
+    ok: bool,
+    res: mc_packs.ResMgr,
+    use_res: bool,
+}
+
+struct Ctx {
+    cl: mc_client.Client,
+    world: mc_world.World,
+    sc: mc_chunk.Scratch,
+    dim: mc_dimension.Dimension,
+    g: Gfx,
+    itb: mc_input.InputTables,
+    cam: mc_camera.Camera,
+    sky: mc_sky.Sky,
+    pl: mc_input.Player,
+    rw: raw.Raw,
+    win: window.Window,
+    wp: *mut window.Window, // the window in use: &win (CPU) or &gw.win (GL)
+    gl: bool,
+    vk: bool, // MCPLAY_GFX=vk: be = the Vulkan back end table (vbk)
+    vbk: vk_mc.VkBackend,
+    vk_lost_at: u64, // MCPLAY_VK_LOST_AT: simulated device loss when n_frames reaches it (0 = off)
+    vk_losses: u64,
+    vk_recoveries: u64,
+    gw: glwindow.GlWin,
+    gb: gl_mc.GlBackend,
+    gsc: gl_scene.Scene,
+    sh: glshow.Show,
+    be: mc_backend.Backend, // the GL back end table
+    stm: mc_stream.Stream, // the world drawn by mc_stream (worker meshing, LOD rings) instead of g.wr (MCPLAY_STREAM=0)
+    stream_on: bool,
+    models_on: bool, // MCPLAY_MODELS=1: pack models through the stream or g.wr (ModelSet `ms`, CPU / GL / VK back end)
+    ms: mc_model_mesh.ModelSet,
+    stm_live: bool,
+    pool: jobs.Jobs, // mesher threads of the stream (blk 0 = none: inline)
+    win_cx: i32, // camera column of the last window sync
+    win_cz: i32,
+    win_n: u32, // frames since the last window sync
+    n_win: u64, // columns dropped / announced by the window sync
+    t_stream: u64, // total ns in stream_frame (render thread: cull, submit, upload, draw)
+    max_stream: u64, // longest stream_frame in ns
+    lod: i32, // LOD radius in chunks (0 = off)
+    pk: mc_input.Pick,
+    bg: u64, // BGRX copy of the frame for the window
+    w: i32,
+    h: i32,
+    view: i32,
+    protocol: i32,
+    // flags
+    join: bool,
+    have_pos: bool,
+    last_tp: u64,
+    tp_quiet_until: u64, // ms: no position packet before this (r197: the server needs a tick between Teleport Confirm and the next move)
+    grab: bool,
+    focus_lost: bool,
+    closed: bool,
+    resized: bool,
+    fullscreen: bool,
+    hit: bool,
+    creative: bool,
+    creative_fixed: bool,
+    // input accumulated between ticks
+    acc_dx: f64,
+    acc_dy: f64,
+    // input diagnostics for the end line (all raw movement seen, F11 presses)
+    tot_dx: f64,
+    tot_dy: f64,
+    n_f11: i32,
+    want_fly: bool,
+    want_noclip: bool,
+    sent_slot: i32,
+    // digging
+    digging: bool,
+    dig_x: i32,
+    dig_y: i32,
+    dig_z: i32,
+    dig_t0: u64,
+    dig_ms: u64,
+    dp: mc_dig_progress.DigProgress,
+    vsync: mc_view_sync.ViewSync,
+    dig_state: i32,
+    crk: mc_crack.CrackTex,
+    crk_tried: bool,
+    crk_on: bool,
+    cra: mc_crack_anim.CrackAnims,
+    crk_own: u64,
+    bot: mc_dig_bot.DigBot,
+    bot_go: str,
+    crk_other: u64,
+    seq: i32,
+    place_id: i32,
+    ticks_day: i32,
+    // light + time of day
+    light: bool,
+    wl: mc_wlight.WorldLight,
+    region_done: bool,
+    n_region_moves: u64,
+    day_time: i64,
+    day_fixed: bool,
+    n_time: u64,
+    // sound
+    aud: bool,
+    aud_thread: bool,
+    aud_t0: u64,
+    aud_owed: f64,
+    aud_muted: bool,
+    eng: *mut engine.Engine,
+    bnk: *mut bank.Bank,
+    snk: *mut sink.Sink,
+    ma: *mut mc_audio.McAudio,
+    wk: mc_audio.Walker,
+    ents: mc_entity.Store,
+    cam3_mode: i32,
+    cam3: mc_camera3p.Cam3p,
+    ents_on: bool, // MCPLAY_ENTITIES=0 switches the entity boxes off (packets are still tracked)
+    entl: mc_entity_draw.EntList,
+    handl: mc_entity_draw.EntList,
+    pdraw: mc_player_draw.PlayerDraw,
+    pdraw_on: bool,
+    ipl: mc_inv_player.InvPlayer,
+    ipl_on: bool,
+    ipl_freeze: bool,
+    hand_on: bool,
+    ent_t: u64, // ns of the last interpolation step
+    ent_peak: usize, // most entities tracked at once
+    ent_vis_max: u32, // most entities that passed culling in one frame
+    ent_boxes: u64, // boxes handed to the back end, all frames
+    ent_frames: u64, // frames that drew at least one box
+    ent_moving: u64, // sum over frames of entities still interpolating
+    ent_resets: u64, // Respawn packets (store cleared)
+    reg: mc_registry.Registry,
+    pend_place: bool,
+    pend_x: i32,
+    pend_y: i32,
+    pend_z: i32,
+    pend_t: u64,
+    n_snd: u64,
+    sev: mc_snd_events.SndEv,
+    su: mc_snd_use.SndUse,
+    n_snd_pkt: u64,
+    probe: bool,
+    probe_i: i32,
+    probe_next: u64,
+    amb: mc_audio.Ambient,
+    amb_x: f64,
+    amb_dark: bool,
+    n_amb: u64,
+    // counters
+    n_chunks: u64,
+    n_unload: u64,
+    n_biome_updates: u64,
+    n_bchange: u64,
+    n_mchange: u64,
+    n_dig: u64,
+    n_place: u64,
+    n_ticks: u64,
+    n_frames: u64,
+    n_kick: u64,
+    end_kind: i32,
+    end_text: rt.Buf,
+    fps: i32,
+    // inventory + break time (mc_inv, mc_dig)
+    inv: mc_inv.Inv,
+    dg: mc_dig.DigData,
+    rcp: mc_craft.Recipes, // recipe table of the version for the craft result prediction (mc_inv.inv_use_recipes)
+    show_inv: bool,
+    chat: mc_chat.Chat,
+    chat_net: mc_chat_net.ChatNet,
+    chat_ui: mc_chat_ui.ChatUi,
+    tabl: mc_tablist.TabList,
+    tab_log: bool,
+    health: mc_health.Health,
+    hudp: mc_hud_play.HudPlay,
+    wfc: mc_water_fog.WaterFogColor,
+    icons: mc_item_icon.IconCache,
+    iui: mc_inv_ui.InvUi,
+    idrag: mc_inv_drag.InvDrag,
+    cui: mc_cont_ui.ContUi,
+    cact: mc_cont_act.ContAct,
+    trades: mc_trade.Trades,
+    tui: mc_trade_ui.TradeUi,
+    tact: mc_trade_act.TradeAct,
+    cr: mc_creative.Creative,
+    crui: mc_creative_ui.CrUi,
+    cr_sdrag: bool,
+    cr_logged: bool,
+    shot_req: bool,
+    shot_armed: bool,
+    shot_n: i32,
+    kb: mc_keybinds.Keybinds,
+    weather: mc_weather.Weather,
+    precip: mc_precip.Precip,
+    lightning: mc_lightning.Lightning,
+    splash: mc_splash.Splash,
+    snowfall: mc_snowfall.Snowfall,
+    snow_log_s: u64,
+    wsnd: mc_weather_snd.WeatherSnd,
+    combat: mc_combat.Combat,
+    cfx: mc_combat_fx.CombatFx,
+    tgt: mc_combat.Target,
+    tgt_hit: bool, // an attackable entity is under the crosshair and nearer than the block pick
+    combat_log: bool,
+    hud_sig: i32,
+    cbt_phase: i32, // MCPLAY_COMBAT_TEST script (attack / interact / use item on the entity under the crosshair)
+    cbt_t: u64,
+    chat_test_done: bool,
+    tab_test_done: bool,
+    cont_ui: bool, // the inventory panel was opened by a container window (chest ...): closes with it
+    death_regrab: bool,
+    ui_regrab: bool, // the mouse was captured when the panel opened: capture it again on close
+    give_done: bool,
+    dig_total: i32,
+    fx: mc_effect.Fx, // own Haste / Mining Fatigue (Entity Effect packets)
+    fx_ticks: i32, // last computed break time in ticks (with Efficiency / Haste / Fatigue) and without them
+    fx_plain: i32,
+    click_phase: i32, // MCPLAY_CLICK_TEST script (Click Container against a real server)
+    click_t: u64,
+    click_src: i32,
+    ct4_phase: i32, // MCPLAY_CRAFT_TEST script (craft result prediction against a real server)
+    ct4_t: u64,
+    ct4_src: i32,
+    ct4_n0: u32,
+    ct2_phase: i32, // MCPLAY_CLICK_TEST2 script (shift click / drag / double click against a real server)
+    ct2_t: u64,
+    ct2_a: i32,
+    ct2_b: i32,
+    ct2_d: i32,
+    ct3_phase: i32, // MCPLAY_CHEST_TEST script (open a chest next to the player, shift click / pick up / drag, close; checked against the server)
+    ct3_t: u64,
+    ct3_tries: i32,
+    tt_phase: i32, // MCPLAY_TABLE_TEST script (crafting table 3x3: right click / shift click on the result, remainder items; checked against the server)
+    tt_t: u64,
+    tt_tries: i32,
+    tt_n0: u32,
+    st_phase: i32, // MCPLAY_SNEAK_TEST script (sneak + right click on a chest with a block in hand: the block is placed, the chest stays closed)
+    st_t: u64,
+    st_seq: i32, // sequence of the script's right click
+    ack_seq: i32, // highest sequence the server has acknowledged
+    st_seen: i32, // state of the block that appeared above the chest
+    st_x: i32,
+    st_y: i32,
+    st_z: i32,
+    sneak_sent: bool, // last sneak state told to the server
+    sprint_sent: bool,
+    input_sent: u32,
+    loaded_sent: bool, // Player Loaded (1.21.4+) sent
+    n_loaded: u32, // Player Loaded packets sent
+    loaded_base: u64, // n_chunks when the last Respawn arrived
+    loaded_since: u64, // now_ms() of the last Respawn
+    n_sneak: u32,
+    ht_phase: i32, // MCPLAY_HASH_TEST script (hashed stacks: click a stack with components and a plain stack, count the server's re-sends)
+    ht_t: u64,
+    ht_a: i32,
+    ht_b: i32,
+    ht_n0: u32,
+    ht_d: [i32; 4],
+    last_click_slot: i32, // double click detection in the inventory panel
+    last_click_t: u64,
+    last_quick_item: i32,
+    last_quick_sig: i32,
+}
