@@ -19,8 +19,22 @@ said() { line | sed -n 's/.* say=\[\(.*\)\].*/\1/p'; }
 
 # the shape the app saw of the latest gesture; a slow tap that still opened no menu did what a tap does
 is_tap() { [ "$(field hold)" -lt $LONG_PRESS_MS ] || [ "$(field open)" = 0 ]; }
+reports() { $ADB logcat -d -s firn:I 2>/dev/null | grep ' ctx open='; }
+# The system bars of a starved emulator can leave for a moment: the window grows past its normal edge and the app
+# rightly closes the menu. A keyboard only ever shrinks it, so this cannot hide a fault around the keyboard.
+bars_left() {
+    local bottoms bottom
+    bottoms=$(reports | tail -n +$((REPORTS_BEFORE + 1)) | grep -o ' bottom=[0-9]*' | cut -d= -f2)
+    for bottom in $bottoms; do
+        [ "$bottom" -le "${FULL_BOTTOM:-$bottom}" ] || return 0
+    done
+    return 1
+}
 # a long press the app had a tick for after the delay: a missing menu is then its own fault
-is_long_press() { [ "$(field open)" = 1 ] || [ "$(field ticked)" -ge $LONG_PRESS_MS ]; }
+is_long_press() {
+    [ "$(field open)" = 1 ] && return 0
+    ! bars_left && [ "$(field ticked)" -ge $LONG_PRESS_MS ]
+}
 # A drag has to leave the slop before the press turns long; a menu that came up sooner than a long press without
 # any movement is the app's fault and not a stall.
 is_drag() {
@@ -50,6 +64,7 @@ gesture() {
         # an app still busy with the last step takes the down late and the gesture comes out distorted
         settled report || return 1
         downs=$(field downs)
+        REPORTS_BEFORE=$(reports | wc -l)
         BASE_CLICKS=$(field clicks)
         BASE_RUNS=$(field runs)
         BASE_SCROLL=$(field scroll)
