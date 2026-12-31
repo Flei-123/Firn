@@ -5,6 +5,7 @@ const { api } = require('./box_api.cjs')
 const { startBot } = require(`./box_wire${process.env.BOX_PROTOCOL || '763'}.cjs`)
 const s = require('./box_scenarios.cjs')
 const { drops } = require('./box_drops.cjs')
+const { machines } = require('./box_machines.cjs')
 
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : null
 
@@ -20,6 +21,7 @@ async function main() {
   await run('others', () => s.others(a, out))
   await run('furnace', () => s.furnace(a, bot, out))
   await run('comparator', () => s.comparator(a, out))
+  await run('machines', () => machines(a, out))
   // Vanilla 26.3 does not accept the bot's survival digging, so 777 has no oracle for drops.
   if ((process.env.BOX_PROTOCOL || '763') === '763') await run('drops', () => drops(a, bot, out))
   await a.settle()
