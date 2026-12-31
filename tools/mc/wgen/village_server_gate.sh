@@ -18,7 +18,7 @@ VPORT=$(free_port)
 $FIRNC -o "$W/firnmc-server" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -5 "$W/err"; exit 1; }
 struct_probe village_probe
 struct_data
-struct_oracle WgStructureBlockOracle WgTemplateEntities WgSurfaceOracle WgCarve WgFeatures WgVanilla
+struct_block_oracle
 # The same 5x5 chunks village_bot.cjs compares.
 read -r CX CZ <<<"$VILLAGE_AT"
 TARGETS=""
