@@ -3,8 +3,8 @@
 # animation, pack_format, pack manager).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${1:-${FIRNC:-compiler/target/release/firnc}}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+FIRNC=${1:-${FIRNC:-}}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT

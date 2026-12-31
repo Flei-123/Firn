@@ -17,7 +17,7 @@
 # only the proof pictures go to [pngdir] (default: nowhere). The heavy part (the compiles) is small: no heavy wrapper.
 set -uo pipefail   # the logic runs end in a filter: without pipefail their exit code is lost
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB=$ROOT/lib
 WHAT=${1:-all}
 PNGDIR=${2:-}

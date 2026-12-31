@@ -16,8 +16,7 @@ cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 TARGET=${1:-windows}
 OUT=${2:-$ROOT/build/async-$TARGET-kit.zip}
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB=$ROOT/lib
 case "$TARGET" in
     windows) EXT=.exe; TF="--target=x86_64-windows" ;;

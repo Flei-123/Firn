@@ -13,8 +13,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SDK=${SDK:-/root/android-sdk}
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB=$ROOT/lib
 ADB_PORT=${ADB_PORT:-5071}; AVD=${AVD:-a27c}; EMU_PORT=${EMU_PORT:-5710}
 ADB0="$SDK/platform-tools/adb -P $ADB_PORT"

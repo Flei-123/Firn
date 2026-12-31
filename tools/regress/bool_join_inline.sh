@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. "$D/../testkit/firnc.sh"
 export FIRNLIB="${FIRNLIB:-/root/certus-ui/.flib2}"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT

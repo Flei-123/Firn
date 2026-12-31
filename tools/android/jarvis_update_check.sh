@@ -24,8 +24,7 @@ PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then echo "  OK    $1"; PASS=$((PASS+1)); else echo "  FAIL  $1 (got '$2', want '$3')"; FAIL=$((FAIL+1)); fi; }
 for t in tesseract python3; do command -v $t >/dev/null || { echo "skip: $t missing"; exit 0; }; done
 python3 -c "import websockets, PIL, cryptography" 2>/dev/null || { echo "skip: python3 websockets/PIL/cryptography missing"; exit 0; }
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNC
 TOOL=${ORIENTSTORE_TOOL:-/root/orientstore/werkzeug/store}
 [ -f "$TOOL" ] || { echo "skip: no store tool $TOOL"; exit 0; }

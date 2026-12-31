@@ -3,7 +3,7 @@
 # FIRNC defaults to the main compiler; the temp dir is removed on exit.
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$R/tools/testkit/firnc.sh"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 APPS=${APPS:-"settings form"}

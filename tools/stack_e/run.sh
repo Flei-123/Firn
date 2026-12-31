@@ -4,8 +4,7 @@
 # G1: the Firn runtime (threads, GC, jobs) works INSIDE the .so (thread block behind gs, never the host's fs).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 export FIRNLIB="$(pwd)/lib"
 rc=0

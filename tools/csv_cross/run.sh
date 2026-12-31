@@ -27,8 +27,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC="$ROOT/compiler/target/release/firnc"
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 CASES=${CSV_CASES:-6000}
 FUZZ=${CSV_FUZZ:-60000}
 SEEDS=${CSV_SEEDS:-"1 2"}

@@ -5,8 +5,7 @@ cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 FIRN=$ROOT
 . "$ROOT/tools/testkit/testkit.sh"
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 tk_tmpdir prune-test
 unset FIRNLIB FIRN_TOOLCHAIN
 export FIRN_HOME=$D/home

@@ -3,8 +3,7 @@
 # Prints `RESULT netmc: ok (...)`. Build: dev-fast, temp dir removed on exit.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 FIRNLIB="$(pwd)/lib" "$FIRNC" --opt-level=dev-fast -o "$D/probe" tools/netmc/probe.fi || exit 1

@@ -5,8 +5,7 @@
 # `tools/mc/stream/run.sh --bench [radius] [nsec]` runs the full benchmark only (RESULT <key> <value> <unit> lines, see docs/mc/stream.md).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 if [ "${1:-}" = "--bench" ]; then
     W=$(mktemp -d); trap 'rm -rf "$W"' EXIT

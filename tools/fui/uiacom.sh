@@ -3,7 +3,7 @@
 # FIRNC defaults to the main compiler; the temp dir is removed on exit.
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$R/tools/testkit/firnc.sh"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 FIRNLIB=$R/lib $FIRNC --opt-level=dev --target=x86_64-windows -o "$D/uiacom.exe" "$R/tools/fui/uiacom_main.fi" || exit 2

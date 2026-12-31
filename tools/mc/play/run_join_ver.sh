@@ -7,8 +7,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../../.."
 VER=${1:?version}
 PROTO=${2:?protocol}
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 JAR=${JAR:-/root/.w5/jars/server-$VER.jar}
 JAVA=${JAVA:-/root/tools/jdk25/bin/java}

@@ -14,8 +14,7 @@
 # Usage: bash tools/mc/packet/run.sh [count]
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 export NODE_PATH=${NODE_PATH:-/root/firn/tools/mcserver/node_modules}
 COUNT=${1:-1200}

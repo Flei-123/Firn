@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 cd "$(dirname "$0")/../.."
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. tools/testkit/firnc.sh
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level="${AV1_OPT:-release-safe}" -o "$D/seqdump" tools/av1/seqdump.fi >"$D/build.log" 2>&1 || { tail -5 "$D/build.log"; echo "check_seq: build FAILED"; exit 1; }

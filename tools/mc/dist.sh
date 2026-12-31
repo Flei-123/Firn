@@ -16,8 +16,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 FIRNC=$(readlink -f "$FIRNC"); export FIRNC
 export FIRNLIB="$ROOT/lib"
 DIST=${DIST:-/root/projects/minecraft-neu/dist}

@@ -17,8 +17,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 export NODE_PATH="${NODE_PATH:-/root/firn/tools/mcserver/node_modules}"
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 COUNT=${MC_ENTITY_COUNT:-3000}
 SEEDS=${MC_ENTITY_SEEDS:-"1 2"}

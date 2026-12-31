@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -u
 cd "$(dirname "$0")/../.."
+. tools/testkit/firnc.sh
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
-FIRNLIB="$PWD/lib" "${FIRNC:-/root/firn/compiler/target/release/firnc}" --opt-level=release-safe -o "$D/yuvdump" tools/av1/yuvdump.fi >/dev/null 2>&1 || exit 1
+FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=release-safe -o "$D/yuvdump" tools/av1/yuvdump.fi >/dev/null 2>&1 || exit 1
 for F in tests/data/av1/*.avif; do
   b=$(basename "$F" .avif)
   ffmpeg -v error -y -i "$F" -f rawvideo "$D/ref.yuv" 2>/dev/null || continue

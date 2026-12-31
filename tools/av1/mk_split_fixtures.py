@@ -9,7 +9,9 @@ import zlib
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SEQ = os.path.join(ROOT, "tests", "data", "av1", "seq")
 OUT = os.path.join(ROOT, "tests", "data", "av1", "split")
-FIRNC = os.environ.get("FIRNC", "/root/firn/compiler/target/release/firnc")
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
+FIRNC = firnc.firnc()
 COUNT = int(os.environ.get("SPLIT_COUNT", "6"))
 
 spec = importlib.util.spec_from_file_location("mk", os.path.join(ROOT, "tools", "av1", "mk_seq_fixtures.py"))

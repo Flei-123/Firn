@@ -8,8 +8,8 @@
 # Usage: bash tools/mc/camera/run.sh [firnc-binary]      (MC_CAMERA_SEEDS, MC_CAMERA_CASES)
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${1:-${FIRNC:-compiler/target/release/firnc}}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+FIRNC=${1:-${FIRNC:-}}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 SEEDS=${MC_CAMERA_SEEDS:-"1 2 3"}
 CASES=${MC_CAMERA_CASES:-40}

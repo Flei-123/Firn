@@ -5,8 +5,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC="${FIRNC:-$ROOT/compiler/target/release/firnc}"
-[ -x "$FIRNC" ] || FIRNC="${FIRN:-/root/firn}/compiler/target/release/firnc"
+. "$(dirname "${BASH_SOURCE[0]}")/../testkit/firnc.sh"
 export FIRNLIB="${FIRNLIB:-$ROOT/lib}"
 CASES="${1:-60}"
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT

@@ -6,8 +6,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC="$ROOT/compiler/target/release/firnc"
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 CASES=${CAL_CASES:-1500}
 SEEDS=${CAL_SEEDS:-"1 2 3 4"}
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-cal-cross.XXXXXX")

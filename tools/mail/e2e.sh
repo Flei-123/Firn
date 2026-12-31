@@ -5,7 +5,7 @@
 # Exit 0 = 0 differences in every stage. Heavy: run it through /root/jarvis/bin/heavy.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=compiler/target/release/firnc; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-e2e.XXXXXX"); trap 'rm -rf "$W"' EXIT
 ERR=0

@@ -4,8 +4,7 @@
 # Env: FIRNC, TP_X/TP_Y/TP_Z (default 0.5 100 0.5), TP_RUN_S (35), TP_KEEP_DIR (copy of out + server.log, always). Start it via heavy (java server).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${TP_KEEP_DIR:-}" ] && { mkdir -p "$TP_KEEP_DIR"; cp "$W"/*.out "$W/server.log" "$TP_KEEP_DIR"/ 2>/dev/null; }; }

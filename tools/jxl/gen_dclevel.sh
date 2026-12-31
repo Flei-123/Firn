@@ -5,7 +5,8 @@ R=$PWD
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 mkdir $D/work $D/out
-FIRNLIB=$R/lib /root/firn/compiler/target/release/firnc tools/jxl/frames_probe.fi -o $D/probe
+. "$R/tools/testkit/firnc.sh"
+FIRNLIB=$R/lib "$FIRNC" tools/jxl/frames_probe.fi -o $D/probe
 python3 -I tools/jxl/gen_dclevel.py $J/cjxl $D/probe $D/work $D/out
 for n in dc3 dc4; do
     $J/djxl $D/out/$n.jxl $D/out/$n.ppm >/dev/null

@@ -23,8 +23,7 @@ if [ -n "${MC_SHARD:-}" ]; then
     SHARD_N=${MC_SHARD#*/}
 fi
 export MC_VANILLA=${MC_VANILLA:-0}
-export FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 PLAY_LIST=tools/mc/play/play.list
 
 play_names() { grep -v '^#' "$PLAY_LIST" | cut -d'|' -f1 | tr ',' '\n'; }

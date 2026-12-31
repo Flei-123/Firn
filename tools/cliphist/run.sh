@@ -10,7 +10,7 @@
 # Exit 0 = 0 differences, 0 failed checks.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=compiler/target/release/firnc; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-cliphist.XXXXXX"); trap 'rm -rf "$W"; [ -n "${XP:-}" ] && kill $XP 2>/dev/null' EXIT
 ERR=0

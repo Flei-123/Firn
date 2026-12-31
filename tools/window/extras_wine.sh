@@ -6,7 +6,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export FIRNLIB="$(pwd)/lib"
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. tools/testkit/firnc.sh
 for t in wine Xvfb; do command -v $t > /dev/null || { echo "SKIP: $t missing"; exit 0; }; done
 D=$(mktemp -d)
 export WINEPREFIX="$D/prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="

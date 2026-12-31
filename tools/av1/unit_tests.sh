@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 cd "$(dirname "$0")/../.."
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. tools/testkit/firnc.sh
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 export FIRNLIB="$PWD/lib"

@@ -5,7 +5,7 @@
 # Prints `RESULT mc-play-inv: ok|FAIL`. Env: RUN_INV_CMDS (extra server commands in the survival stage), MCPLAY_RAW_INV=1 (rawinv lines = real packet bodies for test fixtures), FIRNC, JAVA (1.21+ needs Java 21+; default /root/tools/jdk25/bin/java when present), MC_VIEW (3), MCPLAY_KEEP_DIR, RUN_INV_ONLY=cont (only the anvil/enchanting stages, needs RUN_INV_CONT=1), RUN_INV_TRADER=1 or RUN_INV_ONLY=trader (villager trade stage; RUN_INV_CONT=1 required; TRADER_SHOT=<ppm> keeps the trade screen).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 MCV=${1:-1.21.4}; VIEW=${MC_VIEW:-3}
 case "$MCV" in 1.20.1) PROTO=763;; 1.21.1) PROTO=767;; 1.21.4) PROTO=769;; 1.21.5) PROTO=770;; 1.21.8) PROTO=772;; 1.21.11) PROTO=774;; 26.1) PROTO=775;; *) PROTO=${MCPLAY_PROTOCOL:-0};; esac

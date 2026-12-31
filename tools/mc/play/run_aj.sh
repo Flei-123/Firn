@@ -7,8 +7,7 @@
 # Env: MC_VERSION (1.20.1|1.21.1|1.21.4|1.21.8|1.21.11|26.1), FIRNC, AJ_RUN_S (50), AJ_KEEP_DIR (copy of outs + server.log, always). Start it via heavy (java server).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${AJ_KEEP_DIR:-}" ] && { mkdir -p "$AJ_KEEP_DIR"; cp "$W"/*.out "$W"/*.pos "$W/server.log" "$AJ_KEEP_DIR"/ 2>/dev/null; }; }

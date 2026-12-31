@@ -7,8 +7,7 @@
 #   4. random octets (invalid UTF-8 too): clusters tile the input, no zero step, no crash
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 export FIRNLIB="$(pwd)/lib"
 rc=0

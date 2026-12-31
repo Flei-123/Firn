@@ -9,8 +9,7 @@
 #   * counter-check: a damaged expectation is detected.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 NM=${MC_NODE_MODULES:-/root/firn/tools/mcserver/node_modules}
 W=$(mktemp -d)

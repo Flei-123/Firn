@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=compiler/target/release/firnc; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 # An empty W would turn the clean-up of "$W/root" below into the deletion of /root.
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-webdav.XXXXXX") || exit 1

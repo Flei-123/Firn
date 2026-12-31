@@ -5,8 +5,7 @@
 # Env: FIRNC, VANILLA_JAR_CACHE (dir that keeps client-<ver>.jar, default /root/.w5/jars), MODELS_RUN_S. Start it via heavy (java server).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 MCV=1.20.1
 W=$(mktemp -d); SRV_PID=""; XV_PID=""

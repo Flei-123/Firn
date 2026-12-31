@@ -7,8 +7,7 @@
 #   3. tools/grapheme/run.sh (UAX #29 table + GraphemeBreakTest + regex cross-check)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 RC=0
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT

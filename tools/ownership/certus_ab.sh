@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-FIRNC="${FIRNC:-/root/firnc-gc/compiler/target/release/firnc}"
+. "$(dirname "${BASH_SOURCE[0]}")/../testkit/firnc.sh"
 CERTUS="${CERTUS:-/root/certus-ui}"
 OUT="${OUT:?set OUT=<result dir>}"
 REPS="${REPS:-1}"

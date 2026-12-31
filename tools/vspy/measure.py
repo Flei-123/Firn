@@ -16,9 +16,9 @@ Firn = the built binary (dev-fast, same as firn-run). Compile = one cold build.
 import io, os, shutil, re, subprocess, sys, tempfile, time, tokenize, statistics
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-FIRNC = os.environ.get("FIRNC", os.path.join(ROOT, "compiler/target/release/firnc"))
-if not os.path.exists(FIRNC):
-    FIRNC = "/root/firn/compiler/target/release/firnc"
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
+FIRNC = firnc.firnc()
 FIRNLIB = os.environ.get("FIRNLIB", os.path.join(ROOT, "lib"))
 
 
