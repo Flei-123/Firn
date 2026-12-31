@@ -31,3 +31,5 @@ Packets are named in `lib/mc/mc_sem.fi` (all play packets of 1.20.1 are there), 
 
 Tests: `tools/mc/play/*.sh` (list: `play.list`), all build `demos/mcplay/main.fi`.
 The `run_screen_*.sh` gates share `screen_env.sh` (xdotool input, checks by the server's block data, `SCREEN_NEG=1` must FAIL).
+
+Colour constants handed to the raster are `0xAABBGGRR` (red in the low byte), not ARGB.
