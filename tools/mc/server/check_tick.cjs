@@ -56,7 +56,12 @@ const TICKS = {
   'mycelium spreads': '11,-1,-6', 'ice melts': '0,0,20', 'snow melts': '6,0,11', 'stem fruits': '-11,0,-3', 'vine grows down': '-10,0,11',
 }
 // The side the pumpkin lands on is a dice roll.
-const plain = (s) => (s && s.startsWith('attached_pumpkin_stem') ? 'attached_pumpkin_stem' : s)
+// Nor do cane and cactus ages: vanilla writes them unsent, so what the client sees depends on the tick they grew in.
+const plain = (s) => {
+  if (!s) return s
+  if (s.startsWith('attached_pumpkin_stem')) return 'attached_pumpkin_stem'
+  return /^(cactus|sugar_cane)\[/.test(s) ? s.split('[')[0] : s
+}
 
 function compare(group, run, other) {
   for (const [name, key] of Object.entries(group)) {
