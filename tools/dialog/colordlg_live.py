@@ -12,8 +12,6 @@ PIXELS and RESULTS: the start colour on both halves of the preview, hover, focus
 a drag in the field (also out of the window), the lightness bar, typing into Hex and Red, a field that holds
 no colour (error ring), Esc, Enter, OK with the mouse, "Add to custom colours" and what the next run reads back
 from the store, and the dark theme. Pictures of the key states go to <proof folder>.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
-import xserver  # noqa: E402
 
 Without Xvfb / xdotool / xwd / PIL the run SKIPs (exit 0).
 """
@@ -27,6 +25,8 @@ PROOF = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools/fui"))  # also under python3 -I
 import x11drv  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 for tool in ("Xvfb", "xdotool", "xwd"):
     if not shutil.which(tool):
