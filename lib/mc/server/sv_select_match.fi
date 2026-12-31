@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_select_match.fi -- do the filters of a selector accept one player or entity? Caller: sv_select.fi.
+
+import std.rt
+import brigadier.text as tx
+import mc.cmd.cmd_entity as ce
+import mc.cmd.cmd_range as cr
+import mc.server.sv_state
+import mc.server.sv_target as tg
+
+export { Pos, Subject, matches, dist_sq, name_equals }
+
+const PLAYER_TYPE: str = "minecraft:player"
+const NAMESPACE: str = "minecraft:"
+const ROT_MAX_DEFAULT: f64 = 359.0
+const NOT_A_PLAYER: i32 = 0 - 1
+
+struct Pos {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+struct Subject {
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    half_width: f64,
+    height: f64,
+    // Null for entities that are not players.
+    player: *mut sv_state.Session,
+    // With namespace for players, without for entities.
+    type_name: str,
+}
+
+fn lower_ascii(c: u32) -> u32 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+fn name_equals(s: *mut sv_state.Session, t: tx.U16, nocase: bool) -> bool {
+    unsafe {
+        if t.n != (*s).name_n {
+            return false
+        }
+        var i: usize = 0
+        while i < t.n {
+            var a: u32 = (*s).name[i] as u32
+            var b: u32 = tx.u16_at(t, i)
+            if nocase {
+                a = lower_ascii(a)
+                b = lower_ascii(b)
+            }
+            if a != b {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn text_is(t: tx.U16, s: str) -> bool {
+    unsafe {
+        if t.n != s.n {
+            return false
+        }
+        var i: usize = 0
+        while i < t.n {
+            if tx.u16_at(t, i) != rt.ld8(s.p as u64, i) as u32 {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn wrap_degrees(v: f64) -> f64 {
+    var f: f64 = v - 360.0 * ((v / 360.0) as i64 as f64)
+    if f >= 180.0 {
+        f = f - 360.0
+    }
+    if f < 0.0 - 180.0 {
+        f = f + 360.0
+    }
+    return f
+}
+
+fn range_has(g: *mut cr.Range, v: f64) -> bool {
+    unsafe {
+        if (*g).has_min && v < (*g).min {
+            return false
+        }
+        if (*g).has_max && v > (*g).max {
+            return false
+        }
+        return true
+    }
+}
+
+fn range_has_sqr(g: *mut cr.Range, v: f64) -> bool {
+    unsafe {
+        if (*g).has_min && v < (*g).min * (*g).min {
+            return false
+        }
+        if (*g).has_max && v > (*g).max * (*g).max {
+            return false
+        }
+        return true
+    }
+}
+
+fn range_unset(g: *mut cr.Range) -> bool {
+    unsafe { return !(*g).has_min && !(*g).has_max }
+}
+
+fn rotation_ok(g: *mut cr.Range, v: f64) -> bool {
+    unsafe {
+        if range_unset(g) {
+            return true
+        }
+        var lo: f64 = 0.0
+        var hi: f64 = ROT_MAX_DEFAULT
+        if (*g).has_min {
+            lo = wrap_degrees((*g).min)
+        }
+        if (*g).has_max {
+            hi = wrap_degrees((*g).max)
+        } else {
+            hi = wrap_degrees(hi)
+        }
+        let w: f64 = wrap_degrees(v)
+        if lo > hi {
+            return w >= lo || w <= hi
+        }
+        return w >= lo && w <= hi
+    }
+}
+
+fn axis_lo(d: f64) -> f64 {
+    if d < 0.0 {
+        return d
+    }
+    return 0.0
+}
+
+fn axis_hi(d: f64) -> f64 {
+    if d < 0.0 {
+        return 1.0
+    }
+    return d + 1.0
+}
+
+fn is_player(who: *mut Subject) -> bool { unsafe { return (*who).player as u64 != 0 as u64 } }
+
+// Entity types are kept without namespace, selector texts carry it.
+fn type_is(who: *mut Subject, t: tx.U16) -> bool {
+    unsafe {
+        if is_player(who) { return text_is(t, PLAYER_TYPE) }
+        if t.n != NAMESPACE.n + (*who).type_name.n { return false }
+        var i: usize = 0
+        while i < t.n {
+            var want: u8 = 0 as u8
+            if i < NAMESPACE.n {
+                want = rt.ld8(NAMESPACE.p as u64, i)
+            } else {
+                want = rt.ld8((*who).type_name.p as u64, i - NAMESPACE.n)
+            }
+            if tx.u16_at(t, i) != want as u32 { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// Entities here have no custom name: they answer to the title of their type ("Iron Golem").
+fn title_is(who: *mut Subject, t: tx.U16) -> bool {
+    var b: rt.Buf = rt.buf_new()
+    tg.push_title(&b, type_name_of(who))
+    let same: bool = text_is(t, rt.buf_str(&b))
+    rt.buf_free(&b)
+    return same
+}
+
+fn type_name_of(who: *mut Subject) -> str { unsafe { return (*who).type_name } }
+
+fn name_is(who: *mut Subject, t: tx.U16) -> bool {
+    unsafe {
+        if is_player(who) { return name_equals((*who).player, t, false) }
+        return title_is(who, t)
+    }
+}
+
+fn gamemode_of(who: *mut Subject) -> i32 {
+    unsafe {
+        if !is_player(who) { return NOT_A_PLAYER }
+        return (*(*who).player).gamemode
+    }
+}
+
+fn filter_ok(f: *mut ce.Filter, who: *mut Subject) -> bool {
+    unsafe {
+        var hit: bool = false
+        if (*f).kind == ce.F_NAME {
+            hit = name_is(who, (*f).text)
+        } else if (*f).kind == ce.F_GAMEMODE {
+            // Vanilla: a gamemode filter, negated or not, only ever accepts players.
+            if !is_player(who) { return false }
+            hit = gamemode_of(who) == (*f).num
+        } else if (*f).kind == ce.F_TEAM {
+            hit = (*f).text.n == 0
+        } else if (*f).kind == ce.F_TYPE {
+            hit = type_is(who, (*f).text)
+        } else if (*f).kind == ce.F_TYPE_TAG {
+            hit = false
+        } else if (*f).kind == ce.F_TAG {
+            hit = (*f).text.n == 0
+        } else {
+            return false
+        }
+        return hit != (*f).inverted
+    }
+}
+
+fn box_hit(sel: *mut ce.Sel, p: Pos, who: *mut Subject) -> bool {
+    unsafe {
+        var dx: f64 = 0.0
+        var dy: f64 = 0.0
+        var dz: f64 = 0.0
+        if (*sel).has_dx { dx = (*sel).dx }
+        if (*sel).has_dy { dy = (*sel).dy }
+        if (*sel).has_dz { dz = (*sel).dz }
+        let half: f64 = (*who).half_width
+        return p.x + axis_lo(dx) < (*who).x + half && p.x + axis_hi(dx) > (*who).x - half && p.y + axis_lo(dy) < (*who).y + (*who).height &&
+        p.y + axis_hi(dy) > (*who).y && p.z + axis_lo(dz) < (*who).z + half && p.z + axis_hi(dz) > (*who).z - half
+    }
+}
+
+fn dist_sq(at: Pos, p: Pos) -> f64 {
+    let dx: f64 = at.x - p.x
+    let dy: f64 = at.y - p.y
+    let dz: f64 = at.z - p.z
+    return dx * dx + dy * dy + dz * dz
+}
+
+// Entities have no experience level, so any level range excludes them.
+fn level_ok(sel: *mut ce.Sel, who: *mut Subject) -> bool {
+    unsafe {
+        if !is_player(who) { return range_unset(&(*sel).level) }
+        return range_has(&(*sel).level, 0.0)
+    }
+}
+
+fn matches(sel: *mut ce.Sel, p: Pos, who: *mut Subject) -> bool {
+    unsafe {
+        let at: Pos = Pos { x: (*who).x, y: (*who).y, z: (*who).z }
+        if !range_unset(&(*sel).distance) && !range_has_sqr(&(*sel).distance, dist_sq(at, p)) { return false }
+        if ((*sel).has_dx || (*sel).has_dy || (*sel).has_dz) && !box_hit(sel, p, who) { return false }
+        if !level_ok(sel, who) { return false }
+        if !rotation_ok(&(*sel).rot_x, (*who).pitch as f64) || !rotation_ok(&(*sel).rot_y, (*who).yaw as f64) { return false }
+        if (*sel).has_scores || (*sel).has_advancements { return false }
+        var i: usize = 0
+        while i < ce.sel_filter_count(sel) {
+            if !filter_ok(ce.sel_filter_at(sel, i), who) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}

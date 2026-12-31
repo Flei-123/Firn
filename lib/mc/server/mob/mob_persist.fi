@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/mob/mob_persist.fi -- the mobs of a dimension as fixed size records of the entity file (caller: ent/ent_persist.fi).
+// lib/mc/server/mob/mob_persist.fi -- one mob as a fixed size record (caller: ent/ent_record.fi).
 
 import std.rt
 import mc.server.ent.ent_codec as codec
 import mc.server.ent.ent_table
 import mc.server.mob.mob_rec
-import mc.server.mob.mob_registry
 import mc.server.mob.mob_spawn
 import mc.server.mob.mob_species
 import mc.server.mob.mob_world
 import mc.server.sv_state
 
-export { mobs_changed, mobs_count, mobs_write, mobs_read, MOB_WORDS }
+export { mob_saved, mob_write, mob_restore, MOB_WORDS }
 
 // Record layout: 0-3 species name, 4-6 position, 7 yaw and head yaw, 8 health, 9 age and love, 10 fire and air, 11 flags and
 // persistence, 12 variant and state, 13 timer and fall distance, 14-15 uuid, 16-17 owner, 18 walking speed (rolled at
@@ -23,27 +22,8 @@ const POS_SCALE: f64 = 4096.0
 const FINE_SCALE: f64 = 1024.0
 const SPEED_SCALE: f64 = 1000000.0
 
-fn alive(e: *mut ent_table.Entity) -> bool {
+fn mob_saved(e: *mut ent_table.Entity) -> bool {
     unsafe { return (*e).used && !(*e).dead && mob_rec.is_mob(e) && (*mob_rec.mob_of(e)).health > 0.0f }
-}
-
-fn mobs_count(srv: *mut sv_state.Server) -> usize {
-    var n: usize = 0
-    var i: usize = 0
-    while i < ent_table.TABLE_CAP {
-        unsafe { if alive(ent_table.table_at(&(*srv).ents, i)) { n = n + 1 } }
-        i = i + 1
-    }
-    return n
-}
-
-// Mobs move and age all the time: the file is stale while there are any, or were any when it was written.
-fn mobs_changed(srv: *mut sv_state.Server) -> bool {
-    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
-    unsafe {
-        if w as u64 == 0 as u64 { return false }
-        return (*w).saved > 0 || mobs_count(srv) > 0
-    }
 }
 
 fn put_name(out: u64, at: usize, name: str) {
@@ -60,7 +40,7 @@ fn get_name(p: u64, at: usize) -> str {
     unsafe { return str { p: start as *mut u8, n: n } }
 }
 
-fn put(out: u64, at: usize, e: *mut ent_table.Entity) {
+fn mob_write(out: u64, at: usize, e: *mut ent_table.Entity) {
     unsafe {
         let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
         put_name(out, at, (*mob_world.species_of(e)).name)
@@ -85,24 +65,6 @@ fn put(out: u64, at: usize, e: *mut ent_table.Entity) {
         rt.st64(out, a + 15, codec.pack((*m).home_x, (*m).home_z))
         rt.st64(out, a + 16, codec.pack((*m).home_y, 0))
     }
-}
-
-// Writes `count` records (from mobs_count) from word `at` on.
-fn mobs_write(srv: *mut sv_state.Server, out: u64, at: usize, count: usize) {
-    var n: usize = 0
-    var i: usize = 0
-    while i < ent_table.TABLE_CAP && n < count {
-        unsafe {
-            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
-            if alive(e) {
-                put(out, at + n * MOB_WORDS, e)
-                n = n + 1
-            }
-        }
-        i = i + 1
-    }
-    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
-    unsafe { if w as u64 != 0 as u64 { (*w).saved = count } }
 }
 
 fn restore(e: *mut ent_table.Entity, p: u64, a: usize) {
@@ -133,17 +95,19 @@ fn restore(e: *mut ent_table.Entity, p: u64, a: usize) {
     }
 }
 
-// Species this build does not have are dropped.
-fn mobs_read(srv: *mut sv_state.Server, p: u64, at: usize, count: usize) {
-    mob_registry.mobs_ensure(srv)
-    var i: usize = 0
-    while i < count {
-        let start: usize = at + i * MOB_WORDS
-        let a: usize = start + NAME_WORDS
-        let yaw: f32 = (codec.unpack_high(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
-        let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, get_name(p, start), codec.dec_fixed(rt.ld64(p, a), POS_SCALE),
-            codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), yaw)
-        if e as u64 != 0 as u64 { restore(e, p, a) }
-        i = i + 1
-    }
+// Recreates the mob of the record at word `at`. A species this build does not have is dropped (true); false while the entity
+// table is full, so that the caller keeps the record.
+fn mob_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
+    let a: usize = at + NAME_WORDS
+    let yaw: f32 = (codec.unpack_high(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    let name: str = get_name(p, at)
+    if w as u64 == 0 as u64 || mob_world.species_find(w, name) < 0 { return true }
+    let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, name, codec.dec_fixed(rt.ld64(p, a), POS_SCALE),
+        codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), yaw)
+    if e as u64 == 0 as u64 { return false }
+    restore(e, p, a)
+    let after: fn(*mut sv_state.Server, *mut ent_table.Entity) = (*mob_world.species_of(e)).restored
+    after(srv, e)
+    return true
 }

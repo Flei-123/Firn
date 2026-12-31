@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/slime.fi -- slime and magma cube (vanilla 1.20.1 Slime, MagmaCube): sizes 1, 2 and 4, hops,
+// hurts by touching, splits when it dies. `variant` is the size.
+
+import mc.gen.mg_random
+import mc.server.ent.ent_item
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.item.stack
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.goal.hop
+import mc.server.mob.ai.goal.hunt
+import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_attack
+import mc.server.mob.mob_items
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+
+export { slime, magma_cube }
+
+// EntityType size 2.04 times the 0.255 of Slime.getDimensions, per size step.
+const SIDE_PER_SIZE: f64 = 0.5202
+const SPEED_BASE: f64 = 0.2
+const SPEED_PER_SIZE: f64 = 0.1
+const MAGMA_EXTRA_DAMAGE: i32 = 2
+const TOUCH_PER_SIZE: f64 = 0.6
+const TOUCH_PAUSE: i32 = 10
+const MAGMA_WAIT: f64 = 4.0
+// Vanilla WorldgenRandom.seedSlimeChunk.
+const SLIME_SALT: i64 = 987234911
+const SLIME_CHUNK_ONE_IN: i32 = 10
+const SLIME_CEILING: i32 = 40
+
+fn apply_size(e: *mut ent_table.Entity, extra_damage: i32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let size: i32 = (*m).variant
+        (*e).width = SIDE_PER_SIZE * size as f64
+        (*e).height = SIDE_PER_SIZE * size as f64
+        (*m).attrs.max_health = (size * size) as f32
+        (*m).attrs.speed = SPEED_BASE + SPEED_PER_SIZE * size as f64
+        (*m).attrs.damage = (size + extra_damage) as f32
+        (*e).meta_dirty = true
+    }
+}
+
+fn set_size(e: *mut ent_table.Entity, size: i32, extra_damage: i32) {
+    unsafe {
+        (*mob_rec.mob_of(e)).variant = size
+        apply_size(e, extra_damage)
+        mob_spawn.set_health(e, (size * size) as f32)
+    }
+}
+
+// Vanilla finalizeSpawn without the difficulty bonus: one of the three sizes.
+fn roll_size(srv: *mut sv_state.Server) -> i32 { return 1 << sense.roll(srv, 3) }
+
+fn slime_init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { set_size(e, roll_size(srv), 0) }
+fn magma_init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { set_size(e, roll_size(srv), MAGMA_EXTRA_DAMAGE) }
+fn slime_restored(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { apply_size(e, 0) }
+fn magma_restored(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { apply_size(e, MAGMA_EXTRA_DAMAGE) }
+
+fn goals_with(e: *mut ent_table.Entity, wait_scale: f64) {
+    let a: *mut st.Ai = st.ai_of(e)
+    selector.add_goal(a, 5, hop.hop_goal(wait_scale))
+    selector.add_target(a, 1, hunt.target_player_goal())
+}
+
+fn slime_goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { goals_with(e, 1.0) }
+fn magma_goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { goals_with(e, MAGMA_WAIT) }
+
+fn touch(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).attack_cooldown > 0 { return }
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*m).target_eid)
+        if p as u64 == 0 as u64 { return }
+        let reach: f64 = TOUCH_PER_SIZE * (*m).variant as f64
+        let dx: f64 = (*p).x - (*e).x
+        let dy: f64 = (*p).y - (*e).y
+        let dz: f64 = (*p).z - (*e).z
+        // Touching means overlapping boxes first, so the victim's half width counts too.
+        let side: f64 = reach + (*p).width * 0.5
+        if dx * dx + dz * dz > side * side || dy > (*e).height || dy < 0.0 - (*p).height || !sense.sees(srv, e, p) { return }
+        (*m).attack_cooldown = TOUCH_PAUSE
+        mob_attack.strike(srv, e, p)
+    }
+}
+
+// The smallest slime does no harm.
+fn slime_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { unsafe { if (*mob_rec.mob_of(e)).variant > 1 { touch(srv, e) } } }
+fn magma_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { touch(srv, e) }
+
+// Two to four of half the size, spread over the parent's footprint.
+fn split(srv: *mut sv_state.Server, e: *mut ent_table.Entity, extra_damage: i32) {
+    unsafe {
+        let size: i32 = (*mob_rec.mob_of(e)).variant
+        if size <= 1 { return }
+        let name: str = (*mob_world.species_of(e)).name
+        let spread: f64 = size as f64 / 4.0
+        let count: i32 = 2 + sense.roll(srv, 3)
+        var i: i32 = 0
+        while i < count {
+            let dx: f64 = ((i % 2) as f64 - 0.5) * spread
+            let dz: f64 = ((i / 2) as f64 - 0.5) * spread
+            let child: *mut ent_table.Entity = mob_spawn.mob_named(srv, name, (*e).x + dx, (*e).y + 0.5, (*e).z + dz, sense.roll(srv, 360) as f32)
+            if child as u64 != 0 as u64 { set_size(child, size / 2, extra_damage) }
+            i = i + 1
+        }
+    }
+}
+
+fn drop_some(srv: *mut sv_state.Server, e: *mut ent_table.Entity, item: str, count: i32) {
+    if count <= 0 { return }
+    unsafe { ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, stack.of(mob_items.item_named(srv, item), count)) }
+}
+
+// Slime balls come from the smallest only, magma cream from the others; the loot dump leaves these size conditions out.
+fn slime_died(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { if (*mob_rec.mob_of(e)).variant == 1 { drop_some(srv, e, "slime_ball", sense.roll(srv, 3)) } }
+    split(srv, e, 0)
+}
+
+fn magma_died(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { if (*mob_rec.mob_of(e)).variant > 1 { drop_some(srv, e, "magma_cream", sense.roll(srv, 4) - 2) } }
+    split(srv, e, MAGMA_EXTRA_DAMAGE)
+}
+
+fn own_loot(e: *mut ent_table.Entity) -> bool { return false }
+
+fn size_xp(e: *mut ent_table.Entity) -> i32 { unsafe { return (*mob_rec.mob_of(e)).variant } }
+
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe { mob_meta.put_int(e, list, "ID_SIZE", (*mob_rec.mob_of(e)).variant, 1) }
+}
+
+fn slime_chunk(seed: i64, cx: i32, cz: i32) -> bool {
+    let mix: i64 = seed +% ((cx *% cx *% 4987142) as i64) +% ((cx *% 5947611) as i64) +% ((cz *% cz *% 4392871) as i64) +%
+    ((cz *% 389711) as i64)
+    var rng: mg_random.Rng = mg_random.rng_legacy(mix ^ SLIME_SALT)
+    return mg_random.rng_next_int_bound(&rng, SLIME_CHUNK_ONE_IN) == 0
+}
+
+// Only the slime chunks deep down; the swamp surface rule is not simulated yet.
+fn slime_rule(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        if y >= SLIME_CEILING || sense.roll(srv, SLIME_CHUNK_ONE_IN) != 0 { return false }
+        return slime_chunk((*sv_state.srv_root(srv)).cfg.seed, x >> 4, z >> 4)
+    }
+}
+
+fn hopper(name: str) -> mob_species.Species {
+    var sp: mob_species.Species = mob_species.species_default(name)
+    sp.flags = mob_species.SP_HOSTILE
+    sp.meta = meta
+    sp.has_loot_table = own_loot
+    sp.xp_of = size_xp
+    return sp
+}
+
+fn slime() -> mob_species.Species {
+    var sp: mob_species.Species = hopper("slime")
+    sp.init = slime_init
+    sp.goals = slime_goals
+    sp.tick = slime_tick
+    sp.died = slime_died
+    sp.restored = slime_restored
+    sp.spawn_rule = slime_rule
+    return sp
+}
+
+// Its spawn rule needs a nether to spawn in; until then it comes from eggs, /summon and structures.
+fn magma_cube() -> mob_species.Species {
+    var sp: mob_species.Species = hopper("magma_cube")
+    sp.flags = sp.flags | mob_species.SP_NO_FALL_DAMAGE
+    sp.init = magma_init
+    sp.goals = magma_goals
+    sp.tick = magma_tick
+    sp.died = magma_died
+    sp.restored = magma_restored
+    return sp
+}

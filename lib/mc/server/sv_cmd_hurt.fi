@@ -9,6 +9,9 @@ import brigadier.exc as ex
 import brigadier.argtype as at
 import mc.server.sv_state
 import mc.server.sv_send
+import mc.server.sv_target as tg
+import mc.server.ent.ent_hurt
+import mc.server.mob.mob_rec
 import mc.server.sv_select
 import mc.server.sv_cmd_state
 import mc.server.sv_cmd_util as cu
@@ -30,14 +33,40 @@ fn kind_arg(c: *mut sv_cmd_state.Cmds, ctx: u64) -> i32 {
     }
 }
 
+fn cur_of(c: *mut sv_cmd_state.Cmds) -> *mut sv_state.Session { unsafe { return (*c).cur } }
+
+// The entity behind a selected target; a player's is the mirror in its dimension.
+fn entity_of_ref(c: *mut sv_cmd_state.Cmds, ref: u64) -> *mut ent_table.Entity {
+    if tg.is_entity(ref) { return tg.entity_at_ref(ref) }
+    let t: *mut sv_state.Session = tg.session_at_ref(ref)
+    return viewers.entity_of(sv_state.srv_dim((*c).srv, t), t)
+}
+
+fn hurt_ref(c: *mut sv_cmd_state.Cmds, ref: u64, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    if tg.is_entity(ref) {
+        return ent_hurt.hurt_entity(sv_state.srv_dim((*c).srv, cur_of(c)), tg.entity_at_ref(ref), kind, amount, by)
+    }
+    return damage.hurt_player((*c).srv, tg.session_at_ref(ref), kind, amount, by)
+}
+
+// Living things die by damage (with their drops); everything else just disappears.
+fn kill_ref(c: *mut sv_cmd_state.Cmds, ref: u64) {
+    unsafe {
+        if tg.is_entity(ref) && !mob_rec.is_mob(tg.entity_at_ref(ref)) {
+            (*tg.entity_at_ref(ref)).dead = true
+            return
+        }
+    }
+    hurt_ref(c, ref, damage_kind.GENERIC_KILL, KILL_AMOUNT, 0 as *mut ent_table.Entity)
+}
+
 fn entity_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str, err: *mut ex.Exc, out: *mut *mut ent_table.Entity) -> bool {
     unsafe {
         *out = 0 as *mut ent_table.Entity
         if cu.arg_of(c, ctx, name) as u64 == 0 as u64 { return true }
         var list: m.Arr[u64] = m.arr_new[u64]()
         if !cu.resolve_targets(c, ctx, name, sv_select.MSG_NO_PLAYER, &list, err) { return false }
-        let t: *mut sv_state.Session = cu.session_of(&list, 0)
-        *out = viewers.entity_of(sv_state.srv_dim((*c).srv, t), t)
+        *out = entity_of_ref(c, *m.arr_at[u64](&list, 0))
         return true
     }
 }
@@ -57,13 +86,13 @@ fn h_damage(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
         let kind: i32 = kind_arg(c, ctx)
         if kind < 0 { return cu.fail(c, err, "Unknown damage type") }
         let amount: f32 = (*cu.arg_of(c, ctx, "amount")).f as f32
-        let t: *mut sv_state.Session = cu.session_of(&list, 0)
-        if !damage.hurt_player((*c).srv, t, kind, amount, by) { return cu.fail(c, err, MSG_IMMUNE) }
+        let ref: u64 = *m.arr_at[u64](&list, 0)
+        if !hurt_ref(c, ref, kind, amount, by) { return cu.fail(c, err, MSG_IMMUNE) }
         var b: rt.Buf = rt.buf_new()
         sv_send.push_str(&b, "Applied ")
         push_amount(&b, amount)
         sv_send.push_str(&b, " damage to ")
-        cu.push_name(&b, t)
+        tg.push_target_name(&b, sv_state.srv_dim((*c).srv, (*c).cur), ref)
         cu.reply_buf(c, &b)
         rt.buf_free(&b)
         return 1
@@ -77,9 +106,9 @@ fn kill_all(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64]) -> i32 {
     sv_send.push_str(&b, "Killed ")
     while i < n {
         unsafe {
-            let t: *mut sv_state.Session = cu.session_of(list, i)
-            damage.hurt_player((*c).srv, t, damage_kind.GENERIC_KILL, KILL_AMOUNT, 0 as *mut ent_table.Entity)
-            if n == 1 { cu.push_name(&b, t) }
+            let ref: u64 = *m.arr_at[u64](list, i)
+            if n == 1 { tg.push_target_name(&b, sv_state.srv_dim((*c).srv, (*c).cur), ref) }
+            kill_ref(c, ref)
         }
         i = i + 1
     }
