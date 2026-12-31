@@ -55,8 +55,13 @@ start_client() {
         MCPLAY_PROTOCOL=763 MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} "$bin" 127.0.0.1 "$PORT" "$NAME" > "$W/client.out" 2>&1 &
     CL_PID=$!
     wait_log "$W/server.log" "$NAME joined the game" 90 || { tail -15 "$W/client.out"; fail "client did not join"; }
-    sleep 6
-    WIN=$(xdotool search --name . 2>/dev/null | tail -1)
+    # a loaded machine needs longer than the usual few seconds until the window is there
+    local i
+    for i in $(seq 1 60); do
+        sleep 1
+        WIN=$(xdotool search --name . 2>/dev/null | tail -1)
+        [ -n "$WIN" ] && [ "$i" -ge 6 ] && break
+    done
     [ -n "$WIN" ] || fail "no client window"
 }
 
