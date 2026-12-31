@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/vk_quad.fi -- b.draw_quads on Vulkan (twin of gl_quad): one instanced draw, one instance per quad record
+// (mc.quad.quad_list). Owns the two pipelines and the sheet; the frame (command buffer, instance memory, Frame UBO) is the caller's.
+
+import std.rt
+import gpu.vk_mem
+import gpu.vk_desc
+import gpu.vk_frame
+import gpu.vk_shaders
+import mc.mc_backend
+
+export { VkQuad, INST_BYTES, quad_none, quad_open, quad_free, quad_bind_ubo, quad_upload, quad_pack, quad_ready, quad_record }
+
+const REC_BYTES: usize = 144 // quad_list record, f64
+const INST_F32: usize = 18
+const INST_BYTES: usize = 72
+
+struct VkQuad {
+    cut: vk_desc.VPipe,
+    blend: vk_desc.VPipe,
+    shell: vk_desc.VPipe, // blend with depth write
+    d: vk_desc.Desc, // same set layout as the voxel pass, so its pipeline layout serves; binding 1 holds the sheet
+    sheet: vk_mem.Img,
+}
+
+fn quad_none() -> VkQuad {
+    return VkQuad { cut: vk_desc.vpipe_none(), blend: vk_desc.vpipe_none(), shell: vk_desc.vpipe_none(), d: vk_desc.desc_none(), sheet: vk_mem.img_none() }
+}
+
+fn spec() -> vk_desc.PipeSpec {
+    var sp: vk_desc.PipeSpec = vk_desc.spec_new(vk_shaders.QUAD_VS.p as u64, vk_shaders.QUAD_VS.n, vk_shaders.QUAD_FS.p as u64, vk_shaders.QUAD_FS.n)
+    vk_desc.spec_bind(&sp, vk_shaders.QUAD_STRIDE as u32, true)
+    vk_desc.spec_attr(&sp, 0 as u32, 0 as u32, vk_desc.FMT_R32G32B32_SFLOAT, 0 as u32)
+    vk_desc.spec_attr(&sp, 1 as u32, 0 as u32, vk_desc.FMT_R32G32B32_SFLOAT, 12 as u32)
+    vk_desc.spec_attr(&sp, 2 as u32, 0 as u32, vk_desc.FMT_R32G32B32_SFLOAT, 24 as u32)
+    vk_desc.spec_attr(&sp, 3 as u32, 0 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 36 as u32)
+    vk_desc.spec_attr(&sp, 4 as u32, 0 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 52 as u32)
+    vk_desc.spec_attr(&sp, 5 as u32, 0 as u32, vk_desc.FMT_R32_SFLOAT, 68 as u32)
+    sp.depth_test = true
+    sp.depth_write = true
+    return sp
+}
+
+// A failure only leaves quads undrawn (quad_ready = false).
+fn quad_open(q: *mut VkQuad, x: *mut vk_mem.X, cache: u64, rpass: u64, playout: u64, nframes: usize) {
+    unsafe {
+        (*q).d = vk_desc.desc_new(x, nframes)
+        if !(*q).d.ok { return }
+        var sp: vk_desc.PipeSpec = spec()
+        (*q).cut = vk_desc.pipeline_make(x, cache, rpass, playout, &sp)
+        sp.depth_write = false
+        sp.blend = vk_desc.BLEND_ALPHA
+        sp.wmask = 7 as u32
+        (*q).blend = vk_desc.pipeline_make(x, cache, rpass, playout, &sp)
+        sp.depth_write = true
+        (*q).shell = vk_desc.pipeline_make(x, cache, rpass, playout, &sp)
+    }
+}
+
+fn quad_free(q: *mut VkQuad, x: *mut vk_mem.X) {
+    unsafe {
+        vk_desc.vpipe_free(x, &(*q).cut)
+        vk_desc.vpipe_free(x, &(*q).blend)
+        vk_desc.vpipe_free(x, &(*q).shell)
+        vk_mem.img_free(x, &(*q).sheet)
+        vk_desc.desc_free(x, &(*q).d)
+    }
+}
+
+fn quad_bind_ubo(q: *mut VkQuad, x: *mut vk_mem.X, i: usize, buf: u64) {
+    unsafe {
+        if (*q).d.ok { vk_desc.desc_write_ubo(x, &(*q).d, i, buf, vk_shaders.FRAME_SIZE as u64) }
+    }
+}
+
+fn quad_ready(q: *mut VkQuad) -> bool {
+    unsafe { return (*q).cut.ok && (*q).blend.ok && (*q).shell.ok && (*q).sheet.ok }
+}
+
+fn copy_sheet(x: *mut vk_mem.X, f: *mut vk_frame.Frames, src: u64, img: u64, w: i32, h: i32) {
+    unsafe {
+        let cmd: u64 = vk_frame.imm_begin(x, f)
+        vk_frame.image_barrier(x, cmd, img, 1, 2, vk_frame.LAYOUT_UNDEFINED, vk_frame.LAYOUT_TRANSFER_DST,
+            vk_frame.ST_TOP, vk_frame.ST_TRANSFER, 0, vk_frame.AC_TRANSFER_WRITE)
+        (*x).top = 0
+        let rg: u64 = vk_mem.xsa(x, 56)
+        vk_mem.w32(rg, 16, 1) // aspect colour
+        vk_mem.w32(rg, 28, 1) // one layer
+        vk_mem.w32(rg, 44, w as u64)
+        vk_mem.w32(rg, 48, h as u64)
+        vk_mem.w32(rg, 52, 1)
+        vk_mem.cx(x, vk_mem.X_CMD_COPY_B2I, cmd, src, img, vk_frame.LAYOUT_TRANSFER_DST, 1, rg, 0, 0, 0, 0)
+        vk_frame.image_barrier(x, cmd, img, 1, 2, vk_frame.LAYOUT_TRANSFER_DST, vk_frame.LAYOUT_SHADER_READ,
+            vk_frame.ST_TRANSFER, vk_frame.ST_FRAGMENT, vk_frame.AC_TRANSFER_WRITE, vk_frame.AC_SHADER_READ)
+        vk_frame.imm_submit(x, f)
+    }
+}
+
+// Replaces the sheet (RGBA8, w x h). Waits for the frames in flight: they may still sample the old one.
+fn quad_upload(q: *mut VkQuad, x: *mut vk_mem.X, f: *mut vk_frame.Frames, px: u64, w: i32, h: i32) {
+    unsafe {
+        if !(*q).d.ok || px == 0 as u64 { return }
+        let bytes: u64 = (w as u64) * (h as u64) * 4 as u64
+        var st: vk_mem.Buf = vk_mem.buf_make(x, bytes, vk_mem.U_SRC, vk_mem.MEM_STAGING)
+        if !st.ok { return }
+        rt.mem_copy(st.ptr, px, bytes as usize)
+        vk_frame.frame_wait_all(x, f)
+        if !(*q).sheet.ok || (*q).sheet.w != (w as u32) || (*q).sheet.h != (h as u32) {
+            vk_mem.img_free(x, &(*q).sheet)
+            // two layers: a 1-layer image would get a plain 2D view, the shader samples an array
+            (*q).sheet = vk_mem.img_make(x, w as u32, h as u32, 2 as u32, vk_desc.FMT_RGBA8, 0x6 as u64, 1 as u64)
+            var i: usize = 0
+            while (*q).sheet.ok && i < (*q).d.nsets {
+                vk_desc.desc_write_atlas(x, &(*q).d, i, (*q).sheet.view)
+                i = i + 1
+            }
+        }
+        if (*q).sheet.ok { copy_sheet(x, f, st.buf, (*q).sheet.img, w, h) }
+        vk_mem.buf_free(x, &st)
+    }
+}
+
+// f64 world records -> f32 instances relative to the camera (world coordinates do not fit f32).
+fn quad_pack(dst: u64, recs: u64, n: usize, cx: f64, cy: f64, cz: f64) {
+    var i: usize = 0
+    while i < n {
+        var k: usize = 0
+        while k < INST_F32 {
+            unsafe {
+                var v: f64 = *((recs + (i * REC_BYTES + k * 8) as u64) as *mut f64)
+                if k == 0 { v = v - cx }
+                if k == 1 { v = v - cy }
+                if k == 2 { v = v - cz }
+                vk_mem.wf(dst, i * INST_BYTES + k * 4, v)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+// Records the draw of n packed instances at `off` of `buf`; `slice` is the dynamic offset of the Frame UBO slice to use.
+fn quad_record(q: *mut VkQuad, x: *mut vk_mem.X, cmd: u64, playout: u64, cur: usize, slice: u64, buf: u64, off: u64, n: usize, mode: u32) {
+    unsafe {
+        var pipe: u64 = (*q).cut.pipe
+        if mode == mc_backend.QUADS_BLEND { pipe = (*q).blend.pipe }
+        if mode == mc_backend.QUADS_SHELL { pipe = (*q).shell.pipe }
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_PIPE, cmd, 0, pipe, 0, 0, 0, 0, 0, 0, 0)
+        (*x).top = 0
+        let ds: u64 = vk_mem.xsa(x, 8)
+        vk_mem.w64(ds, 0, vk_mem.r64((*q).d.sets, cur * 8))
+        let dyn: u64 = vk_mem.xsa(x, 8)
+        vk_mem.w32(dyn, 0, slice)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_DS, cmd, 0, playout, 0, 1, ds, 1, dyn, 0, 0)
+        let vb: u64 = vk_mem.xsa(x, 16)
+        vk_mem.w64(vb, 0, buf)
+        vk_mem.w64(vb, 8, off)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_VB, cmd, 0, 1, vb, vb + 8 as u64, 0, 0, 0, 0, 0)
+        vk_mem.cx(x, vk_mem.X_CMD_DRAW, cmd, 6, n as u64, 0, 0, 0, 0, 0, 0, 0)
+    }
+}

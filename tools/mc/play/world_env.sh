@@ -29,7 +29,7 @@ wait_for() {
 }
 shot() { xwd -root -silent -out "$W/$1.xwd" && python3 -I tools/mc/play/xwd2png.py "$W/$1.xwd" "$W/$1.png" 640 360; }
 # count <png> <python expression over r, g, b>
-count() { python3 -I -c 'import sys; from PIL import Image; f = eval("lambda r, g, b: " + sys.argv[2]); print(sum(1 for p in Image.open(sys.argv[1]).convert("RGB").getdata() if f(*p)))' "$W/$1.png" "$2"; }
+count() { python3 -I -W ignore::DeprecationWarning -c 'import sys; from PIL import Image; f = eval("lambda r, g, b: " + sys.argv[2]); print(sum(1 for p in Image.open(sys.argv[1]).convert("RGB").getdata() if f(*p)))' "$W/$1.png" "$2"; }
 
 world_up() {
     for t in Xvfb xwd; do command -v $t >/dev/null || die "missing tool: $t"; done
@@ -74,6 +74,26 @@ world_shown() {
         sleep 1
     done
     die "the world never appeared on the screen"
+}
+
+# session_shot <name> <env assignments...>: one whole client session (join, `scene` of the gate, screenshot <name>.png, log
+# <name>.out). The gate defines scene(); used to compare the same view across back ends or switches.
+session_shot() {
+    local name=$1; shift
+    local joins i
+    joins=$(grep -c "WorldA joined the game" "$W/server.log")
+    env "$@" MCPLAY_RUN_S=60 MCPLAY_VIEW=${MC_VIEW:-3} MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 "$W/mcplay" 127.0.0.1 "$PORT" WorldA > "$W/a.out" 2>&1 & PP=$!
+    for i in $(seq 1 90); do [ "$(grep -c 'WorldA joined the game' "$W/server.log")" -gt "$joins" ] && break; sleep 1; done
+    sleep 3
+    cmd "tp WorldA 0.5 -60 0.5 0 10"
+    sleep 2
+    world_shown
+    scene
+    sleep 5
+    shot "$name"
+    cp "$W/a.out" "$W/$name.out"
+    kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""
+    sleep 1
 }
 
 finish() {
