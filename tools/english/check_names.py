@@ -12,6 +12,9 @@ Ein Treffer heisst: dieser Pfad ist noch deutsch. 0 Treffer = fertig.
 """
 import os, re, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from words import words  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.chdir(ROOT)
 
@@ -55,9 +58,9 @@ ERLAUBT = {'lang', 'kernel', 'start', 'core', 'min', 'max', 'lib', 'bin', 'src',
            # `grab` is the English verb (mouse/pointer grab, lib/input/grab.fi), not the German "Grab".
            'grab',
            # R602: English words in path names (kerning, fall damage, version, altered ground, art).
-           'kern', 'fall', 'vers', 'alter', 'art',
+           'kern', 'vers', 'alter', 'art',
            # English "element" (Vec element tests under tests/stable).
-           'element'}
+           'element'} | words('also_english.txt')
 # Runde 65: englische GANZE Woerter, in denen ein deutsches Morphem als
 # Zeichenfolge steckt ('absolute' enthaelt 'absolut'). Die Suche im
 # Wortinneren darf hier nicht anschlagen; als ganzes Teil geprueft, nicht

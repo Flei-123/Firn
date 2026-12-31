@@ -13,6 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 os.chdir(ROOT)
 sys.path.insert(0, 'tools/english')
 import source as Q
+from words import words
 
 ROOTS = ['compiler/src', 'lib', 'bin', 'tools', 'tests', 'demos', 'examples', 'bench']
 # Ein angehaengter Zaehler versteckt das deutsche Wort: 'pfad2', 'teil1'.
@@ -29,15 +30,8 @@ def morpheme():
             # Identitaetseintraege (register->register) sind KEIN Deutsch.
             if a and b and a != b.replace('_', ''):
                 t.add(a)
-    return t
+    return t - words('also_english.txt')
 
-
-def ausnahmen():
-    p = 'tools/english/exceptions.txt'
-    if not os.path.exists(p):
-        return set()
-    return {z.strip() for z in open(p, encoding='utf-8')
-            if z.strip() and not z.startswith('#')}
 
 
 def dateien():
@@ -54,7 +48,7 @@ def dateien():
 
 
 def main():
-    morph, aus = morpheme(), ausnahmen()
+    morph, aus = morpheme(), words('exceptions.txt')
     treffer = {}
     for f in dateien():
         try:
