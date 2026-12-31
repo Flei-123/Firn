@@ -21,8 +21,7 @@
 # NOT covered: the real sessionserver.mojang.com / a real Microsoft account (see tools/mcclient/online_server.sh).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 export NODE_PATH="${NODE_PATH:-/root/firn/tools/mcserver/node_modules}"
 W=$(mktemp -d)

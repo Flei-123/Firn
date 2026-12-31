@@ -5,8 +5,7 @@
 # Needs MC_VANILLA_JAR / MC_VANILLA_ASSETS / MC_VANILLA_INDEX, java, Xvfb, xdotool, python3 + Pillow. Run via heavy. Prints `RESULT mc-pause: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 export MC_VANILLA_JAR=${MC_VANILLA_JAR:-/root/.w5/jars/client-1.20.1.jar}
 export MC_VANILLA_ASSETS=${MC_VANILLA_ASSETS:-/root/.w5/menu-assets}

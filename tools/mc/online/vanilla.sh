@@ -7,8 +7,7 @@
 # Called by tools/mc/online/run.sh when MC_ONLINE_VANILLA=1. Prints `RESULT mc-online-vanilla: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 export NODE_PATH="${NODE_PATH:-/root/firn/tools/mcserver/node_modules}"
 W=$(mktemp -d)

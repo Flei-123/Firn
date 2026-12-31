@@ -49,4 +49,5 @@ s=s.replace("                    wgft_place.run_feature(&c, nx * 16, (*r).min_y,
 open(p,'w').write(s)
 EOF
 cd "$WT"
-FIRNLIB="$L" /root/firn/compiler/target/release/firnc -o "$OUT" tools/mc/wgen/surface_probe.fi
+. "$WT/tools/testkit/firnc.sh"
+FIRNLIB="$L" "$FIRNC" -o "$OUT" tools/mc/wgen/surface_probe.fi

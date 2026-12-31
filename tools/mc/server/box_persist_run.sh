@@ -4,7 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 export FIRNLIB="$REPO/lib"
 TOOLS="$REPO/tools/mc/server"
 

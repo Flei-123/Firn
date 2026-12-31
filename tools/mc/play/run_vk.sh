@@ -10,8 +10,7 @@
 export MCPLAY_WORKERS=${MCPLAY_WORKERS:-3}
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ] || { echo "  SKIP: no libvulkan.so.1"; echo "RESULT mc-vk: skip"; exit 0; }
 W=$(mktemp -d); SRV_PID=""; XV_PID=""

@@ -21,6 +21,8 @@ tools/desktop/run.sh.
 import os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
 
 # module -> (directory, [(platform, path, extra firnc flags, import name)], constructors for struct parameters)
 def files(mod, base):
@@ -100,14 +102,11 @@ def driver(imp, mod, names, sigs, ctors):
     return "\n".join(lines) + "\n"
 
 def main():
-    firnc = None
+    compiler = None
     if "--firnc" in sys.argv:
-        firnc = sys.argv[sys.argv.index("--firnc") + 1]
-    if not firnc:
-        for c in (os.path.join(ROOT, "compiler/target/release/firnc"), "/root/firn/compiler/target/release/firnc"):
-            if os.path.exists(c):
-                firnc = c
-                break
+        compiler = sys.argv[sys.argv.index("--firnc") + 1]
+    if not compiler:
+        compiler = firnc.firnc()
     bad = 0
     work = tempfile.mkdtemp(prefix="desktop-platforms-")
     env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"))
@@ -131,15 +130,12 @@ def main():
                     print("  FAIL  %s/%-8s %s: %s vs reference %s" % (mod, name, n, sigs.get(n), ref_sigs[n])); ok = False
             if not ok:
                 bad += 1; continue
-            if firnc is None:
-                print("  ok    %-9s %-8s exports and signatures equal the reference (%d names); no firnc: type check skipped" % (mod, name, len(names)))
-                continue
             # standalone files (macOS, OrientOS) are imported by their own module name; the others by the
             # common one (Windows by the twin rule, Android by the platform directory)
             main_fi = os.path.join(work, "drv_%s_%s.fi" % (mod, name))
             open(main_fi, "w").write(driver(imp, mod, ref_names, ref_sigs, ctors))
             out = os.path.join(work, "drv_%s_%s.s" % (mod, name))
-            cmd = [firnc] + flags + ["--emit=asm", "-o", out, main_fi] if "-c" not in flags else [firnc] + flags + ["--emit=asm", "-o", out, main_fi]
+            cmd = [compiler] + flags + ["--emit=asm", "-o", out, main_fi] if "-c" not in flags else [compiler] + flags + ["--emit=asm", "-o", out, main_fi]
             r = subprocess.run(cmd, env=env, capture_output=True, text=True)
             if r.returncode == 0:
                 print("  ok    %-9s %-8s %d names, signatures equal, type-checks" % (mod, name, len(names)))

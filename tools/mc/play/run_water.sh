@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 MCV=1.20.1; PROTO=763
 export MCPLAY_PROTOCOL=$PROTO

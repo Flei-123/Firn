@@ -5,7 +5,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 OLD=${1:?old lib dir}; OPT=${2:-release-fast}; ROUNDS=${3:-5}
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. tools/testkit/firnc.sh
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 FIRNLIB="$OLD" $FIRNC --opt-level="$OPT" -o "$W/old" tools/mc/perf/mesh_bench.fi || exit 1
 FIRNLIB="$(pwd)/lib" $FIRNC --opt-level="$OPT" -o "$W/new" tools/mc/perf/mesh_bench.fi || exit 1

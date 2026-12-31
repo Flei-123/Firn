@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. tools/testkit/firnc.sh
 JAR=${SPR_JAR:-/root/.w5/jars/client-1.21.4.jar}
 export FIRNLIB="$(pwd)/lib"
 export MC_VANILLA_ASSETS=${MC_VANILLA_ASSETS:-/root/.w5/menu-assets} MC_VANILLA_INDEX=${MC_VANILLA_INDEX:-5}

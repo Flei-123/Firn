@@ -29,8 +29,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC="$ROOT/compiler/target/release/firnc"
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 TREES=${GLOB_TREES:-300}
 SEEDS=${GLOB_SEEDS:-"1 2"}
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-glob-cross.XXXXXX")

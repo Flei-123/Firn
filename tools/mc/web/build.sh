@@ -6,16 +6,14 @@
 set -u
 cd "$(dirname "$0")/../../.."
 OUT=${1:?usage: build.sh <outdir> [firnc]}
-FIRNC=${2:-${FIRNC:-compiler/target/release/firnc}}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+FIRNC=${2:-${FIRNC:-}}
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 mkdir -p "$OUT"
 cp demos/mcweb/hills.html demos/mcweb/glweb.js "$OUT/"
 E=$(mktemp)
 trap 'rm -f "$E"' EXIT
-# older firnc builds (e.g. /root/firn-w-r5) cannot emit wasm32-browser (".asciz"): retry with the compiler of the main checkout
 "$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$OUT/hills.wasm" tools/gpu/web/hills_web.fi 2>"$E" \
-    || "${FIRNC_WASM:-/root/firn/compiler/target/release/firnc}" --opt-level=release-safe --target=wasm32-browser -o "$OUT/hills.wasm" tools/gpu/web/hills_web.fi 2>"$E" \
     || { echo "   FAIL: hills_web.fi does not compile for wasm32-browser"; head -5 "$E"; exit 1; }
 "$FIRNC" -o "$OUT/native" tools/gpu/web/hills_native.fi 2>"$E" \
     || { echo "   FAIL: hills_native.fi does not compile"; head -5 "$E"; exit 1; }

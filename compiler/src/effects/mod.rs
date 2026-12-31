@@ -42,6 +42,7 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    static WATCHED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Is there anything to analyse in this program?
@@ -111,6 +112,25 @@ fn clause_of(s: &Stmt) -> Option<Clause> {
 /// Called by the lowering for every call through a method table.
 pub(crate) fn note_dyn_call(at: Loc) {
     STATE.with(|s| s.borrow_mut().dyn_calls.insert((at.file, at.line, at.col)));
+}
+
+/// The test functions of a `--test` build, for `watched_are_pure`.
+pub(crate) fn watch_tests(functions: Vec<String>) {
+    WATCHED.with(|w| *w.borrow_mut() = functions);
+}
+
+/// Does none of the watched functions reach anything outside but the console?
+/// A name the module does not have counts as impure.
+pub(crate) fn watched_are_pure(module: &Module) -> bool {
+    WATCHED.with(|w| {
+        let watched = w.borrow();
+        let solved = STATE.with(|s| solve::run(module, &s.borrow()));
+        !watched.is_empty()
+            && watched.iter().all(|name| {
+                let found = module.funcs.iter().position(|f| &f.name == name);
+                found.is_some_and(|i| solved[i].set.without(Set::CONSOLE).is_empty())
+            })
+    })
 }
 
 /// Computes all sets and reports the functions that declare too little.

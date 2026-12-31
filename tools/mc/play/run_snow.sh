@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${SNOW_KEEP_DIR:-}" ] && { mkdir -p "$SNOW_KEEP_DIR"; cp "$W"/*.out "$W/server.log" "$SNOW_KEEP_DIR"/ 2>/dev/null; }; }

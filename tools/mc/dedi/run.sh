@@ -11,8 +11,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$REPO/lib"
 PROBE="node $REPO/tools/mc/dedi/probe.cjs"
 WORLD_SRC=${MC_WORLD:-/root/.w5/savetest/v1201/world}

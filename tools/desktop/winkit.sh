@@ -11,8 +11,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 OUT=${1:-$ROOT/build/desktop-windows-kit.zip}
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB=$ROOT/lib
 command -v x86_64-w64-mingw32-ld >/dev/null || { echo "mingw linker missing"; exit 1; }
 command -v x86_64-w64-mingw32-gcc >/dev/null || { echo "mingw gcc missing"; exit 1; }

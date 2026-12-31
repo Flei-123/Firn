@@ -6,8 +6,7 @@
 # Env: FIRNC, MCVIEW_VK_PSNR_MIN. Start via heavy. Prints `RESULT mc-vkview: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ] || { echo "  SKIP: no libvulkan.so.1"; echo "RESULT mc-vkview: skip"; exit 0; }
 command -v python3 >/dev/null || { echo "  FAIL  missing python3"; echo "RESULT mc-vkview: FAIL"; exit 1; }

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB="$ROOT/lib"
 D="$(TMPDIR=/var/tmp mktemp -d)"
 PIDFILE="$D/my.pid"

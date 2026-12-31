@@ -36,7 +36,8 @@ bad() { echo "   FAILED  $1"; FAIL=1; }
 
 APKF=${APK:-}
 if [ -z "$APKF" ]; then
-    export FIRNLIB=$ROOT/lib FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+    export FIRNLIB=$ROOT/lib
+    . "$ROOT/tools/testkit/firnc.sh"
     bash "$ROOT/tools/android/build.sh" "$ROOT/examples/firncam/main.fi" --camera --name FirnCam --package $PKG \
         --version-code 1 --version-name gate --abi x86_64 --out "$D/f.apk" > "$D/build.log" 2>&1 \
         || { tail -20 "$D/build.log"; echo "FAIL: build"; exit 1; }

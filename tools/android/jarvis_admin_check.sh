@@ -7,7 +7,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB="$ROOT/lib"
 for t in Xvfb openbox xdotool xwd python3; do command -v "$t" >/dev/null || { echo "skip: $t missing"; exit 0; }; done
 python3 -c "import websockets" 2>/dev/null || { echo "skip: python3 websockets missing"; exit 0; }

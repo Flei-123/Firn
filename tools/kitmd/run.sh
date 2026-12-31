@@ -6,7 +6,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 export FIRNLIB="$(pwd)/lib"
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. tools/testkit/firnc.sh
 D="${FONT_DIR:-/usr/share/fonts/truetype/dejavu}"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT

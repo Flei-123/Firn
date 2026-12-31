@@ -4,7 +4,7 @@
 # Env: VILLAGE_SEED, VILLAGE_AT="cx cz", KEEP=<dir>
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 . tools/mc/wgen/struct_env.sh
 SEED=${VILLAGE_SEED:-5}
 export VILLAGE_AT=${VILLAGE_AT:-"-13 -29"}

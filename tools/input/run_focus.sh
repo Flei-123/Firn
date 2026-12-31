@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC="${FIRNC:-/root/firn/compiler/target/release/firnc}"
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 D=$(mktemp -d)
 XPID=""

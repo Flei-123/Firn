@@ -4,7 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 LIB=${1:-$(pwd)/lib}; OPT=${2:-release-fast}; ROUNDS=${ROUNDS:-3}
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. tools/testkit/firnc.sh
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 FIRNLIB="$LIB" $FIRNC --opt-level="$OPT" -o "$W/b" tools/mc/perf/stream_bench.fi || exit 1
 echo "load $(cut -d' ' -f1-3 /proc/loadavg), rad ${SB_RAD:-4}, runs ${SB_RUNS:-5}, rounds $ROUNDS, $OPT"

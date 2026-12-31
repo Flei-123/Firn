@@ -24,3 +24,7 @@ reason, what never runs beside another program. Proof: `parallel_test.sh` (test.
 `check(ok, what)` are not covered yet: 100+ files, see the roadmap).
 
 `selftest.sh` runs in Firn's `test.sh` section 21c.
+
+The compiler: `firnc.sh` (source it) and `firnc.py` give `FIRNC`, else the compiler built in the own
+checkout, and stop when there is none. No script names another checkout's compiler:
+`compiler_path_gate.sh` (run by `selftest.sh` and the check `compilerpath`).

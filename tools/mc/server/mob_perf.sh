@@ -2,7 +2,7 @@
 # tools/mc/server/mob_perf.sh [mobs] -- average tick time of the server (last ticks of the run) with that many mobs crowded around one player.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 export FIRNLIB="$PWD/lib"
 MOBS=${1:-200}
 W=$(mktemp -d)

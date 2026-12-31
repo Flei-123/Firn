@@ -9,7 +9,9 @@ import zlib
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DATA = os.path.join(ROOT, "tests", "data", "av1")
 OUT = os.path.join(DATA, "seq")
-FIRNC = os.environ.get("FIRNC", "/root/firn/compiler/target/release/firnc")
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
+FIRNC = firnc.firnc()
 MAX_GROUPS = int(os.environ.get("MAX_GROUPS", "16"))
 
 

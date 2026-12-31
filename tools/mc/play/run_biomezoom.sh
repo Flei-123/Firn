@@ -14,8 +14,7 @@
 # Prints `BZ ...` (numbers) and `RESULT mc-play-biomezoom: ok|FAIL`. Env: FIRNC, BZ_KEEP_DIR (copy of pngs + diff images + server.log), BZ_RUN_S (35).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="${BZ_FIRNLIB:-$(pwd)/lib}"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${BZ_KEEP_DIR:-}" ] && { mkdir -p "$BZ_KEEP_DIR"; cp "$W"/*.out "$W"/*.png "$W/server.log" "$BZ_KEEP_DIR"/ 2>/dev/null; }; }

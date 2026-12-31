@@ -3,7 +3,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 GOLD=$ROOT/tools/fui/golden/ds_tpl
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+. "$ROOT/tools/testkit/firnc.sh"
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 . "$HERE/tpl_args.sh"

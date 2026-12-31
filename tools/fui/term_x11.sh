@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-$R/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$R/tools/testkit/firnc.sh"
 for tool in Xvfb xdotool xwd xclip python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: $tool missing"; exit 0; }
 done

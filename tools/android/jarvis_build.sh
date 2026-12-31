@@ -30,8 +30,7 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNC FIRNLIB=$ROOT/lib
 export SOFT_INPUT=adjustResize # composer above the keyboard (build.sh writes android:windowSoftInputMode)
 export FIRN_APP_VERSION=$VERSION FIRN_APP_CHANNEL=${CHANNEL:-test}

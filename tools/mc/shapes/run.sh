@@ -4,8 +4,8 @@
 # Usage: bash tools/mc/shapes/run.sh [firnc-binary]     (data dir: MCDATA, default the minecraft-data of tools/mcserver)
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${1:-${FIRNC:-compiler/target/release/firnc}}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+FIRNC=${1:-${FIRNC:-}}
+. tools/testkit/firnc.sh
 MCDATA=${MCDATA:-/root/firn/tools/mcserver/node_modules/minecraft-data/minecraft-data/data/pc/1.20}
 [ -f "$MCDATA/blockCollisionShapes.json" ] || { echo "  FAIL  no minecraft-data at $MCDATA"; exit 1; }
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT

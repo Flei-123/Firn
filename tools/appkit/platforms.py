@@ -30,6 +30,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
 
 FILES = [
     ("linux", "lib/appkit/platform.fi", [], "platform"),
@@ -102,15 +104,11 @@ def driver(modname, names, sigs):
 
 
 def main():
-    firnc = None
+    compiler = None
     if "--firnc" in sys.argv:
-        firnc = sys.argv[sys.argv.index("--firnc") + 1]
-    if not firnc:
-        for c in (os.path.join(ROOT, "compiler/target/release/firnc"),
-                  "/root/firn/compiler/target/release/firnc"):
-            if os.path.exists(c):
-                firnc = c
-                break
+        compiler = sys.argv[sys.argv.index("--firnc") + 1]
+    if not compiler:
+        compiler = firnc.firnc()
     ref_src = read(FILES[0][1])
     ref_names = exports(ref_src)
     ref_sigs = signatures(ref_src)
@@ -143,17 +141,14 @@ def main():
             bad += 1
             continue
         # type check
-        if firnc is None:
-            print("  --    %-8s no firnc: type check skipped" % name)
-            continue
         main_fi = os.path.join(work, "drv_%s.fi" % name)
         open(main_fi, "w").write(driver(mod, ref_names, ref_sigs))
         # the module under test must be the one imported: macOS and OrientOS
         # have their own module names; Android is found by the platform
         # directory of its target
         out = os.path.join(work, "drv_%s.s" % name)
-        cmd = [firnc, "--emit=asm", "-o", out, main_fi] if not flags else \
-            [firnc] + flags + ["--emit=asm", "-o", out, main_fi]
+        cmd = [compiler, "--emit=asm", "-o", out, main_fi] if not flags else \
+            [compiler] + flags + ["--emit=asm", "-o", out, main_fi]
         r = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if r.returncode == 0:
             print("  ok    %-8s type-checks (firnc --emit=asm)" % name)

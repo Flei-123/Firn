@@ -5,7 +5,8 @@ O=tests/data/jxl/dq
 R=$PWD
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
-FIRNLIB=$R/lib /root/firn/compiler/target/release/firnc tools/jxl/toc_probe.fi -o $D/probe
+. "$R/tools/testkit/firnc.sh"
+FIRNLIB=$R/lib "$FIRNC" tools/jxl/toc_probe.fi -o $D/probe
 for src in "$@"; do
     cp $V/$src.jxl $D/p.jxl
     P=$(cd $D && ./probe | tr '\n' ' ')

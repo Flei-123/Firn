@@ -9,7 +9,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-FIRNC="${FIRNC:-$ROOT/compiler/target/release/firnc}"; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB="$ROOT/lib"
 for t in Xvfb openbox xdotool xwd xwininfo python3; do
     command -v "$t" >/dev/null || { echo "skip: $t missing"; exit 0; }

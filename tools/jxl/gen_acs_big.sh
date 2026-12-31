@@ -5,7 +5,8 @@ R=$PWD
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 mkdir -p $O
-FIRNLIB=$R/lib /root/firn/compiler/target/release/firnc tools/jxl/toc_probe.fi -o $D/probe
+. "$R/tools/testkit/firnc.sh"
+FIRNLIB=$R/lib "$FIRNC" tools/jxl/toc_probe.fi -o $D/probe
 python3 -I tools/jxl/gen_acs_base.py $D/base.png
 $J/cjxl $D/base.png $D/p.jxl -d 1 -e 7 >/dev/null 2>&1
 P=$(cd $D && ./probe | tr '\n' ' ')

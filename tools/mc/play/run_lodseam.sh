@@ -15,8 +15,7 @@
 # Prints `RESULT mc-play-lodseam: ok|FAIL`. Env: FIRNC, SEAM_KEEP_DIR (copy of outs/pngs/server.log), SEAM_RUN_S (40), SEAM_PERF_RUN_S (35).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d); SRV_PID=""; XV_PID=""
 keep_logs() { [ -n "${SEAM_KEEP_DIR:-}" ] && { mkdir -p "$SEAM_KEEP_DIR"; cp "$W"/*.out "$W"/*.png "$W"/pack.zip "$W/server.log" "$SEAM_KEEP_DIR"/ 2>/dev/null; }; }

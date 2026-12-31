@@ -16,8 +16,8 @@
 # Usage: bash tools/mc/schema/run.sh [FIRNC] [only-protocol]
 set -u
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
-FIRNC=${1:-${FIRNC:-$ROOT/compiler/target/release/firnc}}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+FIRNC=${1:-${FIRNC:-}}
+. "$ROOT/tools/testkit/firnc.sh"
 ONLY=${2:-}
 NM=${MC_NODE_MODULES:-/root/firn/tools/mcserver/node_modules}
 MCDATA_BASE=$NM/minecraft-data/minecraft-data/data

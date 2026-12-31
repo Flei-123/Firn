@@ -14,13 +14,13 @@ import os, shutil, subprocess, tempfile
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 import struct, sys, random
 from fontTools.ttLib import TTFont
+sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
+import firnc  # noqa: E402
 path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "tests/data/fonts/InterSubset-Regular.ttf")
 tmp = tempfile.mkdtemp(prefix="gposkern-")
 binary = os.path.join(tmp, "font_main")
-firnc = os.environ.get("FIRNC", os.path.join(ROOT, "compiler/target/release/firnc"))
-if not os.path.exists(firnc):
-    firnc = "/root/firn/compiler/target/release/firnc"
-subprocess.check_call([firnc, "--opt-level=dev", "-o", binary, os.path.join(ROOT, "lib/font/font_main.fi")],
+compiler = firnc.firnc()
+subprocess.check_call([compiler, "--opt-level=dev", "-o", binary, os.path.join(ROOT, "lib/font/font_main.fi")],
                       env=dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib")))
 fb=open(path,'rb').read()
 t=TTFont(path); cmap=t.getBestCmap(); order=t.getGlyphOrder()

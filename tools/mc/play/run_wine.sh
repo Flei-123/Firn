@@ -8,8 +8,7 @@
 # Needs wine, Xvfb, java. Prints `RESULT mc-wine: ok`. Start via heavy (java server). Own WINEPREFIX (never ~/.wine-firn).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 DIST=${DIST:-/root/projects/minecraft-neu/dist}
 W=$(mktemp -d); SRV_PID=""; XV_PID=""

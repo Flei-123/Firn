@@ -9,8 +9,7 @@
 #   * benchmark: sections per second (naive and greedy, with AO).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT

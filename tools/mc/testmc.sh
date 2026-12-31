@@ -8,8 +8,7 @@
 #   bash tools/mc/testmc.sh packet     only tests/*_mc_packet*.fi
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
-[ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
+. tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
 PAT=${1:-}
 W=$(mktemp -d)

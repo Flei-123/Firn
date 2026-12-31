@@ -36,4 +36,5 @@ k.check("png header", open(d + "/a.png", "rb").read(8) == b"\x89PNG\r\n\x1a\n")
 sys.exit(k.summary())
 PY
 then ok "python half"; else bad "python half"; fi
+bash "$here/compiler_path_gate.sh" || fail=$((fail+1))
 tk_summary "testkit selftest"

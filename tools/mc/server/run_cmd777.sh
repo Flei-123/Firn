@@ -4,7 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 TOOLS=tools/mc/server
-FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
+. tools/testkit/firnc.sh
 JAR=${JAR:-/root/.w5/jars/server-26.3.jar}
 JAVA=${JAVA:-/root/tools/jdk25/bin/java}
 REPORTS=${MC_REPORTS:-/root/.w5/rep-26.3/out/reports}
