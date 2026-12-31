@@ -39,8 +39,39 @@ export "$HOME_ENV=$BASE"
 "$TOOL" install --channel "$CHANNEL"
 ln -sfn ../current/bin/$CLI "$BASE/bin/$CLI"
 ln -sfn ../current/bin/$CLI "$BASE/bin/$COMPILER"
+# A custom FIRN_HOME is managed by its owner; only the default install edits shell profiles.
+MARK="# added by the $CLI installer"
+add_line() {
+    grep -qF "$MARK" "$1" 2>/dev/null && return 0
+    mkdir -p "$(dirname "$1")"
+    printf '\n%s %s\n' "$2" "$MARK" >> "$1"
+    echo "added $BASE/bin to PATH in $1"
+}
+add_to_profiles() {
+    line="export PATH=\"$BASE/bin:\$PATH\""
+    add_line "$HOME/.profile" "$line"
+    # bash reads .bash_profile instead of .profile; interactive non-login shells read .bashrc.
+    for rc in "$HOME/.bashrc" "$HOME/.bash_profile"; do
+        [ ! -f "$rc" ] || add_line "$rc" "$line"
+    done
+    case "${SHELL:-}" in *zsh) add_line "$HOME/.zshrc" "$line" ;; esac
+    [ ! -d "$HOME/.config/fish" ] || add_line "$HOME/.config/fish/conf.d/$CLI.fish" "set -gx PATH \"$BASE/bin\" \$PATH"
+}
+echo "$CLI installed in $BASE"
 case ":$PATH:" in
     *":$BASE/bin:"*) ;;
-    *) echo "add to your shell profile: export PATH=\"$BASE/bin:\$PATH\"" ;;
+    *)
+        [ "$BASE" != "$HOME/$HOME_DIR" ] || add_to_profiles
+        echo "for this terminal: export PATH=\"$BASE/bin:\$PATH\""
+        ;;
 esac
-echo "$CLI installed in $BASE"
+# The compiler writes machine code itself but links with the system's ld.
+if ! command -v ld >/dev/null 2>&1; then
+    FIX="install the package 'binutils'"
+    for pm in "apt-get:sudo apt-get install -y binutils" "dnf:sudo dnf install -y binutils" \
+        "pacman:sudo pacman -S --needed binutils" "zypper:sudo zypper install -y binutils" "apk:sudo apk add binutils"; do
+        if command -v "${pm%%:*}" >/dev/null 2>&1; then FIX=${pm#*:}; break; fi
+    done
+    echo "one more step, the linker 'ld' is missing: $FIX"
+fi
+echo "first program: $CLI new hello && cd hello && $CLI run"

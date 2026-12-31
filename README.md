@@ -23,34 +23,46 @@ Windows (PowerShell):
 irm https://playground.fleitec.com/firn/install.ps1 | iex
 ```
 
-Then open a new terminal and check it:
+Linux needs the system linker: `sudo apt-get install -y binutils` (the installer tells you if it is
+missing). Windows needs nothing else.
+
+## Five minutes to a running app
+
+Open a new terminal, then pick one:
 
 ```sh
-firn version
+firn new hello                  # console program
+cd hello
+firn run
+firn test
+```
+
+```sh
+firn new web-api api            # HTTP API
+cd api
+firn run                        # serves http://localhost:8080/hello/firn
+```
+
+```sh
+firn new desktop-app counter    # window with fUi (Linux: X11 or XWayland)
+cd counter
+firn run
+```
+
+`firn new --list` shows all templates. `firn build . -o NAME` (Windows: `NAME.exe`) writes the
+executable. A single file works too: `firn run hello.fi`.
+
+## Keep it current
+
+```sh
 firn update        # newest tested compiler, like `pip install -U` (alias: firn upgrade)
+firn doctor        # what is installed, and what is wrong with it
+firn uninstall
 ```
 
-`firn update --pin 0.1.5123` holds a version, `--unpin` releases it, `firn list` and
-`firn doctor` show what is installed. A project can ask for a version with a
-`firn.toolchain` file (`firn >=0.1.5000`). Details: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
-The compiler needs GNU binutils (`as`, `ld`) on Linux; see Targets below for the other platforms.
-
-## Your first program
-
-Save this as `hello.fi`:
-
-```firn
-import std.io
-
-fn main() {
-    io.print_line("Hello, Firn")
-}
-```
-
-```sh
-firn run hello.fi            # compile and run
-firnc -o hello hello.fi      # or build an executable
-```
+`firn update --pin 0.1.5123` holds a version, `--unpin` releases it, `firn list` shows what is
+installed. A project can ask for a version with a `firn.toolchain` file (`firn >=0.1.5000`).
+Details: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
 
 ## Learn Firn
 
