@@ -171,7 +171,7 @@ OSUM_BRAND_PRODUCT="Xoffi OS" "$FIRNC" --env-allow=OSUM_BRAND_ -c "$WORK/marke.f
 if [ -s "$WORK/marke.o" ]; then
     # the octets of the brand really stand in the object file, and no
     # collector came along for the ride
-    if strings -a "$WORK/marke.o" | grep -q 'gc_' ; then
+    if strings -a "$WORK/marke.o" | grep >/dev/null -c 'gc_' ; then
         say "OrientOS shape: kernel object without a collector" "COLLECTOR (wrong)"
         fail=$((fail + 1))
     else

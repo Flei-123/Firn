@@ -179,7 +179,7 @@ BODY=$(awk '/^\.Lsum__bb2:/{f=1;next} /^\.Lsum__bb3:/{f=0} f' "$ASM")
 if [ -z "$BODY" ]; then
     bad "regalloc: Schleifenblock .Lsum__bb2 nicht gefunden"
 else
-    if echo "$BODY" | grep -q '\[rbp-'; then
+    if echo "$BODY" | grep >/dev/null -c '\[rbp-'; then
         bad "regalloc: Schleifenrumpf greift noch auf den Stack zu"
         echo "$BODY" | sed 's/^/        /'
     else
@@ -191,7 +191,7 @@ else
     # `main` -- not the loop body at all. Now the body really is the three
     # lines between head and exit, and an `i32` counter is `add r9d, r10d`:
     # the right register, spelled 32 bits wide.
-    if echo "$BODY" | grep -qE '\b(rbx|ebx|bx|bl|r(8|9|1[0-5])[dwb]?)\b'; then
+    if echo "$BODY" | grep >/dev/null -cE '\b(rbx|ebx|bx|bl|r(8|9|1[0-5])[dwb]?)\b'; then
         ok "regalloc: Schleifenrumpf rechnet in Registern"
     else
         bad "regalloc: keine zugeteilten Register im Schleifenrumpf"

@@ -122,7 +122,7 @@ ok=0
 for i in 1 2 3 4 5 6 7 8; do [ "$(cat par$i.rc)" = "0" ] && cmp -s par$i cold || ok=1; done
 check "8 parallel builds all succeed and equal the cold build" $ok
 [ "$(nfc)" -eq 1 ]; check "exactly one text entry afterwards" $?
-ls "$FIRN_CACHE_DIR/objects" | grep -q '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
+ls "$FIRN_CACHE_DIR/objects" | grep >/dev/null -c '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
 
 echo "== 10. size cap =="
 rm -rf "$FIRN_CACHE_DIR"

@@ -39,7 +39,7 @@ check_doc_follows() {
     run_bump "$script" "$repo" || return 1
     grep -qx "Firn toolchain pin $VERSION ($COMMIT), shared by all." "$repo/docs/firn-pin.md" || return 1
     [ -z "$(git -C "$repo" status --porcelain)" ] || return 1
-    git -C "$repo" show --stat --format= HEAD | grep -q 'docs/firn-pin.md'
+    git -C "$repo" show --stat --format= HEAD | grep >/dev/null -c 'docs/firn-pin.md'
 }
 
 make_toolchain

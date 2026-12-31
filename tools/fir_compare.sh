@@ -104,7 +104,7 @@ corpus() { find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/
 declare -A sampled=()
 position=0
 while IFS= read -r f; do
-    head -n 3 "$f" | grep -q '^// firnc1_skip' && continue
+    head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip' && continue
     grep -qE '^[[:space:]]*import[[:space:]]' "$f" || continue
     position=$((position + 1))
     if [ "$IMPORTS_STEP" -gt 0 ] && [ $((position % IMPORTS_STEP)) -eq 0 ] \
@@ -114,7 +114,7 @@ done < <(corpus)
 compare_one() {
     local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
-    if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
+    if head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip'; then
         echo "+skipped 1"
         return 0
     fi
@@ -172,7 +172,7 @@ compare_one() {
         return 0
     fi
     echo "+different 1"
-    if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
+    if echo "$KNOWN" | tr ' ' '\n' | grep >/dev/null -cxF "$f"; then
         echo "+known 1"
     else
         echo "!differing $f (rc=$rc)"

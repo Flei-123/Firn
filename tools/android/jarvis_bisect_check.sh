@@ -55,7 +55,7 @@ ocr() { shot; tesseract "$W/shot.png" - 2>/dev/null; }
 keep() { [ -n "$EVID" ] && { mkdir -p "$EVID"; cp "$W/shot.png" "$EVID/$1.png"; }; }
 expect_text() { # name pattern
     local t; t=$(ocr)
-    if echo "$t" | grep -q -i -E "$2"; then echo "  OK    $1"; keep "$1"; else echo "  FAIL  $1 (pattern '$2' not on screen)"; keep "FAIL-$1"; TOTAL_FAIL=$((TOTAL_FAIL+1)); fi
+    if echo "$t" | grep >/dev/null -c -i -E "$2"; then echo "  OK    $1"; keep "$1"; else echo "  FAIL  $1 (pattern '$2' not on screen)"; keep "FAIL-$1"; TOTAL_FAIL=$((TOTAL_FAIL+1)); fi
 }
 start_app() { $ADB shell monkey -p "$1" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; }
 
@@ -67,7 +67,7 @@ crash_page() { # apk pkg abi
     $ADB shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1
     start_app "$pkg"; sleep 9
     local t; t=$(ocr)
-    if echo "$t" | grep -q -i -E 'crashed|abgest'; then echo "  FAIL  $tag: crash page on a CLEAN first start"; TOTAL_FAIL=$((TOTAL_FAIL+1)); else echo "  OK    $tag: no crash page on a clean start"; fi
+    if echo "$t" | grep >/dev/null -c -i -E 'crashed|abgest'; then echo "  FAIL  $tag: crash page on a CLEAN first start"; TOTAL_FAIL=$((TOTAL_FAIL+1)); else echo "  OK    $tag: no crash page on a clean start"; fi
     # run 2: killed hard before the first frame; run 3 shows the report
     $ADB shell am force-stop "$pkg"; sleep 1
     start_app "$pkg"; sleep 1

@@ -47,10 +47,10 @@ fi
 hdr=$(wasm-objdump -x "$D/probe.thr.wasm")
 dis=$(wasm-objdump -d "$D/probe.thr.wasm")
 for pat in "max=4096 shared <- env.memory" "DataCount:" "passive" "name: \"firn.memory\""; do
-    if printf '%s\n' "$hdr" | grep -q "$pat"; then ok "header contains '$pat'"; else bad "header missing '$pat'"; fi
+    if printf '%s\n' "$hdr" | grep >/dev/null -c "$pat"; then ok "header contains '$pat'"; else bad "header missing '$pat'"; fi
 done
 for pat in "fe 1f 03 00" "fe 49 03 00" "fe 03 00" "fe 00 02 00" "fe 01 02 00" "fe 10 02 00" "fe 17 02 00" "fe 48 02 00" "memory.init"; do
-    if printf '%s\n' "$dis" | grep -q "$pat"; then ok "disasm contains '$pat'"; else bad "disasm missing '$pat'"; fi
+    if printf '%s\n' "$dis" | grep >/dev/null -c "$pat"; then ok "disasm contains '$pat'"; else bad "disasm missing '$pat'"; fi
 done
 if node "$ROOT/tools/wasm/run.mjs" "$D/probe.thr.wasm"; then ok "probe.thr.wasm runs under node (exit 0)"; else bad "probe.thr.wasm run failed"; fi
 

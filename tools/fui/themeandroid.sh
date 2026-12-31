@@ -32,7 +32,7 @@ ground() {
     $ADB exec-out screencap -p >"$SHOTS/$1.png"
     python3 -I -c 'import sys; from PIL import Image; print("%02x%02x%02x" % Image.open(sys.argv[1]).convert("RGB").getpixel((1000, 1800)))' "$SHOTS/$1.png"
 }
-app_focused() { $ADB shell dumpsys window | grep -q "mCurrentFocus=.* $PKG/"; }
+app_focused() { $ADB shell dumpsys window | grep >/dev/null -c "mCurrentFocus=.* $PKG/"; }
 painted() { app_focused && [ "$(ground starting)" != $SPLASH ]; }
 # a loaded emulator can drop a start: ask again, and never type into whatever else is on the screen
 launch() {

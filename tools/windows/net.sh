@@ -76,7 +76,7 @@ fi
 # --- Windows -------------------------------------------------------------
 if "$FIRNC" --target=x86_64-windows -o "$WORK/net.exe" tools/windows/net.fi > "$WORK/win.log" 2>&1; then
     ok "windows: the .exe was built"
-    if x86_64-w64-mingw32-objdump -p "$WORK/net.exe" 2>/dev/null | grep -qi 'DLL Name: WS2_32.dll'; then
+    if x86_64-w64-mingw32-objdump -p "$WORK/net.exe" 2>/dev/null | grep >/dev/null -ci 'DLL Name: WS2_32.dll'; then
         ok "windows: the image really imports WS2_32.dll"
     else
         bad "windows: WS2_32.dll is not in the import table"

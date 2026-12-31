@@ -107,7 +107,7 @@ tap_switch() { local p x y; shot _w; p=$(word_at _w "Notifications"); [ -n "$p" 
     x=$(( SW * 66 / 100 )); y=$(( ${p#* } - 73 * SH / 2340 )); $ADB shell input tap $x $y; sleep "${1:-2}"; }
 tap_word() { local p; shot _w; p=$(word_at _w "$1" "${2:-1}"); [ -n "$p" ] || { echo "  (no word $1 on the screen)"; return 1; }
     $ADB shell input tap $p; sleep "${3:-1.5}"; }
-wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep -qE "$2" && break; sleep 1.5; done; ocr "$1" | grep -cE "$2"; }
+wait_ocr() { local i; for i in $(seq ${OCR_TRIES:-12}); do shot "$1"; ocr "$1" | grep >/dev/null -cE "$2" && break; sleep 1.5; done; ocr "$1" | grep -cE "$2"; }
 hide_kbd() { $ADB shell input keyevent KEYCODE_BACK; sleep 1; }
 type_into() { tap_word "$1" 1 1.5 || return 1; $ADB shell input text "$2"; sleep 1; hide_kbd; }
 store_gets() { grep -c "$1" "$W/store.log" 2>/dev/null; }

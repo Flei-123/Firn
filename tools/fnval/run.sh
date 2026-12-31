@@ -106,7 +106,7 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
         "$cc" --no-opt --emit=asm "$W/only_direct.fi" -o "$W/counter.s" 2>/dev/null || { report "$who: counter-check failed"; return; }
         # the optimised build: `direct` must not become indirect there either
         "$cc" --emit=asm "$W/both.fi" -o "$W/opt.s" 2>/dev/null || { report "$who: optimised --emit=asm failed"; return; }
-        if body "$W/opt.s" "direct" | grep -qE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
+        if body "$W/opt.s" "direct" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
             report "$who: 'direct' became an INDIRECT call under the optimiser"
         fi
     fi
@@ -114,14 +114,14 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
     # 1. the direct call is direct
     local d
     d=$(body "$W/asm.s" "direct")
-    if ! printf '%s\n' "$d" | grep -qE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.add$'; then
+    if ! printf '%s\n' "$d" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.add$'; then
         report "$who: 'direct' does not contain 'call <add>' (the direct call became indirect)"
         printf '%s\n' "$d" | grep -n 'call' | sed 's/^/        /'
     fi
-    if printf '%s\n' "$d" | grep -qE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
+    if printf '%s\n' "$d" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+(rax|rcx|rdx|r[0-9]+)$'; then
         report "$who: 'direct' contains an INDIRECT call"
     fi
-    if printf '%s\n' "$d" | grep -q '__fnv'; then
+    if printf '%s\n' "$d" | grep >/dev/null -c '__fnv'; then
         report "$who: 'direct' touches a function record"
     fi
 
@@ -133,7 +133,7 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
         report "$who: 'indirect' has $n 'call rax' instead of exactly 1"
         printf '%s\n' "$ind" | grep -n 'call' | sed 's/^/        /'
     fi
-    if printf '%s\n' "$ind" | grep -qE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.'; then
+    if printf '%s\n' "$ind" | grep >/dev/null -cE '^[[:space:]]*call[[:space:]]+_F[0-9]+\.'; then
         report "$who: 'indirect' contains a direct call"
     fi
 
@@ -152,7 +152,7 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
     fi
 
     # 4. a closure without captures allocates nothing
-    if body "$W/asm.s" main | grep -q '__gc_alloc'; then
+    if body "$W/asm.s" main | grep >/dev/null -c '__gc_alloc'; then
         report "$who: a closure without captures pulls the collector in"
     fi
 }

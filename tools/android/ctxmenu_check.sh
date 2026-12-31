@@ -118,7 +118,7 @@ $ADB shell input keycombination KEYCODE_SHIFT_LEFT KEYCODE_F10
 check "Shift+F10 opens it too" '[ "$(field open)" = 1 ]'
 key KEYCODE_ESCAPE
 
-keyboard_shown() { $ADB shell dumpsys input_method | grep -q mInputShown=true; }
+keyboard_shown() { $ADB shell dumpsys input_method | grep >/dev/null -c mInputShown=true; }
 # input sent while the keyboard is still starting gets lost, and the case above it would test no keyboard at all
 open_keyboard() {
     tap $FIELD_X $FIELD_Y

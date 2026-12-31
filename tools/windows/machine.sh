@@ -34,11 +34,11 @@ EXE="$WORK/win/hello.exe"; ASM="$WORK/win/hello.s"
 LIN="$WORK/lin/hello";     LASM="$WORK/lin/hello.s"
 "$FIRNC" --target=x86_64-windows -o "$EXE" --keep-asm examples/hello.fi >/dev/null 2>&1
 if [ -f "$EXE" ]; then ok "examples/hello.fi -> hello.exe"; else bad "no .exe came out"; fi
-"$OBJDUMP" -f "$EXE" 2>/dev/null | grep -q 'pei-x86-64'
+"$OBJDUMP" -f "$EXE" 2>/dev/null | grep >/dev/null -c 'pei-x86-64'
 chk $? "the format is pei-x86-64 (PE32+)"
-"$OBJDUMP" -h "$EXE" 2>/dev/null | grep -q '\.idata'
+"$OBJDUMP" -h "$EXE" 2>/dev/null | grep >/dev/null -c '\.idata'
 chk $? "there is an .idata section"
-"$OBJDUMP" -p "$EXE" 2>/dev/null | grep -qi 'DLL Name: KERNEL32.dll'
+"$OBJDUMP" -p "$EXE" 2>/dev/null | grep >/dev/null -ci 'DLL Name: KERNEL32.dll'
 chk $? "the image binds to KERNEL32.dll"
 # The one that matters for the project rule: no C runtime, no import library
 # object, no mingw start-up code.
@@ -47,12 +47,12 @@ chk $? "the image binds to KERNEL32.dll"
 # markers), the same way `ld` puts `_edata`/`_end` into a Linux image; they
 # are named here rather than hidden. What must not be there is CODE: a C
 # runtime start-up, a mingw helper, an import library stub.
-if "$OBJDUMP" -t "$EXE" 2>/dev/null | grep -qiE '__mingw|mainCRTStartup|WinMainCRTStartup|_pei386_runtime_relocator|__gcc_|_Jv_'; then
+if "$OBJDUMP" -t "$EXE" 2>/dev/null | grep >/dev/null -ciE '__mingw|mainCRTStartup|WinMainCRTStartup|_pei386_runtime_relocator|__gcc_|_Jv_'; then
     bad "a mingw or C runtime symbol is in the image"
 else
     ok "no mingw and no C runtime symbol in the image"
 fi
-if "$OBJDUMP" -t "$EXE" 2>/dev/null | grep -q '__CTOR_LIST__'; then
+if "$OBJDUMP" -t "$EXE" 2>/dev/null | grep >/dev/null -c '__CTOR_LIST__'; then
     ok "the only foreign name is __CTOR_LIST__/__DTOR_LIST__, out of the linker script (data, not code)"
 fi
 grep -q '^_start:' "$ASM" 2>/dev/null
@@ -63,15 +63,15 @@ echo "== 2. the calling convention at the boundary is Win64 =="
 A="$ASM"
 grep -q '_Fwin.WriteFile:' "$A"; chk $? "a thunk was emitted for WriteFile"
 # The order of the moves IS the correctness (win.rs).
-if awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep -q 'mov qword ptr \[rsp+32\], r8'; then
+if awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep >/dev/null -c 'mov qword ptr \[rsp+32\], r8'; then
     ok "argument five goes to the shadow area before r8 is overwritten"
 else
     bad "argument five is lost"
 fi
-awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep -q 'mov rcx, rdi'; chk $? "System V rdi becomes Win64 rcx"
-awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep -q 'mov r9, rcx';  chk $? "System V rcx becomes Win64 r9"
-awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep -qE 'sub rsp, (32|48|64)'; chk $? "32 octets of shadow space are allocated"
-awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep -q 'call \[rip + __imp_WriteFile\]'; chk $? "the call goes through the import address table"
+awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep >/dev/null -c 'mov rcx, rdi'; chk $? "System V rdi becomes Win64 rcx"
+awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep >/dev/null -c 'mov r9, rcx';  chk $? "System V rcx becomes Win64 r9"
+awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep >/dev/null -cE 'sub rsp, (32|48|64)'; chk $? "32 octets of shadow space are allocated"
+awk '/_Fwin.WriteFile:/,/ret/' "$A" | grep >/dev/null -c 'call \[rip + __imp_WriteFile\]'; chk $? "the call goes through the import address table"
 # Counter-check: the Linux build has none of this.
 "$FIRNC" -o "$LIN" --keep-asm examples/hello.fi >/dev/null 2>&1
 if grep -q '_Fwin\.' "$LASM" 2>/dev/null; then
@@ -109,7 +109,7 @@ grep -q 'sub rcx, 4096' "$WORK/win/big.s" 2>/dev/null; chk $? "the probe walks p
 timeout 60 "$WINE" "$WORK/win/big.exe" >/dev/null 2>&1; rc=$?
 [ "$rc" = 7 ]; chk $? "the program with the big frame runs (exit $rc, expected 7)"
 # Counter-check: a small frame must NOT probe.
-if awk '/^_F0.main:/,/ret/' "$ASM" | grep -q '_Fwin.chkstk'; then
+if awk '/^_F0.main:/,/ret/' "$ASM" | grep >/dev/null -c '_Fwin.chkstk'; then
     bad "a small frame probes for nothing"
 else
     ok "counter-check: a small frame does not probe"
@@ -137,9 +137,9 @@ par_tally < <(printf '%s\n' tests/*.fi examples/*.fi | par_each scan_one)
 
 echo
 echo "== 4. the sections =="
-"$OBJDUMP" -h "$EXE" 2>/dev/null | grep -A1 '\.bss' | grep -q 'ALLOC'
+"$OBJDUMP" -h "$EXE" 2>/dev/null | grep -A1 '\.bss' | grep >/dev/null -c 'ALLOC'
 chk $? ".bss is allocated"
-if "$OBJDUMP" -h "$EXE" 2>/dev/null | grep -A1 '\.bss' | grep -q 'CONTENTS'; then
+if "$OBJDUMP" -h "$EXE" 2>/dev/null | grep -A1 '\.bss' | grep >/dev/null -c 'CONTENTS'; then
     bad ".bss takes up room in the file"
 else
     ok ".bss takes up no room in the file (COFF 'b' flag)"

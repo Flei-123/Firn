@@ -2448,6 +2448,15 @@ else
     bad "tools/audio/opusenc/run.sh failed (see .test-work/opusenc.log)"
 fi
 
+echo "== 159. lib/hdl: generated Verilog simulated against a C++ reference (tools/hdl/run.sh, lib/hdl/README.md) =="
+if FIRNC="$FIRNC" bash tools/hdl/run.sh > "$WORK/hdl.log" 2>&1; then
+    ok
+    tail -1 "$WORK/hdl.log" | sed 's/^/   /'
+else
+    bad "tools/hdl/run.sh failed (see .test-work/hdl.log)"
+    tail -12 "$WORK/hdl.log" | sed 's/^/   /' || true
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then

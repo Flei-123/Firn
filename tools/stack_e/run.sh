@@ -11,9 +11,9 @@ rc=0
 for lvl in dev-fast release-safe release-fast; do
     "$FIRNC" --shared --header="$D/lib_e.h" --opt-level=$lvl -o "$D/libfirne.so" tools/stack_e/lib_e.fi || { echo "FAIL --shared $lvl"; rc=1; continue; }
     [ -e "$D/libfirne.o" ] || [ -e "$D/libfirne.ver" ] && { echo "FAIL $lvl: --shared left temp files"; rc=1; }
-    nm -D --defined-only "$D/libfirne.so" | grep -qv ' se_' && { echo "FAIL $lvl: non-se_ symbol exported"; rc=1; }
+    nm -D --defined-only "$D/libfirne.so" | grep >/dev/null -cv ' se_' && { echo "FAIL $lvl: non-se_ symbol exported"; rc=1; }
     gcc -std=c11 -Wall -Werror -fsyntax-only -I"$D" tools/stack_e/hdr_check.c || { echo "FAIL $lvl: generated header does not compile"; rc=1; }
-    readelf -d "$D/libfirne.so" | grep -q TEXTREL && { echo "FAIL $lvl: TEXTREL"; rc=1; }
+    readelf -d "$D/libfirne.so" | grep >/dev/null -c TEXTREL && { echo "FAIL $lvl: TEXTREL"; rc=1; }
     gcc -O1 -o "$D/host" tools/stack_e/host.c -ldl -lm || { echo "FAIL gcc"; rc=1; continue; }
     echo "== $lvl"
     "$D/host" "$D/libfirne.so" || rc=1
@@ -29,7 +29,7 @@ buf=(C.c_uint32*8192)(); r=$1; print(r, buf[100], buf[4095])" 2>&1
 }
 for lvl in dev-fast release-safe release-fast; do
     "$FIRNC" --shared --opt-level=$lvl -o "$D/librt.so" tools/stack_e/lib_rt.fi || { echo "FAIL lib_rt --shared $lvl"; rc=1; continue; }
-    objdump -d "$D/librt.so" | grep -q '%fs:' && { echo "FAIL $lvl: .so still reads the host's fs"; rc=1; }
+    objdump -d "$D/librt.so" | grep >/dev/null -c '%fs:' && { echo "FAIL $lvl: .so still reads the host's fs"; rc=1; }
     [ "$(probe 'l.se_heap_probe(1000)')" = "499500 0 0" ] && echo "ok  heap_alloc in .so ($lvl)" || { echo "FAIL heap_alloc in .so"; rc=1; }
     [ "$(probe 'l.se_jobs_probe(buf,4096,0)')" = "4096 300 12285" ] && echo "ok  jobs.parallel_for, 0 workers, in .so ($lvl)" || { echo "FAIL jobs 0 workers in .so"; rc=1; }
     if [ "$(probe 'l.se_jobs_probe(buf,4096,3)')" = "4096 300 12285" ]; then echo "GAP CLOSED: jobs with 3 workers == 0 workers in a .so, ctypes ($lvl)"

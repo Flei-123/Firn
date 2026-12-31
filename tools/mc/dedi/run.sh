@@ -64,9 +64,9 @@ printf 'motd=Hello Firn\nmax-players=7\nserver-port=%s\ngamemode=creative\nmy-cu
 start "$R2"
 wait_for "$R2/out.log" 'Done (' 100
 PING=$($PROBE ping 127.0.0.1 $P2)
-check "ping motd" "echo '$PING' | grep -q '\"motd\":\"Hello Firn\"'"
-check "ping max players" "echo '$PING' | grep -q '\"max\":7'"
-check "ping version" "echo '$PING' | grep -q '\"version\":\"1.20.1\"' && echo '$PING' | grep -q '\"protocol\":763'"
+check "ping motd" "echo '$PING' | grep >/dev/null -c '\"motd\":\"Hello Firn\"'"
+check "ping max players" "echo '$PING' | grep >/dev/null -c '\"max\":7'"
+check "ping version" "echo '$PING' | grep >/dev/null -c '\"version\":\"1.20.1\"' && echo '$PING' | grep >/dev/null -c '\"protocol\":763'"
 check "unknown key preserved" "grep -q '^my-custom-key=keepme' $R2/server.properties && grep -q '^#a comment' $R2/server.properties"
 check "missing keys added" "grep -q '^view-distance=' $R2/server.properties && grep -q '^white-list=false' $R2/server.properties"
 
@@ -95,16 +95,16 @@ check "leave logged" "wait_for $R2/out.log 'Bot1 left the game' 30"
 check "list shows player" "grep -q 'players online: Bot1' $R2/out.log"
 cmd "$R2" "whitelist on"
 J2=$($PROBE join 127.0.0.1 $P2 Bot2)
-check "non-whitelisted refused" "echo '$J2' | grep -q 'white-listed'"
+check "non-whitelisted refused" "echo '$J2' | grep >/dev/null -c 'white-listed'"
 cmd "$R2" "whitelist add Bot2"
 J3=$($PROBE join 127.0.0.1 $P2 Bot2)
-check "whitelisted joins" "echo '$J3' | grep -q '\"joined\":true'"
+check "whitelisted joins" "echo '$J3' | grep >/dev/null -c '\"joined\":true'"
 cmd "$R2" "whitelist list"
 check "whitelist list" "grep -q 'whitelisted players: Bot2' $R2/out.log"
 check "whitelist.json format" "grep -q '\"uuid\":' $R2/whitelist.json && grep -q '\"name\": \"Bot2\"' $R2/whitelist.json"
 cmd "$R2" "whitelist remove Bot2"
 J4=$($PROBE join 127.0.0.1 $P2 Bot2)
-check "removed refused" "echo '$J4' | grep -q 'white-listed'"
+check "removed refused" "echo '$J4' | grep >/dev/null -c 'white-listed'"
 cmd "$R2" "op Bot1"
 check "ops.json" "grep -q '\"name\": \"Bot1\"' $R2/ops.json && grep -q '\"level\": 4' $R2/ops.json"
 cmd "$R2" "deop Bot1"
@@ -134,7 +134,7 @@ if [ -f "$WORLD_SRC/level.dat" ]; then
     start "$R4"
     check "world loaded" "wait_for $R4/out.log 'Done (' 100 && ! grep -q 'non-persistent' $R4/out.log"
     J5=$(HOLD_MS=1500 $PROBE join 127.0.0.1 $P4 Saver)
-    check "join saved world" "echo '$J5' | grep -q '\"joined\":true'"
+    check "join saved world" "echo '$J5' | grep >/dev/null -c '\"joined\":true'"
     check "stop 0" "stop_and_wait $R4 && [ \"\$(cat $R4/exit.code)\" = 0 ]"
     check "level.dat rewritten" "[ \$(stat -c %Y $R4/world/level.dat) -gt $LV0 ]"
     check "playerdata written" "ls $R4/world/playerdata/*.dat >/dev/null 2>&1"

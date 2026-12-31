@@ -69,7 +69,7 @@ hist_has() { grep -aq -- "$1" "$HIST" 2>/dev/null; }
 wait_hist() { for _ in $(seq 40); do hist_has "$1" && return 0; sleep 0.1; done; return 1; }
 wait_nohist() { for _ in $(seq 40); do hist_has "$1" || return 0; sleep 0.1; done; return 1; }
 clip() { timeout 10 $OWNER read 2>/dev/null; }
-visible() { xwininfo -id "$W" 2>/dev/null | grep -q IsViewable; }
+visible() { xwininfo -id "$W" 2>/dev/null | grep >/dev/null -c IsViewable; }
 
 echo "== 1. start, foreign owner copies =="
 "$WORK/app" "$HIST" > "$WORK/app.out" 2>&1 &

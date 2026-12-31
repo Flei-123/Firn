@@ -99,12 +99,12 @@ differing=""
 compare_one() {
     local f=$1 WORK=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
-    if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
+    if head -n 3 "$f" | grep >/dev/null -c '^// firnc1_skip'; then
         echo "+skipped 1"
         return 0
     fi
     # r936: `// self_compare_skip: <why>` = the output holds timings, so two correct builds never print the same.
-    if head -n 3 "$f" | grep -q '^// self_compare_skip'; then
+    if head -n 3 "$f" | grep >/dev/null -c '^// self_compare_skip'; then
         echo "+skipped 1"
         return 0
     fi

@@ -45,7 +45,7 @@ send() { (cd "$W" && "$FC" send "$BOB" "$2" "$PORT" "$1.id" >/dev/null); }
 # A collapsed group of notifications is ONE row for Android (a tap is the
 # summary's), so the group is expanded first, as a person does.
 ui() { local i=0; while [ $i -lt 5 ]; do
-        $ADB shell uiautomator dump /sdcard/ui.xml 2>&1 | grep -q dumped && break
+        $ADB shell uiautomator dump /sdcard/ui.xml 2>&1 | grep >/dev/null -c dumped && break
         sleep 1; i=$((i+1)); done
     $ADB shell cat /sdcard/ui.xml | tr '>' '\n'; }
 mid() { echo "$1" | tr '[],' '   ' | awk '{print int(($1+$3)/2), int(($2+$4)/2)}'; }

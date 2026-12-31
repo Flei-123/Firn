@@ -25,7 +25,7 @@ fix_file() {
     fi
     if [ "$RULE" = unused-import ] && [ "$CTX_MODE" != bare ]; then
         while read -r l; do
-            sed -n "${l}p" "$f" | grep -Eq '^import std\.(rt|str)\s*$' || echo "$l"
+            sed -n "${l}p" "$f" | grep >/dev/null -Ec '^import std\.(rt|str)\s*$' || echo "$l"
         done < "$T/lines.txt" > "$T/lines2.txt"
         mv "$T/lines2.txt" "$T/lines.txt"
         [ -s "$T/lines.txt" ] || return 1
