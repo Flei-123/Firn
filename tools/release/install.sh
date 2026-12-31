@@ -14,6 +14,16 @@ case "$(uname -s)-$(uname -m)" in
     Linux-aarch64|Linux-arm64) PLAT=linux-aarch64 ;;
     *) echo "unsupported system $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
+# The compiler links with the system's ld; without it the selftest of `install` fails after the download.
+if ! command -v ld >/dev/null 2>&1; then
+    FIX="install the package 'binutils'"
+    for pm in "apt-get:sudo apt-get install -y binutils" "dnf:sudo dnf install -y binutils" \
+        "pacman:sudo pacman -S --needed binutils" "zypper:sudo zypper install -y binutils" "apk:sudo apk add binutils"; do
+        if command -v "${pm%%:*}" >/dev/null 2>&1; then FIX=${pm#*:}; break; fi
+    done
+    echo "the linker 'ld' is missing. First: $FIX -- then run this installer again." >&2
+    exit 1
+fi
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 get() {
@@ -65,13 +75,4 @@ case ":$PATH:" in
         echo "for this terminal: export PATH=\"$BASE/bin:\$PATH\""
         ;;
 esac
-# The compiler writes machine code itself but links with the system's ld.
-if ! command -v ld >/dev/null 2>&1; then
-    FIX="install the package 'binutils'"
-    for pm in "apt-get:sudo apt-get install -y binutils" "dnf:sudo dnf install -y binutils" \
-        "pacman:sudo pacman -S --needed binutils" "zypper:sudo zypper install -y binutils" "apk:sudo apk add binutils"; do
-        if command -v "${pm%%:*}" >/dev/null 2>&1; then FIX=${pm#*:}; break; fi
-    done
-    echo "one more step, the linker 'ld' is missing: $FIX"
-fi
 echo "first program: $CLI new hello && cd hello && $CLI run"

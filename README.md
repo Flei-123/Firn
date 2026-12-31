@@ -23,8 +23,8 @@ Windows (PowerShell):
 irm https://playground.fleitec.com/firn/install.ps1 | iex
 ```
 
-Linux needs the system linker: `sudo apt-get install -y binutils` (the installer tells you if it is
-missing). Windows needs nothing else.
+Linux needs the system linker: `sudo apt-get install -y binutils` (the installer stops and tells you if it
+is missing). Windows needs nothing else.
 
 ## Five minutes to a running app
 

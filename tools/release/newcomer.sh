@@ -49,6 +49,11 @@ install_line_in_docs() {
         grep -F 'irm https://playground.fleitec.com/firn/install.ps1 | iex' "$ROOT/$1" >/dev/null
 }
 
+missing_linker() {
+    ! bootstrap "$D/nold" > "$D/nold.log" 2>&1 &&
+        grep "linker 'ld' is missing" "$D/nold.log" >/dev/null && [ ! -e "$H/.firn" ]
+}
+
 mkdir -p "$H" "$D/work"
 check "README shows the install commands" install_line_in_docs README.md
 check "package HEAD" bash tools/release/publish.sh --out "$D/pub" --version 0.1.1 --firnc "$FIRNC"
@@ -70,7 +75,6 @@ for tool in cat cp curl dirname env grep gzip ln mkdir mktemp mv readlink rm sed
     ln -s "$(command -v $tool)" "$D/nold/$tool"
 done
 rm -rf "$H"; mkdir -p "$H"
-check "a missing linker is named by the installer" bash -c "$(declare -f bootstrap); D='$D' H='$H' ROOT='$ROOT'; bootstrap '$D/nold' | grep \"linker 'ld' is missing\""
-
+check "a missing linker stops the installer before the download, with the fix" missing_linker
 echo "newcomer: $PASS ok, $FAIL errors"
 [ "$FAIL" -eq 0 ]
