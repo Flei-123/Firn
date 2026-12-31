@@ -141,6 +141,7 @@ function wireOf(c) {
     closeWindow: (windowId) => c.write('close_window', { windowId }),
     button: (windowId, id) => c.write('enchant_item', { windowId, enchantment: id }),
     rename: (name) => c.write('name_item', { name }),
+    beacon: (primary, secondary) => c.write('set_beacon_effect', { primary_effect: primary, secondary_effect: secondary }),
     useItem: (sequence) => c.write('use_item', { hand: 0, sequence }),
   }
 }

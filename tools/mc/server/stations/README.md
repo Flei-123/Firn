@@ -8,3 +8,4 @@ Checks and generators of the server's work windows.
 - `gen_potion_data.sh` + `PotionDump.java`: writes `lib/mc/server/recipes/potion_table.fi` from the user's jar.
 - `verify.cjs`: what the blocks do in the world (shelf power, anvil wear and its sounds, grindstone experience, brewing
   stand with hopper and comparator, instant potions).
+- `loom.cjs`, `beacon.cjs`: the loom's patterns; pyramid levels, sky and effects of the beacon.

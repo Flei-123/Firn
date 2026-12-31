@@ -12,7 +12,9 @@ const { bookshelves, anvilWear, grindstoneXp, brewingSides, instantPotions } = r
 
 const { loom } = require('./stations/loom.cjs')
 
-const cases = { stonecutter, grindstone, smithing, anvil, enchanting, brewing, loom, bookshelves, anvilWear, grindstoneXp, brewingSides, instantPotions }
+const { beacon } = require('./stations/beacon.cjs')
+
+const cases = { stonecutter, grindstone, smithing, anvil, enchanting, brewing, loom, beacon, bookshelves, anvilWear, grindstoneXp, brewingSides, instantPotions }
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : Object.keys(cases)
 
 async function main() {
