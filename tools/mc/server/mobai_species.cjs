@@ -3,18 +3,26 @@
 
 const COUNT = 12
 const POISON = 19
+// Far enough apart that a sword's sweep reaches one mob only.
+const SPACING = 8
+// /kill makes a big slime split, so clearing takes one pass per size.
+const PASSES = 3
 
 const alive = (bot, species) => bot.of(species).filter((e) => !bot.dead(e))
 // The smallest size and its one health point are the defaults, which the server does not send.
 const size = (e) => e.size || 1
 const health = (e) => (e.health === undefined ? 1 : e.health)
 
+async function clear(bot) {
+  for (let i = 0; i < PASSES; i++) await bot.cmd('kill @e[type=!player]', 700)
+}
+
 async function sizes(bot, species) {
   const y = bot.state.ground
   await bot.goto(0, 0)
-  await bot.cmd('kill @e[type=!player]', 1000)
+  await clear(bot)
   const mobs = []
-  for (let i = 0; i < COUNT; i++) mobs.push(await bot.summon(species, 6.5 + (i % 4) * 3, y, (i >> 2) * 3 + 0.5))
+  for (let i = 0; i < COUNT; i++) mobs.push(await bot.summon(species, 6.5 + (i % 4) * SPACING, y, (i >> 2) * SPACING + 0.5))
   await bot.ticks(20)
   const got = {
     sizes: [...new Set(mobs.map(size))].sort(),
@@ -27,9 +35,9 @@ async function sizes(bot, species) {
     await bot.ticks(40)
     const children = bot.of(species).filter((e) => !known.has(e.id))
     // A child can be hit by the sweep before it is counted, so dead ones count too.
-    got.split = { parent: size(big), children: children.length, sizes: [...new Set(children.map(size))] }
+    got.split = { parent: size(big), dead: bot.dead(big), children: children.length, sizes: [...new Set(children.map(size))] }
   }
-  await bot.cmd('kill @e[type=!player]', 1000)
+  await clear(bot)
   return got
 }
 
