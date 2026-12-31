@@ -13,4 +13,6 @@ ticks; `rt_bind.random_bind` fills the registry from `sv_block_kinds.fi`.
 | `rt_melt.fi` | ice, snow layers, leaf decay |
 | `rt_light.fi` | the light readings of the growth rules (approximated, there is no light engine) |
 
+Sections without tickable blocks are skipped, their random numbers are still used up (`rs_core.rs_skip`).
+
 Gate: `tools/mc/server/rs_run.sh tick` (against vanilla 1.20.1).
