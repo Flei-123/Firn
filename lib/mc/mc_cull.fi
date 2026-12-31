@@ -20,6 +20,7 @@
 
 import std.rt
 import std.math
+import std.time
 import mc.mc_camera
 import mc.mc_math
 import mc.mc_world
@@ -39,6 +40,7 @@ const F_QUEUED: u32 = 4096
 const F_VISITED: u32 = 8192
 const F_START: u32 = 16384
 const F_OUT: u32 = 32768 // rejected by the frustum
+const GRAPH_LAZY_NS: u64 = 50000000 // 50 ms: 20 searches a second while meshes arrive
 
 struct CullStats {
     visited: u32, // sections reached by the search (= result length)
@@ -87,6 +89,7 @@ struct Cull {
     ocap: usize,
     st: CullStats,
     grev: u64, // bumped by every graph rebuild
+    gbuilt_ns: u64,
     open_all: bool, // the graph ignores connectivity
     vsig: CullSig, // camera of the column masks (cull_view)
     vrev: u64,
@@ -110,7 +113,7 @@ fn cull_new(min_y: i32, nsec: i32) -> Cull {
         out: 0, nout: 0, ocap: 0,
         st: CullStats { visited: 0 as u32, frustum_tests: 0 as u32, frustum_out: 0 as u32, blocked: 0 as u32,
             known: 0 as u32, ncells: 0 as u32, reused: 0 as u32 },
-        grev: 0 as u64, open_all: false,
+        grev: 0 as u64, gbuilt_ns: 0 as u64, open_all: false,
         vsig: CullSig { valid: false, gen: 0 as u64, dist: 0, setback: false, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, fov: 0.0, near: 0.0, far: 0.0, w: 0, h: 0 },
         vrev: 0 as u64, vox: 0, voz: 0, vcw: 0, gsig: GraphSig { valid: false, gen: 0 as u64, dist: 0, setback: false, open: false, cx: 0, sy: 0, cz: 0 },
         gset: 0, gn: 0, gcap: 0, otmp: 0, otcap: 0, rcnt: 0, cmask: 0, cmcap: 0 }
@@ -999,11 +1002,16 @@ fn column_mask_build(c: *mut Cull, cam: *mut mc_camera.Camera, ox: i32, oz: i32,
     }
 }
 
-fn graph_same(c: *mut Cull, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i32) -> bool {
+// `busy`: meshes are still arriving. A change of connectivity alone then waits up to GRAPH_LAZY_NS, so that loading
+// does not search the whole window again in every frame; a new camera section never waits.
+fn graph_same(c: *mut Cull, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i32, busy: bool) -> bool {
     unsafe {
         let g: *mut GraphSig = &(*c).gsig
-        return (*g).valid && (*g).gen == (*c).gen && (*g).dist == dist && (*g).setback == setback
+        let same_place: bool = (*g).valid && (*g).dist == dist && (*g).setback == setback
         && (*g).cx == ccx && (*g).sy == csy && (*g).cz == ccz && (*g).open == (*c).open_all
+        if !same_place { return false }
+        if (*g).gen == (*c).gen { return true }
+        return busy && time.monotonic_ns() - (*c).gbuilt_ns < GRAPH_LAZY_NS
     }
 }
 
@@ -1043,18 +1051,19 @@ fn camera_section(c: *mut Cull, cam: *mut mc_camera.Camera) -> i32 {
 // The sections reachable from the camera section, whatever the view direction, front to back. Rebuilt only when the
 // camera enters another section or the connectivity changes; `open` ignores connectivity (every window cell).
 // Front to back order as of the rebuild stays a valid painter order while the camera is in the same section.
-fn cull_graph(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, open: bool) -> usize {
+fn cull_graph(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, open: bool, busy: bool) -> usize {
     unsafe {
         (*c).open_all = open
         let ccx: i32 = mc_world.block_to_chunk(floor_i((*cam).x))
         let ccz: i32 = mc_world.block_to_chunk(floor_i((*cam).z))
         let csy: i32 = camera_section(c, cam)
-        if graph_same(c, dist, setback, ccx, csy, ccz) {
+        if graph_same(c, dist, setback, ccx, csy, ccz, busy) {
             (*c).st.reused = (*c).st.reused + 1 as u32
         } else {
             let tl: u64 = mc_prof.prof_active_now()
             graph_rebuild(c, cam, dist, setback, ccx, csy, ccz)
             (*c).sig.valid = false
+            (*c).gbuilt_ns = time.monotonic_ns()
             mc_prof.prof_add(mc_prof.PH_CBFS, mc_prof.prof_active_now() - tl)
         }
         return (*c).gn
@@ -1100,7 +1109,7 @@ fn cull_view_test(c: *mut Cull, cam: *mut mc_camera.Camera, key: u64) -> bool {
 // The visible part of the cached graph list, order kept. Same result contract as cull_run (c.out, returns the count).
 fn cull_run_graph(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) -> usize {
     unsafe {
-        let n: usize = cull_graph(c, cam, dist, setback, false)
+        let n: usize = cull_graph(c, cam, dist, setback, false, false)
         if sig_same(c, cam, dist, setback) { return (*c).nout }
         cull_view(c, cam, dist)
         ensure_out(c, n)

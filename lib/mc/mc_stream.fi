@@ -32,6 +32,7 @@ import mc.mc_backend
 import mc.mc_cull
 import mc.mc_drawlist
 import mc.mc_stream_draw
+import mc.mc_stream_map
 import mc.mc_prof
 import mc.mc_lod
 import mc.mc_lod_tint
@@ -162,6 +163,8 @@ struct Stream {
     cull: mc_cull.Cull,
     draw: mc_stream_draw.DrawSet, // what is drawn, kept between frames
     mesh_rev: u64, // bumped when a section or column changes what it shows
+    table_rev: u64, // bumped when section table entries move, appear or disappear
+    gmap: mc_stream_map.GraphMap, // table entry per cull graph index
     st: StreamStats,
     trans_tab: u64, // u8 [65536] opaque table with bit 1 = translucent (0 = single pass, see stream_set_translucent)
     src_opaque: u64,
@@ -214,7 +217,7 @@ fn stream_new(min_y: i32, nsec: i32, dist: i32, t: *mut mc_mesh.MeshTables, pool
             max_inflight: 64, max_submit: 32, snap_budget_us: 1500 as u64, upload_budget_us: 2000 as u64, nbr_wait: 30 as u32,
             sync: false, setback: false, use_cull: true, measure: false, frame: 0 as u32, inflight: 0,
             tbl: 0, cap: 0, used: 0, live: 0, ctbl: 0, ccap: 0, cused: 0, clive: 0, pend: 0, npend: 0, pcap: 0,
-            recs: 0, slots: 0, sp: 0, rr: 0, cull: mc_cull.cull_new(min_y, nsec), draw: mc_stream_draw.ds_new(), mesh_rev: 1 as u64, st: zero_stats(),
+            recs: 0, slots: 0, sp: 0, rr: 0, cull: mc_cull.cull_new(min_y, nsec), draw: mc_stream_draw.ds_new(), mesh_rev: 1 as u64, table_rev: 1 as u64, gmap: mc_stream_map.gm_new(), st: zero_stats(),
             trans_tab: 0, src_opaque: 0, lod_dist: 0, lod_hyst: 1, lod_bin_near: 1, lod_bin: 4, lod_bin_mid: 2, lod_mid_w: 5, lod_bin_far: 8, lod_far_at: 24, lod_fade_frames: 10, lod_ahead: 2, lod_budget_us: 1500 as u64, lod_epoch: 0 as u64, lq_valid: false, lq_sig: 0 as u64, lq_epoch: 0 as u64, lq_cx: 0, lq_cz: 0,
             lodm: mc_mesh.mesher_new(), lsc: rt.heap_alloc(4096), lod_tint_on: true, lodt: 0, lcand: rt.heap_alloc(LOD_MAXQ * 8), lncand: 0, light: false, wl: 0, models: 0 }
         s.recs = rt.heap_alloc(STREAM_NREC * REC_WORDS * 8)
@@ -296,6 +299,7 @@ fn stream_free(s: *mut Stream, b: *mut mc_backend.Backend) {
         rt.heap_free((*s).lcand, LOD_MAXQ * 8)
         mc_cull.cull_free(&(*s).cull)
         mc_stream_draw.ds_free(&(*s).draw)
+        mc_stream_map.gm_free(&(*s).gmap)
         if (*s).trans_tab != 0 {
             (*s).tables.opaque = (*s).src_opaque
             rt.heap_free((*s).trans_tab, mc_mesh.STATE_N)
@@ -442,6 +446,7 @@ fn sec_entry(s: *mut Stream, key: u64) -> usize {
             sec_rebuild(s, ncap)
         }
         let slot: usize = sec_free_slot(s, key)
+        (*s).table_rev = (*s).table_rev + 1 as u64
         rt.st64((*s).tbl, slot * EW, key)
         rt.st64((*s).tbl, slot * EW + 1, 0 as u64)
         rt.st64((*s).tbl, slot * EW + 2, ST_DIRTY)
@@ -662,6 +667,7 @@ fn stream_chunk_unloaded(s: *mut Stream, b: *mut mc_backend.Backend, cx: i32, cz
                 let job: u64 = rt.ld64((*s).tbl, slot * EW + 4)
                 if job != 0 as u64 { cancel_rec(s, (job - 1 as u64) as usize) }
                 rt.st64((*s).tbl, slot * EW + 2, ST_TOMB)
+                (*s).table_rev = (*s).table_rev + 1 as u64
                 (*s).live = (*s).live - 1
             }
             sy = sy + 1
@@ -1475,7 +1481,7 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
         let t0: u64 = now_ns()
         // 1 visibility: the cached section graph and the column masks of this view
         let reach: i32 = (*s).dist + lod_extra(s)
-        let ngraph: usize = mc_cull.cull_graph(&(*s).cull, cam, reach, (*s).setback, !(*s).use_cull)
+        let ngraph: usize = mc_cull.cull_graph(&(*s).cull, cam, reach, (*s).setback, !(*s).use_cull, (*s).inflight > 0)
         let view: u64 = mc_cull.cull_view(&(*s).cull, cam, reach)
         let t1: u64 = now_ns()
         (*s).st.cull_us = (t1 - t0) / 1000 as u64
@@ -1502,15 +1508,14 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
         var started: usize = 0
         var k: usize = 0
         let idle_sched: bool = (*s).npend == 0 && (*s).lod_dist == 0
+        if !idle_sched { graph_map_sync(s, ngraph) }
         while !idle_sched && k < ngraph && started < (*s).max_submit && (*s).inflight < (*s).max_inflight {
-            let key: u64 = mc_cull.cull_graph_key(&(*s).cull, k)
+            let e: i64 = mc_stream_map.gm_at(&(*s).gmap, k)
             k = k + 1
-            if !mc_cull.cull_view_test(&(*s).cull, cam, key) { continue }
-            let e: i64 = sec_find(s, key)
-            if e >= 0 && wants_mesh(s, e as usize) {
-                if try_submit(s, b, e as usize) { started = started + 1 }
-                if now_ns() > snap_deadline { break }
-            }
+            if e < 0 || !wants_mesh(s, e as usize) { continue }
+            if !mc_cull.cull_view_test(&(*s).cull, cam, mc_cull.cull_graph_key(&(*s).cull, k - 1)) { continue }
+            if try_submit(s, b, e as usize) { started = started + 1 }
+            if now_ns() > snap_deadline { break }
         }
         let ts2: u64 = now_ns()
         mc_prof.prof_add(mc_prof.PH_SSCHED, ts2 - ts1)
@@ -1638,17 +1643,31 @@ fn stream_frame(s: *mut Stream, w: *mut mc_world.World, b: *mut mc_backend.Backe
     }
 }
 
+// Looks every graph index up in the section table, only after one of the two changed.
+fn graph_map_sync(s: *mut Stream, ngraph: usize) {
+    unsafe {
+        let grev: u64 = mc_cull.cull_graph_rev(&(*s).cull)
+        if !mc_stream_map.gm_stale(&(*s).gmap, grev, (*s).table_rev) { return }
+        mc_stream_map.gm_begin(&(*s).gmap, grev, (*s).table_rev)
+        var k: usize = 0
+        while k < ngraph {
+            mc_stream_map.gm_push(&(*s).gmap, sec_find(s, mc_cull.cull_graph_key(&(*s).cull, k)))
+            k = k + 1
+        }
+    }
+}
+
 // Collects the draw records again when the graph or a mesh changed, then brings the lists up to date with the view.
 fn refresh_draw_set(s: *mut Stream, cam: *mut mc_camera.Camera, ngraph: usize, view: u64) {
     unsafe {
         let grev: u64 = mc_cull.cull_graph_rev(&(*s).cull)
         if mc_stream_draw.ds_stale(&(*s).draw, grev, (*s).mesh_rev) {
             mc_stream_draw.ds_begin(&(*s).draw, grev, (*s).mesh_rev)
+            graph_map_sync(s, ngraph)
             var k: usize = 0
             while k < ngraph {
-                let key: u64 = mc_cull.cull_graph_key(&(*s).cull, k)
-                let e: i64 = sec_find(s, key)
-                if e >= 0 { collect_section(s, e as usize, key) }
+                let e: i64 = mc_stream_map.gm_at(&(*s).gmap, k)
+                if e >= 0 { collect_section(s, e as usize, mc_cull.cull_graph_key(&(*s).cull, k)) }
                 k = k + 1
             }
         }
