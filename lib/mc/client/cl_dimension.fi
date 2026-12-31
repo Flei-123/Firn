@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_dimension.fi -- what a change of dimension costs the client (1.19 - 1.20.1 packets): the old world, its
+// meshes and its light go away, the new dimension type sets height, sky and fog, and a loading screen holds the player until
+// the chunk under him is there. The registry codec only comes with Join Game, so a copy is kept for every later Respawn.
+
+import std.bytes
+import std.math
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_gfx
+import mc.client.cl_light
+import mc.client.cl_stream
+import mc.mc_backend
+import mc.mc_chat_net
+import mc.mc_client
+import mc.mc_codec_fog
+import mc.mc_dimension
+import mc.mc_pause
+import mc.mc_raster
+import mc.mc_render_world
+import mc.mc_sem
+import mc.mc_sky
+import mc.mc_world
+import mc.mc_world_view
+
+export { DimState, dim_state_new, install, loading, sky_override, fog_range }
+
+const KIND_OVERWORLD: i32 = 0
+const KIND_NETHER: i32 = 1
+const KIND_END: i32 = 2
+const NAME_CAP: usize = 64
+// Vanilla gives up on its loading screen after 30 s and shows whatever is there.
+const LOADING_TIMEOUT_MS: u64 = 30000 as u64
+// The End multiplies its fog colour by 0.15 (DimensionSpecialEffects.EndEffects).
+const END_FOG_PERCENT: u32 = 15 as u32
+// Nether fog: FogRenderer.setupFog for foggy dimensions.
+const NETHER_FOG_START: f64 = 0.05
+const NETHER_FOG_END: f64 = 0.5
+const NETHER_FOG_CAP: f64 = 192.0
+
+struct Name { n: usize, b: [u8; 64] }
+
+struct DimState {
+    kind: i32,
+    level: Name,
+    next_type: Name,
+    next_level: Name,
+    codec: u64,
+    codec_n: usize,
+    fog: mc_codec_fog.BiomeFog,
+    loading: bool,
+    since_ms: u64,
+    teleports_before: u64,
+}
+
+fn name_new() -> Name { return Name { n: 0, b: [0 as u8; 64] } }
+
+fn dim_state_new() -> DimState {
+    return DimState { kind: KIND_OVERWORLD, level: name_new(), next_type: name_new(), next_level: name_new(), codec: 0 as u64, codec_n: 0,
+        fog: mc_codec_fog.biome_fog_new(), loading: false, since_ms: 0 as u64, teleports_before: 0 as u64 }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.reset = on_respawn
+    f.tick = on_tick
+    f.hud = on_hud
+    f.close = on_close
+    cl_feature.features_add(&(*c).feats, f)
+}
+
+fn loading(c: *mut cl_ctx.Ctx) -> bool { unsafe { return (*c).st.dim.loading } }
+
+// The address is only used while the caller's Name is alive.
+#[allow_escape]
+fn name_addr(n: &Name) -> u64 { return (&n.b[0]) as u64 }
+
+// A string field of the current packet (field_of returns the payload behind the length prefix).
+fn read_name(c: *mut cl_ctx.Ctx, id: i32, field: str, out: *mut Name) -> bool {
+    var p: u64 = 0
+    var n: usize = 0
+    unsafe {
+        if !mc_chat_net.field_of(&(*c).cl, id, field, &p, &n) || n == 0 || n > NAME_CAP { return false }
+        rt.mem_copy((&(*out).b[0]) as u64, p, n)
+        (*out).n = n
+        return true
+    }
+}
+
+fn same(a: &Name, b: &Name) -> bool { return a.n == b.n && rt.mem_eq(name_addr(a), name_addr(b), a.n) }
+
+fn kind_of(type_name: &Name) -> i32 {
+    let p: u64 = name_addr(type_name)
+    let nether: str = "minecraft:the_nether"
+    let the_end: str = "minecraft:the_end"
+    if type_name.n == nether.n && rt.mem_eq(p, nether.p as u64, nether.n) { return KIND_NETHER }
+    if type_name.n == the_end.n && rt.mem_eq(p, the_end.p as u64, the_end.n) { return KIND_END }
+    return KIND_OVERWORLD
+}
+
+fn codec_view(d: &DimState) -> bytes.Bytes {
+    return bytes.Bytes { data: d.codec, cap: d.codec_n, len: d.codec_n, pos: 0, bad: false }
+}
+
+fn keep_join(c: *mut cl_ctx.Ctx, id: i32) {
+    var p: u64 = 0
+    var n: usize = 0
+    unsafe {
+        if !mc_chat_net.field_of(&(*c).cl, id, "dimensionCodec", &p, &n) || n == 0 { return }
+        let d: *mut DimState = &(*c).st.dim
+        on_close(c)
+        (*d).codec = rt.heap_alloc(n)
+        (*d).codec_n = n
+        rt.mem_copy((*d).codec, p, n)
+        var v: bytes.Bytes = codec_view(&*d)
+        if !mc_codec_fog.biome_fog_load(&(*d).fog, &v) { cl_env.say(f"mcplay: dimension codec has no biome fog colours\n") }
+        if read_name(c, id, "worldType", &(*d).next_type) { (*d).kind = kind_of(&(*d).next_type) }
+        if read_name(c, id, "worldName", &(*d).level) {}
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_JOIN_GAME) {
+            if !(*c).join { keep_join(c, id) }
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_RESPAWN) {
+            let d: *mut DimState = &(*c).st.dim
+            if !read_name(c, id, "dimension", &(*d).next_type) || !read_name(c, id, "worldName", &(*d).next_level) { (*d).next_level.n = 0 }
+        }
+    }
+}
+
+// Same level (death in the same dimension): vanilla keeps the loaded world.
+fn on_respawn(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let d: *mut DimState = &(*c).st.dim
+        // negative control of the gate: keep the old world like the client did before
+        if cl_env.env_flag("MCPLAY_DIM_KEEP", false) { return }
+        if (*d).next_level.n == 0 || same(&(*d).next_level, &(*d).level) { return }
+        var v: bytes.Bytes = codec_view(&*d)
+        if (*d).codec == 0 || !mc_dimension.dim_from_codec(&v, name_addr(&(*d).next_type), (*d).next_type.n, &(*c).dim) {
+            cl_env.say(f"mcplay: respawn names a dimension type the codec does not have\n")
+            return
+        }
+        (*d).level = (*d).next_level
+        (*d).kind = kind_of(&(*d).next_type)
+        drop_world(c)
+        (*d).loading = true
+        (*d).since_ms = cl_env.now_ms()
+        (*d).teleports_before = (*c).cl.teleports
+        cl_light.sky_apply(c)
+        cl_env.say(f"mcplay: dimension kind={(*d).kind} min_y={(*c).dim.min_y} height={(*c).dim.height}\n")
+    }
+}
+
+fn drop_world(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_stream.stream_release(c)
+        mc_world.world_free(&(*c).world)
+        (*c).world = mc_world.world_new()
+        (*c).g.wr.min_y = (*c).dim.min_y
+        var be: mc_backend.Backend = cl_gfx.cur_be(c)
+        mc_render_world.wr_clear_b(&(*c).g.wr, &be)
+        if (*c).light { cl_light.light_setup(c) }
+        (*c).region_done = false
+        cl_stream.stream_make(c)
+        (*c).hit = false
+    }
+}
+
+fn player_chunk_ready(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        let cx: i32 = mc_world.block_to_chunk(math.floor((*c).pl.x) as i32)
+        let cz: i32 = mc_world.block_to_chunk(math.floor((*c).pl.z) as i32)
+        return mc_world.world_find(&(*c).world, cx, cz) != 0 as u64
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let d: *mut DimState = &(*c).st.dim
+        if !(*d).loading { return }
+        let late: bool = cl_env.now_ms() >= (*d).since_ms + LOADING_TIMEOUT_MS
+        if !late && ((*c).cl.teleports == (*d).teleports_before || !player_chunk_ready(c)) { return }
+        (*d).loading = false
+        cl_env.say(f"mcplay: dimension loaded ms={cl_env.now_ms() - (*d).since_ms} chunks={mc_world.world_count(&(*c).world)} timeout={late}\n")
+    }
+}
+
+fn on_hud(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    if !loading(c) { return }
+    // without the vanilla pack there is no font to draw with: nothing is drawn, the empty sky stands in
+    let drawn: bool = mc_pause.pause_loading_frame(r)
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let d: *mut DimState = &(*c).st.dim
+        if (*d).codec != 0 { rt.heap_free((*d).codec, (*d).codec_n) }
+        (*d).codec = 0 as u64
+        (*d).codec_n = 0
+    }
+}
+
+// Called after the day cycle wrote the sky: dimensions without one replace it by the fog colour of the camera's biome.
+fn sky_override(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let d: *mut DimState = &(*c).st.dim
+        if (*d).kind == KIND_OVERWORLD { return }
+        var v: mc_world_view.WorldView = mc_world_view.view_new(&(*c).world, (*c).dim.min_y)
+        let biome: i32 = mc_world_view.view_biome(&v, math.floor((*c).cam.x) as i32, math.floor((*c).cam.y) as i32, math.floor((*c).cam.z) as i32)
+        var rgb: u32 = mc_codec_fog.biome_fog_color(&(*d).fog, biome)
+        if (*d).kind == KIND_END { rgb = scaled(rgb, END_FOG_PERCENT) }
+        mc_sky.sky_set_flat(&(*c).sky, rgb)
+    }
+}
+
+fn scaled(rgb: u32, percent: u32) -> u32 {
+    let r: u32 = ((rgb >> 16 as u32) & 255 as u32) * percent / 100 as u32
+    let g: u32 = ((rgb >> 8 as u32) & 255 as u32) * percent / 100 as u32
+    let b: u32 = (rgb & 255 as u32) * percent / 100 as u32
+    return (r << 16 as u32) | (g << 8 as u32) | b
+}
+
+fn fog_range(c: *mut cl_ctx.Ctx, view_blocks: f64, start: *mut f64, end: *mut f64) {
+    unsafe {
+        if (*c).st.dim.kind != KIND_NETHER { return }
+        var far: f64 = view_blocks
+        if far > NETHER_FOG_CAP { far = NETHER_FOG_CAP }
+        *start = view_blocks * NETHER_FOG_START
+        *end = far * NETHER_FOG_END
+    }
+}
