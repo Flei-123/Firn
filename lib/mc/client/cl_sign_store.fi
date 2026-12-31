@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_sign_store.fi -- the text of the signs seen in Block Entity Data packets, for prefilling the editor. Signs that
+// only arrived inside chunk data are unknown here (mc_chunk skips block entities).
+
+import std.rt
+import std.bytes
+import mc.mc_nbt
+import mc.mc_text
+
+export { SignStore, sstore_new, sstore_free, sstore_put, sstore_line, sstore_known, SIGN_LINES }
+
+const SIGN_LINES: usize = 4
+const CAP: usize = 64
+const NEWLINE: u8 = 10 as u8
+
+struct SignEntry {
+    pos: u64,
+    used: bool,
+    // 8 lines separated by '\n': 4 front, then 4 back.
+    text: rt.Buf,
+}
+
+struct SignStore {
+    list: [SignEntry; 64],
+    // Ring cursor: the oldest entry is replaced when the table is full.
+    next: usize,
+    tr: mc_text.Translations,
+}
+
+fn entry_new() -> SignEntry { return SignEntry { pos: 0 as u64, used: false, text: rt.buf_new() } }
+
+fn sstore_new() -> SignStore { return SignStore { list: [entry_new(); 64], next: 0, tr: mc_text.tr_new() } }
+
+fn sstore_free(s: *mut SignStore) {
+    var i: usize = 0
+    while i < CAP {
+        unsafe { rt.buf_free(&(*s).list[i].text) }
+        i += 1
+    }
+    unsafe { mc_text.tr_free(&(*s).tr) }
+}
+
+fn find(s: *mut SignStore, pos: u64) -> i32 {
+    var i: usize = 0
+    while i < CAP {
+        unsafe { if (*s).list[i].used && (*s).list[i].pos == pos { return i as i32 } }
+        i += 1
+    }
+    return 0 - 1
+}
+
+fn child(d: *mut mc_nbt.Doc, n: u32, name: str) -> u32 { return mc_nbt.nbt_get(d, n, name.p as u64, name.length()) }
+
+fn push_message(s: *mut SignStore, d: *mut mc_nbt.Doc, list: u32, i: usize, out: *mut rt.Buf) {
+    if list == 0 as u32 || i as u32 >= mc_nbt.nbt_count(d, list) { return }
+    let node: u32 = mc_nbt.nbt_at(d, list, i as u32)
+    var n: usize = 0
+    let p: u64 = mc_nbt.nbt_str(d, node, &n)
+    var doc: mc_text.TextDoc = mc_text.text_new()
+    unsafe { if mc_text.text_from_json(&doc, p, n, &(*s).tr) { mc_text.text_plain(&doc, out) } }
+    mc_text.text_free(&doc)
+}
+
+fn push_side(s: *mut SignStore, d: *mut mc_nbt.Doc, side: u32, out: *mut rt.Buf) {
+    var list: u32 = 0 as u32
+    if side != 0 as u32 { list = child(d, side, "messages") }
+    var i: usize = 0
+    while i < SIGN_LINES {
+        push_message(s, d, list, i, out)
+        rt.buf_push(out, NEWLINE)
+        i += 1
+    }
+}
+
+// Store the sign in a block entity compound; other block entities are ignored.
+fn sstore_put(s: *mut SignStore, pos: u64, nbt: *mut bytes.Bytes, anon: bool) {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    let ok: bool = mc_nbt.doc_parse(&d, nbt, anon, false) catch false
+    if ok {
+        let root: u32 = mc_nbt.doc_root(&d)
+        let front: u32 = child(&d, root, "front_text")
+        if front != 0 as u32 {
+            var at: i32 = find(s, pos)
+            unsafe {
+                if at < 0 {
+                    at = (*s).next as i32
+                    (*s).next = ((*s).next + 1) % CAP
+                }
+                let e: *mut SignEntry = &(*s).list[at as usize]
+                (*e).pos = pos
+                (*e).used = true
+                rt.buf_clear(&(*e).text)
+                push_side(s, &d, front, &(*e).text)
+                push_side(s, &d, child(&d, root, "back_text"), &(*e).text)
+            }
+        }
+    }
+    mc_nbt.doc_free(&d)
+}
+
+fn sstore_known(s: *mut SignStore, pos: u64) -> bool { return find(s, pos) >= 0 }
+
+// Append line `line` (0..3) of one side to `out`.
+fn sstore_line(s: *mut SignStore, pos: u64, front: bool, line: usize, out: *mut rt.Buf) {
+    let at: i32 = find(s, pos)
+    if at < 0 { return }
+    var want: usize = line
+    if !front { want += SIGN_LINES }
+    unsafe {
+        let p: u64 = rt.buf_ptr(&(*s).list[at as usize].text)
+        let n: usize = rt.buf_len(&(*s).list[at as usize].text)
+        var seen: usize = 0
+        var i: usize = 0
+        while i < n {
+            let ch: u8 = rt.ld8(p, i)
+            if ch == NEWLINE { seen += 1 } else if seen == want { rt.buf_push(out, ch) }
+            i += 1
+        }
+    }
+}

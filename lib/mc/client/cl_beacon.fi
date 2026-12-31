@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_beacon.fi -- the beacon window on top of the container panel: effect buttons, confirm / cancel, payment icons.
+// Positions and the button sheet are BeaconScreen 1.20.1; the choice is local until Set Beacon Effect is sent.
+
+import input.raw
+import std.bytes
+import mc.client.cl_cont_view
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_ui_input
+import mc.mc_client
+import mc.mc_cont_ui
+import mc.mc_gui_tex
+import mc.mc_hud_vfont
+import mc.mc_inv
+import mc.mc_inv_ui
+import mc.mc_item_icon
+import mc.mc_item_src
+import mc.mc_raster
+import mc.mc_registry
+import mc.mc_sem
+import mc.mc_version
+
+export { Beacon, beacon_new, beacon_free, beacon_draw, beacon_click }
+
+const SPEED: i32 = 1
+const HASTE: i32 = 3
+const STRENGTH: i32 = 5
+const JUMP_BOOST: i32 = 8
+const REGENERATION: i32 = 10
+const RESISTANCE: i32 = 11
+
+const BTN_UPGRADE: i32 = 6 // buttons 0..5: the effects in effect_of order (the last one is regeneration)
+const BTN_CONFIRM: i32 = 7
+const BTN_CANCEL: i32 = 8
+const BTN_COUNT: i32 = 9
+const SIDE: i32 = 22
+const SHEET_V: i32 = 219
+const ICON_U_CONFIRM: i32 = 90
+const ICON_U_CANCEL: i32 = 112
+const WHITE: u32 = 0xFFFFFFFF
+const LABEL: u32 = 0xFFE0E0E0
+
+struct Beacon {
+    primary: i32,
+    secondary: i32,
+    // Server values the choice was last copied from; a change overwrites the local choice (vanilla dataChanged).
+    seen_win: i32,
+    seen_primary: i32,
+    seen_secondary: i32,
+    icons: [mc_gui_tex.GuiTex; 6],
+    loaded: bool,
+}
+
+fn beacon_new() -> Beacon {
+    return Beacon { primary: 0, secondary: 0, seen_win: 0, seen_primary: 0, seen_secondary: 0, icons: [mc_gui_tex.gtex_empty(); 6], loaded: false }
+}
+
+fn beacon_free(b: *mut Beacon) {
+    var i: usize = 0
+    while i < 6 {
+        unsafe { mc_gui_tex.gtex_free(&(*b).icons[i]) }
+        i += 1
+    }
+}
+
+fn effect_of(button: i32) -> i32 {
+    if button == 0 { return SPEED }
+    if button == 1 { return HASTE }
+    if button == 2 { return RESISTANCE }
+    if button == 3 { return JUMP_BOOST }
+    if button == 4 { return STRENGTH }
+    return REGENERATION
+}
+
+fn icon_path(button: i32) -> str {
+    if button == 0 { return "assets/minecraft/textures/mob_effect/speed.png" }
+    if button == 1 { return "assets/minecraft/textures/mob_effect/haste.png" }
+    if button == 2 { return "assets/minecraft/textures/mob_effect/resistance.png" }
+    if button == 3 { return "assets/minecraft/textures/mob_effect/jump_boost.png" }
+    if button == 4 { return "assets/minecraft/textures/mob_effect/strength.png" }
+    return "assets/minecraft/textures/mob_effect/regeneration.png"
+}
+
+fn icon_index(effect: i32) -> i32 {
+    var i: i32 = 0
+    while i < 6 {
+        if effect_of(i) == effect { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn load_icons(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).beacon.loaded { return }
+        (*c).beacon.loaded = true
+        let src: *mut mc_item_src.ItemSrc = mc_item_icon.icons_src(&(*c).icons)
+        var i: i32 = 0
+        while i < 6 {
+            let path: str = icon_path(i)
+            let _ = mc_item_src.isrc_tex_full(src, path.p as u64, path.length(), &(*c).beacon.icons[i as usize])
+            i = i + 1
+        }
+    }
+}
+
+fn sync_choice(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let win: i32 = mc_inv.inv_window(&(*c).inv)
+        let p: i32 = mc_inv.inv_prop(&(*c).inv, 1)
+        let s: i32 = mc_inv.inv_prop(&(*c).inv, 2)
+        let b: *mut Beacon = &(*c).beacon
+        if win == (*b).seen_win && p == (*b).seen_primary && s == (*b).seen_secondary { return }
+        (*b).seen_win = win
+        (*b).seen_primary = p
+        (*b).seen_secondary = s
+        (*b).primary = p
+        (*b).secondary = s
+    }
+}
+
+// Panel coordinates of a button: tiers 1..3 are rows of 1 or 2 buttons centred on x 76, the secondary row is centred on x 167.
+fn button_xy(button: i32, x: *mut i32, y: *mut i32) {
+    var bx: i32 = 53
+    var by: i32 = 22
+    if button == 1 { bx = 77 }
+    if button == 2 { bx = 53; by = 47 }
+    if button == 3 { bx = 77; by = 47 }
+    if button == 4 { bx = 65; by = 72 }
+    if button == 5 { bx = 144; by = 47 }
+    if button == BTN_UPGRADE { bx = 168; by = 47 }
+    if button == BTN_CONFIRM { bx = 164; by = 107 }
+    if button == BTN_CANCEL { bx = 190; by = 107 }
+    unsafe { *x = bx }
+    unsafe { *y = by }
+}
+
+fn tier_of(button: i32) -> i32 {
+    if button < 2 { return 0 }
+    if button < 4 { return 1 }
+    if button == 4 { return 2 }
+    return 3
+}
+
+fn visible(c: *mut cl_ctx.Ctx, button: i32) -> bool {
+    unsafe { return button != BTN_UPGRADE || (*c).beacon.primary > 0 }
+}
+
+fn has_payment(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        let k: i32 = mc_inv.inv_win_to_int(&(*c).inv, 0)
+        return k >= 0 && mc_inv.inv_count(&(*c).inv, k) > 0
+    }
+}
+
+fn enabled(c: *mut cl_ctx.Ctx, button: i32) -> bool {
+    if button == BTN_CANCEL { return true }
+    unsafe {
+        if button == BTN_CONFIRM { return has_payment(c) && (*c).beacon.primary > 0 }
+        return tier_of(button) < mc_inv.inv_prop(&(*c).inv, 0)
+    }
+}
+
+fn button_effect(c: *mut cl_ctx.Ctx, button: i32) -> i32 {
+    unsafe {
+        if button == BTN_UPGRADE { return (*c).beacon.primary }
+        return effect_of(button)
+    }
+}
+
+fn selected(c: *mut cl_ctx.Ctx, button: i32) -> bool {
+    if button >= BTN_CONFIRM { return false }
+    unsafe {
+        if tier_of(button) < 3 { return (*c).beacon.primary == effect_of(button) }
+        return (*c).beacon.secondary == button_effect(c, button)
+    }
+}
+
+fn hit(mx: i32, my: i32, bx: i32, by: i32, s: i32) -> bool {
+    return mx >= bx && my >= by && mx < bx + SIDE * s && my < by + SIDE * s
+}
+
+fn draw_button(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, button: i32, px: i32, py: i32, s: i32) {
+    var x: i32 = 0
+    var y: i32 = 0
+    button_xy(button, &x, &y)
+    let gx: i32 = px + x * s
+    let gy: i32 = py + y * s
+    unsafe {
+        let sheet: *mut mc_gui_tex.GuiTex = &(*c).cui.tex[mc_cont_ui.KIND_BEACON as usize]
+        var u: i32 = 0
+        if !enabled(c, button) {
+            u = SIDE * 2
+        } else if selected(c, button) {
+            u = SIDE
+        } else if hit(raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, gx, gy, s) {
+            u = SIDE * 3
+        }
+        mc_gui_tex.gtex_draw(r, sheet, gx, gy, SIDE * s, SIDE * s, u, SHEET_V, SIDE, SIDE, WHITE)
+        if button >= BTN_CONFIRM {
+            var iu: i32 = ICON_U_CONFIRM
+            if button == BTN_CANCEL { iu = ICON_U_CANCEL }
+            mc_gui_tex.gtex_draw(r, sheet, gx + 2 * s, gy + 2 * s, 18 * s, 18 * s, iu, SHEET_V + 1, 18, 18, WHITE)
+            return
+        }
+        let i: i32 = icon_index(button_effect(c, button))
+        if i < 0 { return }
+        let t: *mut mc_gui_tex.GuiTex = &(*c).beacon.icons[i as usize]
+        if mc_gui_tex.gtex_ok(t) { mc_gui_tex.gtex_draw(r, t, gx + 2 * s, gy + 2 * s, 18 * s, 18 * s, 0, 0, 18, 18, WHITE) }
+    }
+}
+
+fn centred(r: *mut mc_raster.Raster, cx: i32, y: i32, s: i32, text: str) {
+    unsafe {
+        let w: i32 = mc_hud_vfont.vtext_width(text.p as u64, 0 as u64, 0, text.length())
+        mc_inv_ui.iui_text(r, cx - w * s / 2, y, s, text, LABEL, true)
+    }
+}
+
+fn draw_payment_icon(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, name: str, x: i32, y: i32, s: i32) {
+    unsafe {
+        let item: i32 = mc_registry.reg_item_by_name(&(*c).reg, name.p as u64, name.length())
+        if item >= 0 { let _ = mc_item_icon.icons_draw(&(*c).icons, r, &(*c).reg, item, x, y, s) }
+    }
+}
+
+fn beacon_draw(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, px: i32, py: i32, s: i32) {
+    load_icons(c)
+    sync_choice(c)
+    centred(r, px + 62 * s, py + 10 * s, s, "Primary Power")
+    centred(r, px + 169 * s, py + 10 * s, s, "Secondary Power")
+    draw_payment_icon(c, r, "netherite_ingot", px + 20 * s, py + 109 * s, s)
+    draw_payment_icon(c, r, "emerald", px + 41 * s, py + 109 * s, s)
+    draw_payment_icon(c, r, "diamond", px + 63 * s, py + 109 * s, s)
+    draw_payment_icon(c, r, "gold_ingot", px + 86 * s, py + 109 * s, s)
+    draw_payment_icon(c, r, "iron_ingot", px + 108 * s, py + 109 * s, s)
+    var i: i32 = 0
+    while i < BTN_COUNT {
+        if visible(c, i) { draw_button(c, r, i, px, py, s) }
+        i = i + 1
+    }
+}
+
+fn put_effect(b: *mut bytes.Bytes, effect: i32) {
+    bytes.put_bool(b, effect > 0)
+    if effect > 0 { bytes.put_varint(b, effect) }
+}
+
+fn send_effects(c: *mut cl_ctx.Ctx) {
+    var b: bytes.Bytes = bytes.bytes_new()
+    unsafe {
+        put_effect(&b, (*c).beacon.primary)
+        put_effect(&b, (*c).beacon.secondary)
+        let _ = mc_client.client_send(&(*c).cl, mc_version.ST_PLAY, mc_sem.SEM_PLAY_C2S_SET_BEACON_EFFECT, &b)
+        cl_env.say(f"mcplay: beacon set primary={(*c).beacon.primary} secondary={(*c).beacon.secondary}\n")
+    }
+    bytes.bytes_free(&b)
+}
+
+fn press(c: *mut cl_ctx.Ctx, button: i32) {
+    if button == BTN_CONFIRM { send_effects(c) }
+    if button >= BTN_CONFIRM {
+        cl_ui_input.ui_close(c)
+        return
+    }
+    unsafe {
+        if tier_of(button) < 3 { (*c).beacon.primary = effect_of(button) } else { (*c).beacon.secondary = button_effect(c, button) }
+    }
+}
+
+// Left press inside the beacon window: true when a button took it.
+fn beacon_click(c: *mut cl_ctx.Ctx, s: i32) -> bool {
+    sync_choice(c)
+    let px: i32 = cl_cont_view.cont_px(c, s)
+    let py: i32 = cl_cont_view.cont_py(c, s)
+    var x: i32 = 0
+    var y: i32 = 0
+    var i: i32 = 0
+    while i < BTN_COUNT {
+        button_xy(i, &x, &y)
+        unsafe {
+            if visible(c, i) && hit(raw.mouse_x(&(*c).rw) as i32, raw.mouse_y(&(*c).rw) as i32, px + x * s, py + y * s, s) {
+                if enabled(c, i) { press(c, i) }
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
