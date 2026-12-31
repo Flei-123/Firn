@@ -32,6 +32,7 @@ import mc.mc_texture
 import mc.mc_atlas_shadow
 import mc.mc_math
 import mc.mc_quad_sort
+import mc.vk_mc_order
 import mc.mc_sky
 import gpu.vk
 import gpu.vk_mem
@@ -75,6 +76,7 @@ const M_NIDX: usize = 6
 const M_KEY: usize = 7
 const M_CLS: usize = 8 // 0 = voxel mesh, 2 = MESH_MODEL, 3 = MESH_MODEL_T (model quads, float vertices, own pipeline)
 const M_NQ: usize = 9 // model quads
+const M_IB: usize = 11 // MESH_MODEL_T: its sorted index buffer in VkBackend.orders, 0 = none
 const M_ORD: usize = 10 // MESH_MODEL_T: section id in VkBackend.sorts (far to near draw order), QS_NONE = none
 const MQW: usize = 30 // f64 per model quad (mc_model_mesh.MQ_WORDS)
 const MV_BYTES: usize = 48 // per model vertex: pos xyz | u v tile fk | sky block tint ao (12 f32)
@@ -128,6 +130,7 @@ struct VkBackend {
     pipe_mod_tr: vk_desc.VPipe,
     mcls: i32, // class of the NEXT mesh_upload (mesh_class): 2 = MESH_MODEL, 3 = MESH_MODEL_T
     sorts: mc_quad_sort.QuadSorts, // draw order of the MESH_MODEL_T meshes
+    orders: vk_mc_order.Orders, // their index buffers
     cube: vk_mem.Buf, // unit cube for the entity boxes: 24 vertices (pos f32 x3 + face f32) at 0, 36 u16 indices at CUBE_IB
     ents_drawn: u64,
     pipe_hud_inv: vk_desc.VPipe,
@@ -202,7 +205,7 @@ fn blank() -> VkBackend {
     return VkBackend { ok: false, step: 0, v: vk.vk_new(), x: vk_mem.x_new(),
         fr: vk_frame.Frames { ok: false, pool: 0, n: 0, w: 0, icmd: 0, ifence: 0, serial: 0, done: 0, tpending: false },
         d: vk_desc.desc_none(), life: vk_life.life_new(), cache_path: "", base: 0, nslice: 0, slice_off: 0, ubo_over: 0, dirty: true,
-        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
+        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), orders: vk_mc_order.ord_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
         fs: [fslot_none(); 2], atlas: vk_mem.img_none(), ash: mc_atlas_shadow.shadow_new(), alayers: 0, atlas_tiles_sent: 0 as u64, tile: 0, layers_lost: 0, meshes: 0, mcap: 0, live: 0, dfr: 0, dcap: 0,
         dn: 0, cur: 0, next: 0, in_frame: false, has_last: false, last: 0, trec: false, readback: true, lost: false, inject_lost: false, trans: false,
         cx: 0.0, cy: 0.0, cz: 0.0, fade_a: 64.0, fade_inv: 0.0, day: 256.0, tr: 256.0, tg: 256.0, tb: 256.0, fog_on: false,
@@ -942,10 +945,16 @@ fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize)
         rt.st64((*b).meshes, q + M_CLS, 0)
         rt.st64((*b).meshes, q + M_NQ, 0)
         rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.QS_NONE)
+        rt.st64((*b).meshes, q + M_IB, 0 as u64)
         if cls >= 2 {
             rt.st64((*b).meshes, q + M_CLS, cls as u64)
             rt.st64((*b).meshes, q + M_NQ, nq as u64)
-            if cls == 3 { rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.qs_add_quads(&(*b).sorts, verts, nq, MQW)) }
+            if cls == 3 {
+                rt.st64((*b).meshes, q + M_IB, vk_mc_order.ord_add(&(*b).orders, &(*b).x, nq))
+                if rt.ld64((*b).meshes, q + M_IB) != 0 as u64 {
+                    rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.qs_add_quads(&(*b).sorts, verts, nq, MQW))
+                }
+            }
         }
         (*b).live = (*b).live + 1
         return s + 1
@@ -956,6 +965,12 @@ fn mesh_drop_order(b: *mut VkBackend, q: usize) {
     unsafe {
         mc_quad_sort.qs_remove(&(*b).sorts, rt.ld64((*b).meshes, q + M_ORD))
         rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.QS_NONE)
+        let ib: u64 = rt.ld64((*b).meshes, q + M_IB)
+        if ib != 0 as u64 {
+            let buf: vk_mem.Buf = vk_mc_order.ord_take(&(*b).orders, ib)
+            defer_add(b, 0, buf.buf, buf.a.blk, buf.a.off, buf.a.size)
+            rt.st64((*b).meshes, q + M_IB, 0 as u64)
+        }
     }
 }
 
@@ -1329,13 +1344,8 @@ fn draw_model(b: *mut VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
         var ioff: u64 = rt.ld64((*b).meshes, q + M_IOFF)
         let ord: u64 = rt.ld64((*b).meshes, q + M_ORD)
         if ord != mc_quad_sort.QS_NONE {
-            let off: u64 = dyn_alloc(b, (nq * 24) as u64)
-            if off != 0xFFFFFFFFFFFFFFFF as u64 {
-                mc_quad_sort.qs_update(&(*b).sorts, ord, (*b).cx - ox, (*b).cy - oy, (*b).cz - oz)
-                mc_quad_sort.qs_write_indices(&(*b).sorts, ord, (*b).fs[(*b).cur].dyn.ptr + off)
-                ib = (*b).fs[(*b).cur].dyn.buf
-                ioff = off
-            }
+            vk_mc_order.ord_sync(&(*b).orders, rt.ld64((*b).meshes, q + M_IB), &(*b).sorts, ord, (*b).cur,
+                (*b).cx - ox, (*b).cy - oy, (*b).cz - oz, &ib, &ioff)
         }
         vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_IB, cmd, ib, ioff, 1, 0, 0, 0, 0, 0, 0)
         vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, (nq * 6) as u64, 1, 0, 0, 0, 0, 0, 0, 0)
@@ -1656,6 +1666,9 @@ fn vkbe_close(b: *mut VkBackend) {
                 }
                 s = s + 1
             }
+            (*b).fr.done = (*b).fr.serial + 1
+            reap(b)
+            vk_mc_order.ord_free(&(*b).orders, &(*b).x)
             targets_free(b)
             vk_mem.img_free(&(*b).x, &(*b).atlas)
             mc_atlas_shadow.shadow_free(&(*b).ash)

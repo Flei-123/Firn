@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_draw.fi -- what mc_stream draws, kept between frames.
+//
+// `recs` holds every section of the cull graph that has a mesh (empty air is not in it), front to back. It is
+// collected again only when the graph or a mesh changes. The frustum is tested again only when the camera moved or
+// turned, and the two draw lists (opaque front to back, translucent back to front) are rewritten only when a section
+// appeared in or left the view: a standing camera costs nothing here.
+
+import std.rt
+import std.vec
+import mc.mc_camera
+import mc.mc_cull
+import mc.mc_drawlist
+
+export { Rec, DrawSet, ds_new, ds_free, ds_stale, ds_begin, ds_add, ds_update, ds_drawn, ds_drawn_trans, ds_visible }
+
+struct Rec {
+    key: u64, // mc_cull.cull_pack
+    x: f64, y: f64, z: f64, // section origin in world blocks
+    opaque: u32, // back end handles, 0 = none
+    model: u32,
+    trans: u32,
+    trans_model: u32,
+    fade: u32 // mc_drawlist.FADE_NONE or a fade word (LOD cross-fade of the column)
+}
+
+struct DrawSet {
+    recs: vec.Vec[Rec],
+    seen: vec.Vec[u8], // frustum result per record for the current view
+    opaque: mc_drawlist.DrawList,
+    trans: mc_drawlist.DrawList,
+    graph_rev: u64,
+    mesh_rev: u64,
+    view_rev: u64,
+    fresh: bool, // recs are new: the lists must be written even if no visibility bit differs
+    visible: u32, // records inside the frustum
+    drawn: u32, // visible sections with an opaque mesh
+    drawn_trans: u32
+}
+
+fn ds_new() -> DrawSet {
+    return DrawSet { recs: vec.vec_new[Rec](), seen: vec.vec_new[u8](), opaque: mc_drawlist.dl_new(0 as u32, false),
+        trans: mc_drawlist.dl_new(1 as u32, true), graph_rev: 0 as u64, mesh_rev: 0 as u64, view_rev: 0 as u64, fresh: true, visible: 0 as u32,
+        drawn: 0 as u32, drawn_trans: 0 as u32 }
+}
+
+fn ds_free(d: *mut DrawSet) {
+    unsafe {
+        vec.vec_free[Rec](&(*d).recs)
+        vec.vec_free[u8](&(*d).seen)
+        mc_drawlist.dl_free(&(*d).opaque)
+        mc_drawlist.dl_free(&(*d).trans)
+    }
+}
+
+// Must the records be collected again?
+fn ds_stale(d: *mut DrawSet, graph_rev: u64, mesh_rev: u64) -> bool {
+    unsafe { return (*d).graph_rev != graph_rev || (*d).mesh_rev != mesh_rev }
+}
+
+// Starts a new collection: ds_add once per section, front to back.
+fn ds_begin(d: *mut DrawSet, graph_rev: u64, mesh_rev: u64) {
+    unsafe {
+        vec.vec_clear[Rec](&(*d).recs)
+        vec.vec_clear[u8](&(*d).seen)
+        (*d).graph_rev = graph_rev
+        (*d).mesh_rev = mesh_rev
+        (*d).fresh = true
+    }
+}
+
+fn ds_add(d: *mut DrawSet, r: Rec) {
+    unsafe {
+        vec.vec_push[Rec](&(*d).recs, r)
+        vec.vec_push[u8](&(*d).seen, 0 as u8)
+    }
+}
+
+// Brings the draw lists up to date with the view `view_rev` (mc_cull.cull_view) of `cam`.
+fn ds_update(d: *mut DrawSet, cull: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, view_rev: u64) {
+    unsafe {
+        if !(*d).fresh && (*d).view_rev == view_rev { return }
+        (*d).view_rev = view_rev
+        var changed: bool = (*d).fresh
+        let n: usize = vec.vec_len[Rec](&(*d).recs)
+        var i: usize = 0
+        while i < n {
+            let r: *mut Rec = vec.vec_elem_ptr[Rec](&(*d).recs, i)
+            let v: u8 = if mc_cull.cull_view_test(cull, cam, (*r).key) { 1 as u8 } else { 0 as u8 }
+            if v != vec.vec_at[u8](&(*d).seen, i) {
+                vec.vec_set[u8](&(*d).seen, i, v)
+                changed = true
+            }
+            i = i + 1
+        }
+        (*d).fresh = false
+        if changed { write_lists(d) }
+    }
+}
+
+fn write_lists(d: *mut DrawSet) {
+    unsafe {
+        mc_drawlist.dl_clear(&(*d).opaque)
+        mc_drawlist.dl_clear(&(*d).trans)
+        (*d).drawn = 0 as u32
+        (*d).drawn_trans = 0 as u32
+        (*d).visible = 0 as u32
+        let n: usize = vec.vec_len[Rec](&(*d).recs)
+        var i: usize = 0
+        while i < n {
+            if vec.vec_at[u8](&(*d).seen, i) != 0 as u8 {
+                (*d).visible = (*d).visible + 1 as u32
+                add_opaque(d, vec.vec_elem_ptr[Rec](&(*d).recs, i))
+            }
+            i = i + 1
+        }
+        while i > 0 {
+            i = i - 1
+            if vec.vec_at[u8](&(*d).seen, i) != 0 as u8 { add_trans(d, vec.vec_elem_ptr[Rec](&(*d).recs, i)) }
+        }
+    }
+}
+
+fn add_opaque(d: *mut DrawSet, r: *mut Rec) {
+    unsafe {
+        if (*r).opaque == 0 as u32 && (*r).model == 0 as u32 { return }
+        if (*r).opaque != 0 as u32 { mc_drawlist.dl_add(&(*d).opaque, (*r).opaque as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
+        if (*r).model != 0 as u32 { mc_drawlist.dl_add(&(*d).opaque, (*r).model as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
+        (*d).drawn = (*d).drawn + 1 as u32
+    }
+}
+
+fn add_trans(d: *mut DrawSet, r: *mut Rec) {
+    unsafe {
+        if (*r).trans == 0 as u32 && (*r).trans_model == 0 as u32 { return }
+        if (*r).trans != 0 as u32 { mc_drawlist.dl_add(&(*d).trans, (*r).trans as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
+        if (*r).trans_model != 0 as u32 { mc_drawlist.dl_add(&(*d).trans, (*r).trans_model as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
+        (*d).drawn_trans = (*d).drawn_trans + 1 as u32
+    }
+}
+
+fn ds_drawn(d: *mut DrawSet) -> u32 { unsafe { return (*d).drawn } }
+fn ds_drawn_trans(d: *mut DrawSet) -> u32 { unsafe { return (*d).drawn_trans } }
+fn ds_visible(d: *mut DrawSet) -> u32 { unsafe { return (*d).visible } }
