@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/recipebook/rb_parse.fi -- the Update Recipes packet of 1.20.1 (763): per recipe a serializer name, the recipe id and a
+// layout that depends on the serializer. An unknown serializer makes the rest unreadable, so it fails the whole packet.
+
+import std.bytes
+import std.nbt
+import std.vec
+import mc.recipebook.rb_data
+
+export { parse_recipes }
+
+const MAX_LIST: i32 = 100000 // no list in the packet is longer; guards a broken length
+
+fn read_count(b: *mut bytes.Bytes) -> i32 {
+    let n: i32 = bytes.get_varint(b) catch (0 - 1)
+    if n > MAX_LIST { return 0 - 1 }
+    return n
+}
+
+// Appends a protocol string to the text pool.
+#[allow_escape]
+fn read_text(r: inout rb_data.Recipes, b: *mut bytes.Bytes, at: inout u32, len: inout u32) -> bool {
+    var n: usize = 0
+    let p: u64 = bytes.get_string(b, &n) catch (0 as u64)
+    if p == 0 as u64 { return false }
+    at = vec.vec_len[u8](&r.text) as u32
+    len = n as u32
+    var i: usize = 0
+    while i < n {
+        unsafe { vec.vec_push[u8](&r.text, *((p + i as u64) as *mut u8)) }
+        i += 1
+    }
+    return true
+}
+
+// An item stack; item -1 and count 0 when the slot is empty.
+#[allow_escape]
+fn read_stack(b: *mut bytes.Bytes, item: inout i32, count: inout i32) -> bool {
+    item = 0 - 1
+    count = 0
+    let present: bool = bytes.get_bool(b) catch false
+    if !present { return true }
+    item = bytes.get_varint(b) catch (0 - 1)
+    count = (bytes.get_i8(b) catch (0 as i8)) as i32
+    let tag: u8 = bytes.get_u8(b) catch (255 as u8)
+    if item < 0 || tag == 255 as u8 { return false }
+    if tag == nbt.TAG_END { return true }
+    var name_n: usize = 0
+    let _ = nbt.nbt_read_name(b, &name_n) catch (0 as u64)
+    return nbt.nbt_skip_payload(b, tag) catch false
+}
+
+#[allow_escape]
+fn read_ingredient(r: inout rb_data.Recipes, b: *mut bytes.Bytes) -> bool {
+    let n: i32 = read_count(b)
+    if n < 0 { return false }
+    let first: u32 = vec.vec_len[i32](&r.alts) as u32
+    var i: i32 = 0
+    while i < n {
+        var item: i32 = 0
+        var count: i32 = 0
+        if !read_stack(b, inout item, inout count) { return false }
+        vec.vec_push[i32](&r.alts, item)
+        i += 1
+    }
+    vec.vec_push[rb_data.Ingredient](&r.ings, rb_data.Ingredient { first: first, n: n as u32 })
+    return true
+}
+
+#[allow_escape]
+fn read_ingredients(r: inout rb_data.Recipes, b: *mut bytes.Bytes, n: i32) -> bool {
+    var i: i32 = 0
+    while i < n {
+        if !read_ingredient(inout r, b) { return false }
+        i += 1
+    }
+    return true
+}
+
+#[allow_escape]
+fn read_shaped(r: inout rb_data.Recipes, b: *mut bytes.Bytes, one: inout rb_data.Recipe) -> bool {
+    one.width = read_count(b)
+    one.height = read_count(b)
+    if one.width < 0 || one.height < 0 || one.width > 3 || one.height > 3 { return false }
+    if !read_text(inout r, b, inout one.group_at, inout one.group_n) { return false }
+    one.category = read_count(b)
+    if !read_ingredients(inout r, b, one.width * one.height) { return false }
+    if !read_stack(b, inout one.item, inout one.count) { return false }
+    let _ = bytes.get_bool(b) catch false // show notification
+    return true
+}
+
+#[allow_escape]
+fn read_shapeless(r: inout rb_data.Recipes, b: *mut bytes.Bytes, one: inout rb_data.Recipe) -> bool {
+    if !read_text(inout r, b, inout one.group_at, inout one.group_n) { return false }
+    one.category = read_count(b)
+    let n: i32 = read_count(b)
+    if n < 0 || !read_ingredients(inout r, b, n) { return false }
+    return read_stack(b, inout one.item, inout one.count)
+}
+
+#[allow_escape]
+fn read_cooking(r: inout rb_data.Recipes, b: *mut bytes.Bytes, one: inout rb_data.Recipe) -> bool {
+    if !read_text(inout r, b, inout one.group_at, inout one.group_n) { return false }
+    one.category = read_count(b)
+    if !read_ingredient(inout r, b) || !read_stack(b, inout one.item, inout one.count) { return false }
+    let _ = bytes.get_f32(b) catch (0.0 as f32) // experience
+    return read_count(b) >= 0 // cooking time
+}
+
+#[allow_escape]
+fn read_stonecutting(r: inout rb_data.Recipes, b: *mut bytes.Bytes, one: inout rb_data.Recipe) -> bool {
+    if !read_text(inout r, b, inout one.group_at, inout one.group_n) { return false }
+    return read_ingredient(inout r, b) && read_stack(b, inout one.item, inout one.count)
+}
+
+fn is_name(p: u64, n: usize, want: str) -> bool {
+    if n != want.n { return false }
+    var i: usize = 0
+    while i < n {
+        unsafe { if *((p + i as u64) as *mut u8) != *((want.p as u64 + i as u64) as *mut u8) { return false } }
+        i += 1
+    }
+    return true
+}
+
+fn starts(p: u64, n: usize, want: str) -> bool { return n >= want.n && is_name(p, want.n, want) }
+
+fn kind_of(p: u64, n: usize) -> i32 {
+    if is_name(p, n, "minecraft:crafting_shaped") { return rb_data.KIND_SHAPED }
+    if is_name(p, n, "minecraft:crafting_shapeless") { return rb_data.KIND_SHAPELESS }
+    if starts(p, n, "minecraft:crafting_special_") || is_name(p, n, "minecraft:crafting_decorated_pot") { return rb_data.KIND_SPECIAL }
+    if is_name(p, n, "minecraft:smelting") { return rb_data.KIND_SMELTING }
+    if is_name(p, n, "minecraft:blasting") { return rb_data.KIND_BLASTING }
+    if is_name(p, n, "minecraft:smoking") { return rb_data.KIND_SMOKING }
+    if is_name(p, n, "minecraft:campfire_cooking") { return rb_data.KIND_CAMPFIRE }
+    if is_name(p, n, "minecraft:stonecutting") { return rb_data.KIND_STONECUTTING }
+    if is_name(p, n, "minecraft:smithing_transform") { return rb_data.KIND_SMITHING_TRANSFORM }
+    if is_name(p, n, "minecraft:smithing_trim") { return rb_data.KIND_SMITHING_TRIM }
+    return 0 - 1
+}
+
+#[allow_escape]
+fn read_body(r: inout rb_data.Recipes, b: *mut bytes.Bytes, one: inout rb_data.Recipe) -> bool {
+    let k: i32 = one.kind
+    if k == rb_data.KIND_SHAPED { return read_shaped(inout r, b, inout one) }
+    if k == rb_data.KIND_SHAPELESS { return read_shapeless(inout r, b, inout one) }
+    if k == rb_data.KIND_SPECIAL {
+        one.category = read_count(b)
+        return one.category >= 0
+    }
+    if k == rb_data.KIND_STONECUTTING { return read_stonecutting(inout r, b, inout one) }
+    if k == rb_data.KIND_SMITHING_TRANSFORM { return read_ingredients(inout r, b, 3) && read_stack(b, inout one.item, inout one.count) }
+    if k == rb_data.KIND_SMITHING_TRIM { return read_ingredients(inout r, b, 3) }
+    return read_cooking(inout r, b, inout one)
+}
+
+#[allow_escape]
+fn read_recipe(r: inout rb_data.Recipes, b: *mut bytes.Bytes) -> bool {
+    var n: usize = 0
+    let p: u64 = bytes.get_string(b, &n) catch (0 as u64)
+    var one: rb_data.Recipe = rb_data.Recipe { kind: kind_of(p, n), category: 0, id_at: 0, id_n: 0, group_at: 0, group_n: 0, width: 0, height: 0,
+        ing_first: 0, ing_n: 0, item: 0 - 1, count: 0 }
+    if p == 0 as u64 || one.kind < 0 { return false }
+    if !read_text(inout r, b, inout one.id_at, inout one.id_n) { return false }
+    one.ing_first = vec.vec_len[rb_data.Ingredient](&r.ings) as u32
+    if !read_body(inout r, b, inout one) { return false }
+    one.ing_n = vec.vec_len[rb_data.Ingredient](&r.ings) as u32 - one.ing_first
+    vec.vec_push[rb_data.Recipe](&r.list, one)
+    return true
+}
+
+// Replaces `r` with the recipes of the packet body. false = the packet is broken or has a serializer we do not know; `r` is empty then.
+#[allow_escape]
+fn parse_recipes(r: inout rb_data.Recipes, b: *mut bytes.Bytes) -> bool {
+    rb_data.recipes_clear(inout r)
+    let n: i32 = read_count(b)
+    var ok: bool = n >= 0
+    var i: i32 = 0
+    while ok && i < n {
+        ok = read_recipe(inout r, b)
+        i += 1
+    }
+    if !ok { rb_data.recipes_clear(inout r) }
+    return ok
+}

@@ -1,0 +1,5 @@
+# lib/mc/recipebook — recipes declared by the server
+
+Pure data, no window code. `rb_parse.parse_recipes` reads Update Recipes (1.20.1) into `rb_data.Recipes`;
+`rb_select` answers what a station offers for one input. Callers: `lib/mc/client/recipes`.
+Test: `tests/7990_mc_recipes.fi`.
