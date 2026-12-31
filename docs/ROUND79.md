@@ -167,21 +167,18 @@ is written down as gap E7 all the same.
 Every one of these lets a real escape through. They are here because
 guessing would have cost correct programs.
 
-**E1 — a closure body.** A `gc fn(…)` that captures the address of a local
-and outlives the frame is not seen. Closure bodies (`__closure#N`, round 58)
+**E1 — a closure body (the captured value is followed since 31.12.2026).** A `gc fn(…)` that captures the address of a local
+and outlives the frame is not seen when the closure BODY takes it. What a closure
+CAPTURED from the enclosing function travels with the closure value and with a
+result of calling it. Closure bodies (`__closure#N`, round 58)
 are skipped in BOTH compilers, so that the two never disagree about them:
 `firnc0` keeps them inline in the syntax tree, `lib/firnc1` lifts them into
 real functions of the tree, and the numbering of the two is not guaranteed to
 agree. Closing it means making the two representations agree first.
 
-**E2 — an address smuggled through an integer PARAMETER.** Within one
-function `(&x) as u64` is followed (rejected case 09). Across a call it is
-followed only where the callee's parameter is a raw pointer, plus the one
-hard-wired exception `__thread_start`. `fn spawn(f: u64, arg: u64)` that
-passes `arg` on to a thread three levels down is not seen. The reason is
-measured, not assumed: seeding every machine-word integer parameter as well
-made `rt.st8`, `rt.buf_push_bytes` and every `Vec[u64]` in the tree look like
-keepers, and the false alarms would have started at `lib/rt/rt.fi`.
+**E2 — an address smuggled through an integer PARAMETER (closed, `reject/26`).** An
+integer parameter that reaches the thread primitive or a global, also some calls
+further down, is a sink of the callee like a pointer parameter.
 
 **E3 — `extern fn`.** A foreign function has no body here, so nothing is
 known about what it does with a pointer. Nothing is assumed either: handing

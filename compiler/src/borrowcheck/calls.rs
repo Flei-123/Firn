@@ -12,6 +12,8 @@ use crate::types::Type;
 /// How many references a path is followed through; chains can be cyclic.
 const MAX_HOPS: usize = 4;
 const VIEW_FNS: &[&str] = &["rt__buf_str", "rt__buf_data", "rt__buf_ptr"];
+/// `Param::refk` of `inout T`.
+const REF_INOUT: u8 = 2;
 const VIEW_GENERIC_FNS: &[&str] = &["vec_ptr__", "vec_elem_ptr__"];
 
 impl Flow<'_> {
@@ -108,6 +110,10 @@ impl Flow<'_> {
         if !self.ty.expr_holds_view(e) {
             return Vec::new();
         }
+        // `gc C { .. }`: the new object holds what its field values look into.
+        if crate::gc::is_gc_construction(name) {
+            return args.iter().fold(Vec::new(), |acc, a| unite(acc, self.origins(a, st)));
+        }
         let Some(full) = self.target(name, args) else { return self.all_arguments(name, args, e.span, st) };
         let summary = self.summary(&full);
         let mut out = Vec::new();
@@ -151,12 +157,28 @@ impl Flow<'_> {
         }
     }
 
-    fn lend(&mut self, args: &[Expr], st: &mut State) {
+    /// The receiver of an `inout self` method: lent out without being written so.
+    fn implicit_inout<'e>(&self, name: &str, args: &'e [Expr]) -> Option<&'e Expr> {
+        let receiver = args.first()?;
+        let func = self.funcs.get(self.target(name, args)?.as_str())?;
+        func.params.first().filter(|p| p.refk == REF_INOUT)?;
+        match &receiver.kind {
+            ExprKind::Unary(UnOp::InoutOf, _) => None,
+            ExprKind::Unary(UnOp::AddrOf, inner) => Some(inner),
+            _ if matches!(self.ty.of(receiver), Some(Type::Ptr { .. })) => None,
+            _ => Some(receiver),
+        }
+    }
+
+    fn lend(&mut self, name: &str, args: &[Expr], st: &mut State) {
         let mut lent: Vec<(&str, crate::diag::Span)> = Vec::new();
         for a in args {
             if let ExprKind::Unary(UnOp::InoutOf, inner) = &a.kind {
                 lent.extend(super::path::place_root(inner).map(|(root, _)| (root, a.span)));
             }
+        }
+        if let Some(receiver) = self.implicit_inout(name, args) {
+            lent.extend(super::path::place_root(receiver).map(|(root, _)| (root, args[0].span)));
         }
         for a in args {
             let ExprKind::Ident(q) = &a.kind else { continue };
@@ -216,7 +238,7 @@ impl Flow<'_> {
 
     pub(super) fn call(&mut self, e: &Expr, name: &str, args: &[Expr], st: &mut State) {
         if !st.entries.is_empty() {
-            self.lend(args, st);
+            self.lend(name, args, st);
         }
         if self.frame.deferred {
             return;

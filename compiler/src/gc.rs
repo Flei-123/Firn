@@ -267,6 +267,11 @@ pub(crate) fn runtime_reset() {
 
 // ------------------------------------------------------- Contract for nogc.rs
 
+/// Is this the call that stands for a `gc C { .. }` literal?
+pub(crate) fn is_gc_construction(name: &str) -> bool {
+    name.starts_with(P_NEW)
+}
+
 /// Is this the call name of a GC allocation or of a collector function that
 /// can trigger a collection run (`gc C{…}`, `gc_collect`, …)?
 ///
