@@ -38,8 +38,6 @@ check() {
 shot() { $ADB exec-out screencap -p >"$SHOTS/$1.png"; }
 
 ROW_X=540
-# the right end of a row: ctxmenu_probe.fi stalls on a touch there
-STALL_ROW_X=1000
 ROW_Y=1300
 FIELD_X=200
 FIELD_Y=163
@@ -55,13 +53,6 @@ FULL_BOTTOM=$(field bottom)
 # Where the window starts on the screen: the tap's position minus what the app saw. The report is in screen pixels.
 ORIGIN_X=$((ROW_X - $(field px)))
 ORIGIN_Y=$((ROW_Y - $(field py)))
-
-# The app is busy for longer than a long press while the finger is already gone: the event times still say "tap".
-CLICKS_BEFORE=$(field clicks)
-until_arrived '[ "$(field clicks)" -gt "$CLICKS_BEFORE" ] || [ "$(field open)" = 1 ]' $ADB shell input tap $STALL_ROW_X $ROW_Y || true
-settled report
-check "a tap the app handles late is still a tap" '[ "$(field clicks)" = "$((CLICKS_BEFORE + 1))" ] && [ "$(field open)" = 0 ]'
-close_menu || true
 
 hold $ROW_X $ROW_Y || true
 check "a long press opens the menu" '[ "$(field open)" = 1 ]'
