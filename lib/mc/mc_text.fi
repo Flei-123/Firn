@@ -21,6 +21,7 @@
 // are reported, nothing is read outside the input.
 
 import std.rt
+import mc.mc_text_event
 import std.bytes
 import std.json
 import std.str
@@ -29,7 +30,7 @@ export {
     TextDoc, Translations,
     text_new, text_free, text_from_json, text_from_legacy,
     text_plain, text_legacy, text_ansi,
-    text_span_count, text_span_off, text_span_len, text_span_color, text_span_flags, text_ptr, text_len,
+    text_span_count, text_span_off, text_span_event, text_span_len, text_span_color, text_span_flags, text_ptr, text_len,
     tr_new, tr_free, tr_load, tr_count, tr_find, text_from_json_styled,
     F_BOLD, F_ITALIC, F_UNDERLINED, F_STRIKETHROUGH, F_OBFUSCATED, NO_COLOR,
     MAX_DEPTH, MAX_TEXT, MAX_SPANS,
@@ -44,12 +45,13 @@ const NO_COLOR: i32 = 0 - 1
 const MAX_DEPTH: i32 = 32
 const MAX_TEXT: usize = 1048576
 const MAX_SPANS: usize = 262144
-const SPAN_BYTES: usize = 16 // off u32, len u32, color i32, flags u32
+const SPAN_BYTES: usize = 20 // off u32, len u32, color i32, flags u32, event u32
 
 struct TextDoc {
     text: rt.Buf,
     spans: rt.Buf, // SPAN_BYTES per span
     failed: bool, // a limit was hit: the content is truncated
+    events: mc_text_event.Events,
 }
 
 struct Translations {
@@ -59,19 +61,21 @@ struct Translations {
 }
 
 fn text_new() -> TextDoc {
-    return TextDoc { text: rt.buf_new(), spans: rt.buf_new(), failed: false }
+    return TextDoc { text: rt.buf_new(), spans: rt.buf_new(), failed: false, events: mc_text_event.events_new() }
 }
 
 fn text_free(t: *mut TextDoc) {
     unsafe { rt.buf_free(&(*t).text) }
     unsafe { rt.buf_free(&(*t).spans) }
+    unsafe { mc_text_event.events_free(&(*t).events) }
 }
 
 fn text_ptr(t: *mut TextDoc) -> u64 { unsafe { return rt.buf_ptr(&(*t).text) } }
 fn text_len(t: *mut TextDoc) -> usize { unsafe { return rt.buf_len(&(*t).text) } }
 fn text_span_count(t: *mut TextDoc) -> usize { unsafe { return rt.buf_len(&(*t).spans) / SPAN_BYTES } }
-fn span_field(t: *mut TextDoc, i: usize, f: usize) -> u32 { unsafe { return rt.ld32(rt.buf_ptr(&(*t).spans), i * 4 + f) } }
+fn span_field(t: *mut TextDoc, i: usize, f: usize) -> u32 { unsafe { return rt.ld32(rt.buf_ptr(&(*t).spans), i * 5 + f) } }
 fn text_span_off(t: *mut TextDoc, i: usize) -> usize { return span_field(t, i, 0) as usize }
+fn text_span_event(t: *mut TextDoc, i: usize) -> u32 { return span_field(t, i, 4) }
 fn text_span_len(t: *mut TextDoc, i: usize) -> usize { return span_field(t, i, 1) as usize }
 fn text_span_color(t: *mut TextDoc, i: usize) -> i32 { return bytes.bits_i32(span_field(t, i, 2)) }
 fn text_span_flags(t: *mut TextDoc, i: usize) -> u32 { return span_field(t, i, 3) }
@@ -272,6 +276,7 @@ fn legacy_rgb(i: i32) -> i32 {
 struct Style {
     color: i32,
     flags: u32,
+    event: u32, // id in TextDoc.events, inherited by the children like the style
 }
 
 fn emit(t: *mut TextDoc, p: u64, n: usize, st: Style) {
@@ -289,8 +294,8 @@ fn emit(t: *mut TextDoc, p: u64, n: usize, st: Style) {
         let cnt: usize = text_span_count(t)
         if cnt > 0 {
             let last: usize = cnt - 1
-            if text_span_color(t, last) == st.color && text_span_flags(t, last) == st.flags {
-                rt.st32(rt.buf_ptr(&(*t).spans), last * 4 + 1, (text_span_len(t, last) + n) as u32)
+            if text_span_color(t, last) == st.color && text_span_flags(t, last) == st.flags && text_span_event(t, last) == st.event {
+                rt.st32(rt.buf_ptr(&(*t).spans), last * 5 + 1, (text_span_len(t, last) + n) as u32)
                 return
             }
         }
@@ -302,6 +307,7 @@ fn emit(t: *mut TextDoc, p: u64, n: usize, st: Style) {
         put32(&(*t).spans, n as u32)
         put32(&(*t).spans, bytes.bits_u32(st.color))
         put32(&(*t).spans, st.flags)
+        put32(&(*t).spans, st.event)
     }
 }
 
@@ -339,6 +345,65 @@ fn apply_style(j: *mut json.Json, o: u32, st: Style) -> Style {
         flag_prop(j, o, "obfuscated".p as u64, 10, F_OBFUSCATED, &s)
         return s
     }
+}
+
+// The hover text of one component: show_text flattened to plain text, show_item its id, show_entity its name or type.
+fn hover_plain(out: *mut TextDoc, j: *mut json.Json, ev: u32, tr: *mut Translations, depth: i32) {
+    unsafe {
+        var c: u32 = json.json_get(j, ev, "contents".p as u64, 8)
+        if c == json.JSON_NONE { c = json.json_get(j, ev, "value".p as u64, 5) }
+        if c == json.JSON_NONE { return }
+        if json.json_kind(j, c) == json.JSON_OBJECT {
+            var named: u32 = json.json_get(j, c, "name".p as u64, 4)
+            if named == json.JSON_NONE { named = json.json_get(j, c, "id".p as u64, 2) }
+            if named == json.JSON_NONE { named = json.json_get(j, c, "type".p as u64, 4) }
+            if named != json.JSON_NONE { c = named }
+        }
+        flatten(out, j, tr, c, Style { color: NO_COLOR, flags: 0 as u32, event: 0 as u32 }, depth + 1)
+    }
+}
+
+fn with_events(t: *mut TextDoc, j: *mut json.Json, o: u32, tr: *mut Translations, st: Style, depth: i32) -> Style {
+    unsafe {
+        var s: Style = st
+        let click: u32 = json.json_get(j, o, "clickEvent".p as u64, 10)
+        let hover: u32 = json.json_get(j, o, "hoverEvent".p as u64, 10)
+        if click == json.JSON_NONE && hover == json.JSON_NONE { return s }
+        var action: u32 = mc_text_event.events_action(&(*t).events, st.event)
+        var vn: usize = 0
+        var vp: u64 = mc_text_event.events_value(&(*t).events, st.event, &vn)
+        if click != json.JSON_NONE && json.json_kind(j, click) == json.JSON_OBJECT {
+            let a: u32 = json.json_get(j, click, "action".p as u64, 6)
+            let v: u32 = json.json_get(j, click, "value".p as u64, 5)
+            if a != json.JSON_NONE && v != json.JSON_NONE && json.json_kind(j, a) == json.JSON_STRING && json.json_kind(j, v) == json.JSON_STRING {
+                let an: str.Span = json.json_string(j, a)
+                let value: str.Span = json.json_string(j, v)
+                action = mc_text_event.click_action(an.p as u64, an.n)
+                vp = value.p as u64
+                vn = value.n
+            }
+        }
+        var own: TextDoc = text_new()
+        var hn: usize = 0
+        var hp: u64 = mc_text_event.events_hover(&(*t).events, st.event, &hn)
+        if hover != json.JSON_NONE && json.json_kind(j, hover) == json.JSON_OBJECT {
+            hover_plain(&own, j, hover, tr, depth)
+            hp = text_ptr(&own)
+            hn = text_len(&own)
+        }
+        // the inherited strings live in the same blob that grows below: copy them out first
+        var keep: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&keep, vp, vn)
+        rt.buf_push_bytes(&keep, hp, hn)
+        s.event = mc_text_event.events_add(&(*t).events, action, rt.buf_ptr(&keep), vn, rt.buf_ptr(&keep) + vn as u64, hn)
+        rt.buf_free(&keep)
+        text_free(&own)
+        return s
+    }
+}
+
+fn styled(t: *mut TextDoc, j: *mut json.Json, o: u32, tr: *mut Translations, st: Style, depth: i32) -> Style {
+    return with_events(t, j, o, tr, apply_style(j, o, st), depth)
 }
 
 fn emit_span(t: *mut TextDoc, sp: str.Span, st: Style) {
@@ -424,7 +489,7 @@ fn flatten(t: *mut TextDoc, j: *mut json.Json, tr: *mut Translations, n: u32, st
             }
             var inherited: Style = st
             if json.json_kind(j, first) == json.JSON_OBJECT {
-                inherited = apply_style(j, first, st)
+                inherited = styled(t, j, first, tr, st, depth)
             }
             flatten(t, j, tr, first, st, depth + 1)
             var c: u32 = json.json_next(j, first)
@@ -437,7 +502,7 @@ fn flatten(t: *mut TextDoc, j: *mut json.Json, tr: *mut Translations, n: u32, st
         if k != json.JSON_OBJECT {
             return
         }
-        let s: Style = apply_style(j, n, st)
+        let s: Style = styled(t, j, n, tr, st, depth)
         let tx: u32 = json.json_get(j, n, "text".p as u64, 4)
         let trk: u32 = json.json_get(j, n, "translate".p as u64, 9)
         if tx != json.JSON_NONE {
@@ -506,7 +571,7 @@ fn text_from_json_styled(t: *mut TextDoc, p: u64, n: usize, tr: *mut Translation
         json.json_free(&j)
         return false
     }
-    flatten(t, &j, tr, json.json_root(&j), Style { color: color, flags: flags }, 0)
+    flatten(t, &j, tr, json.json_root(&j), Style { color: color, flags: flags, event: 0 as u32 }, 0)
     json.json_free(&j)
     return true
 }
@@ -515,7 +580,7 @@ fn text_from_json_styled(t: *mut TextDoc, p: u64, n: usize, tr: *mut Translation
 
 // section sign (U+00A7) is the two octets C2 A7
 fn text_from_legacy(t: *mut TextDoc, p: u64, n: usize) {
-    var st: Style = Style { color: NO_COLOR, flags: 0 as u32 }
+    var st: Style = Style { color: NO_COLOR, flags: 0 as u32, event: 0 as u32 }
     var seg: usize = 0
     var i: usize = 0
     while i < n {

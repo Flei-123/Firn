@@ -27,3 +27,9 @@ The pages of the title menu and the pause menu are built from one table (`lib/mc
 sounds, controls (mouse, key binds), chat, accessibility, skin, online, language, telemetry, credits. Only options the client
 acts on are shown; vanilla options without a counterpart here (graphics mode, clouds, view bobbing, entity distance, ...) are absent.
 Gate: `tools/mc/menu/run_options.sh`.
+
+## Chat links
+
+clickEvent (run_command with a slash, suggest_command, copy_to_clipboard, open_url into the clipboard) and hoverEvent
+tooltips: mc_text_event.fi (parsed), mc_chat_links.fi (per chat line), mc_chat_click.fi (hit test, tooltip),
+client/cl_chat_click.fi (actions). Gate: tools/mc/menu/run_chatclick.sh, unit test tests/5952_mc_chat_click.fi.

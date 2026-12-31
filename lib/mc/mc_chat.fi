@@ -13,10 +13,12 @@
 
 import std.rt
 import mc.mc_text
+import mc.mc_text_event
+import mc.mc_chat_links
 import mc.mc_fontmap
 
 export {
-    Chat, chat_new, chat_free, chat_add_doc, chat_add_plain, chat_line_count, chat_line_len, chat_line_ptr, chat_line_color, chat_line_flags, chat_line_colors_ptr, chat_line_flags_ptr, chat_line_time, chat_input_replace,
+    Chat, chat_new, chat_free, chat_add_doc, chat_add_plain, chat_line_count, chat_line_link, chat_line_len, chat_line_ptr, chat_line_color, chat_line_flags, chat_line_colors_ptr, chat_line_flags_ptr, chat_line_time, chat_input_replace,
     chat_set_action, chat_action_len, chat_action_ptr, chat_action_color, chat_action_live,
     chat_input_char, chat_input_backspace, chat_input_delete, chat_input_left, chat_input_right, chat_input_home, chat_input_end,
     chat_input_clear, chat_input_set, chat_input_len, chat_input_ptr, chat_input_cursor,
@@ -49,6 +51,7 @@ struct Chat {
     regrab: bool,
     received: u64,
     sent: u64,
+    links: mc_chat_links.ChatLinks,
 }
 
 fn zero_fill(b: *mut rt.Buf, n: usize) {
@@ -62,7 +65,8 @@ fn zero_fill(b: *mut rt.Buf, n: usize) {
 fn chat_new() -> Chat {
     var ch: Chat = Chat { text: rt.buf_new(), color: rt.buf_new(), style: rt.buf_new(), lens: rt.buf_new(), time: rt.buf_new(), head: 0, count: 0,
         input: rt.buf_new(), cur: 0, action: rt.buf_new(), action_color: WHITE, action_t: 0 as u64, open: false, was_open: false, scroll: 0, guard: 0,
-        regrab: false, received: 0 as u64, sent: 0 as u64 }
+        regrab: false, received: 0 as u64, sent: 0 as u64,
+        links: mc_chat_links.links_new(MAX_LINES, LINE_MAX) }
     zero_fill(&ch.text, MAX_LINES * LINE_MAX)
     zero_fill(&ch.color, MAX_LINES * LINE_MAX * 4)
     zero_fill(&ch.style, MAX_LINES * LINE_MAX)
@@ -80,6 +84,7 @@ fn chat_free(ch: *mut Chat) {
         rt.buf_free(&(*ch).time)
         rt.buf_free(&(*ch).input)
         rt.buf_free(&(*ch).action)
+        mc_chat_links.links_free(&(*ch).links)
     }
 }
 
@@ -91,18 +96,29 @@ fn argb_of(rgb: i32) -> u32 {
     return 0xFF000000 | (b << 16) | (g << 8) | r
 }
 
-fn push_line(ch: *mut Chat, tp: *mut rt.Buf, cp: *mut rt.Buf, fp: *mut rt.Buf, n: usize, now: u64) {
+// One line being built: glyphs, colours, style flags and the event id of every glyph.
+struct LineBuf {
+    text: rt.Buf,
+    color: rt.Buf,
+    style: rt.Buf,
+    event: rt.Buf,
+}
+
+fn push_line(ch: *mut Chat, b: *mut LineBuf, events: *mut mc_text_event.Events, now: u64) {
     unsafe {
+        let n: usize = rt.buf_len(&(*b).text)
         if n == 0 { return }
         let idx: usize = (*ch).head
         let tb: u64 = rt.buf_ptr(&(*ch).text) + (idx * LINE_MAX) as u64
         let cb: u64 = rt.buf_ptr(&(*ch).color) + (idx * LINE_MAX * 4) as u64
         let fb: u64 = rt.buf_ptr(&(*ch).style) + (idx * LINE_MAX) as u64
         var i: usize = 0
+        mc_chat_links.links_clear_line(&(*ch).links, idx)
         while i < n {
-            rt.st8(tb, i, rt.ld8(rt.buf_ptr(tp), i))
-            rt.st32(cb, i, rt.ld32(rt.buf_ptr(cp), i))
-            rt.st8(fb, i, rt.ld8(rt.buf_ptr(fp), i))
+            rt.st8(tb, i, rt.ld8(rt.buf_ptr(&(*b).text), i))
+            rt.st32(cb, i, rt.ld32(rt.buf_ptr(&(*b).color), i))
+            rt.st8(fb, i, rt.ld8(rt.buf_ptr(&(*b).style), i))
+            mc_chat_links.links_set(&(*ch).links, idx, i, events, rt.ld8(rt.buf_ptr(&(*b).event), i) as u32)
             i = i + 1
         }
         rt.st32(rt.buf_ptr(&(*ch).lens), idx, n as u32)
@@ -113,66 +129,71 @@ fn push_line(ch: *mut Chat, tp: *mut rt.Buf, cp: *mut rt.Buf, fp: *mut rt.Buf, n
     }
 }
 
-fn flush_line(ch: *mut Chat, tp: *mut rt.Buf, cp: *mut rt.Buf, fp: *mut rt.Buf, now: u64) {
-    push_line(ch, tp, cp, fp, rt.buf_len(tp), now)
-    rt.buf_clear(tp)
-    rt.buf_clear(cp)
-    rt.buf_clear(fp)
+fn flush_line(ch: *mut Chat, b: *mut LineBuf, events: *mut mc_text_event.Events, now: u64) {
+    push_line(ch, b, events, now)
+    unsafe {
+        rt.buf_clear(&(*b).text)
+        rt.buf_clear(&(*b).color)
+        rt.buf_clear(&(*b).style)
+        rt.buf_clear(&(*b).event)
+    }
 }
 
-fn push_glyph(tp: *mut rt.Buf, cp: *mut rt.Buf, fp: *mut rt.Buf, c: u8, argb: u32, flags: u32) {
-    rt.buf_push(tp, c)
-    rt.buf_push(fp, flags as u8)
-    let n: usize = rt.buf_len(cp)
-    zero_fill(cp, 4)
-    rt.st32(rt.buf_ptr(cp), n / 4, argb)
+fn push_glyph(b: *mut LineBuf, c: u8, argb: u32, flags: u32, event: u32) {
+    unsafe {
+        rt.buf_push(&(*b).text, c)
+        rt.buf_push(&(*b).style, flags as u8)
+        rt.buf_push(&(*b).event, event as u8)
+        let n: usize = rt.buf_len(&(*b).color)
+        zero_fill(&(*b).color, 4)
+        rt.st32(rt.buf_ptr(&(*b).color), n / 4, argb)
+    }
 }
 
-fn chat_add_octets(ch: *mut Chat, p: u64, n: usize, spans: *mut mc_text.TextDoc, use_spans: bool, now: u64, argb: u32) {
-    var tp: rt.Buf = rt.buf_new()
-    var cp: rt.Buf = rt.buf_new()
-    var fp: rt.Buf = rt.buf_new()
+fn chat_add_octets(ch: *mut Chat, p: u64, n: usize, spans: *mut mc_text.TextDoc, now: u64, argb: u32) {
+    var b: LineBuf = LineBuf { text: rt.buf_new(), color: rt.buf_new(), style: rt.buf_new(), event: rt.buf_new() }
     var span: usize = 0
-    var spans_n: usize = 0
-    if use_spans { spans_n = mc_text.text_span_count(spans) }
+    let spans_n: usize = mc_text.text_span_count(spans)
     var i: usize = 0
     while i < n {
         let c: u8 = rt.ld8(p, i)
         var col: u32 = argb
         var fl: u32 = 0 as u32
-        if spans_n > 0 {
-            while span < spans_n && mc_text.text_span_off(spans, span) + mc_text.text_span_len(spans, span) <= i { span = span + 1 }
-            if span < spans_n && mc_text.text_span_off(spans, span) <= i { let sc: i32 = mc_text.text_span_color(spans, span)
-                if sc >= 0 { col = argb_of(sc) }
-                fl = mc_text.text_span_flags(spans, span)
-            }
+        var ev: u32 = 0 as u32
+        while span < spans_n && mc_text.text_span_off(spans, span) + mc_text.text_span_len(spans, span) <= i { span = span + 1 }
+        if span < spans_n && mc_text.text_span_off(spans, span) <= i {
+            let sc: i32 = mc_text.text_span_color(spans, span)
+            if sc >= 0 { col = argb_of(sc) }
+            fl = mc_text.text_span_flags(spans, span)
+            ev = mc_text.text_span_event(spans, span)
         }
         var used: usize = 1
         if c == 10 as u8 {
-            flush_line(ch, &tp, &cp, &fp, now)
+            unsafe { flush_line(ch, &b, &(*spans).events, now) }
         } else {
             var cpt: u32 = 0 as u32
             used = mc_fontmap.fontmap_decode(p, n, i, &cpt)
-            push_glyph(&tp, &cp, &fp, mc_fontmap.fontmap_glyph(cpt) as u8, col, fl)
-            if rt.buf_len(&tp) >= LINE_MAX { flush_line(ch, &tp, &cp, &fp, now) }
+            push_glyph(&b, mc_fontmap.fontmap_glyph(cpt) as u8, col, fl, ev)
+            if rt.buf_len(&b.text) >= LINE_MAX { unsafe { flush_line(ch, &b, &(*spans).events, now) } }
         }
         i = i + used
     }
-    flush_line(ch, &tp, &cp, &fp, now)
-    rt.buf_free(&tp)
-    rt.buf_free(&cp)
-    rt.buf_free(&fp)
+    unsafe { flush_line(ch, &b, &(*spans).events, now) }
+    rt.buf_free(&b.text)
+    rt.buf_free(&b.color)
+    rt.buf_free(&b.style)
+    rt.buf_free(&b.event)
     unsafe { (*ch).scroll = 0 }
 }
 
 fn chat_add_doc(ch: *mut Chat, doc: *mut mc_text.TextDoc, now: u64) {
-    chat_add_octets(ch, mc_text.text_ptr(doc), mc_text.text_len(doc), doc, true, now, WHITE)
+    chat_add_octets(ch, mc_text.text_ptr(doc), mc_text.text_len(doc), doc, now, WHITE)
 }
 
 fn chat_add_plain(ch: *mut Chat, p: u64, n: usize, argb: u32, now: u64) {
     var doc: mc_text.TextDoc = mc_text.text_new()
     mc_text.text_from_legacy(&doc, p, n)
-    chat_add_octets(ch, mc_text.text_ptr(&doc), mc_text.text_len(&doc), &doc, true, now, argb)
+    chat_add_octets(ch, mc_text.text_ptr(&doc), mc_text.text_len(&doc), &doc, now, argb)
     mc_text.text_free(&doc)
 }
 
@@ -205,6 +226,11 @@ fn chat_line_colors_ptr(ch: *mut Chat, k: usize) -> u64 {
 
 fn chat_line_flags_ptr(ch: *mut Chat, k: usize) -> u64 {
     unsafe { return rt.buf_ptr(&(*ch).style) + (line_index(ch, k) * LINE_MAX) as u64 }
+}
+
+// The click / hover target of glyph `j` in line `k`.
+fn chat_line_link(ch: *mut Chat, k: usize, j: usize, out: *mut mc_chat_links.ChatLink) -> bool {
+    unsafe { return k < (*ch).count && mc_chat_links.links_get(&(*ch).links, line_index(ch, k), j, out) }
 }
 
 fn chat_line_time(ch: *mut Chat, k: usize) -> u32 {

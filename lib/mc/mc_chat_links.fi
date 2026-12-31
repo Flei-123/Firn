@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_chat_links.fi -- click / hover targets of the chat lines: one id per stored glyph, a few fixed slots per line.
+//
+//   links_new(lines, width) / links_free(&l)
+//   links_clear_line(&l, line)                          before a ring line is reused
+//   links_set(&l, line, glyph, &events, event_id)       copies the event of the component into the line
+//   links_get(&l, line, glyph, &link) -> bool           pointers stay valid until the line is reused
+
+import std.rt
+import mc.mc_text_event
+
+export { ChatLinks, ChatLink, links_new, links_free, links_clear_line, links_set, links_get, chat_link_none }
+
+const SLOTS: usize = 8 // distinct targets per chat line
+const TEXT_CAP: usize = 256 // a command is at most 256 characters in the protocol; longer hover texts are cut
+const HEAD: usize = 16 // event id, action, value length, hover length
+const SLOT: usize = HEAD + TEXT_CAP * 2
+
+struct ChatLinks {
+    ids: rt.Buf, // lines * width: 0 or slot + 1
+    slots: rt.Buf, // lines * SLOTS * SLOT
+    width: usize,
+}
+
+struct ChatLink {
+    action: u32,
+    value: u64,
+    value_n: usize,
+    hover: u64,
+    hover_n: usize,
+}
+
+fn chat_link_none() -> ChatLink { return ChatLink { action: mc_text_event.CLICK_NONE, value: 0 as u64, value_n: 0, hover: 0 as u64, hover_n: 0 } }
+
+fn zeroed(n: usize) -> rt.Buf {
+    var b: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < n {
+        rt.buf_push(&b, 0)
+        i = i + 1
+    }
+    return b
+}
+
+fn links_new(lines: usize, width: usize) -> ChatLinks {
+    return ChatLinks { ids: zeroed(lines * width), slots: zeroed(lines * SLOTS * SLOT), width: width }
+}
+
+fn links_free(l: *mut ChatLinks) {
+    unsafe {
+        rt.buf_free(&(*l).ids)
+        rt.buf_free(&(*l).slots)
+    }
+}
+
+fn slot_ptr(l: *mut ChatLinks, line: usize, slot: usize) -> u64 {
+    unsafe { return rt.buf_ptr(&(*l).slots) + ((line * SLOTS + slot) * SLOT) as u64 }
+}
+
+fn id_ptr(l: *mut ChatLinks, line: usize) -> u64 {
+    unsafe { return rt.buf_ptr(&(*l).ids) + (line * (*l).width) as u64 }
+}
+
+fn links_clear_line(l: *mut ChatLinks, line: usize) {
+    unsafe {
+        var i: usize = 0
+        while i < (*l).width {
+            rt.st8(id_ptr(l, line), i, 0)
+            i = i + 1
+        }
+        var s: usize = 0
+        while s < SLOTS {
+            rt.st32(slot_ptr(l, line, s), 0, 0 as u32)
+            s = s + 1
+        }
+    }
+}
+
+fn copy_capped(dst: u64, src: u64, n: usize) -> u32 {
+    var k: usize = n
+    if k > TEXT_CAP { k = TEXT_CAP }
+    var i: usize = 0
+    while i < k {
+        unsafe { rt.st8(dst, i, rt.ld8(src, i)) }
+        i = i + 1
+    }
+    return k as u32
+}
+
+// Returns the slot holding `event_id`, filling a free one first; SLOTS when the line has too many targets.
+fn slot_for(l: *mut ChatLinks, line: usize, events: *mut mc_text_event.Events, event_id: u32) -> usize {
+    var s: usize = 0
+    while s < SLOTS {
+        let p: u64 = slot_ptr(l, line, s)
+        unsafe {
+            if rt.ld32(p, 0) == event_id { return s }
+            if rt.ld32(p, 0) == 0 {
+                var vn: usize = 0
+                var hn: usize = 0
+                let vp: u64 = mc_text_event.events_value(events, event_id, &vn)
+                let hp: u64 = mc_text_event.events_hover(events, event_id, &hn)
+                rt.st32(p, 0, event_id)
+                rt.st32(p, 1, mc_text_event.events_action(events, event_id))
+                rt.st32(p, 2, copy_capped(p + HEAD as u64, vp, vn))
+                rt.st32(p, 3, copy_capped(p + (HEAD + TEXT_CAP) as u64, hp, hn))
+                return s
+            }
+        }
+        s = s + 1
+    }
+    return SLOTS
+}
+
+fn links_set(l: *mut ChatLinks, line: usize, glyph: usize, events: *mut mc_text_event.Events, event_id: u32) {
+    unsafe { if event_id == 0 || glyph >= (*l).width { return } }
+    let s: usize = slot_for(l, line, events, event_id)
+    if s < SLOTS { unsafe { rt.st8(id_ptr(l, line), glyph, (s + 1) as u8) } }
+}
+
+fn links_get(l: *mut ChatLinks, line: usize, glyph: usize, out: *mut ChatLink) -> bool {
+    unsafe {
+        if glyph >= (*l).width { return false }
+        let id: usize = rt.ld8(id_ptr(l, line), glyph) as usize
+        if id == 0 { return false }
+        let p: u64 = slot_ptr(l, line, id - 1)
+        (*out).action = rt.ld32(p, 1)
+        (*out).value = p + HEAD as u64
+        (*out).value_n = rt.ld32(p, 2) as usize
+        (*out).hover = p + (HEAD + TEXT_CAP) as u64
+        (*out).hover_n = rt.ld32(p, 3) as usize
+        return true
+    }
+}

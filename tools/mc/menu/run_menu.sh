@@ -71,6 +71,7 @@ if [ -n "$WB" ]; then
   if shot "$WB" title; then python3 -I "$CHECK" "$W/title.ppm" "$MC_VANILLA_JAR" || ERR=1; else echo "  FAIL  B: screenshot"; ERR=1; fi
   click "$WB" 426 284
   click "$WB" 634 396
+  click "$WB" 426 232 # the add screen focuses the name field first
   xdotool type --delay 80 "127.0.0.1:$PORT"; sleep 0.5
   click "$WB" 426 356
   sleep 4
