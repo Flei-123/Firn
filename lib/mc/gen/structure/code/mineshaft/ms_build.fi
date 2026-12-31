@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/code/mineshaft/ms_build.fi -- loads what mineshaft pieces place and dispatches one piece.
+import mc.gen.wgbio_source
+import mc.gen.wgft_region
+import mc.gen.wgsr_bio
+import mc.gen.wgsr_seed
+import mc.gen.structure.st_biomes
+import mc.gen.structure.st_names
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_state
+import mc.gen.structure.code.sc_canvas
+import mc.gen.structure.code.sc_palette
+import mc.gen.structure.code.mineshaft.ms_canvas
+import mc.gen.structure.code.mineshaft.ms_corridor
+import mc.gen.structure.code.mineshaft.ms_rooms
+import mc.gen.structure.code.mineshaft.ms_types
+
+export { Mineshaft, mineshaft_load, mineshaft_build }
+
+// Order matches the slots of ms_canvas.
+const STATES: str = "oak_planks oak_log[axis=y] oak_fence[east=false,north=false,south=false,waterlogged=false,west=false] oak_fence[east=false,north=false,south=false,waterlogged=false,west=true] oak_fence[east=true,north=false,south=false,waterlogged=false,west=false] dark_oak_planks dark_oak_log[axis=y] dark_oak_fence[east=false,north=false,south=false,waterlogged=false,west=false] dark_oak_fence[east=false,north=false,south=false,waterlogged=false,west=true] dark_oak_fence[east=true,north=false,south=false,waterlogged=false,west=false] cave_air cobweb wall_torch[facing=south] wall_torch[facing=north] rail[shape=north_south,waterlogged=false] rail[shape=east_west,waterlogged=false] spawner chain[axis=y,waterlogged=false]"
+
+struct Mineshaft {
+    pal: sc_palette.Palette,
+    loot: ms_corridor.Loot,
+    // Biomes no mineshaft piece may be placed in.
+    blocking: st_biomes.BiomeMask,
+}
+
+fn mineshaft_load(s: *mut st_state.States, names: *mut st_names.Names, root: str, bio: *mut wgbio_source.BioSource, out: *mut Mineshaft) -> bool {
+    unsafe {
+        (*out).loot.chest = st_names.intern(names, "chests/abandoned_mineshaft")
+        (*out).loot.spider = st_names.intern(names, "cave_spider")
+        if !st_biomes.biome_mask(root, "mineshaft_blocking", bio, &(*out).blocking) { return false }
+        return sc_palette.palette_load(s, STATES, &(*out).pal)
+    }
+}
+
+// isInInvalidLocation: liquid on the shell of the piece (within this chunk), or a blocking biome at its middle.
+fn flooded(c: *sc_canvas.Canvas, b: st_rot.Box) -> bool {
+    var y: i32 = b.y0
+    while y <= b.y1 {
+        var x: i32 = b.x0
+        while x <= b.x1 {
+            var z: i32 = b.z0
+            // Only the faces count: inside the box, step from the front face straight to the back one.
+            var step: i32 = 1
+            if y != b.y0 && y != b.y1 && x != b.x0 && x != b.x1 && b.z1 > b.z0 { step = b.z1 - b.z0 }
+            while z <= b.z1 {
+                if sc_canvas.is_liquid_code(c, sc_canvas.code_at_world(c, x, y, z)) { return true }
+                z = z + step
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return false
+}
+
+fn invalid_location(k: *Mineshaft, c: *sc_canvas.Canvas, seed: i64, box: st_rot.Box) -> bool {
+    unsafe {
+        let r: *wgft_region.Region = (*c).region
+        let chunk: st_rot.Box = st_rot.Box { x0: (*r).nx * 16, y0: (*r).min_y + 1, z0: (*r).nz * 16, x1: (*r).nx * 16 + 15, y1: (*r).min_y + (*r).height - 1, z1: (*r).nz * 16 + 15 }
+        var b: st_rot.Box = box
+        st_rot.box_inflate(&b, 1)
+        if b.x0 < chunk.x0 { b.x0 = chunk.x0 }
+        if b.y0 < chunk.y0 { b.y0 = chunk.y0 }
+        if b.z0 < chunk.z0 { b.z0 = chunk.z0 }
+        if b.x1 > chunk.x1 { b.x1 = chunk.x1 }
+        if b.y1 > chunk.y1 { b.y1 = chunk.y1 }
+        if b.z1 > chunk.z1 { b.z1 = chunk.z1 }
+        var pick: [i32; 3] = [0; 3]
+        wgsr_bio.zoom_pick(wgsr_seed.zoom_seed_of(seed), (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2, &pick[0])
+        let biome: i32 = wgft_region.biome_at(r, pick[0], pick[1], pick[2])
+        if st_biomes.mask_has(&(*k).blocking, biome as usize) { return true }
+        return flooded(c, b)
+    }
+}
+
+fn mineshaft_build(c: *sc_canvas.Canvas, k: *Mineshaft, p: *st_piece.Piece, pieces: *st_piece.Pieces, seed: i64) {
+    unsafe {
+        if invalid_location(k, c, seed, (*p).box) { return }
+        var d: ms_canvas.Draw = ms_canvas.Draw { c: c, mesa: (*p).y }
+        let b: st_rot.Box = (*p).box
+        let type: i32 = (*p).element
+        if type == ms_types.CORRIDOR {
+            var long: i32 = b.x1 - b.x0 + 1
+            if (*p).dir == sc_palette.DIR_NORTH || (*p).dir == sc_palette.DIR_SOUTH { long = b.z1 - b.z0 + 1 }
+            ms_corridor.corridor(&d, &(*k).loot, long / ms_types.SECTION, (*p).x)
+        } else if type == ms_types.CROSSING {
+            ms_rooms.crossing(&d, b)
+        } else if type == ms_types.ROOM {
+            ms_rooms.room(&d, b, pieces)
+        } else {
+            ms_rooms.stairs(&d)
+        }
+    }
+}
