@@ -12,7 +12,8 @@ tools/script_port/firn-run --clean                    # Cache leeren
 ```
 
 - **`#!` in Zeile 1**: beide Lexer (`compiler/src/lexer.rs`, `lib/firnc1/lexer.fi`) und der Formatter (`tools/fmt/fmt.fi`)
-  behandeln `#!…` am **Dateianfang (Offset 0)** wie einen Zeilenkommentar. Zeilennummern bleiben stabil (der Zeilenumbruch bleibt).
+  behandeln `#!…` am **Dateianfang (Offset 0)** wie einen Zeilenkommentar. Die Compiler machen daraus vor allen Text-Erweiterungen
+  einen `//`-Kommentar gleicher Länge (Auto-Importe werden vor Zeile 1 erzeugt). Zeilennummern bleiben stabil (der Zeilenumbruch bleibt).
   *Warum in jeder Datei, nicht nur in der Wurzel:* der Lexer kennt die Wurzel nicht (er bekommt nur den Text einer Datei), und ein
   Modul, das auch als Skript lauffähig ist, soll keine Sonderbehandlung brauchen. Ein `#!` an anderer Stelle (Zeile 2, eingerückt) bleibt der
   alte Fehler `expected '[' after '#', found '!'` (`tests/neg/shebang_not_first.fi`).

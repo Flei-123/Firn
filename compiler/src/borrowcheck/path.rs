@@ -34,12 +34,14 @@ pub(super) fn element_path(e: &Expr) -> Option<String> {
     }
 }
 
-/// The place an argument hands over: `&x`, `inout x`, a pointer variable or a receiver.
+/// The place whose buffer an argument hands over: `&x`, `inout x`, a pointer
+/// variable or a receiver. An element counts: what looks into the buffer of
+/// "some element" ends when any of them is freed or grown.
 pub(super) fn arg_path(e: &Expr) -> Option<String> {
     match &e.kind {
-        ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => place_path(inner),
+        ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => element_path(inner),
         ExprKind::Cast(inner, _) => arg_path(inner),
-        _ => place_path(e),
+        _ => element_path(e),
     }
 }
 
