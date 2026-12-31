@@ -30,8 +30,7 @@ c.on('packet', (d, meta) => {
   // Command feedback, so that a refused setup command shows up in the log.
   if (meta.name === 'system_chat') {
     console.log('server: ' + d.content)
-    const killed = /(?:Killed |kill\.success\.multiple\D*)(\d+)/.exec(d.content)
-    if (killed) censusTotal += Number(killed[1])
+    censusTotal += killedIn(JSON.parse(d.content))
   }
   if (meta.name !== 'position') return
   pos = { x: d.x, y: d.y, z: d.z }
@@ -42,6 +41,14 @@ c.on('end', (reason) => { console.log('disconnected: ' + reason); process.exit(1
 c.on('error', (err) => { console.log('error: ' + err.message); process.exit(1) })
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// firnmc-server answers /kill with text, vanilla with a translation key and its arguments.
+function killedIn(message) {
+  if (message.translate === 'commands.kill.success.multiple') return Number(message.with[0].text ?? message.with[0])
+  if (message.translate === 'commands.kill.success.single') return 1
+  const text = /^Killed (\d+) entit/.exec(message.text || '')
+  return text ? Number(text[1]) : 0
+}
 
 function visibleMobs() {
   return [...live.values()].filter(Boolean).length

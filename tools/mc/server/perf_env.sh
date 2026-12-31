@@ -63,6 +63,15 @@ start_firn() {
     fail "mcsrv did not start"; exit 1
 }
 
+# op_offline <vanilla dir> <player>: written before the start, so the setup commands of the bot are allowed from its first tick.
+op_offline() {
+    python3 -I - "$2" >"$1/ops.json" <<'PY'
+import hashlib, json, sys, uuid
+digest = hashlib.md5(('OfflinePlayer:' + sys.argv[1]).encode()).digest()
+print(json.dumps([{'uuid': str(uuid.UUID(bytes=digest, version=3)), 'name': sys.argv[1], 'level': 4, 'bypassesPlayerLimit': False}]))
+PY
+}
+
 # wait_line <file> <pattern> <seconds>
 wait_line() {
     for _ in $(seq 1 $(($3 * 5))); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done

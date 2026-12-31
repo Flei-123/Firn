@@ -46,13 +46,11 @@ start_vanilla() {
         spawn-protection=0 enforce-secure-profile=false generate-structures=false gamemode=creative force-gamemode=true \
         >"$1/server.properties"
     echo "eula=true" >"$1/eula.txt"
-    # The console stays open and ops the bot before it joins.
-    mkfifo "$1/in"
-    (cd "$1" && exec java -Xmx2G -jar "$JARS/server-1.20.1.jar" --nogui <>in >server.out 2>&1) &
+    op_offline "$1" PerfBot
+    (cd "$1" && exec java -Xmx2G -jar "$JARS/server-1.20.1.jar" --nogui </dev/null >server.out 2>&1) &
     VPID=$!
     PIDS="$PIDS $VPID"
     wait_line "$1/server.out" 'Done (' 180 || { fail "vanilla server did not start"; exit 1; }
-    echo "op PerfBot" >"$1/in"
 }
 
 # start_bot <port> <mobs> <out>
@@ -86,6 +84,12 @@ for side in vanilla firn; do
         wait_line "$W/bot.$side-$role" spawned= 120 || { fail "bot on $side-$role did not spawn"; cat "$W/bot.$side-$role"; exit 1; }
     done
 done
+# A command the server does not know or allow is answered with a suggestion to edit it: then the two worlds differ.
+for side in vanilla firn; do
+    for role in $ROLES; do
+        grep -q suggest_command "$W/bot.$side-$role" && { fail "a setup command was refused on $side-$role"; exit 1; }
+    done
+done
 # After the joins, so that the network threads exist.
 for role in $ROLES; do calm_vanilla "${PID[vanilla-$role]}"; done
 sleep "$WARM_S"
@@ -112,14 +116,16 @@ for side in vanilla firn; do
     kill -0 "${PID[$side-mobs]}" 2>/dev/null || fail "$side died during the measurement"
 done
 
-# Both crowds have to be alive, or the two servers did different work.
+# Both crowds have to be about as large, or the two servers did different work. (Some zombies die on both.)
+declare -A ALIVE
 for side in vanilla firn; do
     echo census >"$W/bot.$side-mobs.in"
     wait_line "$W/bot.$side-mobs" '^census=' 30
-    alive=$(sed -n 's/^census=//p' "$W/bot.$side-mobs")
-    echo "  $side mobs alive at the end: ${alive:-?} of $MOBS"
-    [ "${alive:-0}" -ge $((MOBS * 9 / 10)) ] || fail "$side lost its mobs"
+    ALIVE[$side]=$(sed -n 's/^census=//p' "$W/bot.$side-mobs")
+    echo "  $side mobs alive at the end: ${ALIVE[$side]:-?} of $MOBS"
 done
+DIFF=$((${ALIVE[vanilla]:-0} - ${ALIVE[firn]:-0}))
+[ "${DIFF#-}" -le $((MOBS / 10)) ] || fail "the two crowds differ by ${DIFF#-} mobs"
 
 V_MOB=$(median "$W/us.vanilla"); F_MOB=$(median "$W/us.firn")
 RATIO=$(awk -v f="$F_MOB" -v v="$V_MOB" 'BEGIN { printf "%.2f", (v > 0) ? f / v : 99 }')
