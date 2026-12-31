@@ -102,7 +102,8 @@ impl Flow<'_> {
                 for name in captured_names(d) {
                     self.use_of(e, &name, true, st);
                 }
-                return self.sent_to_thread(d, e.span, st);
+                self.sent_to_thread(d, e.span, st);
+                return self.closure_written(d, st);
             }
             ExprKind::Ident(_) | ExprKind::Field(..) if self.place_use(e, st) => return,
             ExprKind::Binary(BinOp::Eq | BinOp::Ne, a, b) => return self.compare(a, b, st),
@@ -120,6 +121,9 @@ impl Flow<'_> {
                 self.use_of(e, name, true, st);
             }
             self.call(e, name, args, st);
+            if !self.frame.deferred {
+                self.closures_ran(name, args, st);
+            }
         }
     }
 
@@ -285,6 +289,7 @@ impl Flow<'_> {
                 self.expr(init, st);
                 self.declare(name, init);
                 self.bind(name, init, st);
+                self.closure_bound(name, init);
             }
             Stmt::Assign { target, value, .. } => self.assign(target, value, st),
             Stmt::AssignOp { target, value, .. } => {
@@ -310,6 +315,7 @@ impl Flow<'_> {
                     }
                     None => self.leave(st, s.span()),
                 }
+                self.closure_exit(st);
                 return true;
             }
             Stmt::Break(_, levels) => {

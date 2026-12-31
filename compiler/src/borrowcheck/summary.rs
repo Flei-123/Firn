@@ -4,7 +4,7 @@
 
 use super::flow::Flow;
 use super::state::{Cause, Entry, Origin, State, Target};
-use crate::ast::{ExprId, FnDecl};
+use crate::ast::{ExprId, FnDecl, LambdaDecl};
 use crate::diag::Span;
 use crate::fx::HashMap;
 use crate::recheck::{self, Reader, Topic, Writer};
@@ -63,6 +63,10 @@ pub(super) struct Frame {
     pub pending: Vec<(String, Cause, Span)>,
     /// Locals, with whether leaving their scope runs a `drop`.
     pub locals: HashMap<String, bool>,
+    /// Locals that hold a closure borrowing its captures.
+    pub closures: HashMap<String, Rc<LambdaDecl>>,
+    /// Inside a closure body: what holds where it returns early.
+    pub exits: Option<State>,
     /// What a `match` or value block evaluates to.
     pub values: HashMap<ExprId, Vec<Origin>>,
     pub found: Summary,

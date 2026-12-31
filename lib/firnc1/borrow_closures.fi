@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MPL-2.0
+// Closure bodies: checked where they are written, and run on the caller's views
+// wherever a closure that borrows its captures can be called. Twin of
+// compiler/src/borrowcheck/closures.rs.
+
+import vec
+import ast
+import sema
+import capture
+import borrow_state
+import borrow_cx
+import borrow_report
+import borrow_scope
+import borrow_walk
+
+export { written, bound, ran, exit }
+
+const NOTHING: u32 = 4294967295
+
+// Does the closure write the caller's variables through its record? A closure
+// that leaves its function works on copies.
+fn borrows(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    unsafe {
+        let caps: *mut capture.Caps = sema.sema_caps(borrow_cx.cx_sem(x))
+        let ci: u32 = capture.caps_index(caps, ast.e_a(borrow_cx.cx_tree(x), e))
+        if ci == NOTHING {
+            return false
+        }
+        for k in 0 as u32..capture.caps_count(caps, ci) {
+            if capture.is_borrow(capture.caps_mode(caps, ci, k)) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// Walks the body in a frame of its own, with the captured names looking where
+// they look in `st`. What it stores behind a parameter of the enclosing
+// function is stored by that function too.
+// `frame` is a local whose address sits in the context for the walk only.
+#[allow_escape]
+fn body(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let fi: i64 = ast.fn_find(b, ast.e_a(b, e))
+        if fi < 0 {
+            return
+        }
+        let outer: *mut borrow_cx.Frame = (*x).frame
+        var frame: borrow_cx.Frame = borrow_cx.frame_new((*outer).fn_name)
+        frame.in_closure = true
+        vec_extend_bits[u32](&frame.params, &(*outer).params)
+        vec_extend_bits[u32](&frame.pointer, &(*outer).pointer)
+        vec_extend_bits[u32](&frame.closures, &(*outer).closures)
+        (*x).frame = &frame
+        parameters(x, e, st)
+        borrow_walk.block(x, ast.fn_body(b, fi as usize), st)
+        borrow_state.state_merge(st, &frame.exits)
+        borrow_state.state_merge(&(*outer).stores, &frame.stores)
+        borrow_cx.frame_free(&frame)
+        (*x).frame = outer
+    }
+}
+
+// A parameter of the closure hides the captured name it shares.
+fn parameters(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        for k in 0 as u32..ast.e_c(b, e) {
+            let name: u32 = ast.param_name(b, ast.e_b(b, e) + k)
+            borrow_state.state_forget(&(*x).c, st, name)
+            vec_push[u32](&(*(*x).frame).locals, name)
+            vec_push[u32](&(*(*x).frame).drops, 0)
+        }
+    }
+}
+
+// The lambda where it stands: only its own findings are kept.
+fn written(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    var inner: Vec[u64] = vec_new[u64]()
+    borrow_state.state_copy(st, &inner)
+    body(x, e, &inner)
+    vec_free[u64](&inner)
+}
+
+// A `return` inside a closure body ends the call, not the enclosing function:
+// what holds there holds for the caller too.
+fn exit(x: *mut borrow_cx.Cx, st: *mut Vec[u64]) {
+    unsafe {
+        if !(*(*x).frame).in_closure {
+            return
+        }
+        var after: Vec[u64] = vec_new[u64]()
+        borrow_state.state_copy(st, &after)
+        borrow_scope.run_deferred(x, &after, 0)
+        borrow_state.state_merge(&(*(*x).frame).exits, &after)
+        vec_free[u64](&after)
+    }
+}
+
+// `let f = || ..` keeps the lambda around for the calls of `f`; rows of (name, lambda).
+fn bound(x: *mut borrow_cx.Cx, name: u32, init: u32) {
+    unsafe {
+        let known: *mut Vec[u32] = &(*(*x).frame).closures
+        var i: usize = 0
+        while i < vec_len[u32](known) {
+            if vec_at[u32](known, i) == name {
+                vec_set[u32](known, i, NOTHING)
+            }
+            i = i + 2
+        }
+        if ast.e_kind(borrow_cx.cx_tree(x), init) == ast.E_LAMBDA && borrows(x, init) {
+            vec_push[u32](known, name)
+            vec_push[u32](known, init)
+        }
+    }
+}
+
+fn named(x: *mut borrow_cx.Cx, name: u32, out: *mut Vec[u32]) {
+    unsafe {
+        let known: *mut Vec[u32] = &(*(*x).frame).closures
+        var i: usize = 0
+        while i < vec_len[u32](known) {
+            if vec_at[u32](known, i) == name {
+                vec_push[u32](out, vec_at[u32](known, i + 1))
+            }
+            i = i + 2
+        }
+    }
+}
+
+// After a call: the closure it called and those it was handed may have run.
+fn ran(x: *mut borrow_cx.Cx, call: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        var lambdas: Vec[u32] = vec_new[u32]()
+        named(x, ast.e_a(b, call), &lambdas)
+        for k in 0 as u32..ast.e_c(b, call) {
+            let a: u32 = ast.child_at(b, ast.e_b(b, call) + k)
+            if ast.e_kind(b, a) == ast.E_LAMBDA && borrows(x, a) {
+                vec_push[u32](&lambdas, a)
+            } else if ast.e_kind(b, a) == ast.E_ID {
+                named(x, ast.e_a(b, a), &lambdas)
+            }
+        }
+        for i in 0 as usize..vec_len[u32](&lambdas) {
+            run_once(x, vec_at[u32](&lambdas, i), st)
+        }
+        vec_free[u32](&lambdas)
+    }
+}
+
+// Only what the body does to the views counts here: its own findings are
+// reported where it is written.
+fn run_once(x: *mut borrow_cx.Cx, lambda: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let reported: usize = borrow_report.findings_mark(&(*x).found)
+        var inner: Vec[u64] = vec_new[u64]()
+        borrow_state.state_copy(st, &inner)
+        body(x, lambda, &inner)
+        borrow_report.findings_rewind(&(*x).found, reported)
+        borrow_state.state_merge(st, &inner)
+        vec_free[u64](&inner)
+    }
+}

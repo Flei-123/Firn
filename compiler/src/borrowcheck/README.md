@@ -9,6 +9,7 @@ reaches every reference and view argument (`calls.rs::all_arguments`).
 Not followed, because `unsafe` answers for them: raw pointers and addresses in integers that are stored through a
 pointer, returned as an integer or kept in an integer `static`, and what a `gc` object holds.
 
+- `closures.rs`: a closure body is walked where it is written; a borrowing closure runs again where it can be called.
 - `flow.rs`: walks a function in execution order. `state.rs`: which local points into which place, and why it is dead.
 - `views.rs`: what the value of an expression points into. `path.rs`: names of places (`w.buf`, `v`).
 - `invalidate.rs`: which calls free or grow a buffer; everything but four runtime primitives comes from the callee's body.

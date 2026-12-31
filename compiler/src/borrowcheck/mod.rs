@@ -1,5 +1,6 @@
 mod assign;
 mod calls;
+mod closures;
 mod flow;
 mod invalidate;
 mod path;
