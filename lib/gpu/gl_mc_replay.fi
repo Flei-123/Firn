@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_replay.fi -- gpu.gl_mc_replay: submits a compiled command list (gpu.gl_mc_list) to GL.
+// Per frame it only re-sorts translucent model quads after the camera moved and flushes origin table changes.
+
+import std.vec
+import mc.mc_drawlist
+import gpu.gl33
+import gpu.gl_mc
+import gpu.gl_mc_list
+import gpu.gl_mc_model
+import gpu.gl_mc_origin
+import gpu.gl_mc_pool
+
+export { replay }
+
+// Quad order of the translucent model sections: looked at only after the camera moved (or the commands are new).
+fn sort_pass(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.CmdList) {
+    unsafe {
+        if !(*c).sort_due && (*c).sort_x == (*gb).cx && (*c).sort_y == (*gb).cy && (*c).sort_z == (*gb).cz { return }
+        let n: usize = vec.vec_len[gl_mc_list.SortRef](&(*c).sorted)
+        var i: usize = 0
+        while i < n {
+            let r: *mut gl_mc_list.SortRef = vec.vec_elem_ptr[gl_mc_list.SortRef](&(*c).sorted, i)
+            gl_mc_model.model_sort_translucent(gb, (*r).slot as usize * gl_mc.SLOT_WORDS, (*r).x, (*r).y, (*r).z)
+            i = i + 1
+        }
+        (*c).sort_due = false
+        (*c).sort_x = (*gb).cx
+        (*c).sort_y = (*gb).cy
+        (*c).sort_z = (*gb).cz
+    }
+}
+
+fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.CmdList, r: *mut gl_mc_list.Run) {
+    unsafe {
+        let g: *mut gl33.Gl = &(*gb).g
+        let p: usize = (*r).page as usize
+        gl_mc.bind_vao(gb, gl_mc_pool.pw(gb, p, gl_mc.P_VAO) as u32)
+        gl33.gl_bind_tex_target(g, 1 as u32, gl33.GL_TEXTURE_BUFFER, gl_mc_pool.pw(gb, p, gl_mc.P_GTEX) as u32)
+        let first: usize = (*r).first as usize
+        let n: i32 = (*r).count as i32
+        if (*gb).mode == gl_mc.MODE_INDIRECT {
+            gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*c).ind_buf)
+            gl33.gl_multi_draw_indirect(g, gl33.GL_TRIANGLES, gl33.GL_UNSIGNED_INT, first * 20, n, 0)
+        } else {
+            gl33.gl_multi_draw_elements_bv(g, gl33.GL_TRIANGLES, vec.vec_ptr[i32](&(*c).counts) + (first * 4) as u64,
+                gl33.GL_UNSIGNED_INT, vec.vec_ptr[u64](&(*c).offsets) + (first * 8) as u64, n,
+                vec.vec_ptr[i32](&(*c).bases) + (first * 4) as u64)
+        }
+        (*gb).calls = (*gb).calls + 1 as u64
+    }
+}
+
+fn draw_run(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.CmdList, r: *mut gl_mc_list.Run) {
+    unsafe {
+        if (*r).kind == gl_mc_list.RUN_VOXEL {
+            gl_mc_model.model_run_end(gb)
+            multi_draw(gb, c, r)
+            return
+        }
+        gl_mc_model.model_run_begin(gb)
+        if (*r).kind == gl_mc_list.RUN_MODEL {
+            gl_mc_model.model_pool_on(gb)
+            multi_draw(gb, c, r)
+            return
+        }
+        let s: *mut gl_mc_list.SortRef = vec.vec_elem_ptr[gl_mc_list.SortRef](&(*c).singles, (*r).first as usize)
+        gl_mc_model.model_draw_single(gb, (*s).slot as usize, (*s).x, (*s).y, (*s).z)
+    }
+}
+
+fn replay(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.CmdList) {
+    unsafe {
+        sort_pass(gb, c)
+        (*gb).frame_list_bytes = (*gb).frame_list_bytes + gl_mc_origin.org_flush(&(*gb).org, &(*gb).g)
+        gl33.gl_bind_tex_target(&(*gb).g, 2 as u32, gl33.GL_TEXTURE_BUFFER, (*gb).org.tex)
+        let keep_a: i32 = (*gb).fade_a
+        let keep_inv: i32 = (*gb).fade_inv
+        let n: usize = vec.vec_len[gl_mc_list.Run](&(*c).runs)
+        var i: usize = 0
+        while i < n {
+            let r: *mut gl_mc_list.Run = vec.vec_elem_ptr[gl_mc_list.Run](&(*c).runs, i)
+            var a: i32 = keep_a
+            var inv: i32 = keep_inv
+            if (*r).fade != mc_drawlist.FADE_NONE {
+                a = mc_drawlist.fade_a((*r).fade)
+                inv = mc_drawlist.fade_inv((*r).fade)
+            }
+            gl_mc.switch_fade(gb, a, inv)
+            draw_run(gb, c, r)
+            i = i + 1
+        }
+        gl_mc_model.model_run_end(gb)
+        gl_mc.switch_fade(gb, keep_a, keep_inv)
+        (*gb).tris_sub = (*gb).tris_sub + (*c).submitted
+    }
+}
