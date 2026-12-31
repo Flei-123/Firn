@@ -3,15 +3,17 @@
 
 import std.rt
 import mc.mc_registry
+import mc.server.ent.ent_slots
 import mc.server.loot.loot_book
 import mc.server.item.stack
 
 export {
-    Entity, Table, WireOps, table_new, table_free, table_at, table_alloc, table_release, table_find_eid, table_count, rng_next, rng_unit,
+    Entity, Table, WireOps, table_new, table_free, table_at, table_alloc, table_release, table_find_eid, table_count, table_next, table_prev, rng_next, rng_unit,
     wire_ops_none, KIND_NONE, KIND_PLAYER, KIND_ITEM, KIND_CRYSTAL, KIND_FALLING, TABLE_CAP, OWNER_NONE,
 }
 
 const TABLE_CAP: usize = 2048
+const USED_BYTES: usize = TABLE_CAP / 8
 // Kind ids are private to the server: 1-4 below, 5-15 things (orbs, tnt, vehicles), 16-31 projectiles, 32 and up mobs.
 const KIND_NONE: i32 = 0
 const KIND_PLAYER: i32 = 1
@@ -111,6 +113,8 @@ struct Table {
     // Entities of unloaded chunks (ent_store.fi).
     store: u64,
     store_drop: fn(u64),
+    // Slots in use (ent_slots.fi); only table_alloc and table_release change it.
+    used_bits: u64,
 }
 
 fn nop_free(p: u64) {}
@@ -144,7 +148,9 @@ fn table_new(reg: mc_registry.Registry) -> Table {
             *((base + (i * stride) as u64) as *mut Entity) = entity_empty()
             i = i + 1
         }
-        return Table { base: base, stride: stride, n: 0, reg: reg, ops: wire_ops_none(), kinds: 0, rng: 88172645463325252 as u64, loot: loot_book.book_empty(), mobs: 0, mobs_free: nop_free, index: 0, index_drop: nop_free, store: 0, store_drop: nop_free }
+        let used: u64 = rt.heap_alloc(USED_BYTES)
+        rt.mem_set(used, 0 as u8, USED_BYTES)
+        return Table { base: base, stride: stride, n: 0, reg: reg, ops: wire_ops_none(), kinds: 0, rng: 88172645463325252 as u64, loot: loot_book.book_empty(), mobs: 0, mobs_free: nop_free, index: 0, index_drop: nop_free, store: 0, store_drop: nop_free, used_bits: used }
     }
 }
 
@@ -167,6 +173,7 @@ fn table_free(t: *mut Table) {
         (*t).store = 0
         loot_book.book_close(&(*t).loot)
         rt.heap_free((*t).base, (*t).stride * TABLE_CAP)
+        rt.heap_free((*t).used_bits, USED_BYTES)
     }
 }
 
@@ -176,32 +183,43 @@ fn table_at(t: *mut Table, i: usize) -> *mut Entity {
 
 fn table_alloc(t: *mut Table) -> *mut Entity {
     unsafe {
-        var i: usize = 0
-        while i < TABLE_CAP {
-            let e: *mut Entity = table_at(t, i)
-            if !(*e).used {
-                *e = entity_empty()
-                (*e).used = true
-                (*t).n = (*t).n + 1
-                return e
-            }
-            i = i + 1
-        }
-        return 0 as *mut Entity
+        let i: usize = ent_slots.first_free((*t).used_bits, TABLE_CAP)
+        if i >= TABLE_CAP { return 0 as *mut Entity }
+        let e: *mut Entity = table_at(t, i)
+        *e = entity_empty()
+        (*e).used = true
+        ent_slots.set((*t).used_bits, i)
+        (*t).n = (*t).n + 1
+        return e
     }
 }
 
 fn table_release(t: *mut Table, e: *mut Entity) {
-    unsafe { if (*e).used { (*t).n = (*t).n - 1 } }
-    unsafe { *e = entity_empty() }
+    unsafe {
+        if (*e).used {
+            (*t).n = (*t).n - 1
+            ent_slots.clear((*t).used_bits, (e as u64 - (*t).base) as usize / (*t).stride)
+        }
+        *e = entity_empty()
+    }
+}
+
+// The walk over the entities, in table order: `i = table_next(t, i + 1)` until TABLE_CAP.
+fn table_next(t: *mut Table, from: usize) -> usize {
+    unsafe { return ent_slots.next((*t).used_bits, from, TABLE_CAP) }
+}
+
+// The same walk backwards; TABLE_CAP when nothing lies below `before`.
+fn table_prev(t: *mut Table, before: usize) -> usize {
+    unsafe { return ent_slots.prev((*t).used_bits, before, TABLE_CAP) }
 }
 
 fn table_find_eid(t: *mut Table, eid: i32) -> *mut Entity {
-    var i: usize = 0
+    var i: usize = table_next(t, 0)
     while i < TABLE_CAP {
         let e: *mut Entity = table_at(t, i)
-        unsafe { if (*e).used && (*e).eid == eid { return e } }
-        i = i + 1
+        unsafe { if (*e).eid == eid { return e } }
+        i = table_next(t, i + 1)
     }
     unsafe { return 0 as *mut Entity }
 }
