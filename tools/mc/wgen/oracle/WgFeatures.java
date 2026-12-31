@@ -47,6 +47,9 @@ public class WgFeatures {
     // Template placement looks block states up through the level.
     static net.minecraft.core.RegistryAccess registries;
     static Region last;
+    // The dimension type a fake level reports; the structure oracle switches it for nether and end.
+    static net.minecraft.resources.ResourceKey<net.minecraft.world.level.dimension.DimensionType> dimensionType =
+            net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD;
     static long key(int x, int z) {
         return ((long) x << 32) ^ (z & 0xffffffffL);
     }
@@ -184,7 +187,7 @@ public class WgFeatures {
                 case "blockUpdated": return null;
                 case "isClientSide": return false;
                 case "dimensionType": return registries.registryOrThrow(Registries.DIMENSION_TYPE)
-                        .getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD);
+                        .getOrThrow(dimensionType);
                 case "levelEvent": return null;
                 case "gameEvent": return null;
                 case "setCurrentlyGenerating": return null;

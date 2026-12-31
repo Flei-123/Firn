@@ -46,13 +46,13 @@ oracle_blocks() {(
     cd "$W"
     "$JDK25/bin/java" -XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic \
         -Dwg.ftdir="$W/data/placed_feature" -Dwg.tags="$W/data/tags/blocks" -Dwg.features=dir \
-        -cp "$CP" net.minecraft.world.level.levelgen.WgStructureBlockOracle "$1" "$2" 2>"$W/jerr" | grep -v WARN
+        -cp "$CP" net.minecraft.world.level.levelgen.WgStructureBlockOracle "$1" "$2" "${WG_DIM:-overworld}" 2>"$W/jerr" | grep -v WARN
     exit ${PIPESTATUS[0]}
 )}
 
 # run_probe <data> <terrain|full> <out> <seed:cx:cz>...: needs struct_probe village_probe.
 run_probe() {
-    "$W/village_probe" "${@:1:2}" "${@:4}" >"$3" || { echo "  FAIL  village_probe"; head -5 "$3"; exit 1; }
+    "$W/village_probe" "${@:1:2}" "${WG_DIM:-overworld}" "${@:4}" >"$3" || { echo "  FAIL  village_probe"; head -5 "$3"; exit 1; }
 }
 
 # check_blocks <label> <terrain|full> <seed:cx:cz>...: the dump against the vanilla oracle; sets ERR on a difference.

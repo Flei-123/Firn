@@ -41,7 +41,7 @@ public class WgStructureBlockOracle {
             "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
             "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold",
-            "mineshaft", "mineshaft_mesa");
+            "mineshaft", "mineshaft_mesa", "bastion_remnant", "nether_fossil", "ruined_portal_nether");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -146,11 +146,13 @@ public class WgStructureBlockOracle {
     public static void main(String[] args) throws Exception {
         List<Dump> dumps = read(Path.of(args[0]));
         boolean terrain = args[1].equals("terrain");
-        WgVanilla vanilla = new WgVanilla();
+        String dim = args.length > 2 ? args[2] : "overworld";
+        WgVanilla vanilla = new WgVanilla(dim);
+        if (dim.equals("nether")) WgFeatures.dimensionType = net.minecraft.world.level.dimension.BuiltinDimensionTypes.NETHER;
         // Keeps the full vanilla block tags the line above bound.
         WgCarve.tagsBound = true;
         WgFeatures.registries = vanilla.access;
-        WgSurfaceOracle.Env env = WgSurfaceOracle.env("overworld");
+        WgSurfaceOracle.Env env = WgSurfaceOracle.env(dim);
         env.carve = true;
         Totals totals = new Totals();
         World world = null;
@@ -162,7 +164,7 @@ public class WgStructureBlockOracle {
             env.beardifier = at -> Beardifier.forStructuresInChunk(w.manager, at);
             // Terrain stage: beardifier, surface and carvers only, to separate the two halves of a difference.
             WgFeatures.hook = terrain ? (step, rnd, seed, chunk, region, level, gen) -> {} : w::place;
-            WgFeatures.run(env, null, "overworld", terrain ? "none" : "dir", dump.cx, dump.cz);
+            WgFeatures.run(env, null, dim, terrain ? "none" : "dir", dump.cx, dump.cz);
             ChunkPos at = new ChunkPos(dump.cx, dump.cz);
             for (StructureStart start : w.references(at, s -> true)) seen.add(describe(vanilla, dump.seed, start));
             compare(dump, WgFeatures.last, totals);
