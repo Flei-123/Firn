@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/pixelpack.fi -- lossless run-length form of a rectangle of 32-bit pixels, for caches that keep
+// painted regions (cards are mostly flat fill, so a packed copy is a small fraction of the raw one).
+// Rows are packed on their own. A token is one header word: RUN_FLAG | n followed by one pixel (n times that
+// pixel), or n followed by n literal pixels. Callers: fui.regioncache. Test: tools/fui/regioncache_main.fi.
+
+import std.rt
+
+export { bound, pack, matches, unpack }
+
+const RUN_FLAG: u32 = 0x80000000
+// A run costs two words, so shorter repeats stay literal; this also keeps the worst case at one extra word per row.
+const MIN_RUN: usize = 4
+const PIXEL_TWICE: u64 = 4294967297
+
+// Largest packed size in bytes of a `w` x `h` rectangle.
+fn bound(w: usize, h: usize) -> usize {
+    return (w + 1) * h * 4
+}
+
+// How many pixels from `p` on (at most `n`) equal `v`.
+fn run_length(p: u64, v: u32, n: usize) -> usize {
+    unsafe {
+        let two: u64 = (v as u64) *% PIXEL_TWICE
+        var i: usize = 0
+        while i + 8 <= n {
+            let q: u64 = p + (i * 4) as u64
+            let d: u64 = (*(q as *mut u64) ^ two) | (*((q + 8) as *mut u64) ^ two) |
+            (*((q + 16) as *mut u64) ^ two) | (*((q + 24) as *mut u64) ^ two)
+            if d != 0 { break }
+            i = i + 8
+        }
+        while i < n && *((p + (i * 4) as u64) as *mut u32) == v { i = i + 1 }
+        return i
+    }
+}
+
+fn put_literals(out: u64, src: u64, n: usize) -> u64 {
+    if n == 0 { return out }
+    unsafe { *(out as *mut u32) = n as u32 }
+    rt.mem_copy(out + 4, src, n * 4)
+    return out + 4 + (n * 4) as u64
+}
+
+fn pack_row(row: u64, w: usize, out: u64) -> u64 {
+    unsafe {
+        var q: u64 = out
+        var i: usize = 0
+        var pending: usize = 0
+        while i < w {
+            let v: u32 = *((row + (i * 4) as u64) as *mut u32)
+            let n: usize = 1 + run_length(row + ((i + 1) * 4) as u64, v, w - i - 1)
+            if n >= MIN_RUN {
+                q = put_literals(q, row + (pending * 4) as u64, i - pending)
+                *(q as *mut u32) = RUN_FLAG | (n as u32)
+                *((q + 4) as *mut u32) = v
+                q = q + 8
+                pending = i + n
+            }
+            i = i + n
+        }
+        return put_literals(q, row + (pending * 4) as u64, w - pending)
+    }
+}
+
+// Packs the rectangle whose first row starts at `src` (rows `stride` bytes apart) into `out`, which must hold
+// `bound(w, h)` bytes. Returns the bytes written.
+fn pack(src: u64, stride: usize, w: usize, h: usize, out: u64) -> usize {
+    var q: u64 = out
+    var y: usize = 0
+    while y < h {
+        q = pack_row(src + (y * stride) as u64, w, q)
+        y = y + 1
+    }
+    return (q - out) as usize
+}
+
+fn fill(dst: u64, v: u32, n: usize) {
+    unsafe {
+        let two: u64 = (v as u64) *% PIXEL_TWICE
+        var i: usize = 0
+        while i + 8 <= n {
+            let q: u64 = dst + (i * 4) as u64
+            *(q as *mut u64) = two
+            *((q + 8) as *mut u64) = two
+            *((q + 16) as *mut u64) = two
+            *((q + 24) as *mut u64) = two
+            i = i + 8
+        }
+        while i < n {
+            *((dst + (i * 4) as u64) as *mut u32) = v
+            i = i + 1
+        }
+    }
+}
+
+// Does the rectangle at `dst` hold exactly the packed pixels?
+fn matches(packed: u64, dst: u64, stride: usize, w: usize, h: usize) -> bool {
+    unsafe {
+        var q: u64 = packed
+        var y: usize = 0
+        while y < h {
+            var p: u64 = dst + (y * stride) as u64
+            var left: usize = w
+            while left > 0 {
+                let head: u32 = *(q as *mut u32)
+                let n: usize = (head & ~RUN_FLAG) as usize
+                if (head & RUN_FLAG) != 0 {
+                    if run_length(p, *((q + 4) as *mut u32), n) != n { return false }
+                    q = q + 8
+                } else {
+                    if !rt.mem_eq(p, q + 4, n * 4) { return false }
+                    q = q + 4 + (n * 4) as u64
+                }
+                p = p + (n * 4) as u64
+                left = left - n
+            }
+            y = y + 1
+        }
+        return true
+    }
+}
+
+// Writes the packed pixels back into the rectangle at `dst`.
+fn unpack(packed: u64, dst: u64, stride: usize, w: usize, h: usize) {
+    unsafe {
+        var q: u64 = packed
+        var y: usize = 0
+        while y < h {
+            var p: u64 = dst + (y * stride) as u64
+            var left: usize = w
+            while left > 0 {
+                let head: u32 = *(q as *mut u32)
+                let n: usize = (head & ~RUN_FLAG) as usize
+                if (head & RUN_FLAG) != 0 {
+                    fill(p, *((q + 4) as *mut u32), n)
+                    q = q + 8
+                } else {
+                    rt.mem_copy(p, q + 4, n * 4)
+                    q = q + 4 + (n * 4) as u64
+                }
+                p = p + (n * 4) as u64
+                left = left - n
+            }
+            y = y + 1
+        }
+    }
+}
