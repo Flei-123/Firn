@@ -10,6 +10,9 @@ Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_s
 - `be_tick.fi`, `furnace.fi`: the per tick work.
 - `transfer.fi` (slot rules between containers), `hopper.fi`, `dispense.fi`, `machine_blocks.fi` (redstone of hopper,
   dispenser, dropper). A hopper of a saved vanilla world only starts ticking once something accessed it.
+- `spawner_state.fi`, `spawner_nbt.fi`, `spawner_sync.fi`: the spawner record (no slots), its saved and network form, and how
+  structures, saved chunks, chunk packets and spawn eggs reach it. It breeds in `mob/spawn/spawner.fi`; gate
+  `tools/mc/server/mob_spawner_run.sh`. Dungeon (feature) spawners get no type yet: the generator does not report it.
 - `fill_level.fi`: comparator output of a container; read by the comparators of `rs/`.
 
 Callers: `menu/` (windows), `sv_block_kinds.fi` (block hooks), `sv_persist.fi` (save). Gates: `tools/mc/server/box_run.sh`,

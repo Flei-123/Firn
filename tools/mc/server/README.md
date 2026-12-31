@@ -3,7 +3,7 @@
 Gates that run the same node bot against the real vanilla server and the Firn server and compare.
 
 - Entry points: `run.sh` (protocol, join, commands, save, edits, redstone, inventory; stages in `stage_*.sh`), `run_cmd777.sh`,
-  `rs_run.sh`, `box_run.sh`, `inv_run.sh`, `vitals_run.sh`, `mob_run.sh`, `ent_run.sh`, `perf_vs_vanilla.sh` (CPU per tick and per mob; `mob_perf.sh` is Firn alone;
+  `rs_run.sh`, `box_run.sh`, `inv_run.sh`, `vitals_run.sh`, `mob_run.sh`, `mob_spawner_run.sh`, `mob_variants_run.sh` and `mob_spawn_run.sh` (through `mob_vs_vanilla.sh`), `ent_run.sh`, `perf_vs_vanilla.sh` (CPU per tick and per mob; `mob_perf.sh` is Firn alone;
   `mcsrv --profile N` prints CPU time per tick phase).
 - CPU gates: `perf_vs_vanilla.sh` (warm vanilla, median of several windows, ~5 min), `perf_multi_bot.sh` (four players, checks for failures),
   shared parts in `perf_env.sh`, the bot `bot_mob_perf.cjs`.

@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/spawn/spawner.fi -- the tick of one spawner block (vanilla 1.20.1 BaseSpawner.serverTick).
+
+import std.math
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import std.rt
+import mc.server.be.be_access
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.spawner_state as ss
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.spawn.spawn_place
+import mc.server.mob.spawn.spawn_players
+import mc.server.sv_send
+import mc.server.sv_state
+
+export { spawner_tick }
+
+// Level event: the smoke and flames of a successful spawn, heard 64 blocks far.
+const EVENT_SPAWN_FX: i64 = 2004
+const EVENT_RANGE_SQ: f64 = 4096.0
+
+fn player_near(srv: *mut sv_state.Server, r: *mut be_store.Record) -> bool {
+    unsafe {
+        let range: f64 = (*r).data[ss.PLAYER_RANGE] as f64
+        let d: f64 = spawn_players.nearest_sq(srv, (*r).x as f64 + 0.5, (*r).y as f64 + 0.5, (*r).z as f64 + 0.5)
+        return d >= 0.0 && d < range * range
+    }
+}
+
+fn redelay(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let lo: i32 = (*r).data[ss.MIN_DELAY]
+        let hi: i32 = (*r).data[ss.MAX_DELAY]
+        (*r).data[ss.DELAY] = lo
+        if hi > lo { (*r).data[ss.DELAY] = lo + spawn_place.rand_below(srv, hi - lo) }
+    }
+}
+
+// Mobs of the same species around the block, its cube widened by the spawn range.
+fn nearby(srv: *mut sv_state.Server, r: *mut be_store.Record, species: i32) -> i32 {
+    var n: i32 = 0
+    unsafe {
+        let range: f64 = (*r).data[ss.SPAWN_RANGE] as f64
+        let x: f64 = (*r).x as f64
+        let y: f64 = (*r).y as f64
+        let z: f64 = (*r).z as f64
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, x - range, z - range, x + 1.0 + range, z + 1.0 + range)
+        while true {
+            let e: *mut ent_table.Entity = ent_index.query_next(&q)
+            if e as u64 == 0 as u64 { break }
+            if (*e).kind == mob_world.kind_of_species(species as usize) && (*e).x + (*e).width * 0.5 > x - range &&
+            (*e).x - (*e).width * 0.5 < x + 1.0 + range && (*e).z + (*e).width * 0.5 > z - range &&
+            (*e).z - (*e).width * 0.5 < z + 1.0 + range && (*e).y + (*e).height > y - range && (*e).y < y + 1.0 + range { n = n + 1 }
+        }
+    }
+    return n
+}
+
+fn allowed(srv: *mut sv_state.Server, species: i32, x: i32, y: i32, z: i32) -> bool {
+    let sp: *mut mob_species.Species = mob_world.species_at(mob_world.world_of(srv), species as usize)
+    unsafe {
+        if ((*sp).flags & mob_species.SP_HOSTILE) != 0 as u32 && (*sv_state.srv_root(srv)).cfg.difficulty == 0 { return false }
+        var rule: fn(*mut sv_state.Server, i32, i32, i32) -> bool = (*sp).spawner_rule
+        if mob_species.is_unset_rule(rule) { rule = (*sp).spawn_rule }
+        return rule(srv, x, y, z)
+    }
+}
+
+// Triangular around the block centre, like the difference of two rolls.
+fn offset(srv: *mut sv_state.Server, range: i32) -> f64 {
+    unsafe {
+        let a: f64 = ent_table.rng_unit(&(*srv).ents)
+        let b: f64 = ent_table.rng_unit(&(*srv).ents)
+        return (a - b) * range as f64 + 0.5
+    }
+}
+
+fn smoke(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe {
+        mc_encode.vals_i64(&v, "effectId", EVENT_SPAWN_FX)
+        mc_encode.vals_i64(&v, "location.x", (*r).x as i64)
+        mc_encode.vals_i64(&v, "location.y", (*r).y as i64)
+        mc_encode.vals_i64(&v, "location.z", (*r).z as i64)
+        mc_encode.vals_i64(&v, "data", 0)
+        mc_encode.vals_bool(&v, "global", false)
+        var i: usize = 0
+        while i < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            i = i + 1
+            if !sv_state.session_in(srv, s) { continue }
+            let dx: f64 = (*s).x - (*r).x as f64
+            let dy: f64 = (*s).y - (*r).y as f64
+            let dz: f64 = (*s).z - (*r).z as f64
+            if dx * dx + dy * dy + dz * dz < EVENT_RANGE_SQ { sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_WORLD_EVENT, &v) }
+        }
+    }
+    rt.buf_free(&v)
+}
+
+// One try of a batch; true when a mob appeared.
+fn try_spawn(srv: *mut sv_state.Server, r: *mut be_store.Record, species: i32) -> bool {
+    unsafe {
+        let x: f64 = (*r).x as f64 + offset(srv, (*r).data[ss.SPAWN_RANGE])
+        let y: i32 = (*r).y + spawn_place.rand_below(srv, 3) - 1
+        let z: f64 = (*r).z as f64 + offset(srv, (*r).data[ss.SPAWN_RANGE])
+        if !spawn_place.has_room(srv, spawn_place.species_box(srv, species, x, y as f64, z)) { return false }
+        if !allowed(srv, species, math.floor(x) as i32, y, math.floor(z) as i32) { return false }
+        return spawn_place.spawn_one(srv, species, x, y as f64, z, false) as u64 != 0 as u64
+    }
+}
+
+// Up to `COUNT` mobs at once, then a new delay; a full neighbourhood also starts one.
+fn breed(srv: *mut sv_state.Server, r: *mut be_store.Record, species: i32) {
+    var spawned: bool = false
+    var k: i32 = 0
+    unsafe {
+        while k < (*r).data[ss.COUNT] {
+            if nearby(srv, r, species) >= (*r).data[ss.MAX_NEARBY] {
+                redelay(srv, r)
+                return
+            }
+            if try_spawn(srv, r, species) {
+                smoke(srv, r)
+                spawned = true
+            }
+            k = k + 1
+        }
+    }
+    if spawned { redelay(srv, r) }
+}
+
+fn spawner_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        if (*r).mob_n == 0 || !player_near(srv, r) { return }
+        if be_access.kind_at(srv, (*r).x, (*r).y, (*r).z) != be_kind.BE_SPAWNER { return }
+        if (*r).data[ss.DELAY] < 0 { redelay(srv, r) }
+        if (*r).data[ss.DELAY] > 0 {
+            (*r).data[ss.DELAY] = (*r).data[ss.DELAY] - 1
+            return
+        }
+        mob_registry.mobs_ensure(srv)
+        let species: i32 = mob_world.species_find(mob_world.world_of(srv), ss.mob_name(r))
+        // a type this server does not simulate keeps its delay running like an empty roll
+        if species < 0 {
+            redelay(srv, r)
+            return
+        }
+        breed(srv, r, species)
+    }
+}
