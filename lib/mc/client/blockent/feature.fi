@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/feature.fi -- blocks the game draws as models (chests, beds, shulker boxes): finding them around
+// the player, lid movement and the frame. MCPLAY_BLOCK_MODELS=0 keeps the plain cubes.
+
+import std.math
+import mc.mc_backend
+import mc.mc_client
+import mc.mc_sem
+import mc.mc_pkt_field
+import mc.mc_world_view
+import mc.mc_wlight
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.block_props
+import mc.client.blockent.state
+import mc.client.blockent.kinds
+import mc.client.blockent.lids
+import mc.client.blockent.scan
+import mc.client.blockent.pictures
+import mc.client.blockent.place
+import mc.quad.box_model
+
+export { install }
+
+const TICK_MS: f64 = 50.0
+const RESCAN_TICKS: u32 = 5 as u32 // a placed or broken chest shows up within a quarter second
+const ACTION_LID: i32 = 1 // block_action id of chests and shulker boxes; the parameter is the number of viewers
+
+fn on_open(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        if (*st).ready || !(*c).st.quads.ready || (*c).cl.ver.protocol != 763 || !cl_env.env_flag("MCPLAY_BLOCK_MODELS", true) { return }
+        // without the pictures (no jar) the cubes stay
+        var probe: box_model.Skin = box_model.skin_none()
+        if !pictures.skin_of(&(*c).st.quads.sheet, &(*c).st.quads.pk, kinds.K_CHEST, 0 as u8, 0, &probe) { return }
+        kinds.kinds_scan(&(*st).kinds, &(*c).reg)
+        kinds.kinds_hide(&(*st).kinds, &(*c).g.tb)
+        (*st).ready = true
+        cl_env.say(f"mcplay: block models ready\n")
+    }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        if !(*st).ready { return }
+        kinds.kinds_free(&(*st).kinds)
+        (*st).ready = false
+    }
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        lids.lids_clear(&(*c).st.blockent.lids)
+        scan.scan_clear(&(*c).st.blockent.found)
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        let cl: *mut mc_client.Client = &(*c).cl
+        if !(*st).ready || !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_BLOCK_ACTION) { return }
+        var x: i32 = 0
+        var y: i32 = 0
+        var z: i32 = 0
+        var action: i32 = 0
+        var param: i32 = 0
+        if !mc_pkt_field.pkt_pos(cl, id, "location", &x, &y, &z) || !mc_pkt_field.pkt_i8(cl, id, "byte1", &action)
+        || !mc_pkt_field.pkt_i8(cl, id, "byte2", &param) { return }
+        // note blocks, pistons and bells use the same packet
+        var v: mc_world_view.WorldView = mc_world_view.view_new(&(*c).world, (*c).dim.min_y)
+        if action == ACTION_LID && kinds.kind_of(&(*st).kinds, mc_world_view.view_id(&v, x, y, z)) != kinds.K_NONE {
+            lids.lids_event(&(*st).lids, x, y, z, param)
+        }
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        if !(*st).ready || !(*c).have_pos { return }
+        if (*st).ticks % RESCAN_TICKS == 0 as u32 {
+            scan.scan_around(&(*st).found, &(*st).kinds, &(*c).world, (*c).dim.min_y, math.floor((*c).pl.x) as i32, math.floor((*c).pl.z) as i32)
+            if (*st).found.n != (*st).logged {
+                (*st).logged = (*st).found.n
+                cl_env.say(f"mcplay: block models found={(*st).found.n}\n")
+            }
+        }
+        (*st).ticks = (*st).ticks + 1 as u32
+        lids.lids_tick(&(*st).lids)
+        (*st).tick_ms = cl_env.now_ms()
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        if !(*st).ready { return }
+        let partial: f64 = math.fmin(((cl_env.now_ms() - (*st).tick_ms) as f64) / TICK_MS, 1.0)
+        place.place_all(c, partial)
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_open
+    f.close = on_close
+    f.reset = on_reset
+    f.packet = on_packet
+    f.tick = on_tick
+    f.world = on_world
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
