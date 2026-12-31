@@ -94,6 +94,10 @@ function tickScene(b) {
   // Far enough that the melted water reaches nothing else.
   set(b, 0, 0, 20, 'ice')
   set(b, 1, 0, 20, 'glowstone')
+  // The wall lets no lamp light in, however near the lamp is.
+  b.command('fill ~5 ~0 ~19 ~7 ~2 ~21 stone')
+  set(b, 6, 1, 20, 'ice')
+  set(b, 8, 1, 20, 'glowstone')
   set(b, 6, 0, 11, 'snow')
   set(b, 7, 0, 11, 'glowstone')
   set(b, -11, -1, -3, 'farmland')
