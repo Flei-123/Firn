@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/code/mineshaft/ms_corridor.fi -- places a mineshaft corridor (MineShaftCorridor.postProcess):
+// supports, cobwebs, cart chests, the cave spider spawner, the plank floor, pillars and chains, rails.
+import mc.gen.mg_random
+import mc.gen.wgft_def
+import mc.gen.wgft_region
+import mc.gen.structure.st_stamp
+import mc.gen.structure.st_text
+import mc.gen.structure.code.sc_canvas
+import mc.gen.structure.code.mineshaft.ms_canvas
+import mc.gen.structure.code.mineshaft.ms_types
+
+export { Loot, corridor }
+
+const WEB_NEAR: f32 = 0.1f
+const WEB_FAR: f32 = 0.05f
+const TORCH_CHANCE: f32 = 0.05f
+const PILLAR_DEPTH: i32 = 20
+const CHAIN_HEIGHT: i32 = 50
+
+struct Loot {
+    chest: i32,
+    spider: i32,
+}
+
+fn roll(d: *ms_canvas.Draw, bound: i32) -> i32 {
+    unsafe { return mg_random.rng_next_int_bound((*(*d).c).rng, bound) }
+}
+
+fn sturdy_neighbour(d: *ms_canvas.Draw, x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32) -> bool {
+    unsafe {
+        let c: *sc_canvas.Canvas = (*d).c
+        let wx: i32 = sc_canvas.world_x(c, x, z) + dx
+        let wy: i32 = sc_canvas.world_y(c, y) + dy
+        let wz: i32 = sc_canvas.world_z(c, x, z) + dz
+        // The face turned towards us is the opposite one.
+        return sc_canvas.canvas_writable(c, wx, wy, wz) && ms_canvas.ms_sturdy(d, sc_canvas.code_at_world(c, wx, wy, wz), 0 - dy)
+    }
+}
+
+fn web(d: *ms_canvas.Draw, chance: f32, x: i32, y: i32, z: i32) {
+    unsafe {
+        if !ms_canvas.ms_interior(d, x, y, z) { return }
+        if mg_random.rng_next_float((*(*d).c).rng) >= chance { return }
+        var n: i32 = 0
+        if sturdy_neighbour(d, x, y, z, 0, 0 - 1, 0) { n = n + 1 }
+        if sturdy_neighbour(d, x, y, z, 0, 1, 0) { n = n + 1 }
+        if sturdy_neighbour(d, x, y, z, 0, 0, 0 - 1) { n = n + 1 }
+        if sturdy_neighbour(d, x, y, z, 0, 0, 1) { n = n + 1 }
+        if sturdy_neighbour(d, x, y, z, 0 - 1, 0, 0) { n = n + 1 }
+        if sturdy_neighbour(d, x, y, z, 1, 0, 0) { n = n + 1 }
+        if n >= 2 { ms_canvas.ms_place(d, ms_canvas.COBWEB, x, y, z) }
+    }
+}
+
+// A frame of fences under a plank beam, only where there is a ceiling to hold.
+fn support(d: *ms_canvas.Draw, z: i32) {
+    var x: i32 = 0
+    while x <= 2 {
+        if ms_canvas.ms_air(d, x, 3, z) { return }
+        x = x + 1
+    }
+    ms_canvas.ms_box(d, ms_canvas.FENCE_WEST, sc_canvas.volume(0, 0, z, 0, 1, z))
+    ms_canvas.ms_box(d, ms_canvas.FENCE_EAST, sc_canvas.volume(2, 0, z, 2, 1, z))
+    if roll(d, 4) == 0 {
+        ms_canvas.ms_box(d, ms_canvas.PLANKS, sc_canvas.volume(0, 2, z, 0, 2, z))
+        ms_canvas.ms_box(d, ms_canvas.PLANKS, sc_canvas.volume(2, 2, z, 2, 2, z))
+    } else {
+        ms_canvas.ms_box(d, ms_canvas.PLANKS, sc_canvas.volume(0, 2, z, 2, 2, z))
+        ms_canvas.ms_maybe(d, TORCH_CHANCE, ms_canvas.TORCH_SOUTH, 1, 2, z - 1)
+        ms_canvas.ms_maybe(d, TORCH_CHANCE, ms_canvas.TORCH_NORTH, 1, 2, z + 1)
+    }
+}
+
+// The chest of a mineshaft rides a minecart on a rail; only its loot is recorded.
+fn cart_chest(d: *ms_canvas.Draw, table: i32, x: i32, z: i32) {
+    unsafe {
+        if !ms_canvas.ms_inside(d, x, 0, z) { return }
+        let c: *sc_canvas.Canvas = (*d).c
+        let wx: i32 = sc_canvas.world_x(c, x, z)
+        let wy: i32 = sc_canvas.world_y(c, 0)
+        let wz: i32 = sc_canvas.world_z(c, x, z)
+        if !sc_canvas.is_air_code(c, sc_canvas.code_at_world(c, wx, wy, wz)) { return }
+        if sc_canvas.is_air_code(c, sc_canvas.code_at_world(c, wx, wy - 1, wz)) { return }
+        var rail: i32 = ms_canvas.RAIL_EW
+        if mg_random.rng_next_bool((*c).rng) { rail = ms_canvas.RAIL_NS }
+        ms_canvas.ms_place(d, rail, x, 0, z)
+        let seed: i64 = mg_random.rng_next_long((*c).rng)
+        st_stamp.add_loot((*c).out, st_stamp.Loot { x: wx, y: wy, z: wz, table: table, seed: seed })
+    }
+}
+
+// True once the spawner stands, so that a corridor gets only one.
+fn spider_spawner(d: *ms_canvas.Draw, kind: i32, section_z: i32) -> bool {
+    unsafe {
+        let z: i32 = section_z - 1 + roll(d, 3)
+        if !ms_canvas.ms_interior(d, 1, 0, z) || !ms_canvas.ms_inside(d, 1, 0, z) { return false }
+        let c: *sc_canvas.Canvas = (*d).c
+        let wx: i32 = sc_canvas.world_x(c, 1, z)
+        let wy: i32 = sc_canvas.world_y(c, 0)
+        let wz: i32 = sc_canvas.world_z(c, 1, z)
+        ms_canvas.ms_set_world(d, ms_canvas.SPAWNER, wx, wy, wz)
+        st_stamp.add_spawner((*c).out, st_stamp.Spawner { x: wx, y: wy, z: wz, kind: kind })
+        return true
+    }
+}
+
+// isReplaceableByStructures at a world height in the pillar's column.
+fn gives_way(d: *ms_canvas.Draw, code: u16) -> bool {
+    let name: str = ms_canvas.ms_name(d, code)
+    if name == "water" || name == "lava" || name == "glow_lichen" || name == "seagrass" || name == "tall_seagrass" { return true }
+    unsafe { return sc_canvas.is_air_code((*d).c, code) }
+}
+
+fn falls(name: str) -> bool {
+    return name == "sand" || name == "red_sand" || name == "gravel" || name == "suspicious_sand" || name == "suspicious_gravel"
+}
+
+// canSupportCenter from below: thin posts carry a chain although their face is not sturdy.
+fn carries_chain(d: *ms_canvas.Draw, code: u16) -> bool {
+    let name: str = ms_canvas.ms_name(d, code)
+    if falls(name) { return false }
+    if name == "chain" || name == "iron_bars" || st_text.str_ends(name, "_fence") || st_text.str_ends(name, "_wall") || st_text.str_ends(name, "_pane") { return true }
+    return ms_canvas.ms_sturdy(d, code, 0 - 1)
+}
+
+fn fill_between(d: *ms_canvas.Draw, slot: i32, x: i32, z: i32, from: i32, to: i32) {
+    var y: i32 = from
+    while y < to {
+        ms_canvas.ms_set_world(d, slot, x, y, z)
+        y = y + 1
+    }
+}
+
+// fillPillarDownOrChainUp: a log down to solid ground, else a fence with a chain up to a ceiling.
+fn pillar(d: *ms_canvas.Draw, x: i32, y: i32, z: i32) {
+    unsafe {
+        if !ms_canvas.ms_inside(d, x, y, z) { return }
+        let c: *sc_canvas.Canvas = (*d).c
+        let wx: i32 = sc_canvas.world_x(c, x, z)
+        let wy: i32 = sc_canvas.world_y(c, y)
+        let wz: i32 = sc_canvas.world_z(c, x, z)
+        let r: *wgft_region.Region = (*c).region
+        var down: bool = true
+        var up: bool = true
+        var i: i32 = 1
+        while down || up {
+            if down {
+                let code: u16 = sc_canvas.code_at_world(c, wx, wy - i, wz)
+                let open: bool = gives_way(d, code) && ms_canvas.ms_name(d, code) != "lava"
+                if !open && ms_canvas.ms_sturdy(d, code, 1) {
+                    fill_between(d, ms_canvas.LOG, wx, wz, wy - i + 1, wy)
+                    return
+                }
+                down = i <= PILLAR_DEPTH && open && wy - i > (*r).min_y + 1
+            }
+            if up {
+                let code: u16 = sc_canvas.code_at_world(c, wx, wy + i, wz)
+                let open: bool = gives_way(d, code)
+                if !open && carries_chain(d, code) {
+                    ms_canvas.ms_set_world(d, ms_canvas.FENCE, wx, wy + 1, wz)
+                    fill_between(d, ms_canvas.CHAIN, wx, wz, wy + 2, wy + i)
+                    return
+                }
+                up = i <= CHAIN_HEIGHT && open && wy + i < (*r).min_y + (*r).height - 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn pillars(d: *ms_canvas.Draw, z: i32) {
+    if ms_canvas.ms_name(d, ms_canvas.ms_code(d, 0, 0 - 1, z)) == plank_name(d) { pillar(d, 0, 0 - 1, z) }
+    if ms_canvas.ms_name(d, ms_canvas.ms_code(d, 2, 0 - 1, z)) == plank_name(d) { pillar(d, 2, 0 - 1, z) }
+}
+
+fn plank_name(d: *ms_canvas.Draw) -> str {
+    unsafe {
+        if (*d).mesa == 1 { return "dark_oak_planks" }
+        return "oak_planks"
+    }
+}
+
+fn rails(d: *ms_canvas.Draw, last: i32) {
+    unsafe {
+        let ft: *wgft_def.FtDef = (*(*(*d).c).region).ft
+        var z: i32 = 0
+        while z <= last {
+            let below: u16 = ms_canvas.ms_code(d, 1, 0 - 1, z)
+            if (*ft).opaque[below as usize] {
+                var chance: f32 = 0.9f
+                if ms_canvas.ms_interior(d, 1, 0, z) { chance = 0.7f }
+                ms_canvas.ms_maybe(d, chance, ms_canvas.RAIL_NS, 1, 0, z)
+            }
+            z = z + 1
+        }
+    }
+}
+
+fn section(d: *ms_canvas.Draw, loot: *Loot, z: i32, spawner_due: bool) -> bool {
+    support(d, z)
+    web(d, WEB_NEAR, 0, 2, z - 1)
+    web(d, WEB_NEAR, 2, 2, z - 1)
+    web(d, WEB_NEAR, 0, 2, z + 1)
+    web(d, WEB_NEAR, 2, 2, z + 1)
+    web(d, WEB_FAR, 0, 2, z - 2)
+    web(d, WEB_FAR, 2, 2, z - 2)
+    web(d, WEB_FAR, 0, 2, z + 2)
+    web(d, WEB_FAR, 2, 2, z + 2)
+    unsafe {
+        if roll(d, 100) == 0 { cart_chest(d, (*loot).chest, 2, z - 1) }
+        if roll(d, 100) == 0 { cart_chest(d, (*loot).chest, 0, z + 1) }
+        if spawner_due { return !spider_spawner(d, (*loot).spider, z) }
+    }
+    return false
+}
+
+fn corridor(d: *ms_canvas.Draw, loot: *Loot, sections: i32, flags: i32) {
+    let last: i32 = sections * ms_types.SECTION - 1
+    let spiders: bool = (flags & ms_types.FLAG_SPIDERS) != 0
+    ms_canvas.ms_box(d, ms_canvas.CAVE_AIR, sc_canvas.volume(0, 0, 0, 2, 1, last))
+    ms_canvas.ms_maybe_box(d, 0.8f, ms_canvas.CAVE_AIR, sc_canvas.volume(0, 2, 0, 2, 2, last), false)
+    if spiders { ms_canvas.ms_maybe_box(d, 0.6f, ms_canvas.COBWEB, sc_canvas.volume(0, 0, 0, 2, 1, last), true) }
+    var spawner_due: bool = spiders
+    var i: i32 = 0
+    while i < sections {
+        spawner_due = section(d, loot, 2 + i * ms_types.SECTION, spawner_due)
+        i = i + 1
+    }
+    var x: i32 = 0
+    while x <= 2 {
+        var z: i32 = 0
+        while z <= last {
+            ms_canvas.ms_floor_plank(d, x, 0 - 1, z)
+            z = z + 1
+        }
+        x = x + 1
+    }
+    pillars(d, 2)
+    if sections > 1 { pillars(d, last - 2) }
+    if (flags & ms_types.FLAG_RAILS) != 0 { rails(d, last) }
+}

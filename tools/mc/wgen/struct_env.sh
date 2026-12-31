@@ -1,6 +1,6 @@
 # Shared setup of the structure gates (source it from the repository root): compiler, work dir, data, oracle.
 ROOT=$(pwd)
-FIRNC=${FIRNC:-$(ls -d /root/.firn/versions/*/bin/firnc 2>/dev/null | sort -V | tail -1)}
+. "$ROOT/tools/testkit/firnc.sh"
 export FIRNLIB="$ROOT/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 JDK25=${JDK25:-/root/tools/jdk25}
