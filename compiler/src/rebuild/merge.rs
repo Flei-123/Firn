@@ -37,7 +37,9 @@ pub(super) fn merge(kept: Kept, renewed: &mut Renewed, opts: &Options) -> Result
     let names: HashSet<&str> = new.iter().map(|f| f.name.as_str()).collect();
     let is_kept = |name: &str| !names.contains(name) && !renewed.is_gone(name);
     move_lines(&mut tables, renewed, &new, &is_kept)?;
+    let mut stage = crate::timings::StageClock::new();
     let mut ranked = kept_functions(&functions, renewed, &is_kept)?;
+    stage.mark("merge: decode kept");
     for f in new {
         let order = renewed.order_of(&f.name).ok_or("a function is new")?;
         ranked.push((Rank::Function(order), f));
@@ -46,10 +48,13 @@ pub(super) fn merge(kept: Kept, renewed: &mut Renewed, opts: &Options) -> Result
     let mut module = Module { funcs: ranked.into_iter().map(|(_, f)| f).collect() };
     add_new_data(&mut tables);
     tables::install(tables);
+    stage.mark("merge: tables");
     if frontend::prunes(opts) {
         prune::before_optimizer(&mut module, |name| renewed.order_of(name).is_some())?;
     }
+    stage.mark("merge: prune");
     drop_unused_data(&module);
+    stage.mark("merge: unused data");
     Ok(module)
 }
 

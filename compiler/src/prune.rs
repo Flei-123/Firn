@@ -104,21 +104,33 @@ pub fn applicable(only_object: bool, program: bool) -> bool {
     program && !only_object && !crate::prof::is_kernel() && !crate::target::active().is_freestanding() && !keep_all()
 }
 
-struct Names<'a> {
+/// What a reference in a body can mean: a function name, or the symbol an inline
+/// assembler template writes out.
+pub(crate) struct Names<'a> {
     by_name: HashMap<&'a str, usize>,
+    /// Empty when no function has inline assembler: making a symbol for every
+    /// function costs more than the whole walk.
     by_label: HashMap<String, usize>,
 }
 
 impl<'a> Names<'a> {
-    fn new(funcs: &'a [Func]) -> Names<'a> {
+    pub(crate) fn new(funcs: &'a [Func]) -> Names<'a> {
+        let has_asm = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::Asm { .. }));
+        let wants_labels = crate::parfn::map_slice(funcs, has_asm).contains(&true);
+        // Symbols come from thread local tables: made on this thread only.
+        let labels = funcs.iter().enumerate().filter(|_| wants_labels);
         Names {
             by_name: funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect(),
-            by_label: funcs.iter().enumerate().map(|(i, f)| (crate::codegen_x86::label(&f.name), i)).collect(),
+            by_label: labels.map(|(i, f)| (crate::codegen_x86::label(&f.name), i)).collect(),
         }
     }
 
+    pub(crate) fn by_label(&self, label: &str) -> Option<usize> {
+        self.by_label.get(label).copied()
+    }
+
     fn refs(&self, f: &Func, out: &mut Vec<usize>) {
-        direct_refs(f, &|n| self.by_name.get(n).copied(), &|n| self.by_label.get(n).copied(), out);
+        direct_refs(f, &|n| self.by_name.get(n).copied(), &|n| self.by_label(n), out);
     }
 }
 
@@ -126,6 +138,12 @@ impl<'a> Names<'a> {
 /// (frame budget of recursive callers), so both keep their callees alive.
 fn reachable(m: &Module, alternatives: &[&HashMap<String, Func>], named: &[String]) -> Vec<bool> {
     let names = Names::new(&m.funcs);
+    // Every build walks every body here, so on several threads; only the search is serial.
+    let edges = crate::parfn::map_slice(&m.funcs, |f| {
+        let mut out = Vec::new();
+        names.refs(f, &mut out);
+        out
+    });
     let mut stack: Vec<usize> = m
         .funcs
         .iter()
@@ -139,7 +157,7 @@ fn reachable(m: &Module, alternatives: &[&HashMap<String, Func>], named: &[Strin
         if std::mem::replace(&mut keep[i], true) {
             continue;
         }
-        names.refs(&m.funcs[i], &mut stack);
+        stack.extend_from_slice(&edges[i]);
         for alt in alternatives.iter().filter_map(|a| a.get(&m.funcs[i].name)) {
             names.refs(alt, &mut stack);
         }
@@ -235,3 +253,7 @@ pub fn before_codegen(m: &mut Module) -> usize {
     crate::inline::rec_small_put(small);
     keep.iter().filter(|k| !**k).count()
 }
+
+#[cfg(test)]
+#[path = "prune_tests.rs"]
+mod tests;

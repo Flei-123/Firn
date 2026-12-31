@@ -694,9 +694,30 @@ impl<'a> Pass<'a> {
             }
             ExprKind::ArrayRepeat(x, _) => self.value(x),
             ExprKind::Text(_, inner) => self.value(inner),
-            ExprKind::Call(name, args, _) => self.call_result(name, args),
+            ExprKind::Call(name, args, _) => {
+                let mut v = self.call_result(name, args);
+                // A closure held in a local can hand out an address it captured.
+                if self.is_ptr(e) && self.is_local(name) {
+                    v.unite(self.taint_under(name));
+                }
+                v
+            }
+            ExprKind::Lambda(d) => self.captured(d.id),
             _ => Taint::default(),
         }
+    }
+
+    /// A closure record keeps what it captured, addresses included.
+    fn captured(&self, id: u32) -> Taint {
+        // A detached thread's captures are reported where the closure is written (`expr`).
+        if crate::thread_closure::mode_of(id) == Some(crate::thread_closure::Mode::Detached) {
+            return Taint::default();
+        }
+        let mut v = Taint::default();
+        for c in crate::fnval::closure_info(id).into_iter().flat_map(|i| i.captures) {
+            v.unite(self.taint_under(&c.name));
+        }
+        v
     }
 
     /// The taint of the ADDRESS of the place `e` (`&e`). `at` is where the

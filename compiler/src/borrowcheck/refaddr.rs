@@ -38,9 +38,11 @@ pub(super) fn check(ck: &Checker, prog: &Program, out: &mut Vec<Finding>) {
         let mut lent: HashSet<crate::ast::ExprId> = HashSet::default();
         walk_exprs(&func.body, &mut |e| {
             if let ExprKind::Call(name, args, _) = &e.kind {
+                // A method call names the method only; its parameters are those of the target.
+                let full = crate::impls::call_target(&ck.tcx, &ck.fns, &ck.expr_types, name, args);
                 for (i, a) in args.iter().enumerate() {
                     let plain = sigs
-                        .get(name.as_str())
+                        .get(full.as_deref().unwrap_or(name))
                         .map(|p| p.get(i).map_or(true, |p| p.refk == 0))
                         .unwrap_or(false);
                     if !plain {

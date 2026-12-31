@@ -8,6 +8,15 @@ use super::views::unite;
 use crate::ast::{Expr, ExprKind, UnOp};
 use crate::types::Type;
 
+/// Is `value` a `gc C { .. }`, possibly behind `try` or `catch`?
+fn builds_object(value: &Expr) -> bool {
+    let ExprKind::Call(callee, args, _) = &value.kind else { return false };
+    if crate::errors::is_result_call(callee) {
+        return args.first().is_some_and(builds_object);
+    }
+    crate::gc::is_gc_construction(callee)
+}
+
 impl Flow<'_> {
     pub(super) fn declare(&mut self, name: &str, value: &Expr) {
         let dropped = self.ty.of(value).is_some_and(|t| self.ty.is_dropped(t));
@@ -21,6 +30,18 @@ impl Flow<'_> {
                 for (field, v, _) in fields {
                     if !self.ty.is_handover(value, field, v) {
                         self.parts(&format!("{name}.{field}"), v, st, out);
+                    }
+                }
+            }
+            // `gc C { .. }`, also below `try` / `catch`: every field keeps its own owners.
+            ExprKind::Call(callee, args, _) if builds_object(value) => {
+                let gc_literal = !crate::errors::is_result_call(callee);
+                for a in args {
+                    match &a.kind {
+                        ExprKind::StructLit(_, fields, _) if gc_literal => {
+                            fields.iter().for_each(|(field, v, _)| self.parts(&format!("{name}.{field}"), v, st, out))
+                        }
+                        _ => self.parts(name, a, st, out),
                     }
                 }
             }
@@ -94,8 +115,11 @@ impl Flow<'_> {
             ExprKind::Ident(n) => (vec![n.clone()], true),
             ExprKind::Unary(UnOp::Deref, p) => (through(self, p), false),
             ExprKind::Field(b, f, _) => {
-                let pointer = matches!(self.ty.of(b), Some(Type::Ptr { .. }));
+                // A field of a `Gc` handle keeps the handle's name; aliases rule out replacing.
+                let handle = self.ty.is_gc_handle(b);
+                let pointer = !handle && matches!(self.ty.of(b), Some(Type::Ptr { .. }));
                 let (bases, strong) = if pointer { (through(self, b), false) } else { self.places(b, st) };
+                let strong = strong && !handle;
                 (bases.into_iter().map(|p| format!("{p}.{f}")).collect(), strong)
             }
             ExprKind::Index(b, _) => {
@@ -129,7 +153,7 @@ impl Flow<'_> {
         }
         // Overwriting a stale field is fine; only what leads there is read.
         match &target.kind {
-            ExprKind::Field(b, ..) if !matches!(self.ty.of(b), Some(Type::Ptr { .. })) => {}
+            ExprKind::Field(b, ..) if self.ty.is_gc_handle(b) || !matches!(self.ty.of(b), Some(Type::Ptr { .. })) => {}
             ExprKind::Field(b, ..) | ExprKind::Unary(UnOp::Deref, b) => self.expr(b, st),
             _ => self.expr(target, st),
         }

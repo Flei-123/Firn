@@ -32,7 +32,7 @@ pub(super) struct Flow<'a> {
 fn value_path(e: &Expr, ty: &Types) -> Option<String> {
     match &e.kind {
         ExprKind::Ident(n) => Some(n.clone()),
-        ExprKind::Field(b, f, _) if !matches!(ty.of(b), Some(crate::types::Type::Ptr { .. })) => {
+        ExprKind::Field(b, f, _) if !matches!(ty.of(b), Some(crate::types::Type::Ptr { .. })) || ty.is_gc_handle(b) => {
             value_path(b, ty).map(|p| format!("{p}.{f}"))
         }
         _ => None,

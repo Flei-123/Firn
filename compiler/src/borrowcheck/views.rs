@@ -188,7 +188,7 @@ impl Flow<'_> {
         let holds_view = self.ty.expr_holds_view(e);
         // Loading through a pointer copies what is stored there; the value does
         // not look into the buffer the pointer itself points into.
-        if let Some(pointer) = self.pointer_base(base) {
+        if let Some(pointer) = self.pointer_base(base).filter(|_| !self.ty.is_gc_handle(base)) {
             if !holds_view {
                 return Vec::new();
             }
