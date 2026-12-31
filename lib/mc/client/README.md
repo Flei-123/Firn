@@ -12,6 +12,7 @@ Everything `demos/mcplay/main.fi` needs between "connected" and "session ended".
 | Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `cl_shot` |
 | Windows and input | `cl_window` (events, keys), `cl_chat`, `cl_inv_view`, `cl_cont_view`, `cl_trade`, `cl_creative`, `cl_ui_input`, `cl_screen` |
 | Sound | `cl_audio_setup`, `cl_audio` |
+| Screens | `cl_beacon` (beacon window buttons), `cl_sign` + `cl_sign_store` (sign editor) |
 | Scripted runs of the gates | `cl_scripts`, `cl_script_clicks`, `cl_script_cont` |
 
 ## Adding a feature
@@ -28,3 +29,4 @@ Do not add branches to `cl_net`, `cl_tick` or the three frame files for a new fe
 Packets are named in `lib/mc/mc_sem.fi` (all play packets of 1.20.1 are there), fields are read with `mc_pkt_field`.
 
 Tests: `tools/mc/play/*.sh` (list: `play.list`), all build `demos/mcplay/main.fi`.
+The `run_screen_*.sh` gates share `screen_env.sh` (xdotool input, checks by the server's block data, `SCREEN_NEG=1` must FAIL).
