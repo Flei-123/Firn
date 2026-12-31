@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_list.fi -- gpu.gl_mc_list: draw command lists of the GL voxel back end.
+
+import std.rt
+import mc.mc_prof
+import gpu.gl33
+import gpu.gl_mc
+import gpu.gl_mc_pool
+import gpu.gl_mc_model
+export {
+    ensure_org, ensure_pend, flush_batch, grow_pend,
+}
+
+fn ensure_org(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        if (*gb).org_cap >= (*gb).slot_cap {
+            return
+        }
+        if (*gb).org_cpu != 0 {
+            rt.heap_free((*gb).org_cpu, (*gb).org_cap * 16)
+        }
+        let g: *mut gl33.Gl = &(*gb).g
+        (*gb).org_cap = (*gb).slot_cap
+        (*gb).org_cpu = rt.heap_alloc((*gb).org_cap * 16)
+        rt.mem_set((*gb).org_cpu, 0 as u8, (*gb).org_cap * 16)
+        if (*gb).org_buf == 0 as u32 {
+            (*gb).org_buf = gl33.gl_gen_buffer(g)
+            (*gb).org_tex = gl33.gl_gen_texture(g)
+        }
+        gl33.gl_bind_buffer(g, gl33.GL_COPY_WRITE_BUFFER, (*gb).org_buf)
+        gl33.gl_buffer_data(g, gl33.GL_COPY_WRITE_BUFFER, 0, (*gb).org_cap * 16, gl33.GL_DYNAMIC_DRAW)
+        gl33.gl_tex_buffer(g, (*gb).org_tex, gl33.GL_RGBA32F, (*gb).org_buf)
+    }
+}
+
+fn ensure_pend(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        if (*gb).pend_n < (*gb).pend_cap {
+            return
+        }
+        grow_pend(gb, (*gb).pend_cap * 2 + 256)
+    }
+}
+
+fn grow_pend(gb: *mut gl_mc.GlBackend, ncap: usize) {
+    unsafe {
+        let np: u64 = rt.heap_alloc(ncap * 8)
+        let nc: u64 = rt.heap_alloc(ncap * gl_mc.FB_N * 4)
+        let no: u64 = rt.heap_alloc(ncap * gl_mc.FB_N * 8)
+        let nb: u64 = rt.heap_alloc(ncap * gl_mc.FB_N * 20)
+        if (*gb).pend != 0 {
+            rt.mem_copy(np, (*gb).pend, (*gb).pend_n * 8)
+            rt.heap_free((*gb).pend, (*gb).pend_cap * 8)
+            rt.heap_free((*gb).sc_counts, (*gb).pend_cap * gl_mc.FB_N * 4)
+            rt.heap_free((*gb).sc_offs, (*gb).pend_cap * gl_mc.FB_N * 8)
+            rt.heap_free((*gb).sc_bv, (*gb).pend_cap * gl_mc.FB_N * 20)
+        }
+        (*gb).pend = np
+        (*gb).sc_counts = nc
+        (*gb).sc_offs = no
+        (*gb).sc_bv = nb
+        (*gb).pend_cap = ncap
+    }
+}
+
+// Submits the collected draws: per page ONE multi draw (or one indirect call).
+fn upload_org(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        if (*gb).org_max == 0 {
+            return
+        }
+        let g: *mut gl33.Gl = &(*gb).g
+        ensure_org(gb)
+        gl33.gl_bind_buffer(g, gl33.GL_COPY_WRITE_BUFFER, (*gb).org_buf)
+        if gl_mc.G_SPLIT != 0 {
+            gl33.gl_buffer_data(g, gl33.GL_COPY_WRITE_BUFFER, 0, (*gb).org_cap * 16, gl33.GL_DYNAMIC_DRAW)
+        }
+        gl33.gl_buffer_sub_data(g, gl33.GL_COPY_WRITE_BUFFER, 0, (*gb).org_max * 16, (*gb).org_cpu)
+        gl33.gl_bind_tex_target(g, 2 as u32, gl33.GL_TEXTURE_BUFFER, (*gb).org_tex)
+    }
+}
+
+fn flush_batch(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        if (*gb).pend_n == 0 && (*gb).mpend_n == 0 {
+            return
+        }
+        let t0: u64 = mc_prof.prof_active_now()
+        upload_org(gb)
+        let t1: u64 = mc_prof.prof_active_now()
+        mc_prof.prof_add(mc_prof.PH_FLO, t1 - t0)
+        flush_voxels(gb)
+        let t2: u64 = mc_prof.prof_active_now()
+        gl_mc_model.flush_models(gb)
+        mc_prof.prof_add(mc_prof.PH_FLM, mc_prof.prof_active_now() - t2)
+        (*gb).org_max = 0
+        (*gb).batch = (*gb).batch + 1 as u64
+    }
+}
+
+fn flush_voxels(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        let g: *mut gl33.Gl = &(*gb).g
+        if (*gb).pend_n == 0 {
+            return
+        }
+        let tfl: u64 = mc_prof.prof_active_now()
+        var tglsum: u64 = 0 as u64
+        var p: usize = 0
+        while p < (*gb).npages {
+            var n: usize = 0
+            var k: usize = 0
+            while k < (*gb).pend_n {
+                let s: usize = rt.ld64((*gb).pend, k) as usize
+                let b: usize = s * gl_mc.SLOT_WORDS
+                if rt.ld64((*gb).slots, b + gl_mc.S_PAGE) == p as u64 {
+                    var cnt: u32 = rt.ld64((*gb).slots, b + gl_mc.S_NIDX) as u32
+                    var io: u32 = rt.ld64((*gb).slots, b + gl_mc.S_IOFF) as u32
+                    let vo: u32 = rt.ld64((*gb).slots, b + gl_mc.S_VOFF) as u32
+                    var nr: usize = 1 // ranges of this section (face buckets: up to FB_N)
+                    var rn: [u32; 8] = [0 as u32; 8]
+                    var rc: [u32; 8] = [0 as u32; 8]
+                    rn[0] = io
+                    rc[0] = cnt
+                    if rt.ld64((*gb).slots, b + gl_mc.S_BK) != 0 as u64 && (*gb).cull {
+                        let q: u64 = (*gb).org_cpu + (s * 16) as u64
+                        let rx: f64 = (*(q as *mut f32)) as f64
+                        let ry: f64 = (*((q + 4 as u64) as *mut f32)) as f64
+                        let rz: f64 = (*((q + 8 as u64) as *mut f32)) as f64
+                        nr = 0
+                        var kb: usize = 0
+                        var prev_end: usize = 0
+                        while kb < gl_mc.FB_N {
+                            let be: usize = gl_mc_pool.bk_end(gb, b, kb)
+                            if be > prev_end && gl_mc_pool.bk_visible(kb, rx, ry, rz) {
+                                let st: u32 = io + (prev_end as u32)
+                                let ln: u32 = (be - prev_end) as u32
+                                if nr > 0 && rn[nr - 1] + rc[nr - 1] == st {
+                                    rc[nr - 1] = rc[nr - 1] + ln
+                                } else {
+                                    rn[nr] = st
+                                    rc[nr] = ln
+                                    nr = nr + 1
+                                }
+                            }
+                            prev_end = be
+                            kb = kb + 1
+                        }
+                    }
+                    var ri: usize = 0
+                    while ri < nr {
+                        cnt = rc[ri]
+                        io = rn[ri]
+                        (*gb).tris_sub = (*gb).tris_sub + ((cnt / 3 as u32) as u64)
+                        if (*gb).mode == gl_mc.MODE_INDIRECT {
+                            // command: count, instance count, first index, base vertex, base instance
+                            let c: u64 = (*gb).sc_bv + (n * 20) as u64
+                            rt.st32(c, 0, cnt)
+                            rt.st32(c, 1, 1 as u32)
+                            rt.st32(c, 2, io)
+                            rt.st32(c, 3, vo)
+                            rt.st32(c, 4, 0 as u32)
+                        } else {
+                            rt.st32((*gb).sc_counts, n, cnt)
+                            rt.st64((*gb).sc_offs, n, (io as u64) * (4 as u64))
+                            rt.st32((*gb).sc_bv, n, vo)
+                        }
+                        n = n + 1
+                        ri = ri + 1
+                    }
+                }
+                k = k + 1
+            }
+            if n > 0 {
+                let tg0: u64 = mc_prof.prof_active_now()
+                gl_mc.bind_vao(gb, gl_mc_pool.pw(gb, p, gl_mc.P_VAO) as u32)
+                gl33.gl_bind_tex_target(g, 1 as u32, gl33.GL_TEXTURE_BUFFER, gl_mc_pool.pw(gb, p, gl_mc.P_GTEX) as u32)
+                if (*gb).mode == gl_mc.MODE_INDIRECT {
+                    if (*gb).ind_buf == 0 as u32 {
+                        (*gb).ind_buf = gl33.gl_gen_buffer(g)
+                    }
+                    gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*gb).ind_buf)
+                    gl33.gl_buffer_data(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*gb).sc_bv, n * 20, gl33.GL_STREAM_DRAW)
+                    gl33.gl_multi_draw_indirect(g, gl33.GL_TRIANGLES, gl33.GL_UNSIGNED_INT, 0, n as i32, 0)
+                } else {
+                    gl33.gl_multi_draw_elements_bv(g, gl33.GL_TRIANGLES, (*gb).sc_counts, gl33.GL_UNSIGNED_INT,
+                        (*gb).sc_offs, n as i32, (*gb).sc_bv)
+                }
+                (*gb).calls = (*gb).calls + 1 as u64
+                tglsum = tglsum + (mc_prof.prof_active_now() - tg0)
+            }
+            p = p + 1
+        }
+        (*gb).pend_n = 0
+        let tfe: u64 = mc_prof.prof_active_now()
+        mc_prof.prof_add(mc_prof.PH_FLG, tglsum)
+        mc_prof.prof_add(mc_prof.PH_FLB, (tfe - tfl) - tglsum)
+    }
+}

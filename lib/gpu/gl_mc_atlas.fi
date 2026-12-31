@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_atlas.fi -- gpu.gl_mc_atlas: texture arrays of the GL voxel back end (atlas pages, tile updates, filtering).
+
+import std.rt
+import mc.mc_texture
+import mc.mc_atlas_shadow
+import gpu.gl33
+import gpu.gl_mc
+import gpu.gl_mc_model
+export {
+    apply_filter, be_atlas, free_atlas_pages,
+}
+
+fn apply_filter(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        var minf: u32 = gl33.GL_NEAREST
+        var magf: u32 = gl33.GL_NEAREST
+        if (*gb).mip {
+            minf = gl33.GL_LINEAR_MIPMAP_LINEAR
+        } else if (*gb).aniso > 1.0 {
+            minf = gl33.GL_LINEAR
+        }
+        if (*gb).aniso > 1.0 {
+            magf = gl33.GL_LINEAR
+        }
+        gl33.gl_tex_array_filter(&(*gb).g, (*gb).atlas_tex, minf, magf, (*gb).aniso)
+        var i: usize = 0
+        while i < 3 {
+            if (*gb).atlas_x[i] != 0 as u32 {
+                gl33.gl_tex_array_filter(&(*gb).g, (*gb).atlas_x[i], minf, magf, (*gb).aniso)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// ---- Backend table ----------------------------------------------------------------------------------
+
+// Texture array(s) out of the atlas: layer l = tile l + 1 (col = l % cols, row = l / cols), tile x tile texels.
+// GL_MAX_ARRAY_TEXTURE_LAYERS (GL 3.3 only guarantees 256) caps one array: a bigger atlas is split into up to MAX_PAGES arrays of
+// `page_layers` layers each (tile id t - 1 lives in page (t - 1) / page_layers, layer (t - 1) % page_layers; the fragment shader picks
+// the sampler). Only layers beyond MAX_PAGES * limit are lost (glbe_layers_lost; those tiles read garbage).
+fn be_atlas(o: u64, a: u64) {
+    unsafe {
+        let gb: *mut gl_mc.GlBackend = o as *mut gl_mc.GlBackend
+        gl_mc_model.model_run_end(gb)
+        let at: *mut mc_texture.Atlas = a as *mut mc_texture.Atlas
+        if (*at).px == 0 {
+            return
+        }
+        if atlas_update_tiles(gb, at) {
+            return
+        }
+        free_atlas_pages(gb)
+        let t: usize = (*at).tile as usize
+        let total: usize = ((*at).cols as usize) * ((*at).rows as usize)
+        if (*gb).max_layers == 0 {
+            (*gb).max_layers = gl33.gl_get_int(&(*gb).g, 0x88FF as u32)
+            if (*gb).max_layers < 256 { (*gb).max_layers = 256 }
+        }
+        var lim: usize = (*gb).max_layers as usize
+        if (*gb).limit_set > 0 && ((*gb).limit_set as usize) < lim { lim = (*gb).limit_set as usize }
+        var np: usize = 1
+        var pl: usize = total
+        if total > lim {
+            np = (total + lim - 1) / lim
+            pl = lim
+            if np > gl_mc.MAX_PAGES { np = gl_mc.MAX_PAGES }
+        }
+        (*gb).layers_lost = 0
+        if total > np * pl {
+            (*gb).layers_lost = (total - np * pl) as i32
+        }
+        var minf: u32 = gl33.GL_NEAREST
+        var magf: u32 = gl33.GL_NEAREST
+        if (*gb).mip {
+            minf = gl33.GL_LINEAR_MIPMAP_LINEAR
+        } else if (*gb).aniso > 1.0 {
+            minf = gl33.GL_LINEAR
+        }
+        if (*gb).aniso > 1.0 {
+            magf = gl33.GL_LINEAR
+        }
+        let row: usize = t * 4
+        let lbytes: usize = t * row
+        let stride: usize = ((*at).w as usize) * 4
+        var pg: usize = 0
+        while pg < np {
+            var layers: usize = total - pg * pl
+            if layers > pl { layers = pl }
+            let buf: u64 = rt.heap_alloc(layers * lbytes)
+            if buf == 0 {
+                return
+            }
+            var l: usize = 0
+            while l < layers {
+                let g: usize = pg * pl + l
+                let col: usize = g % ((*at).cols as usize)
+                let rw: usize = g / ((*at).cols as usize)
+                var y: usize = 0
+                while y < t {
+                    rt.mem_copy(buf + (l * lbytes + y * row) as u64, (*at).px + ((rw * t + y) * stride + col * row) as u64, row)
+                    y = y + 1
+                }
+                l = l + 1
+            }
+            let id: u32 = gl33.gl_tex_array_rgba8(&(*gb).g, (*at).tile, (*at).tile, layers as i32, buf, minf, magf, (*gb).aniso)
+            rt.heap_free(buf, layers * lbytes)
+            if pg == 0 {
+                (*gb).atlas_tex = id
+            } else {
+                (*gb).atlas_x[pg - 1] = id
+            }
+            pg = pg + 1
+        }
+        (*gb).n_apages = np as i32
+        if np == 1 {
+            (*gb).page_layers = 1048576 // single array: the shader never splits
+        } else {
+            (*gb).page_layers = pl as i32
+        }
+        (*gb).atile = (*at).tile
+        (*gb).acols = (*at).cols
+        mc_atlas_shadow.shadow_store(&(*gb).ash, at)
+    }
+}
+
+fn atlas_update_tiles(gb: *mut gl_mc.GlBackend, at: *mut mc_texture.Atlas) -> bool {
+    unsafe {
+        if (*gb).mip || (*gb).atlas_tex == 0 as u32 { return false }
+        if !mc_atlas_shadow.shadow_matches(&(*gb).ash, at) { return false }
+        let t: usize = (*at).tile as usize
+        let total: usize = ((*at).cols as usize) * ((*at).rows as usize)
+        let buf: u64 = rt.heap_alloc(t * t * 4)
+        if buf == 0 { return false }
+        let pl: usize = (*gb).page_layers as usize
+        var g: usize = 0
+        while g < total {
+            if mc_atlas_shadow.shadow_tile_changed(&(*gb).ash, at, g) {
+                mc_atlas_shadow.shadow_tile_gather(&(*gb).ash, at, g, buf)
+                (*gb).atlas_tiles_sent = (*gb).atlas_tiles_sent + 1 as u64
+                let pg: usize = g / pl
+                var tex: u32 = (*gb).atlas_tex
+                if pg > 0 && pg <= 3 { tex = (*gb).atlas_x[pg - 1] }
+                if pg <= 3 && tex != 0 as u32 {
+                    gl33.gl_tex_array_sub_layer(&(*gb).g, tex, (g % pl) as i32, (*at).tile, (*at).tile, buf)
+                }
+            }
+            g = g + 1
+        }
+        rt.heap_free(buf, t * t * 4)
+        return true
+    }
+}
+
+fn free_atlas_pages(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        if (*gb).atlas_tex != 0 as u32 {
+            gl33.gl_delete_tex(&(*gb).g, (*gb).atlas_tex)
+            (*gb).atlas_tex = 0 as u32
+        }
+        var i: usize = 0
+        while i < 3 {
+            if (*gb).atlas_x[i] != 0 as u32 {
+                gl33.gl_delete_tex(&(*gb).g, (*gb).atlas_x[i])
+                (*gb).atlas_x[i] = 0 as u32
+            }
+            i = i + 1
+        }
+        (*gb).n_apages = 0
+    }
+}
