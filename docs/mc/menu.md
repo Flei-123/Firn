@@ -2,9 +2,16 @@
 
 - Shown by `startscreen_pick` when a vanilla pack is found (`MC_VANILLA != 0`, `MCPLAY_MENU != 0`); otherwise the old start form.
 - Assets are read at run time from the launcher jar (`MC_VANILLA_JAR`) and the asset index (`MC_VANILLA_ASSETS`, `MC_VANILLA_INDEX`; the panorama lives in the index). Nothing from Mojang is in the repo.
-- Screens: title, multiplayer list (add / edit / delete / direct / join / refresh), singleplayer and realms notices, options skeleton.
+- Screens: title, multiplayer list (add / edit / delete / direct / join / refresh), singleplayer (below), realms notice, options.
 - Server list rows show MOTD, online/max and latency from a status ping run on a 2-worker job pool (`lib/mc/mc_menu_ping.fi`, `mc_net.net_status_on`). Refresh and list edits re-ping once no ping is pending.
 - Window pixels go through `mc_present.rgba_to_bgrx` (the raster is RGBA, X11/DIB want BGRX).
+
+## Singleplayer
+
+- Worlds are folders in `saves/` next to `mcplay.cfg` (`MCPLAY_GAME_DIR` overrides), each with a vanilla `level.dat` and `icon.png`; vanilla worlds copied there are listed and opened.
+- "Create New World" also writes `firn_world.txt` + `firn_rules.nbt`: the integrated server (`lib/mc/server/sv_host`, in the client process) generates such a world itself and stores block changes in `firn_edits.bin`, not yet in region files.
+- World types other than Superflat need the generator data (`MCPLAY_WORLDGEN` or `worldgen/1.20.1`, extracted from the user's server jar).
+- Gate: `heavy bash tools/mc/menu/run_worlds.sh`.
 
 ## Gate
 

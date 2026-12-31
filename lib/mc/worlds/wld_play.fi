@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/worlds/wld_play.fi -- runs the integrated server (sv_host, in this process) on a world folder; stopping it saves the world.
+
+import std.rt
+import std.env
+import std.io
+import std.fs
+import mc.server.sv_host
+import mc.server.sv_state
+import mc.server.sv_gen
+import mc.worlds.wld_paths
+import mc.worlds.wld_info
+
+export { play_start, play_stop, worldgen_dir, worldgen_ready }
+
+const DEFAULT_VIEW: i32 = 8
+const MIN_VIEW: i32 = 2
+const MAX_VIEW: i32 = 32
+
+// The server keeps views of these texts for its whole life.
+static mut world_path: [u8; 1024] = [0 as u8; 1024]
+static mut gen_path: [u8; 1024] = [0 as u8; 1024]
+
+fn keep(dst: u64, cap: usize, s: str) -> str {
+    var n: usize = s.n
+    if n > cap { n = cap }
+    rt.mem_copy(dst, s.p as u64, n)
+    unsafe { return str { p: dst as *mut u8, n: n } }
+}
+
+// Where the world generator data extracted from the user's server jar is; "" when there is none.
+fn worldgen_dir() -> str {
+    if env.has("MCPLAY_WORLDGEN") { return env.get("MCPLAY_WORLDGEN") }
+    if fs.is_dir("worldgen/1.20.1/biome") { return "worldgen/1.20.1" }
+    if fs.is_dir("tools/mcgen/worldgen/1.20.1/biome") { return "tools/mcgen/worldgen/1.20.1" }
+    return ""
+}
+
+// False = only superflat worlds can be offered.
+fn worldgen_ready() -> bool {
+    let d: str = worldgen_dir()
+    return d.n > 0 && fs.is_dir(d)
+}
+
+fn view_distance() -> i32 {
+    var v: i32 = DEFAULT_VIEW
+    if env.has("MCPLAY_SP_VIEW") {
+        let s: str = env.get("MCPLAY_SP_VIEW")
+        v = 0
+        var i: usize = 0
+        while i < s.n && s.chars(i) >= 48 as u8 && s.chars(i) <= 57 as u8 {
+            v = v * 10 + (s.chars(i) - 48 as u8) as i32
+            i = i + 1
+        }
+    }
+    if v < MIN_VIEW { return MIN_VIEW }
+    if v > MAX_VIEW { return MAX_VIEW }
+    return v
+}
+
+fn config_for(w: *mut wld_info.WorldInfo) -> sv_state.Config {
+    unsafe {
+        var cfg: sv_state.Config = sv_state.config_default()
+        cfg.view = view_distance()
+        cfg.game_mode = (*w).mode
+        cfg.difficulty = (*w).difficulty
+        cfg.seed = (*w).seed
+        cfg.ops = ""
+        if (*w).cheats { cfg.ops = "*" }
+        if worldgen_ready() {
+            cfg.gen_dir = keep((&gen_path[0]) as u64, 1024, worldgen_dir())
+            cfg.gen_structures = !sv_gen.gen_structures_missing(cfg.gen_dir, "overworld")
+        }
+        return cfg
+    }
+}
+
+// Starts the server for saves/<folder> on a free loopback port; 0 = it could not start.
+fn play_start(h: *mut sv_host.Host, folder: str) -> i32 {
+    var root: rt.Buf = rt.buf_new()
+    var path: rt.Buf = rt.buf_new()
+    var port: i32 = 0
+    if wld_paths.worlds_dir(&root) {
+        wld_paths.join(&path, rt.buf_str(&root), folder)
+        var dir: str = ""
+        unsafe { dir = keep((&world_path[0]) as u64, 1024, rt.buf_str(&path)) }
+        let w: *mut wld_info.WorldInfo = wld_info.info_open(dir, folder)
+        if w != (0 as *mut wld_info.WorldInfo) {
+            wld_info.info_touch(dir)
+            let cfg: sv_state.Config = config_for(w)
+            if sv_host.host_start_cfg(h, 0 as u16, cfg, dir, sv_host.setup_none) { port = sv_host.host_port(h) as i32 }
+            wld_info.info_drop(w)
+        }
+    }
+    if port == 0 { io.eprint_line("mcplay: cannot start the integrated server for this world") }
+    rt.buf_free(&path)
+    rt.buf_free(&root)
+    return port
+}
+
+fn play_stop(h: *mut sv_host.Host) { sv_host.host_stop(h) }

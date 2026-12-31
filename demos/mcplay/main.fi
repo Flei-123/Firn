@@ -56,6 +56,7 @@ import std.rt
 import mc.client.cl_ctx
 import mc.client.cl_env
 import mc.client.cl_log
+import mc.client.cl_launch
 import mc.client.cl_session
 import mc.mc_menu_disc
 import mc.mc_session
@@ -64,6 +65,8 @@ import mc.mc_startscreen_run
 import mc.mc_supported_cli
 import mc.server.sv_host
 import mc.server.sv_single
+import mc.worlds.wld_play
+import mc.worlds.wld_paths
 
 // The audio thread (FIRN_AUDIO=device) needs the program's dispatcher.
 fn __thread_work(kind: u64, arg: u64) -> u64 {
@@ -71,6 +74,33 @@ fn __thread_work(kind: u64, arg: u64) -> u64 {
     if kind == jobs.WORKER_KIND { return jobs.worker_main(arg) }
     if kind == sv_host.SERVER_KIND { return sv_host.server_main(arg) }
     return 0
+}
+
+fn set_cstr(b: *mut rt.Buf, s: str) {
+    rt.buf_clear(b)
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+    rt.buf_push(b, 0 as u8)
+}
+
+// Starts the integrated server for `world` and points the session at it.
+fn enter_world(host: *mut sv_host.Host, world: *mut rt.Buf, ln: *mut cl_launch.Launch, s_host: *mut rt.Buf, s_name: *mut rt.Buf, s_port: *mut i32, s_proto: *mut i32) -> bool {
+    let port: i32 = wld_play.play_start(host, rt.buf_str(world))
+    if port == 0 { return false }
+    set_cstr(s_host, "127.0.0.1")
+    if rt.buf_len(s_name) <= 1 { set_cstr(s_name, "Player") }
+    unsafe {
+        *s_port = port
+        *s_proto = 763
+    }
+    var root: rt.Buf = rt.buf_new()
+    var dir: rt.Buf = rt.buf_new()
+    if wld_paths.worlds_dir(&root) {
+        wld_paths.join(&dir, rt.buf_str(&root), rt.buf_str(world))
+        unsafe { wld_paths.join(&(*ln).icon_path, rt.buf_str(&dir), "icon.png") }
+    }
+    rt.buf_free(&dir)
+    rt.buf_free(&root)
+    return true
 }
 
 #[allow_escape]
@@ -129,20 +159,23 @@ fn main(start: u64) -> i32 {
         return 0
     }
     let menu_loop: bool = argc == 1 && (!have_sess || s_form > 0)
-    var ln: cl_session.Launch = cl_session.Launch { host: 0 as u64, name: 0 as u64, port: 0, proto: 0 - 1, view: 0 - 1, tok: s_tok, uuid: s_uuid, end_kind: cl_ctx.END_QUIT, end_text: rt.buf_new() }
+    var ln: cl_launch.Launch = cl_launch.Launch { host: 0 as u64, name: 0 as u64, port: 0, proto: 0 - 1, view: 0 - 1, tok: s_tok, uuid: s_uuid, end_kind: cl_ctx.END_QUIT, end_text: rt.buf_new(), icon_path: rt.buf_new() }
     var notice: mc_menu_disc.Notice = mc_menu_disc.notice_new()
     let keep_proto: i32 = s_proto
     let keep_view: i32 = s_view
     var round: i32 = 0
     var rc: i32 = 0
+    var world: rt.Buf = rt.buf_new() // folder of the single player world picked in the menu
     var again: bool = true
     while again {
         again = false
+        rt.buf_clear(&world)
+        rt.buf_clear(&ln.icon_path)
         ln.end_kind = cl_ctx.END_QUIT
         rt.buf_clear(&ln.end_text)
         var ready: bool = true
         if menu_loop {
-            let pick: i32 = mc_startscreen_run.startscreen_pick(&s_host, &s_name, &s_port, &s_proto, &s_view, &notice, round == 0)
+            let pick: i32 = mc_startscreen_run.startscreen_pick(&s_host, &s_name, &s_port, &s_proto, &s_view, &notice, round == 0, &world)
             if pick == mc_startscreen_run.PICK_CANCELLED {
                 rc = 0
                 ready = false
@@ -156,14 +189,24 @@ fn main(start: u64) -> i32 {
                 have_sess = true
             }
         }
+        if ready && rt.buf_len(&world) > 0 {
+            if !enter_world(&sp_host, &world, &ln, &s_host, &s_name, &s_port, &s_proto) {
+                ready = false
+                again = true
+                mc_menu_disc.notice_clear(&notice)
+                let why: str = "Could not open the world"
+                unsafe { mc_menu_disc.notice_set(&notice, mc_menu_disc.NOTICE_FAILED, why.p as u64, why.n) }
+            }
+        }
         if ready && !have_sess && argc < 4 {
             io.eprint_line("usage: mcplay <host> <port> <name>   (or MCPLAY_SESSION_FILE=<file>|-; options: environment, see the header of demos/mcplay/main.fi)")
             rc = 2
             ready = false
         }
         if ready {
-            rc = cl_session.launch_fill(&ln, start, argc, &s_host, &s_name, s_port, s_proto, s_view)
+            rc = cl_launch.launch_fill(&ln, start, argc, &s_host, &s_name, s_port, s_proto, s_view)
             if rc == 0 { rc = cl_session.run_session(start, &ln) }
+            if rt.buf_len(&world) > 0 { wld_play.play_stop(&sp_host) } // saves the world before the menu lists it again
             round = round + 1
             if menu_loop && ln.end_kind != cl_ctx.END_QUIT {
                 mc_menu_disc.notice_clear(&notice)
@@ -190,6 +233,8 @@ fn main(start: u64) -> i32 {
     rt.buf_free(&ln.end_text)
     rt.buf_free(&s_host)
     rt.buf_free(&s_name)
+    rt.buf_free(&world)
+    rt.buf_free(&ln.icon_path)
     mc_menu_disc.notice_free(&notice)
     return rc
 }

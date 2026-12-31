@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/worlds/wld_store.fi -- the world folders: list (newest first), create, delete, back up.
+
+import std.rt
+import std.vec
+import std.fs
+import std.fsx
+import std.dir
+import std.time
+import mc.worlds.wld_paths
+import mc.worlds.wld_info
+import mc.worlds.wld_spec
+import mc.worlds.wld_leveldat
+
+export { WorldList, list_new, list_load, list_free, list_len, list_at, store_create, store_delete, store_backup, folder_ok }
+
+const NAME_LIMIT: usize = 32
+
+struct WorldList {
+    items: vec.Vec[u64], // boxed wld_info.WorldInfo
+}
+
+fn list_new() -> WorldList { return WorldList { items: vec.vec_new[u64]() } }
+
+fn list_len(l: *mut WorldList) -> i32 {
+    unsafe { return vec.vec_len[u64](&(*l).items) as i32 }
+}
+
+fn list_at(l: *mut WorldList, i: i32) -> *mut wld_info.WorldInfo {
+    unsafe { return vec.vec_at[u64](&(*l).items, i as usize) as *mut wld_info.WorldInfo }
+}
+
+fn list_clear(l: *mut WorldList) {
+    var i: i32 = 0
+    while i < list_len(l) {
+        wld_info.info_drop(list_at(l, i))
+        i = i + 1
+    }
+    unsafe { vec.vec_free[u64](&(*l).items) }
+    unsafe { (*l).items = vec.vec_new[u64]() }
+}
+
+fn list_free(l: *mut WorldList) {
+    list_clear(l)
+    unsafe { vec.vec_free[u64](&(*l).items) }
+}
+
+fn add_world(l: *mut WorldList, root: str, folder: str) {
+    var path: rt.Buf = rt.buf_new()
+    wld_paths.join(&path, root, folder)
+    let w: *mut wld_info.WorldInfo = wld_info.info_open(rt.buf_str(&path), folder)
+    if w != (0 as *mut wld_info.WorldInfo) {
+        wld_info.info_load_icon(rt.buf_str(&path), w)
+        unsafe { vec.vec_push[u64](&(*l).items, w as u64) }
+    }
+    rt.buf_free(&path)
+}
+
+fn sort_newest_first(l: *mut WorldList) {
+    unsafe {
+        let base: u64 = vec.vec_ptr[u64](&(*l).items)
+        var i: i32 = 1
+        while i < list_len(l) {
+            var k: i32 = i
+            while k > 0 && (*list_at(l, k)).last_played > (*list_at(l, k - 1)).last_played {
+                let a: u64 = rt.ld64(base, k as usize)
+                rt.st64(base, k as usize, rt.ld64(base, (k - 1) as usize))
+                rt.st64(base, (k - 1) as usize, a)
+                k = k - 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// add_world copies the entry name before the directory is read further.
+#[allow_escape]
+fn list_load(l: *mut WorldList) {
+    list_clear(l)
+    var root: rt.Buf = rt.buf_new()
+    if wld_paths.worlds_dir(&root) {
+        var d: dir.Dir = dir.open(rt.buf_str(&root))
+        while dir.next(&d) {
+            if d.kind == dir.KIND_DIR { add_world(l, rt.buf_str(&root), d.name) }
+        }
+        dir.close(&d)
+    }
+    rt.buf_free(&root)
+    sort_newest_first(l)
+}
+
+// A folder name as it may be used below saves/: no separators, not "." or "..".
+fn folder_ok(folder: str) -> bool {
+    if folder.n == 0 || folder.chars(0) == 46 as u8 { return false }
+    var i: usize = 0
+    while i < folder.n {
+        let c: u8 = folder.chars(i)
+        if c == 47 as u8 || c == 92 as u8 || c < 32 as u8 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn safe_char(c: u8) -> u8 {
+    // the characters Windows rejects in file names (vanilla FileUtil.sanitizeName replaces them with '_')
+    if c < 32 as u8 || c == 47 as u8 || c == 92 as u8 || c == 58 as u8 || c == 42 as u8 || c == 63 as u8 || c == 34 as u8 || c == 60 as u8 || c == 62 as u8 || c == 124 as u8 || c == 46 as u8 { return 95 as u8 }
+    return c
+}
+
+// The first of "name", "name (1)", ... that does not exist yet.
+fn free_folder(root: str, name: str, folder: *mut rt.Buf, path: *mut rt.Buf) {
+    var base: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < name.n && i < NAME_LIMIT {
+        rt.buf_push(&base, safe_char(name.chars(i)))
+        i = i + 1
+    }
+    if rt.buf_len(&base) == 0 { unsafe { rt.buf_push_bytes(&base, "World".p as u64, 5) } }
+    var n: i32 = 0
+    while true {
+        rt.buf_clear(folder)
+        unsafe { rt.buf_push_bytes(folder, rt.buf_ptr(&base), rt.buf_len(&base)) }
+        if n > 0 {
+            unsafe { rt.buf_push_bytes(folder, " (".p as u64, 2) }
+            rt.buf_push_dec_i64(folder, n as i64)
+            rt.buf_push(folder, 41 as u8)
+        }
+        wld_paths.join(path, root, rt.buf_str(folder))
+        if !fs.exists(rt.buf_str(path)) { break }
+        n = n + 1
+    }
+    rt.buf_free(&base)
+}
+
+// firn_world.txt ("seed\nlevel-type\n") makes the integrated server generate this world itself (sv_gen_world).
+fn write_firn_meta(dir_path: str, seed: i64, kind: i32) -> bool {
+    var meta: rt.Buf = rt.buf_new()
+    rt.buf_push_dec_i64(&meta, seed)
+    rt.buf_push(&meta, 10 as u8)
+    let lt: str = wld_spec.type_level_type(kind)
+    unsafe { rt.buf_push_bytes(&meta, lt.p as u64, lt.n) }
+    rt.buf_push(&meta, 10 as u8)
+    var path: rt.Buf = rt.buf_new()
+    wld_paths.join(&path, dir_path, "firn_world.txt")
+    let n: usize = fs.write_file(rt.buf_str(&path), rt.buf_ptr(&meta), rt.buf_len(&meta)) catch 0
+    rt.buf_free(&path)
+    rt.buf_free(&meta)
+    return n > 0
+}
+
+// Writes the new world folder; `folder` receives its name.
+fn store_create(spec: *mut wld_spec.WorldSpec, folder: *mut rt.Buf) -> bool {
+    var root: rt.Buf = rt.buf_new()
+    if !wld_paths.worlds_dir(&root) { return false }
+    var path: rt.Buf = rt.buf_new()
+    unsafe {
+        if rt.buf_len(&(*spec).name) == 0 { rt.buf_push_bytes(&(*spec).name, "New World".p as u64, 9) }
+        free_folder(rt.buf_str(&root), rt.buf_str(&(*spec).name), folder, &path)
+    }
+    var ok: bool = fs.mkdir_all(rt.buf_str(&path)) catch false
+    let seed: i64 = wld_spec.spec_seed(spec)
+    if ok {
+        var dat: rt.Buf = rt.buf_new()
+        wld_paths.join(&dat, rt.buf_str(&path), "level.dat")
+        ok = wld_leveldat.leveldat_write(rt.buf_str(&dat), spec, seed)
+        rt.buf_free(&dat)
+    }
+    unsafe {
+        if ok { ok = write_firn_meta(rt.buf_str(&path), seed, (*spec).kind) }
+        if ok { ok = wld_leveldat.rules_file_write(rt.buf_str(&path), (*spec).rules) }
+    }
+    rt.buf_free(&path)
+    rt.buf_free(&root)
+    return ok
+}
+
+fn store_delete(folder: str) -> bool {
+    if !folder_ok(folder) { return false }
+    var root: rt.Buf = rt.buf_new()
+    var path: rt.Buf = rt.buf_new()
+    var ok: bool = wld_paths.worlds_dir(&root)
+    if ok {
+        wld_paths.join(&path, rt.buf_str(&root), folder)
+        ok = fs.remove_tree(rt.buf_str(&path)) catch false
+    }
+    rt.buf_free(&path)
+    rt.buf_free(&root)
+    return ok
+}
+
+fn two_digits(b: *mut rt.Buf, v: u32) {
+    if v < 10 as u32 { rt.buf_push(b, 48 as u8) }
+    rt.buf_push_dec_u64(b, v as u64)
+}
+
+// "2026-12-31_19-07-04_<folder>", the vanilla backup naming.
+fn backup_name(out: *mut rt.Buf, folder: str) {
+    let t: time.DateTime = time.local_from_unix(time.now_unix_ms()) catch time.civil_from_unix(time.now_unix_ms())
+    rt.buf_push_dec_i64(out, t.year as i64)
+    rt.buf_push(out, 45 as u8)
+    two_digits(out, t.month)
+    rt.buf_push(out, 45 as u8)
+    two_digits(out, t.day)
+    rt.buf_push(out, 95 as u8)
+    two_digits(out, t.hour)
+    rt.buf_push(out, 45 as u8)
+    two_digits(out, t.minute)
+    rt.buf_push(out, 45 as u8)
+    two_digits(out, t.second)
+    rt.buf_push(out, 95 as u8)
+    unsafe { rt.buf_push_bytes(out, folder.p as u64, folder.n) }
+}
+
+// Copies the world folder to backups/<time>_<folder>.
+fn store_backup(folder: str) -> bool {
+    if !folder_ok(folder) { return false }
+    var root: rt.Buf = rt.buf_new()
+    var backups: rt.Buf = rt.buf_new()
+    var from: rt.Buf = rt.buf_new()
+    var to: rt.Buf = rt.buf_new()
+    var name: rt.Buf = rt.buf_new()
+    var ok: bool = wld_paths.worlds_dir(&root) && wld_paths.backups_dir(&backups)
+    if ok {
+        backup_name(&name, folder)
+        wld_paths.join(&from, rt.buf_str(&root), folder)
+        wld_paths.join(&to, rt.buf_str(&backups), rt.buf_str(&name))
+        ok = fs.mkdir_all(rt.buf_str(&backups)) catch false
+    }
+    if ok {
+        let n: usize = fsx.copy_tree(rt.buf_str(&from), rt.buf_str(&to), "") catch 0
+        ok = n > 0
+    }
+    rt.buf_free(&name)
+    rt.buf_free(&to)
+    rt.buf_free(&from)
+    rt.buf_free(&backups)
+    rt.buf_free(&root)
+    return ok
+}
