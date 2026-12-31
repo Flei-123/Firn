@@ -6,6 +6,11 @@ cap = re-prioritisation, FIFO) -> workers mesh with a per-thread mesher slot (CA
 uploads within `upload_budget_us` -> draw. Neighbour wait (`nbr_wait` frames), uniform air / enclosed solid sections need no job,
 `stream_drop_far` unloads far columns, `stream_flush` = synchronous loading screen. Contract: `stream_chunk_loaded` after every world_put.
 
+## Draw set (r301)
+`lib/mc/mc_stream_draw.fi` keeps one record per drawable section (only sections with a mesh, front to back) and the two
+draw lists (opaque, translucent). Records are collected again when the reachable set or a mesh changes; the lists are
+rewritten when a visibility bit flips. A standing camera costs no rebuild.
+
 ## Decisions
 - `setback` is OFF by default: the set-back rule of the BFS is a heuristic; in tests/2773 one of 12 random poses lost a visible section with it
   (image differs), without it all images are byte identical to the unculled reference. `s.setback = true` re-enables it (a bit more culling).
