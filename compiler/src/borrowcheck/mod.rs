@@ -5,6 +5,7 @@ mod handles;
 mod flow;
 mod invalidate;
 mod path;
+mod raw_storage;
 mod refaddr;
 mod report;
 mod scope;

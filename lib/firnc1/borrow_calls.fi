@@ -16,9 +16,10 @@ import borrow_messages
 import borrow_summary
 import borrow_cx
 import borrow_handles
+import borrow_raw
 import types
 
-export { call_result, call, ends_of }
+export { call_result, call, ends_of, follow_path }
 
 const NOTHING: u32 = 4294967295
 // records of the places a call ends: path, cause
@@ -49,7 +50,8 @@ fn reached_by(x: *mut borrow_cx.Cx, a: u32, st: *mut Vec[u64], paths: *mut Vec[u
     unsafe {
         let b: *mut ast.Tree = borrow_cx.cx_tree(x)
         let k: u32 = ast.e_kind(b, a)
-        if k == ast.E_AS {
+        // A pointer made of a number reaches the storage, not the number.
+        if k == ast.E_AS && !borrow_raw.points_into_storage(x, a) {
             reached_by(x, ast.e_a(b, a), st, paths)
             return
         }
@@ -60,12 +62,20 @@ fn reached_by(x: *mut borrow_cx.Cx, a: u32, st: *mut Vec[u64], paths: *mut Vec[u
         } else if !borrow_types.is_pointer_expr(x, a) {
             place = borrow_state.element_path(&(*x).c, a)
         }
-        if place != NOTHING {
+        if place != NOTHING && borrowed {
+            follow(x, place, st, paths, MAX_HOPS)
+        } else if place != NOTHING {
+            // A value that holds a reference is not that reference.
             vec_push[u32](paths, borrow_views.owner_of(x, place, st))
         } else if borrowed || borrow_types.is_pointer_expr(x, a) {
             borrow_views.pointees(x, a, st, paths)
         }
     }
+}
+
+// Appends the objects that `path` leads to through the references along it.
+fn follow_path(x: *mut borrow_cx.Cx, path: u32, st: *mut Vec[u64], out: *mut Vec[u32]) {
+    follow(x, path, st, out, MAX_HOPS)
 }
 
 fn extend_paths(x: *mut borrow_cx.Cx, paths: *mut Vec[u32], owner: u32, cut: usize) {
@@ -101,9 +111,22 @@ fn instantiate(x: *mut borrow_cx.Cx, o: *mut borrow_state.Origin, e: u32, st: *m
             temporary_argument(x, a, (*o).target, ast.expr_pos(borrow_cx.cx_tree(x), e), st, out)
         } else {
             extend_paths(x, &reached, (*o).owner, cut)
-            through_argument(x, (*o).target, &reached, ast.expr_pos(borrow_cx.cx_tree(x), e), st, out)
+            let take: u64 = ast.expr_pos(borrow_cx.cx_tree(x), e)
+            if borrow_state.is_element_path(&(*x).c, (*o).owner) && (*o).target != borrow_state.T_BUFFER {
+                through_storage(x, (*o).target, &reached, take, st, out)
+            } else {
+                through_argument(x, (*o).target, &reached, take, st, out)
+            }
         }
         vec_free[u32](&reached)
+    }
+}
+
+// Container storage holds the values; a reference into it also sees them.
+fn through_storage(x: *mut borrow_cx.Cx, target: u32, reached: *mut Vec[u32], take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    borrow_raw.stored_in(x, reached, take, st, out)
+    if target == borrow_state.T_PLACE {
+        through_argument(x, target, reached, take, st, out)
     }
 }
 

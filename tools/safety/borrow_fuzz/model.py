@@ -15,6 +15,10 @@ READS = {
     "reader": "{n}()",
     "nested": "{n}.inner.s[0] as u32",
     "boxlist": "{n}[0].s[0] as u32",
+    "strmap": "{n}.get(1)[0] as u32",
+    "strset": "{n}.to_vec()[0][0] as u32",
+    "strdeque": "head_d(&{n})[0] as u32",
+    "strarc": "{n}.get()[0] as u32",
 }
 
 
@@ -64,7 +68,7 @@ class Scope:
     def assign(self, target, source):
         """`target` now (also) looks where `source` looks."""
         t, s = self.views[target], self.views[source]
-        straight = t.depth == self.depth and t.kind not in ("strlist", "reflist")
+        straight = t.depth == self.depth and t.kind not in ("strlist", "reflist", "strmap", "strset", "strdeque")
         t.origins = set(s.origins) if straight else t.origins | s.origins
         t.stale = s.stale if straight else t.stale or s.stale
 

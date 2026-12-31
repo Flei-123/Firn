@@ -34,6 +34,12 @@ impl Summary {
         out.bytes
     }
 
+    /// `bits_put(p, v)` copies octets, so its body shows no store of `v` in `*p`.
+    fn raw_put(at: Span) -> Summary {
+        let value = Origin::new("#1".to_string(), Target::Value, at);
+        Summary { result: Vec::new(), stores: vec![("#0".to_string(), value)] }
+    }
+
     /// What the last full check found out about a function that is left out here.
     fn stored(f: &FnDecl) -> Summary {
         let fact = recheck::fact(Topic::Views, &f.name);
@@ -51,6 +57,8 @@ pub(super) struct Frame {
     pub params: Vec<String>,
     /// Which parameters are pointers: what is stored behind them stays.
     pub pointer: Vec<bool>,
+    /// Container storage reached through pointers made of numbers (raw_storage.rs).
+    pub raw: Vec<String>,
     /// What holds where `break` and where `continue` leave the loop body.
     pub breaks: State,
     pub continues: State,
@@ -106,6 +114,7 @@ impl Flow<'_> {
         self.memo.insert(name.to_string(), Rc::new(Summary::default()));
         let found = match self.funcs.get(name) {
             Some(&f) if f.passed() => Rc::new(Summary::stored(f)),
+            Some(&f) if crate::moveonly::puts_bits(name) => Rc::new(Summary::raw_put(f.span)),
             Some(&f) if !crate::escape::has_allow_escape(f) => Rc::new(self.analyze(f)),
             _ => return Rc::new(Summary::default()),
         };
@@ -116,7 +125,9 @@ impl Flow<'_> {
 
     fn analyze(&mut self, f: &FnDecl) -> Summary {
         let outer = std::mem::take(&mut self.frame);
-        let types: Vec<_> = self.ty.fns.get(&f.name).map(|s| s.params.clone()).unwrap_or_default();
+        let sig = self.ty.fns.get(&f.name);
+        let types: Vec<_> = sig.map(|s| s.params.clone()).unwrap_or_default();
+        self.frame.raw = sig.map(|s| self.ty.raw_roots(&types, &s.ret)).unwrap_or_default();
         let mut st = State::default();
         for (i, p) in f.params.iter().enumerate() {
             let ty = types.get(i);

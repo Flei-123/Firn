@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MPL-2.0
+// Generic containers that keep their values in raw memory (`Map`, `Set`, `Arc`,
+// `Deque`, ...). No field type shows what they hold, so two rules stand in: a
+// generic instance holds what its type arguments can hold, and a pointer that
+// such a container's code makes out of a number points into its storage. Twin
+// of compiler/src/borrowcheck/raw_storage.rs.
+
+import vec
+import ast
+import types
+import sema
+import borrow_state
+import borrow_types
+import borrow_cx
+import borrow_views
+import borrow_calls
+
+export { seed_roots, points_into_storage, cast_origins, stored_in, handle_origins }
+
+// The storage a function body can reach through pointers made of numbers: that
+// of its container parameters and of a container it returns. A value whose type
+// is an element of one of these (`Arc[Vec[str]].new(v)`) is content, not storage.
+fn seed_roots(x: *mut borrow_cx.Cx, fi: u32) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let tt: *mut types.Types = borrow_cx.cx_types(x)
+        let count: u32 = ast.fn_plen(b, fi as usize)
+        let ret: u32 = types.ret_ty_the_func(tt, fi as usize)
+        var elements: Vec[u32] = vec_new[u32]()
+        var k: u32 = 0
+        while k < count {
+            element_types(x, types.param_ty_resolved(tt, fi as usize, k), &elements)
+            k = k + 1
+        }
+        element_types(x, ret, &elements)
+        k = 0
+        while k < count {
+            let t: u32 = types.param_ty_resolved(tt, fi as usize, k)
+            if is_view_container(x, t) && !is_element(x, &elements, t) {
+                add_root(x, borrow_state.parameter_owner(&(*x).c, k))
+            }
+            k = k + 1
+        }
+        if is_view_container(x, ret) && !is_element(x, &elements, ret) {
+            // The storage of a container that the function is still building.
+            var fresh: [u8; 4] = "@raw"
+            add_root(x, borrow_state.path_name(&(*x).c, (&fresh[0]) as u64, 4))
+        }
+        vec_free[u32](&elements)
+    }
+}
+
+fn add_root(x: *mut borrow_cx.Cx, owner: u32) {
+    unsafe { vec_push[u32](&(*(*x).frame).raw, borrow_state.path_element(&(*x).c, owner)) }
+}
+
+// The struct behind `t`, through one pointer; `borrow_state.NOTHING` otherwise.
+fn struct_behind(x: *mut borrow_cx.Cx, t0: u32) -> u32 {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    var t: u32 = t0
+    if types.ty_kind(tt, t) == types.K_PTR {
+        t = types.ty_a(tt, t)
+    }
+    if types.ty_kind(tt, t) != types.K_STRUCT {
+        return borrow_state.NOTHING
+    }
+    return t
+}
+
+fn element_types(x: *mut borrow_cx.Cx, t0: u32, out: *mut Vec[u32]) {
+    if !is_view_container(x, t0) {
+        return
+    }
+    sema.sema_type_args(borrow_cx.cx_sem(x), struct_behind(x, t0), out)
+}
+
+// Is `t` itself (not a pointer to it) one of `elements`? One struct may have
+// several type ids, so structs are compared by their number.
+fn is_element(x: *mut borrow_cx.Cx, elements: *mut Vec[u32], t: u32) -> bool {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    if types.ty_kind(tt, t) != types.K_STRUCT {
+        return false
+    }
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](elements) {
+            let e: u32 = vec_at[u32](elements, i)
+            if types.ty_kind(tt, e) == types.K_STRUCT && types.ty_a(tt, e) == types.ty_a(tt, t) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// A generic instance, or a pointer to one, that can hold safe views.
+fn is_view_container(x: *mut borrow_cx.Cx, t0: u32) -> bool {
+    let t: u32 = struct_behind(x, t0)
+    return t != borrow_state.NOTHING && borrow_types.args_hold_safe_view(x, t, 0)
+}
+
+// `address as *mut T`, with `address` a number, inside a container's function.
+fn points_into_storage(x: *mut borrow_cx.Cx, cast: u32) -> bool {
+    unsafe {
+        if vec_len[u32](&(*(*x).frame).raw) == 0 {
+            return false
+        }
+        let tt: *mut types.Types = borrow_cx.cx_types(x)
+        let to: u32 = borrow_types.expr_ty(x, cast)
+        if !types.is_ptr(tt, to) || types.is_reference(tt, to) {
+            return false
+        }
+        let from: u32 = types.ty_kind(tt, borrow_types.expr_ty(x, ast.e_a(borrow_cx.cx_tree(x), cast)))
+        return from == types.K_U64 || from == types.K_USIZE || from == types.K_I64 || from == types.K_ISIZE
+    }
+}
+
+// Adds the container storage to `out` if the cast makes a pointer of a number.
+fn cast_origins(x: *mut borrow_cx.Cx, cast: u32, out: *mut Vec[u64]) {
+    unsafe {
+        if !points_into_storage(x, cast) {
+            return
+        }
+        let raw: *mut Vec[u32] = &(*(*x).frame).raw
+        var i: usize = 0
+        while i < vec_len[u32](raw) {
+            borrow_views.add_origin(out, vec_at[u32](raw, i), borrow_state.T_PLACE, ast.expr_pos(borrow_cx.cx_tree(x), cast))
+            i = i + 1
+        }
+    }
+}
+
+// What container storage at `paths` holds. The holder may be a value that only
+// refers to the container (an iterator): then look in its storage.
+fn stored_in(x: *mut borrow_cx.Cx, paths: *mut Vec[u32], take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    var all: Vec[u32] = vec_new[u32]()
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](paths) {
+            let p: u32 = vec_at[u32](paths, i)
+            vec_push[u32](&all, p)
+            // A field of the holder may itself point somewhere else (`it.map`).
+            borrow_calls.follow_path(x, p, st, &all)
+            i = i + 1
+        }
+    }
+    var found: Vec[u64] = vec_new[u64]()
+    borrow_views.contents(x, &all, take, st, &found)
+    borrow_state.state_unite(out, &found)
+    var referred: Vec[u32] = vec_new[u32]()
+    referred_storage(x, &found, &referred)
+    borrow_views.contents(x, &referred, take, st, out)
+    vec_free[u32](&referred)
+    vec_free[u64](&found)
+    vec_free[u32](&all)
+}
+
+fn referred_storage(x: *mut borrow_cx.Cx, found: *mut Vec[u64], paths: *mut Vec[u32]) {
+    unsafe {
+        var i: usize = 0
+        while i < borrow_state.state_count(found) {
+            let o: borrow_state.Origin = borrow_state.state_origin(found, i)
+            if o.target == borrow_state.T_PLACE {
+                vec_push[u32](paths, borrow_state.path_element(&(*x).c, o.owner))
+            }
+            i = i + 1
+        }
+    }
+}
+
+// A handle built from raw words holds what the storage behind it holds.
+fn handle_origins(x: *mut borrow_cx.Cx, lit: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let raw: *mut Vec[u32] = &(*(*x).frame).raw
+        if vec_len[u32](raw) == 0 || !is_view_container(x, borrow_types.expr_ty(x, lit)) {
+            return
+        }
+        borrow_views.contents(x, raw, ast.expr_pos(borrow_cx.cx_tree(x), lit), st, out)
+    }
+}
