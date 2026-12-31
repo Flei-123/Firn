@@ -23,7 +23,7 @@ struct_block_oracle
 read -r CX CZ <<<"$VILLAGE_AT"
 TARGETS=""
 for x in $(seq $((CX - 2)) $((CX + 2))); do for z in $(seq $((CZ - 2)) $((CZ + 2))); do TARGETS="$TARGETS $SEED:$x:$z"; done; done
-"$W/village_probe" "$W/data" full $TARGETS >"$W/probe.txt" || { echo "  FAIL  village_probe"; head -5 "$W/probe.txt"; exit 1; }
+"$W/village_probe" "$W/data" full overworld $TARGETS >"$W/probe.txt" || { echo "  FAIL  village_probe"; head -5 "$W/probe.txt"; exit 1; }
 
 # blocks_match <client json> <report>: the delivered block states against the vanilla generator.
 blocks_match() {

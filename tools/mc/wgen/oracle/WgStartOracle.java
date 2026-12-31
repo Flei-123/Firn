@@ -13,24 +13,25 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement;
 
 /**
- * usage: WgStartOracle &lt;out&gt; &lt;range&gt; &lt;pieces 0|1&gt; &lt;seed&gt;... -- runs ChunkGenerator.createStructures
+ * usage: WgStartOracle &lt;out&gt; &lt;dim&gt; &lt;range&gt; &lt;pieces 0|1&gt; &lt;seed&gt;... -- runs ChunkGenerator.createStructures
  * and prints the starts of the listed structures in the line format of start_probe.fi.
  */
 public class WgStartOracle {
     // Firn prints in structure set order (the set names sorted), so this list follows it.
     static final List<String> NAMES = List.of(
-            "buried_treasure", "desert_pyramid", "igloo", "jungle_pyramid", "mineshaft", "mineshaft_mesa", "ocean_ruin_cold", "ocean_ruin_warm",
+            "buried_treasure", "desert_pyramid", "end_city", "igloo", "jungle_pyramid", "mineshaft", "mineshaft_mesa", "bastion_remnant",
+            "nether_fossil", "ocean_ruin_cold", "ocean_ruin_warm",
             "pillager_outpost", "ruined_portal", "ruined_portal_desert", "ruined_portal_jungle", "ruined_portal_mountain",
-            "ruined_portal_ocean", "ruined_portal_swamp", "shipwreck", "shipwreck_beached", "stronghold", "swamp_hut",
+            "ruined_portal_nether", "ruined_portal_ocean", "ruined_portal_swamp", "shipwreck", "shipwreck_beached", "stronghold", "swamp_hut",
             "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
 
     public static void main(String[] args) throws Exception {
         PrintStream out = new PrintStream(args[0]);
-        WgVanilla vanilla = new WgVanilla();
-        int range = Integer.parseInt(args[1]);
-        boolean pieces = args[2].equals("1");
+        WgVanilla vanilla = new WgVanilla(args[1]);
+        int range = Integer.parseInt(args[2]);
+        boolean pieces = args[3].equals("1");
         var structures = vanilla.access.registryOrThrow(Registries.STRUCTURE);
-        for (int a = 3; a < args.length; a++) {
+        for (int a = 4; a < args.length; a++) {
             long seed = Long.parseLong(args[a]);
             var random = vanilla.randomState(seed);
             var state = vanilla.structureState(random, seed);

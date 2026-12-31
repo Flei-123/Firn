@@ -28,18 +28,25 @@ import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists;
+import net.minecraft.world.level.biome.TheEndBiomeSource;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.storage.LevelStorageSource;
 
-/** The vanilla 1.20.1 overworld as the server builds it: registries loaded from the data pack, tags bound. */
+/** One vanilla 1.20.1 dimension as the server builds it: registries loaded from the data pack, tags bound. */
 public final class WgVanilla {
     public final RegistryAccess.Frozen access;
     public final NoiseBasedChunkGenerator generator;
     public final StructureTemplateManager templates;
-    public final LevelHeightAccessor height = LevelHeightAccessor.create(-64, 384);
+    public final LevelHeightAccessor height;
 
     public WgVanilla() throws Exception {
+        this("overworld");
+    }
+
+    /** dim is "overworld", "nether" or "end". */
+    public WgVanilla(String dim) throws Exception {
+        height = dim.equals("overworld") ? LevelHeightAccessor.create(-64, 384) : LevelHeightAccessor.create(0, 256);
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         var source = ServerPacksSource.class.getDeclaredMethod("createVanillaPackSource");
@@ -53,10 +60,17 @@ public final class WgVanilla {
         bindTags(BuiltInRegistries.BLOCK, resources);
         // Structures test fluids by tag (ocean ruins sink through water).
         bindTags(BuiltInRegistries.FLUID, resources);
-        var settings = access.registryOrThrow(Registries.NOISE_SETTINGS).getHolderOrThrow(NoiseGeneratorSettings.OVERWORLD);
-        var preset = access.registryOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
-                .getHolderOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD);
-        generator = new NoiseBasedChunkGenerator(MultiNoiseBiomeSource.createFromPreset(preset), settings);
+        var noise = access.registryOrThrow(Registries.NOISE_SETTINGS);
+        if (dim.equals("end")) {
+            generator = new NoiseBasedChunkGenerator(TheEndBiomeSource.create(access.lookupOrThrow(Registries.BIOME)),
+                    noise.getHolderOrThrow(NoiseGeneratorSettings.END));
+        } else {
+            boolean nether = dim.equals("nether");
+            var preset = access.registryOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST).getHolderOrThrow(
+                    nether ? MultiNoiseBiomeSourceParameterLists.NETHER : MultiNoiseBiomeSourceParameterLists.OVERWORLD);
+            generator = new NoiseBasedChunkGenerator(MultiNoiseBiomeSource.createFromPreset(preset),
+                    noise.getHolderOrThrow(nether ? NoiseGeneratorSettings.NETHER : NoiseGeneratorSettings.OVERWORLD));
+        }
         var storage = LevelStorageSource.createDefault(Files.createTempDirectory("wgstorage")).createAccess("w");
         templates = new StructureTemplateManager(resources, storage, DataFixers.getDataFixer(), BuiltInRegistries.BLOCK.asLookup());
     }

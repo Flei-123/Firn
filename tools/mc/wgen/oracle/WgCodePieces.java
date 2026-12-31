@@ -1,5 +1,10 @@
 package net.minecraft.world.level.levelgen;
 
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.minecraft.world.level.levelgen.structure.TemplateStructurePiece;
+import net.minecraft.world.level.levelgen.structure.structures.EndCityPieces;
+import net.minecraft.world.level.block.Blocks;
 import java.lang.reflect.Field;
 import java.util.List;
 import net.minecraft.core.BlockPos;
@@ -69,6 +74,10 @@ final class WgCodePieces {
 
     /** The mobs a code piece puts into chunk `at`, in the dump's line format. */
     static void entities(StructurePiece piece, ChunkPos at, List<String> out) {
+        if (piece instanceof EndCityPieces.EndCityPiece city) {
+            markers(city, at, out);
+            return;
+        }
         if (!(piece instanceof SwampHutPiece hut)) return;
         BoundingBox box = hut.getBoundingBox();
         var facing = hut.getOrientation();
@@ -88,6 +97,27 @@ final class WgCodePieces {
         String place = (x * 1000L + 500) + " " + pos.getY() * 1000L + " " + (z * 1000L + 500) + " 0 ";
         out.add(place + "witch");
         out.add(place + "cat");
+    }
+
+    // Shulkers and the elytra frame of an end city stand where their data markers are.
+    private static void markers(EndCityPieces.EndCityPiece piece, ChunkPos at, List<String> out) {
+        try {
+            var template = TemplateStructurePiece.class.getDeclaredField("template");
+            var settings = TemplateStructurePiece.class.getDeclaredField("placeSettings");
+            template.setAccessible(true);
+            settings.setAccessible(true);
+            var found = ((StructureTemplate) template.get(piece)).filterBlocks(piece.templatePosition(),
+                    ((StructurePlaceSettings) settings.get(piece)).copy().setBoundingBox(null), Blocks.STRUCTURE_BLOCK);
+            for (var info : found) {
+                String mark = info.nbt() == null ? "" : info.nbt().getString("metadata");
+                BlockPos pos = info.pos();
+                String kind = mark.startsWith("Sentry") ? "shulker" : mark.startsWith("Elytra") ? "item_frame" : null;
+                if (kind == null || !new ChunkPos(pos).equals(at)) continue;
+                out.add((pos.getX() * 1000L + 500) + " " + pos.getY() * 1000L + " " + (pos.getZ() * 1000L + 500) + " 0 " + kind);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     // The stronghold piece classes are not visible from here.

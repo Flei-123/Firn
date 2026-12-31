@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/tp_endcity.fi -- EndCityPieces: the recursive tower, bridge and ship assembly.
+import std.rt
+import mc.gen.mg_random
+import mc.gen.wgdf_graph
+import mc.gen.structure.st_kinds
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_site
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_world
+import mc.gen.structure.tmpl.tp_endlist
+import mc.gen.structure.tmpl.tp_place
+
+export { endcity_load, endcity_start }
+
+const FOLDER: str = "end_city/"
+const MAX_DEPTH: i32 = 8
+const MIN_GROUND: i32 = 60
+const MAX_PARTS: usize = 2048
+// Vanilla marks the first piece of a bridge so the house built onto it may touch it.
+const BRIDGE_DEPTH: i32 = 0 - 1
+const GEN_HOUSE: i32 = 0
+const GEN_TOWER: i32 = 1
+const GEN_BRIDGE: i32 = 2
+const GEN_FAT_TOWER: i32 = 3
+
+struct Part {
+    name: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    rot: i32,
+    overwrite: bool,
+    depth: i32,
+    box: st_rot.Box,
+}
+
+// One growing list; a section's children are its tail, so dropping a rejected section is truncating.
+struct City {
+    site: *st_site.Site,
+    rng: *mut mg_random.Rng,
+    parts: u64,
+    n: usize,
+    ship: bool,
+    full: bool,
+}
+
+fn endcity_load(s: *st_site.Site) -> bool {
+    var i: i32 = 0
+    while i < tp_endlist.COUNT {
+        if template_of(s, i) < 0 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn template_of(s: *st_site.Site, name: i32) -> i32 {
+    unsafe { return tp_place.template_named((*s).lib, FOLDER, tp_place.word_at(tp_endlist.NAMES, name as usize)) }
+}
+
+fn part_at(c: *City, i: usize) -> *mut Part {
+    unsafe { return ((*c).parts + ((i * wgdf_graph.wg_size_of[Part]()) as u64)) as *mut Part }
+}
+
+fn push(c: *mut City, name: i32, x: i32, y: i32, z: i32, rot: i32, overwrite: bool) -> usize {
+    unsafe {
+        if (*c).n >= MAX_PARTS {
+            (*c).full = true
+            return (*c).n - 1
+        }
+        let p: *mut Part = part_at(c, (*c).n)
+        let tpl: *st_tpl.Tpl = st_tpl.tpl_at((*(*(*c).site).lib).tpls, template_of((*c).site, name))
+        *p = Part { name: name, x: x, y: y, z: z, rot: rot, overwrite: overwrite, depth: 0, box: tp_place.template_box(tpl, x, y, z, rot, 0, 0) }
+        (*c).n = (*c).n + 1
+        return (*c).n - 1
+    }
+}
+
+// addPiece: the offset turns with the parent.
+fn add(c: *mut City, parent: usize, dx: i32, dy: i32, dz: i32, name: i32, rot: i32, overwrite: bool) -> usize {
+    unsafe {
+        let p: Part = *part_at(c, parent)
+        return push(c, name, p.x + st_rot.rot_x(p.rot, dx, dz), p.y + dy, p.z + st_rot.rot_z(p.rot, dx, dz), rot, overwrite)
+    }
+}
+
+fn turned(rot: i32, by: i32) -> i32 {
+    return (rot + by) % 4
+}
+
+// The first piece of [from, to) that `box` touches decides, as findCollisionPiece does.
+fn collides(c: *City, from: usize, to: usize, box: *st_rot.Box, parent_depth: i32) -> bool {
+    unsafe {
+        var i: usize = from
+        while i < to {
+            let p: *Part = part_at(c, i)
+            if st_rot.box_intersects(&(*p).box, box) { return (*p).depth != parent_depth }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// recursiveChildren: builds a section after `list`; it is kept only if it collides with nothing older.
+fn section(c: *mut City, which: i32, depth: i32, parent: usize, offset: *i32, list: usize) -> bool {
+    unsafe {
+        if depth > MAX_DEPTH || (*c).full { return false }
+        let start: usize = (*c).n
+        var ok: bool = false
+        if which == GEN_HOUSE { ok = house(c, depth, parent, offset, start) }
+        if which == GEN_TOWER { ok = tower(c, depth, parent, start) }
+        if which == GEN_BRIDGE { ok = bridge(c, depth, parent, start) }
+        if which == GEN_FAT_TOWER { ok = fat_tower(c, depth, parent, start) }
+        if ok {
+            let id: i32 = mg_random.rng_next_int((*c).rng)
+            let parent_depth: i32 = (*part_at(c, parent)).depth
+            var i: usize = start
+            while i < (*c).n && ok {
+                let p: *mut Part = part_at(c, i)
+                (*p).depth = id
+                ok = !collides(c, list, start, &(*p).box, parent_depth)
+                i = i + 1
+            }
+        }
+        if !ok { (*c).n = start }
+        return ok
+    }
+}
+
+fn house(c: *mut City, depth: i32, parent: usize, offset: *i32, list: usize) -> bool {
+    unsafe {
+        if depth > MAX_DEPTH { return false }
+        let rot: i32 = (*part_at(c, parent)).rot
+        let o: *[i32; 3] = offset as *[i32; 3]
+        var at: usize = add(c, parent, (*o)[0], (*o)[1], (*o)[2], tp_endlist.BASE_FLOOR, rot, true)
+        let pick: i32 = mg_random.rng_next_int_bound((*c).rng, 3)
+        if pick == 0 {
+            add(c, at, 0 - 1, 4, 0 - 1, tp_endlist.BASE_ROOF, rot, true)
+        } else if pick == 1 {
+            at = add(c, at, 0 - 1, 0, 0 - 1, tp_endlist.SECOND_FLOOR_2, rot, false)
+            at = add(c, at, 0 - 1, 8, 0 - 1, tp_endlist.SECOND_ROOF, rot, false)
+            section(c, GEN_TOWER, depth + 1, at, offset, list)
+        } else {
+            at = add(c, at, 0 - 1, 0, 0 - 1, tp_endlist.SECOND_FLOOR_2, rot, false)
+            at = add(c, at, 0 - 1, 4, 0 - 1, tp_endlist.THIRD_FLOOR_2, rot, false)
+            at = add(c, at, 0 - 1, 8, 0 - 1, tp_endlist.THIRD_ROOF, rot, true)
+            section(c, GEN_TOWER, depth + 1, at, offset, list)
+        }
+        return true
+    }
+}
+
+fn tower(c: *mut City, depth: i32, parent: usize, list: usize) -> bool {
+    unsafe {
+        let rot: i32 = (*part_at(c, parent)).rot
+        let ox: i32 = 3 + mg_random.rng_next_int_bound((*c).rng, 2)
+        let oz: i32 = 3 + mg_random.rng_next_int_bound((*c).rng, 2)
+        var at: usize = add(c, parent, ox, 0 - 3, oz, tp_endlist.TOWER_BASE, rot, true)
+        at = add(c, at, 0, 7, 0, tp_endlist.TOWER_PIECE, rot, true)
+        var bridged: i32 = 0 - 1
+        if mg_random.rng_next_int_bound((*c).rng, 3) == 0 { bridged = at as i32 }
+        let floors: i32 = 1 + mg_random.rng_next_int_bound((*c).rng, 3)
+        var i: i32 = 0
+        while i < floors {
+            at = add(c, at, 0, 4, 0, tp_endlist.TOWER_PIECE, rot, true)
+            if i < floors - 1 && mg_random.rng_next_bool((*c).rng) { bridged = at as i32 }
+            i = i + 1
+        }
+        if bridged < 0 {
+            var none: [i32; 3] = [0; 3]
+            if depth != 7 { return section(c, GEN_FAT_TOWER, depth + 1, at, &none[0], list) }
+        } else {
+            bridges(c, depth, bridged as usize, rot, false, list)
+        }
+        add(c, at, 0 - 1, 4, 0 - 1, tp_endlist.TOWER_TOP, rot, true)
+        return true
+    }
+}
+
+// TOWER_BRIDGES and FAT_TOWER_BRIDGES: quarter turns in vanilla's order with their offsets.
+fn bridges(c: *mut City, depth: i32, from: usize, rot: i32, fat: bool, list: usize) {
+    var turns: [i32; 4] = [0, 1, 3, 2]
+    var xs: [i32; 4] = [1, 6, 0, 5]
+    var zs: [i32; 4] = [0, 1, 5, 6]
+    if fat {
+        xs = [4, 12, 0, 8]
+        zs = [0, 4, 8, 12]
+    }
+    var none: [i32; 3] = [0; 3]
+    var i: usize = 0
+    while i < 4 {
+        unsafe {
+            if mg_random.rng_next_bool((*c).rng) {
+                let end: usize = add(c, from, xs[i], 0 - 1, zs[i], tp_endlist.BRIDGE_END, turned(rot, turns[i]), true)
+                section(c, GEN_BRIDGE, depth + 1, end, &none[0], list)
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn bridge(c: *mut City, depth: i32, parent: usize, list: usize) -> bool {
+    unsafe {
+        let rot: i32 = (*part_at(c, parent)).rot
+        let length: i32 = mg_random.rng_next_int_bound((*c).rng, 4) + 1
+        var at: usize = add(c, parent, 0, 0, 0 - 4, tp_endlist.BRIDGE_PIECE, rot, true)
+        (*part_at(c, at)).depth = BRIDGE_DEPTH
+        var rise: i32 = 0
+        var i: i32 = 0
+        while i < length {
+            if mg_random.rng_next_bool((*c).rng) {
+                at = add(c, at, 0, rise, 0 - 4, tp_endlist.BRIDGE_PIECE, rot, true)
+                rise = 0
+            } else {
+                if mg_random.rng_next_bool((*c).rng) {
+                    at = add(c, at, 0, rise, 0 - 4, tp_endlist.BRIDGE_STEEP_STAIRS, rot, true)
+                } else {
+                    at = add(c, at, 0, rise, 0 - 8, tp_endlist.BRIDGE_GENTLE_STAIRS, rot, true)
+                }
+                rise = 4
+            }
+            i = i + 1
+        }
+        if !(*c).ship && mg_random.rng_next_int_bound((*c).rng, 10 - depth) == 0 {
+            let sx: i32 = 0 - 8 + mg_random.rng_next_int_bound((*c).rng, 8)
+            let sz: i32 = 0 - 70 + mg_random.rng_next_int_bound((*c).rng, 10)
+            add(c, at, sx, rise, sz, tp_endlist.SHIP, rot, true)
+            (*c).ship = true
+        } else {
+            var offset: [i32; 3] = [0 - 3, rise + 1, 0 - 11]
+            if !section(c, GEN_HOUSE, depth + 1, at, &offset[0], list) { return false }
+        }
+        at = add(c, at, 4, rise, 0, tp_endlist.BRIDGE_END, turned(rot, 2), true)
+        (*part_at(c, at)).depth = BRIDGE_DEPTH
+        return true
+    }
+}
+
+fn fat_tower(c: *mut City, depth: i32, parent: usize, list: usize) -> bool {
+    unsafe {
+        let rot: i32 = (*part_at(c, parent)).rot
+        var at: usize = add(c, parent, 0 - 3, 4, 0 - 3, tp_endlist.FAT_TOWER_BASE, rot, true)
+        at = add(c, at, 0, 4, 0, tp_endlist.FAT_TOWER_MIDDLE, rot, true)
+        var i: i32 = 0
+        while i < 2 && mg_random.rng_next_int_bound((*c).rng, 3) != 0 {
+            at = add(c, at, 0, 8, 0, tp_endlist.FAT_TOWER_MIDDLE, rot, true)
+            bridges(c, depth, at, rot, true, list)
+            i = i + 1
+        }
+        add(c, at, 0 - 2, 8, 0 - 2, tp_endlist.FAT_TOWER_TOP, rot, true)
+        return true
+    }
+}
+
+// The lowest of the four corner heights of a 5x5 square at block 7 of the chunk, turned with the city.
+fn ground(s: *st_site.Site, rot: i32, x: i32, z: i32) -> i32 {
+    var dx: i32 = 5
+    var dz: i32 = 5
+    if rot == 1 || rot == 2 { dx = 0 - 5 }
+    if rot == 2 || rot == 3 { dz = 0 - 5 }
+    var low: i32 = st_site.occupied(s, x, z, st_world.HEIGHT_SURFACE)
+    let b: i32 = st_site.occupied(s, x, z + dz, st_world.HEIGHT_SURFACE)
+    let d: i32 = st_site.occupied(s, x + dx, z, st_world.HEIGHT_SURFACE)
+    let e: i32 = st_site.occupied(s, x + dx, z + dz, st_world.HEIGHT_SURFACE)
+    if b < low { low = b }
+    if d < low { low = d }
+    if e < low { low = e }
+    return low
+}
+
+fn emit(c: *City, pieces: *mut st_piece.Pieces) {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            let part: *Part = part_at(c, i)
+            var p: st_piece.Piece = st_piece.piece_blank()
+            p.kind = st_kinds.END_CITY
+            p.element = template_of((*c).site, (*part).name)
+            p.x = (*part).x
+            p.y = (*part).y
+            p.z = (*part).z
+            p.rot = (*part).rot
+            // The `dir` of an end city piece says whether its air replaces what is there.
+            p.dir = 0
+            if (*part).overwrite { p.dir = 1 }
+            p.box = (*part).box
+            st_site.add_piece(pieces, p)
+            i = i + 1
+        }
+    }
+}
+
+#[allow_escape]
+fn endcity_start(s: *st_site.Site, rng: *mut mg_random.Rng, pieces: *mut st_piece.Pieces) -> bool {
+    unsafe {
+        let rot: i32 = mg_random.rng_next_int_bound(rng, 4)
+        let x: i32 = (*s).cx * 16 + 7
+        let z: i32 = (*s).cz * 16 + 7
+        let y: i32 = ground(s, rot, x, z)
+        if y < MIN_GROUND || !st_site.biome_at_allows(s, x, y, z) { return false }
+        let bytes: usize = MAX_PARTS * wgdf_graph.wg_size_of[Part]()
+        var c: City = City { site: s, rng: rng, parts: rt.heap_alloc(bytes), n: 0, ship: false, full: false }
+        var at: usize = push(&c, tp_endlist.BASE_FLOOR, x, y, z, rot, true)
+        at = add(&c, at, 0 - 1, 0, 0 - 1, tp_endlist.SECOND_FLOOR_1, rot, false)
+        at = add(&c, at, 0 - 1, 4, 0 - 1, tp_endlist.THIRD_FLOOR_1, rot, false)
+        at = add(&c, at, 0 - 1, 8, 0 - 1, tp_endlist.THIRD_ROOF, rot, true)
+        var none: [i32; 3] = [0; 3]
+        section(&c, GEN_TOWER, 1, at, &none[0], 0)
+        if !c.full { emit(&c, pieces) }
+        rt.heap_free(c.parts, bytes)
+        return !c.full
+    }
+}
