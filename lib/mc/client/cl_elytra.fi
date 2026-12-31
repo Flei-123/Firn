@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_elytra.fi -- elytra flight of the local player (1.19 - 1.20.1): the jump key in mid air opens the wings
+// (START_FALL_FLYING, predicted at once like vanilla), ground or water closes them. A rocket used in flight pushes for as
+// long as the rocket entity the server spawned for it lives.
+
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_riding
+import mc.mc_client
+import mc.mc_encode
+import mc.mc_entity
+import mc.mc_input
+import mc.mc_inv
+import mc.mc_move_fluid
+import mc.mc_registry
+import mc.mc_sem
+import mc.mc_version
+import mc.mc_world_view
+import mc.motion.glide
+import mc.ride.body
+
+export { ElytraState, elytra_state_new, install, gliding, drive }
+
+const CHEST_SLOT: i32 = 6
+const ACTION_START_GLIDING: i64 = 8
+const GLIDE_EYE: f64 = 0.4
+const ROCKET_RADIUS: f64 = 4.0
+
+struct ElytraState {
+    on: bool,
+    jump_was: bool,
+    body: body.Body,
+    probe: mc_input.Player,
+    rocket: i32,
+}
+
+fn elytra_state_new() -> ElytraState {
+    return ElytraState { on: false, jump_was: false, body: body.body_new(0.0, 0.0, 0.0, 0.0), probe: mc_input.player_new(0.0, 0.0, 0.0), rocket: 0 - 1 }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.reset = on_reset
+    f.close = on_close
+    cl_feature.features_add(&(*c).feats, f)
+}
+
+fn gliding(c: *mut cl_ctx.Ctx) -> bool { unsafe { return (*c).st.elytra.on } }
+
+fn on_reset(c: *mut cl_ctx.Ctx) { unsafe { (*c).st.elytra.on = false } }
+
+fn on_close(c: *mut cl_ctx.Ctx) { unsafe { mc_input.player_free(&(*c).st.elytra.probe) } }
+
+fn item_is(c: *mut cl_ctx.Ctx, item: i32, want: str) -> bool {
+    unsafe {
+        if item < 0 { return false }
+        var n: usize = 0
+        var p: u64 = mc_registry.reg_item_name(&(*c).reg, item, &n)
+        if p == 0 { return false }
+        if n > 10 && rt.mem_eq(p, "minecraft:".p as u64, 10) {
+            p = p + 10 as u64
+            n = n - 10
+        }
+        return n == want.n && rt.mem_eq(p, want.p as u64, n)
+    }
+}
+
+fn wet(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        var v: mc_world_view.WorldView = mc_world_view.view_new(&(*c).world, (*c).dim.min_y)
+        var fp: mc_move_fluid.FluidProbe = mc_move_fluid.FluidProbe { water_h: 0.0, lava_h: 0.0, eye_water: false, head_wet: false, climb: false, scaffold: false }
+        mc_move_fluid.fluid_probe(&v, (*c).pl.mv, (*c).pl.x, (*c).pl.y, (*c).pl.z, glide.GLIDE_HEIGHT, GLIDE_EYE, &fp)
+        return fp.water_h > 0.0
+    }
+}
+
+fn may_open(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        if (*c).pl.on_ground || (*c).pl.flying || (*c).pl.vy >= 0.0 || cl_riding.riding(c) || wet(c) { return false }
+        return item_is(c, mc_inv.inv_item(&(*c).inv, CHEST_SLOT), "elytra")
+    }
+}
+
+fn send_start(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        var v: rt.Buf = rt.buf_new()
+        mc_encode.vals_i64(&v, "entityId", (*c).fx.own as i64)
+        mc_encode.vals_i64(&v, "actionId", ACTION_START_GLIDING)
+        mc_encode.vals_i64(&v, "jumpBoost", 0)
+        if !mc_client.client_send_values(&(*c).cl, mc_version.ST_PLAY, mc_sem.SEM_PLAY_C2S_ENTITY_ACTION, &v) {
+            cl_env.say(f"mcplay: elytra start not sent\n")
+        }
+        rt.buf_free(&v)
+    }
+}
+
+fn is_rocket_type(c: *mut cl_ctx.Ctx, type_id: i32) -> bool {
+    unsafe {
+        let at: i32 = mc_registry.reg_entity_find(&(*c).reg, type_id)
+        if at < 0 { return false }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_entity_name(&(*c).reg, at, &n)
+        let want: str = "firework_rocket"
+        return n >= want.n && rt.mem_eq(p + (n - want.n) as u64, want.p as u64, want.n)
+    }
+}
+
+// Spawn Entity (id, uuid, type, x y z): a rocket appearing at a flying player is the one he used.
+fn on_spawn(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    unsafe {
+        let id: i32 = bytes.get_varint(b) catch 0 - 1
+        if (bytes.bytes_skip(b, 16) catch 0) == 0 { return }
+        let type_id: i32 = bytes.get_varint(b) catch 0 - 1
+        if id < 0 || !is_rocket_type(c, type_id) { return }
+        let dx: f64 = (bytes.get_f64(b) catch 0.0) - (*c).pl.x
+        let dy: f64 = (bytes.get_f64(b) catch 0.0) - (*c).pl.y
+        let dz: f64 = (bytes.get_f64(b) catch 0.0) - (*c).pl.z
+        if dx * dx + dy * dy + dz * dz >= ROCKET_RADIUS * ROCKET_RADIUS { return }
+        (*c).st.elytra.rocket = id
+        cl_env.say(f"mcplay: elytra rocket id={id}\n")
+    }
+}
+
+// The boost lasts exactly as long as the server keeps the rocket entity.
+fn rocket_alive(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        let e: *mut ElytraState = &(*c).st.elytra
+        if (*e).rocket < 0 { return false }
+        if mc_entity.store_get(&(*c).ents, (*e).rocket) as u64 != 0 { return true }
+        (*e).rocket = 0 - 1
+        return false
+    }
+}
+
+fn open_wings(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let e: *mut ElytraState = &(*c).st.elytra
+        (*e).on = true
+        (*e).body = body.body_new((*c).pl.x, (*c).pl.y, (*c).pl.z, (*c).pl.yaw)
+        (*e).body.vx = (*c).pl.vx
+        (*e).body.vy = (*c).pl.vy
+        (*e).body.vz = (*c).pl.vz
+        send_start(c)
+        cl_env.say(f"mcplay: elytra open\n")
+    }
+}
+
+fn fly(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let e: *mut ElytraState = &(*c).st.elytra
+        // the server moved or pushed us: fly on from there
+        (*e).body.x = (*c).pl.x
+        (*e).body.y = (*c).pl.y
+        (*e).body.z = (*c).pl.z
+        (*e).body.vx = (*c).pl.vx
+        (*e).body.vy = (*c).pl.vy
+        (*e).body.vz = (*c).pl.vz
+        (*e).body.yaw = (*c).pl.yaw
+        var w: body.World = body.World { world: &(*c).world, tables: &(*c).itb, probe: &(*e).probe, min_y: (*c).dim.min_y }
+        if rocket_alive(c) { glide.rocket_boost(&(*e).body, (*c).pl.pitch) }
+        glide.glide_tick(&(*e).body, &w, (*c).pl.pitch)
+        (*c).pl.x = (*e).body.x
+        (*c).pl.y = (*e).body.y
+        (*c).pl.z = (*e).body.z
+        (*c).pl.vx = (*e).body.vx
+        (*c).pl.vy = (*e).body.vy
+        (*c).pl.vz = (*e).body.vz
+        (*c).pl.on_ground = (*e).body.on_ground
+        (*c).pl.eye = GLIDE_EYE
+        if (*e).body.on_ground || wet(c) {
+            (*e).on = false
+            (*e).rocket = 0 - 1
+            (*c).pl.fall = 0.0
+            cl_env.say(f"mcplay: elytra closed\n")
+        }
+    }
+}
+
+// Called once per tick before the walking physics; true when the flight took the tick.
+fn drive(c: *mut cl_ctx.Ctx, ev: *mut mc_input.InputEvents) -> bool {
+    unsafe {
+        let e: *mut ElytraState = &(*c).st.elytra
+        let jump: bool = ((*ev).keys & mc_input.K_JUMP) != 0 as u32
+        let pressed: bool = jump && !(*e).jump_was
+        (*e).jump_was = jump
+        // negative control of the gate: keep falling like the client did before
+        if (*c).cl.ver.protocol > 763 || cl_env.env_flag("MCPLAY_ELYTRA_OFF", false) { return false }
+        if !(*e).on {
+            if !pressed || !may_open(c) { return false }
+            open_wings(c)
+        }
+        mc_input.player_look(&(*c).pl, (*ev).dx, (*ev).dy)
+        (*c).pl.px = (*c).pl.x
+        (*c).pl.py = (*c).pl.y
+        (*c).pl.pz = (*c).pl.z
+        (*c).pl.eye_prev = (*c).pl.eye
+        fly(c)
+        return true
+    }
+}
+
+// Entity Velocity for ourselves (hit knockback) sets the motion, an explosion adds to it.
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if (*c).cl.ver.protocol > 763 { return }
+        var b: bytes.Bytes = *mc_client.client_body(&(*c).cl)
+        if gliding(c) && mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_SPAWN_ENTITY) {
+            on_spawn(c, &b)
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_ENTITY_VELOCITY) {
+            if (bytes.get_varint(&b) catch 0 - 1) != (*c).fx.own { return }
+            (*c).pl.vx = ((bytes.get_i16(&b) catch 0 as i16) as f64) / 8000.0
+            (*c).pl.vy = ((bytes.get_i16(&b) catch 0 as i16) as f64) / 8000.0
+            (*c).pl.vz = ((bytes.get_i16(&b) catch 0 as i16) as f64) / 8000.0
+            cl_env.say(f"mcplay: push velocity vy_mm={((*c).pl.vy * 1000.0) as i64}\n")
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_EXPLOSION) {
+            on_explosion(c, &b)
+        }
+    }
+}
+
+// x y z (f64), strength (f32), destroyed block offsets (3 bytes each), then our push (3 x f32).
+fn on_explosion(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    unsafe {
+        if (bytes.bytes_skip(b, 28) catch 0) == 0 { return }
+        let n: i32 = bytes.get_varint(b) catch 0 - 1
+        if n < 0 { return }
+        if (bytes.bytes_skip(b, (n as usize) * 3) catch 0) == 0 { return }
+        (*c).pl.vx = (*c).pl.vx + ((bytes.get_f32(b) catch 0.0f) as f64)
+        (*c).pl.vy = (*c).pl.vy + ((bytes.get_f32(b) catch 0.0f) as f64)
+        (*c).pl.vz = (*c).pl.vz + ((bytes.get_f32(b) catch 0.0f) as f64)
+        cl_env.say(f"mcplay: push explosion vy_mm={((*c).pl.vy * 1000.0) as i64}\n")
+    }
+}

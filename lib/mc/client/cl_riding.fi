@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_riding.fi -- the local player as a passenger (1.19 - 1.20.1 packets): Set Passengers mounts and
+// dismounts, a boat or a steered animal is simulated here and reported with Vehicle Move / Paddle Boat, the server's Vehicle
+// Move puts it back, everything else (minecarts, unsteered animals) is followed where the server moves it.
+
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_window
+import mc.mc_client
+import mc.mc_encode
+import mc.mc_entity
+import mc.mc_hud
+import mc.mc_input
+import mc.mc_inv
+import mc.mc_raster
+import mc.mc_registry
+import mc.mc_sem
+import mc.mc_version
+import mc.ride.attributes
+import mc.ride.boat
+import mc.ride.body
+import mc.ride.mount
+
+export { RideState, ride_state_new, install, riding, drive }
+
+const MODE_PASSIVE: i32 = 0
+const MODE_BOAT: i32 = 1
+const MODE_MOUNT: i32 = 2
+// Player.getMyRidingOffset
+const RIDER_OFFSET: f64 = 0.0 - 0.35
+const BOAT_SEAT: f64 = 0.0 - 0.1
+const FLAG_JUMP: i32 = 1
+const FLAG_SNEAK: i32 = 2
+const ACTION_HORSE_JUMP: i64 = 5
+const JUMP_BAR_W: i32 = 182
+
+struct RideState {
+    vehicle: i32,
+    mode: i32,
+    seat: f64,
+    boat: boat.Boat,
+    mount: mount.Mount,
+    probe: mc_input.Player,
+    attrs: attributes.MountAttrs,
+}
+
+fn ride_state_new() -> RideState {
+    return RideState { vehicle: 0 - 1, mode: MODE_PASSIVE, seat: 0.0, boat: boat.boat_new(0.0, 0.0, 0.0, 0.0),
+        mount: mount.mount_new(mount.MOUNT_HORSE, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0), probe: mc_input.player_new(0.0, 0.0, 0.0), attrs: attributes.attrs_new() }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.reset = on_reset
+    f.hud = on_hud
+    f.close = on_close
+    cl_feature.features_add(&(*c).feats, f)
+}
+
+fn riding(c: *mut cl_ctx.Ctx) -> bool { unsafe { return (*c).st.ride.vehicle >= 0 } }
+
+fn on_reset(c: *mut cl_ctx.Ctx) { unsafe { (*c).st.ride.vehicle = 0 - 1 } }
+
+fn on_close(c: *mut cl_ctx.Ctx) { unsafe { mc_input.player_free(&(*c).st.ride.probe) } }
+
+// The entity type name without its namespace; 0 when unknown.
+fn type_name(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, n: *mut usize) -> u64 {
+    unsafe {
+        let at: i32 = mc_registry.reg_entity_find(&(*c).reg, (*e).type_id)
+        if at < 0 { return 0 }
+        var p: u64 = mc_registry.reg_entity_name(&(*c).reg, at, n)
+        if *n > 10 && rt.mem_eq(p, "minecraft:".p as u64, 10) {
+            p = p + 10 as u64
+            *n = *n - 10
+        }
+        return p
+    }
+}
+
+fn is(p: u64, n: usize, want: str) -> bool { return n == want.n && rt.mem_eq(p, want.p as u64, n) }
+
+fn is_horse(p: u64, n: usize) -> bool {
+    return is(p, n, "horse") || is(p, n, "donkey") || is(p, n, "mule") || is(p, n, "skeleton_horse") || is(p, n, "zombie_horse") || is(p, n, "camel")
+}
+
+// Pigs and striders obey only a rider who holds their bait.
+fn holds(c: *mut cl_ctx.Ctx, item: str) -> bool {
+    unsafe {
+        let held: i32 = mc_inv.inv_held_item(&(*c).inv, (*c).pl.slot)
+        var n: usize = 0
+        if held < 0 { return false }
+        var p: u64 = mc_registry.reg_item_name(&(*c).reg, held, &n)
+        if p == 0 { return false }
+        if n > 10 && rt.mem_eq(p, "minecraft:".p as u64, 10) {
+            p = p + 10 as u64
+            n = n - 10
+        }
+        return is(p, n, item)
+    }
+}
+
+fn mode_for(c: *mut cl_ctx.Ctx, p: u64, n: usize) -> i32 {
+    if is(p, n, "boat") || is(p, n, "chest_boat") { return MODE_BOAT }
+    if is_horse(p, n) { return MODE_MOUNT }
+    if is(p, n, "pig") && holds(c, "carrot_on_a_stick") { return MODE_MOUNT }
+    if is(p, n, "strider") && holds(c, "warped_fungus_on_a_stick") { return MODE_MOUNT }
+    return MODE_PASSIVE
+}
+
+fn start_riding(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let r: *mut RideState = &(*c).st.ride
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, id)
+        if e as u64 == 0 { return }
+        var n: usize = 0
+        let p: u64 = type_name(c, e, &n)
+        if p == 0 { return }
+        let at: i32 = mc_registry.reg_entity_find(&(*c).reg, (*e).type_id)
+        let width: f64 = (mc_registry.reg_entity_width_milli(&(*c).reg, at) as f64) / 1000.0
+        let height: f64 = (mc_registry.reg_entity_height_milli(&(*c).reg, at) as f64) / 1000.0
+        (*r).vehicle = id
+        (*r).mode = mode_for(c, p, n)
+        (*r).seat = height * 0.75
+        if (*r).mode == MODE_BOAT {
+            (*r).seat = BOAT_SEAT
+            (*r).boat = boat.boat_new((*e).x, (*e).y, (*e).z, (*e).yaw)
+        } else if is(p, n, "minecart") {
+            (*r).seat = 0.0
+        }
+        if (*r).mode == MODE_MOUNT {
+            var kind: i32 = mount.MOUNT_PIG
+            if is_horse(p, n) { kind = mount.MOUNT_HORSE }
+            (*r).mount = mount.mount_new(kind, (*e).x, (*e).y, (*e).z, (*c).pl.yaw, width, height)
+            attributes.attrs_find(&(*r).attrs, id, &(*r).mount.speed, &(*r).mount.jump_strength)
+        }
+        (*c).pl.sneaking = false
+        (*c).pl.sprinting = false
+        (*c).pl.flying = false
+        cl_env.say(f"mcplay: ride start id={id} mode={(*r).mode} seat_mm={((*r).seat * 1000.0) as i64}\n")
+    }
+}
+
+fn stop_riding(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        cl_env.say(f"mcplay: ride stop id={(*c).st.ride.vehicle}\n")
+        (*c).st.ride.vehicle = 0 - 1
+        (*c).pl.vx = 0.0
+        (*c).pl.vy = 0.0
+        (*c).pl.vz = 0.0
+    }
+}
+
+// Set Passengers: vehicle id, count, passenger ids.
+fn on_passengers(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    unsafe {
+        let vehicle: i32 = bytes.get_varint(b) catch 0 - 1
+        let n: i32 = bytes.get_varint(b) catch 0
+        var mine: bool = false
+        var i: i32 = 0
+        while i < n && i < 64 {
+            if (bytes.get_varint(b) catch 0 - 1) == (*c).fx.own { mine = true }
+            i = i + 1
+        }
+        if mine && (*c).st.ride.vehicle != vehicle {
+            start_riding(c, vehicle)
+        } else if !mine && (*c).st.ride.vehicle == vehicle {
+            stop_riding(c)
+        }
+    }
+}
+
+// The server rejected a position: take its own.
+fn on_vehicle_move(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    unsafe {
+        let r: *mut RideState = &(*c).st.ride
+        let x: f64 = bytes.get_f64(b) catch 0.0
+        let y: f64 = bytes.get_f64(b) catch 0.0
+        let z: f64 = bytes.get_f64(b) catch 0.0
+        let yaw: f32 = bytes.get_f32(b) catch 0.0f
+        (*r).boat.body.x = x
+        (*r).boat.body.y = y
+        (*r).boat.body.z = z
+        (*r).boat.body.yaw = yaw as f64
+        (*r).mount.body.x = x
+        (*r).mount.body.y = y
+        (*r).mount.body.z = z
+        cl_env.say(f"mcplay: ride corrected x={(x * 1000.0) as i64} y={(y * 1000.0) as i64} z={(z * 1000.0) as i64}\n")
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if (*c).cl.ver.protocol > 763 { return }
+        // negative control of the gate: stay a walker like the client did before
+        if cl_env.env_flag("MCPLAY_RIDE_OFF", false) { return }
+        var b: bytes.Bytes = *mc_client.client_body(&(*c).cl)
+        if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_SET_PASSENGERS) {
+            on_passengers(c, &b)
+        } else if riding(c) && mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_VEHICLE_MOVE) {
+            on_vehicle_move(c, &b)
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_UPDATE_ATTRIBUTES) {
+            attributes.attrs_read(&(*c).st.ride.attrs, &b)
+        }
+    }
+}
+
+fn send(c: *mut cl_ctx.Ctx, sem: usize, v: *mut rt.Buf) {
+    unsafe {
+        if !mc_client.client_send_values(&(*c).cl, mc_version.ST_PLAY, sem, v) { cl_env.say(f"mcplay: ride packet not sent sem={sem}\n") }
+    }
+    rt.buf_free(v)
+}
+
+fn send_rider(c: *mut cl_ctx.Ctx, keys: u32) {
+    unsafe {
+        var look: rt.Buf = rt.buf_new()
+        mc_encode.vals_f32(&look, "yaw", (*c).pl.yaw as f32)
+        mc_encode.vals_f32(&look, "pitch", (*c).pl.pitch as f32)
+        mc_encode.vals_bool(&look, "onGround", false)
+        send(c, mc_sem.SEM_PLAY_C2S_LOOK, &look)
+        var flags: i32 = 0
+        if (keys & mc_input.K_JUMP) != 0 as u32 { flags = flags | FLAG_JUMP }
+        if (keys & mc_input.K_SNEAK) != 0 as u32 { flags = flags | FLAG_SNEAK }
+        var v: rt.Buf = rt.buf_new()
+        var sideways: f32 = 0.0f
+        var forward: f32 = 0.0f
+        if (keys & mc_input.K_LEFT) != 0 as u32 { sideways = sideways + 0.98f }
+        if (keys & mc_input.K_RIGHT) != 0 as u32 { sideways = sideways - 0.98f }
+        if (keys & mc_input.K_FORWARD) != 0 as u32 { forward = forward + 0.98f }
+        if (keys & mc_input.K_BACK) != 0 as u32 { forward = forward - 0.98f }
+        mc_encode.vals_f32(&v, "sideways", sideways)
+        mc_encode.vals_f32(&v, "forward", forward)
+        mc_encode.vals_i64(&v, "jump", flags as i64)
+        send(c, mc_sem.SEM_PLAY_C2S_STEER_VEHICLE, &v)
+    }
+}
+
+fn send_vehicle(c: *mut cl_ctx.Ctx, x: f64, y: f64, z: f64, yaw: f64) {
+    var v: rt.Buf = rt.buf_new()
+    mc_encode.vals_f64(&v, "x", x)
+    mc_encode.vals_f64(&v, "y", y)
+    mc_encode.vals_f64(&v, "z", z)
+    mc_encode.vals_f32(&v, "yaw", yaw as f32)
+    mc_encode.vals_f32(&v, "pitch", 0.0f)
+    send(c, mc_sem.SEM_PLAY_C2S_VEHICLE_MOVE, &v)
+}
+
+// The rider sits on the vehicle; the drawn entity follows what we simulate.
+fn seat_player(c: *mut cl_ctx.Ctx, x: f64, y: f64, z: f64) {
+    unsafe {
+        (*c).pl.x = x
+        (*c).pl.y = y + (*c).st.ride.seat + RIDER_OFFSET
+        (*c).pl.z = z
+    }
+}
+
+fn drive_own(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, keys: u32) {
+    unsafe {
+        let r: *mut RideState = &(*c).st.ride
+        var w: body.World = body.World { world: &(*c).world, tables: &(*c).itb, probe: &(*r).probe, min_y: (*c).dim.min_y }
+        (*r).probe.mv = (*c).pl.mv
+        if (*r).mode == MODE_BOAT {
+            boat.boat_tick(&(*r).boat, &w, keys)
+            (*e).x = (*r).boat.body.x
+            (*e).y = (*r).boat.body.y
+            (*e).z = (*r).boat.body.z
+            (*e).yaw = (*r).boat.body.yaw
+            // Boat.positionRider turns the rider with the hull
+            (*c).pl.yaw = (*c).pl.yaw + ((*r).boat.spin as f64)
+            var p: rt.Buf = rt.buf_new()
+            mc_encode.vals_bool(&p, "leftPaddle", (*r).boat.paddle_left)
+            mc_encode.vals_bool(&p, "rightPaddle", (*r).boat.paddle_right)
+            send(c, mc_sem.SEM_PLAY_C2S_STEER_BOAT, &p)
+        } else {
+            let percent: i32 = mount.mount_charge(&(*r).mount, (keys & mc_input.K_JUMP) != 0 as u32)
+            if percent >= 0 { send_jump(c, percent) }
+            mount.mount_tick(&(*r).mount, &w, keys, (*c).pl.yaw)
+            (*e).x = (*r).mount.body.x
+            (*e).y = (*r).mount.body.y
+            (*e).z = (*r).mount.body.z
+            (*e).yaw = (*c).pl.yaw
+        }
+        send_vehicle(c, (*e).x, (*e).y, (*e).z, (*e).yaw)
+    }
+}
+
+fn send_jump(c: *mut cl_ctx.Ctx, percent: i32) {
+    unsafe {
+        var v: rt.Buf = rt.buf_new()
+        mc_encode.vals_i64(&v, "entityId", (*c).fx.own as i64)
+        mc_encode.vals_i64(&v, "actionId", ACTION_HORSE_JUMP)
+        mc_encode.vals_i64(&v, "jumpBoost", percent as i64)
+        send(c, mc_sem.SEM_PLAY_C2S_ENTITY_ACTION, &v)
+    }
+}
+
+// One game tick as a passenger, instead of the walking physics.
+fn drive(c: *mut cl_ctx.Ctx, ev: *mut mc_input.InputEvents) {
+    unsafe {
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, (*c).st.ride.vehicle)
+        if e as u64 == 0 {
+            stop_riding(c)
+            return
+        }
+        mc_input.player_look(&(*c).pl, (*ev).dx, (*ev).dy)
+        (*c).pl.px = (*c).pl.x
+        (*c).pl.py = (*c).pl.y
+        (*c).pl.pz = (*c).pl.z
+        (*c).pl.eye_prev = (*c).pl.eye
+        send_rider(c, (*ev).keys)
+        if (*c).st.ride.mode != MODE_PASSIVE { drive_own(c, e, (*ev).keys) }
+        seat_player(c, (*e).x, (*e).y, (*e).z)
+    }
+}
+
+// The charge bar of a horse jump, where the experience bar sits.
+fn on_hud(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        let ride: *mut RideState = &(*c).st.ride
+        if (*ride).vehicle < 0 || (*ride).mode != MODE_MOUNT || (*ride).mount.kind != mount.MOUNT_HORSE { return }
+        let scale: i32 = mc_hud.hud_scale((*r).w, (*r).h)
+        let w: i32 = JUMP_BAR_W * scale
+        let x: i32 = ((*r).w - w) / 2
+        let y: i32 = (*r).h - 29 * scale
+        mc_hud.hud_rect(r, x, y, w, 5 * scale, 0xFF202020 as u32)
+        mc_hud.hud_rect(r, x, y, ((w as f64) * (*ride).mount.charge) as i32, 5 * scale, 0xFF2EC4F0 as u32)
+    }
+}
