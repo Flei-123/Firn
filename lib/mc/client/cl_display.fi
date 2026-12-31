@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_display.fi -- opens the window and its picture back end, then starts the mesher threads.
+
+import jobs.jobs
+import std.io
+import window.window
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_features
+import mc.client.cl_frame_gl
+import mc.client.cl_frame_vk
+import mc.client.cl_stream
+import mc.client.cl_window
+import mc.mc_audio
+import mc.mc_client
+import mc.vk_mc
+import mc.client.cl_settings
+
+export { display_open, display_start }
+
+fn open_plain_window(c: *mut cl_ctx.Ctx, s: cl_settings.Settings) -> i32 {
+    unsafe {
+        c.wp = &c.win
+        if !window.open_window(c.wp, 0) {
+            io.eprint_line("mcplay: cannot open the display")
+            return 6
+        }
+        window.full_input(c.wp, true)
+        if !window.make(c.wp, s.w as usize, s.h as usize) {
+            io.eprint_line("mcplay: cannot create the window")
+            return 6
+        }
+        window.raw_input(c.wp, true)
+        let ttl: str = "mcplay"
+        window.title(c.wp, ttl.p as u64, ttl.n)
+        window.show_window(c.wp)
+        if cl_frame_vk.want_vk_gfx() || s.gl_auto {
+            if cl_frame_vk.vk_open_be(c, s.w, s.h) {
+                c.vk = true
+                io.print("mcplay: gfx=vk device=")
+                io.print_c(vk_mc.vkbe_device_name(&c.vbk))
+                cl_env.say(f" cpu_device={vk_mc.vkbe_is_cpu(&c.vbk)}\n")
+            } else {
+                io.eprint_line("mcplay: gfx=cpu (vk requested but not available)")
+            }
+        }
+        return 0
+    }
+}
+
+// 0 = a window is open; anything else is the exit code of the session.
+fn display_open(c: *mut cl_ctx.Ctx, s: cl_settings.Settings) -> i32 {
+    unsafe {
+        var gl_ready: bool = false
+        if s.want_gl {
+            gl_ready = cl_frame_gl.gl_open_all(c, s.w, s.h)
+            if !gl_ready && !s.gl_auto {
+                io.eprint_line("mcplay: run without MCPLAY_GL")
+                return 6
+            }
+        }
+        if !gl_ready {
+            let rc: i32 = open_plain_window(c, s)
+            if rc != 0 { return rc }
+        }
+        if cl_env.env_flag("MCPLAY_FULLSCREEN", false) {
+            c.fullscreen = true
+            window.fullscreen(c.wp, true)
+        }
+        return 0
+    }
+}
+
+fn display_start(c: *mut cl_ctx.Ctx, s: cl_settings.Settings) {
+    unsafe {
+        if c.stream_on && s.n_workers > 0 {
+            // lock-free ring pool (r192): no lock + heap_alloc per job on the render thread; MCPLAY_JOBS_LOCKED=1 = old locked queue
+            if cl_env.env_flag("MCPLAY_JOBS_LOCKED", false) { c.pool = jobs.create(s.n_workers as u64) } else { c.pool = jobs.create_lf(s.n_workers as u64) }
+            if c.pool.blk == 0 { io.eprint_line("mcplay: mesher threads did not start -- meshing inline") }
+            if c.pool.blk != 0 { mc_audio.mca_set_lazy_pool(c.ma, cl_stream.pool_addr(c), cl_env.env_int("MCPLAY_LAZY_SYNC_BYTES", 0) as usize) }
+        }
+        cl_features.features_install(c)
+        cl_window.grab_mouse(c, true)
+        c.sent_slot = 0
+        // r197: answer a server teleport with the Teleport Confirm only, the position follows with the next game tick (see do_tick / TP_QUIET_MS)
+        if !cl_env.env_flag("MCPLAY_POS_REPLY", false) { mc_client.client_set_pos_reply(&c.cl, false) }
+    }
+}

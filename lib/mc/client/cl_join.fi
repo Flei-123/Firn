@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_join.fi -- handshake, login and the client-side tuning that depends on being joined.
+
+import std.dynlib
+import std.io
+import std.net
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_login
+import mc.mc_auth
+import mc.mc_client
+import mc.mc_codec
+import mc.mc_inv
+import mc.mc_inv_player
+import mc.mc_player_draw
+import mc.mc_pskin
+import mc.mc_skin_fetch
+import mc.client.cl_launch
+import mc.client.cl_free
+
+export { join_server }
+
+// 0 = joined; anything else is the exit code of the session.
+fn login_server(c: *mut cl_ctx.Ctx, ln: *mut cl_launch.Launch) -> i32 {
+    unsafe {
+        mc_codec.wire_timeout(&c.cl.w, 100) // login phase: slow (cold) servers answer after 0.5 s and more; 2 ms x 200 waits was too short for 1.21.11 / 26.1
+        if !mc_client.client_handshake(&c.cl, (*ln).host, (*ln).port as u16, 2) {
+            io.eprint_line("mcplay: could not send the handshake")
+            return 4
+        }
+        let lr: i32 = cl_login.login(c, ln, (*ln).name)
+        if lr == cl_login.BAD_ACCOUNT { return 5 }
+        if lr != 0 {
+            cl_env.say(f"mcplay: login failed ({lr}) net_err={net.conn_error(&c.cl.w.conn)}\n")
+            var why: rt.Buf = rt.buf_new()
+            cl_launch.login_fail_text(c, lr, &why)
+            cl_free.session_abort(c)
+            let frc: i32 = cl_launch.launch_error(ln, 5, rt.buf_str(&why))
+            rt.buf_free(&why)
+            return frc
+        }
+        mc_codec.wire_timeout(&c.cl.w, 2) // the frame loop must not block on the socket
+        return 0
+    }
+}
+
+fn load_own_skin(c: *mut cl_ctx.Ctx, ln: *mut cl_launch.Launch) {
+    unsafe {
+        if rt.buf_len(&(*ln).uuid) > 0 && cl_env.env_flag("MCPLAY_SKIN", true) {
+            var raw_uuid: [u8; 16] = [0; 16]
+            if mc_auth.uuid_from_text(rt.buf_ptr(&(*ln).uuid), rt.buf_len(&(*ln).uuid), (&raw_uuid[0]) as u64) {
+                var hex: rt.Buf = rt.buf_new()
+                mc_auth.uuid_to_text((&raw_uuid[0]) as u64, false, &hex)
+                var own_skin: mc_pskin.Skin = mc_pskin.skin_new()
+                if mc_skin_fetch.skin_fetch(rt.buf_str(&hex), &own_skin) {
+                    mc_player_draw.pd_set_self_skin(&c.pdraw, &own_skin)
+                    mc_inv_player.ip_set_skin(&c.ipl, &own_skin)
+                    cl_env.say(f"mcplay: own skin loaded\n")
+                } else {
+                    cl_env.say(f"mcplay: own skin download failed, default skin\n")
+                }
+                mc_pskin.skin_free(&own_skin)
+                rt.buf_free(&hex)
+            }
+        }
+    }
+}
+
+fn tune_wire(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        // r277: SO_RCVTIMEO(2 ms) is rounded up to the 15.6 ms Windows timer tick -> every idle frame waited a whole tick (all
+        // mcplay frames sat at 15.6 ms with world_draw 1.4 ms). poll(0) before each read never waits; MCPLAY_NETPOLL=0 = old behaviour.
+        if cl_env.env_flag("MCPLAY_NETPOLL", true) { mc_codec.wire_poll_gate(&c.cl.w, true) }
+        // MCPLAY_TIMERRES=1: timeBeginPeriod(1) (winmm via dynlib; no-op where the DLL does not exist) -- sleeps / waits at 1 ms
+        if cl_env.env_flag("MCPLAY_TIMERRES", false) {
+            let hw: u64 = dynlib.open("winmm.dll")
+            if hw != 0 as u64 {
+                let fp: u64 = dynlib.sym(hw, "timeBeginPeriod")
+                if fp != 0 as u64 { dynlib.ci1(fp, 1 as u64) }
+            }
+        }
+        mc_inv.inv_use_registry(&c.inv, &c.reg) // stack limits + armour slots for the click prediction
+        mc_inv.inv_use_recipes(&c.inv, &c.rcp) // craft result slot of the 2x2 / 3x3 grid
+    }
+}
+
+fn join_server(c: *mut cl_ctx.Ctx, ln: *mut cl_launch.Launch) -> i32 {
+    let rc: i32 = login_server(c, ln)
+    if rc != 0 { return rc }
+    load_own_skin(c, ln)
+    tune_wire(c)
+    return 0
+}

@@ -1,12 +1,12 @@
 # lib/mc/client — the running game client
 
-Everything `demos/mcplay/main.fi` needs between "connected" and "session ended". `cl_session.run_session` owns the frame loop;
+Everything `demos/mcplay/main.fi` needs between "connected" and "session ended". `cl_session.run_session` orders the steps of a session;
 `cl_ctx.Ctx` is the state of one session and is passed to every function.
 
 | Part | Files |
 |---|---|
 | State | `cl_ctx` (Ctx, end codes), `cl_state` (one field per feature), `cl_gfx` (textures, raster, back end choice) |
-| Session | `cl_session` (loop), `cl_login`, `cl_report` (end lines the gates read), `cl_log`, `cl_env` (settings by environment) |
+| Session | `cl_session` (order of steps), `cl_launch` (request, failure text), `cl_settings`, `cl_ctx_new`, `cl_setup` (assets), `cl_join` (login), `cl_display` (window, threads), `cl_loop` (frame loop), `cl_finish` + `cl_report` (end lines the gates read), `cl_free`, `cl_login`, `cl_log`, `cl_env` (environment) |
 | Network | `cl_net` (one packet), `cl_world_net` (chunks, blocks), `cl_health`, `cl_net_reply` |
 | Tick (20 Hz) | `cl_tick`, `cl_dig`, `cl_use`, `cl_options` |
 | Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `cl_shot` |

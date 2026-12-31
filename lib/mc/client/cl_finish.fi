@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_finish.fi -- after the frame loop: the last picture and the end lines the gates read.
+
+import gpu.gl_scene
+import std.env
+import std.io
+import std.rt
+import mc.client.cl_audio_setup
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_frame
+import mc.client.cl_gfx
+import mc.client.cl_report
+import mc.client.cl_shot
+import mc.client.cl_stream
+import mc.mc_backend
+import mc.mc_frame_split
+import mc.mc_perf
+import mc.mc_prof
+import mc.mc_raster
+import mc.mc_stream
+import mc.vk_mc
+import mc.client.cl_launch
+import mc.client.cl_loop
+import mc.client.cl_free
+
+export { finish_session }
+
+fn converge_picture(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if c.stream_on && (c.lod == 0 || env.has("MCPLAY_SHOT_SETTLE")) && c.stm_live && c.have_pos && env.has("MCPLAY_SHOT") {
+            // the shot shows the converged picture: let the mesher threads finish, then draw once more
+            // r173: the flush frames must NOT draw (no begin/end around them: on the GL path every repeated section submitted a real
+            // glMultiDrawElements outside a frame and the shot redraw hung for minutes); only the final draw_frame draws
+            var sbe: mc_backend.Backend = cl_gfx.cur_be(c)
+            sbe.draw = cl_gfx.flush_nop_draw
+            let nfl: usize = mc_stream.stream_flush(&c.stm, &c.world, &sbe, &c.cam, 200)
+            cl_frame.draw_frame(c)
+            cl_frame.present(c)
+        }
+    }
+}
+
+fn report_timings(c: *mut cl_ctx.Ctx, ls: *mut cl_loop.LoopState) {
+    unsafe {
+        if (*ls).fstats_on && (*ls).fstats_n > 0 {
+            let buf: u64 = (*ls).fstats_buf
+            let n: usize = (*ls).fstats_n
+            mc_perf.perf_sort(buf, n)
+            cl_env.say(f"mcplay: frame_stats n={n} p50_us={mc_perf.perf_percentile(buf, n, 5000 as u64) / 1000 as u64} p95_us={mc_perf.perf_percentile(buf, n, 9500 as u64) / 1000 as u64} max_us={mc_perf.perf_percentile(buf, n, 10000 as u64) / 1000 as u64}\n")
+        }
+        mc_frame_split.fs_report()
+        mc_prof.prof_report(&(*ls).prof)
+        if (*ls).prof.on && c.gl { gl_scene.scene_print_timers(&c.gsc) }
+    }
+}
+
+// GL / Vulkan keep the picture on the GPU; copy it into the raster for the shot and hash.
+fn read_back_picture(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if c.gl || c.vk {
+            let px: u64 = c.be.present(c.be.obj)
+            if px != 0 as u64 { rt.mem_copy(c.g.r.color, px, (c.w as usize) * (c.h as usize) * 4) }
+        }
+    }
+}
+
+fn report_vulkan(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if c.vk && vk_mc.vkbe_sc_on(&c.vbk) {
+            // proof of the swapchain path: what the X server shows in the window == the read back colour image of the last frame
+            var wdiff: i64 = 0 - 1
+            let npx: usize = (c.w as usize) * (c.h as usize)
+            let wpx: u64 = rt.heap_alloc(npx * 4)
+            let rpx: u64 = c.be.present(c.be.obj)
+            if rpx != 0 as u64 && vk_mc.vkbe_window_pixels(&c.vbk, wpx) {
+                wdiff = 0
+                var wi: usize = 0
+                while wi < npx {
+                    var wk: usize = 0
+                    while wk < 3 {
+                        if rt.ld8(rpx, wi * 4 + wk) != rt.ld8(wpx, wi * 4 + wk) { wdiff = wdiff + 1 }
+                        wk = wk + 1
+                    }
+                    wi = wi + 1
+                }
+            }
+            rt.heap_free(wpx, npx * 4)
+            cl_env.say(f"mcplay: vk present=swapchain presents={vk_mc.vkbe_sc_stat(&c.vbk, vk_mc.SC_PRESENTS)} skips={vk_mc.vkbe_sc_stat(&c.vbk, vk_mc.SC_SKIPS)} rebuilds={vk_mc.vkbe_sc_stat(&c.vbk, vk_mc.SC_REBUILDS)} out_of_date={vk_mc.vkbe_sc_stat(&c.vbk, vk_mc.SC_OUT_OF_DATE)} suboptimal={vk_mc.vkbe_sc_stat(&c.vbk, vk_mc.SC_SUBOPTIMAL)} format={vk_mc.vkbe_sc_stat(&c.vbk, vk_mc.SC_FORMAT)} window_diff={wdiff} px={npx}\n")
+        } else if c.vk {
+            io.print("mcplay: vk present=readback\n")
+        }
+        if c.vk {
+            cl_env.say(f"mcplay: vk frames={vk_mc.vkbe_frames(&c.vbk)} draws={vk_mc.vkbe_draws(&c.vbk)} tris={vk_mc.vkbe_tris(&c.vbk)} lost={c.vk_losses} recovered={c.vk_recoveries} ubo_over={c.vbk.ubo_over} dyn_over={c.vbk.dyn_over}\n")
+        }
+    }
+}
+
+fn write_shot(c: *mut cl_ctx.Ctx) -> i32 {
+    var rc: i32 = 0
+    unsafe {
+            let sp: str = env.get("MCPLAY_SHOT")
+            var pb: rt.Buf = rt.buf_new()
+            cl_env.path_buf(&pb, sp)
+            if !mc_raster.raster_write_png(&c.g.r, rt.buf_ptr(&pb)) {
+                io.eprint_line("mcplay: cannot write the screenshot")
+                rc = 7
+            }
+            let hb: u64 = rt.heap_alloc(64)
+            mc_raster.raster_hash_hex(&c.g.r, hb)
+            io.print("mcplay: hash=")
+            io.print_bytes(hb, 64)
+            io.print("\n")
+            rt.heap_free(hb, 64)
+            rt.buf_free(&pb)
+    }
+    return rc
+}
+
+fn report_world(c: *mut cl_ctx.Ctx, n_workers: i32) {
+    unsafe {
+        cl_env.say(f"mcplay: world_draw mode={c.stream_on} avg_us={c.t_stream / (c.n_frames + 1 as u64) / 1000 as u64} max_us={c.max_stream / 1000 as u64}\n")
+        if c.stream_on {
+            let pool_up: bool = c.pool.blk != 0
+            cl_env.say(f"mcplay: stream workers={n_workers} pool={pool_up} avg_us={c.t_stream / (c.n_frames + 1 as u64) / 1000 as u64} max_us={c.max_stream / 1000 as u64} window_ops={c.n_win} cols={c.stm.clive}\n")
+            cl_env.say(f"mcplay: stream sections={mc_stream.stream_sections(&c.stm)} lod_cols={c.stm.st.lod_cols} lod_tris={c.stm.st.lod_tris} lod_todo={c.stm.st.lod_todo} lod_fading={c.stm.st.lod_fading} lod_us={c.stm.st.lod_us}\n")
+            cl_stream.stream_release(c)
+        }
+        if c.models_on {
+            cl_env.say(f"mcplay: models states={c.ms.nmodel} unmapped={c.ms.unmapped}\n")
+        }
+    }
+}
+
+fn finish_session(c: *mut cl_ctx.Ctx, ls: *mut cl_loop.LoopState, ln: *mut cl_launch.Launch, n_workers: i32) -> i32 {
+    var rc: i32 = 0
+    unsafe {
+        (*ln).end_kind = c.end_kind
+        rt.buf_push_bytes(&(*ln).end_text, rt.buf_ptr(&c.end_text), rt.buf_len(&c.end_text))
+        converge_picture(c)
+        report_timings(c, ls)
+        cl_audio_setup.audio_stop(c)
+        cl_report.report_end(c, (*ls).alive, (*ls).tick_dropped)
+        read_back_picture(c)
+        report_vulkan(c)
+        if env.has("MCPLAY_SHOT") { rc = write_shot(c) }
+        report_world(c, n_workers)
+        cl_shot.pick_probe(c)
+    }
+    cl_free.session_free(c)
+    return rc
+}

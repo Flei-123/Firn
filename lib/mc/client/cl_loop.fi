@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_loop.fi -- the frame loop: network, 20 Hz ticks, camera, picture, frame cap.
+
+import gpu.gl_callstat
+import gpu.gl_mc
+import input.raw
+import std.env
+import std.fs
+import std.rt
+import window.window
+import mc.client.cl_audio
+import mc.client.cl_ctx
+import mc.client.cl_dig
+import mc.client.cl_ents
+import mc.client.cl_env
+import mc.client.cl_frame
+import mc.client.cl_light
+import mc.client.cl_net
+import mc.client.cl_options
+import mc.client.cl_stream
+import mc.client.cl_tick
+import mc.client.cl_use
+import mc.client.cl_window
+import mc.mc_camera3p
+import mc.mc_frame_split
+import mc.mc_input
+import mc.mc_model_pick
+import mc.mc_net_budget
+import mc.mc_prof
+import mc.mc_stream
+import mc.mc_world
+import mc.client.cl_settings
+
+export { LoopState, loop_new, loop_run }
+
+const FSTATS_CAP: usize = 16384
+const FSTATS_WARMUP_MS: u64 = 5000 as u64
+
+struct LoopState {
+    t_start: u64,
+    t_tick: u64,
+    t_fps: u64,
+    f_fps: i32,
+    f_prev: u64,
+    alive: bool,
+    tick_dropped: u64,
+    run_s: i32,
+    prog_on: bool,
+    last_prog: u64,
+    quit_file: str,
+    fstats_on: bool,
+    fstats_buf: u64,
+    fstats_n: usize,
+    prof: mc_prof.Prof,
+    prof_from_ms: u64,
+    spin_step: f64,
+    nb_env_set: bool,
+    nb_env_us: i32,
+}
+
+// Time stamps of one frame, for the frame split and the profiler.
+struct Marks {
+    f0: u64,
+    t1: u64,
+    tin: u64,
+    t2: u64,
+    pf1: u64,
+    pf2: u64,
+    pf3: u64,
+    st0: u64,
+    pl: u64,
+    gl_n0: u64,
+    gl_t0: u64,
+    d0: u64,
+    tri0: u64,
+    call0: u64,
+}
+
+fn loop_new(run_s: i32) -> LoopState {
+    var quit_file: str = ""
+    if env.has("MCPLAY_QUIT_FILE") { quit_file = env.get("MCPLAY_QUIT_FILE") }
+    let now: u64 = cl_env.now_ms()
+    // r254: MCPLAY_FRAME_STATS=1 records the work time of every frame (ns, without the cap wait) after a warm-up; p50 / p95 are printed at the end
+    let fstats_on: bool = cl_env.env_flag("MCPLAY_FRAME_STATS", false)
+    var fstats_buf: u64 = 0 as u64
+    if fstats_on { fstats_buf = rt.heap_alloc(FSTATS_CAP * 8) }
+    return LoopState {
+        t_start: now, t_tick: now, t_fps: now, f_fps: 0, f_prev: 0 as u64, alive: true, tick_dropped: 0 as u64, run_s: run_s,
+        prog_on: cl_env.env_flag("MCPLAY_PROGRESS", false), last_prog: 0 as u64, quit_file: quit_file,
+        fstats_on: fstats_on, fstats_buf: fstats_buf, fstats_n: 0,
+        prof: mc_prof.prof_new(cl_env.env_flag("MCPLAY_PROFILE", false)),
+        prof_from_ms: (cl_env.env_int("MCPLAY_PROFILE_FROM", 5) as u64) * 1000 as u64,
+        spin_step: (cl_env.env_int("MCPLAY_SPIN", 0) as f64) * 0.1,
+        nb_env_set: env.has("MCPLAY_NET_BUDGET_US"),
+        nb_env_us: cl_env.env_int("MCPLAY_NET_BUDGET_US", 0),
+    }
+}
+
+// Separate from loop_new: the profiler keeps the address of ls.prof.
+fn loop_begin(c: *mut cl_ctx.Ctx, ls: *mut LoopState, s: cl_settings.Settings) {
+    unsafe {
+        mc_prof.prof_attach(&(*ls).prof)
+        gl_callstat.stat_enable((*ls).prof.on)
+        mc_frame_split.fs_init()
+        var fs_kind: u64 = mc_frame_split.BK_CPU
+        if c.gl { fs_kind = mc_frame_split.BK_GL }
+        if c.vk { fs_kind = mc_frame_split.BK_VK }
+        mc_frame_split.fs_backend(fs_kind, s.n_workers, s.view_req)
+        (*ls).f_prev = cl_env.now_ns()
+    }
+}
+
+fn step_input_and_net(c: *mut cl_ctx.Ctx, ls: *mut LoopState, m: *mut Marks, period_ns: u64) {
+    unsafe {
+        cl_window.pump(c)
+        cl_window.handle_window(c)
+        cl_options.view_poll(c, raw.mouse_down(&c.rw, raw.MB_LEFT))
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_PUMP, (*m).pl)
+        (*ls).alive = cl_net.net_drain(c, 400, mc_net_budget.nb_limit_ns(cl_env.now_ms(), c.have_pos, (*ls).nb_env_set, (*ls).nb_env_us, period_ns))
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_DRAIN, (*m).pl)
+        cl_tick.sync_position(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_SYNC, (*m).pl)
+        cl_light.light_region_tick(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_LREG, (*m).pl)
+        cl_stream.stream_window_tick(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_WTICK, (*m).pl)
+        cl_tick.handle_hotbar(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_HOTBAR, (*m).pl)
+        if c.have_pos && (c.acc_dx != 0.0 || c.acc_dy != 0.0) {
+            mc_input.player_look(&c.pl, c.acc_dx, c.acc_dy)
+            c.acc_dx = 0.0
+            c.acc_dy = 0.0
+        }
+    }
+}
+
+fn step_ticks(c: *mut cl_ctx.Ctx, ls: *mut LoopState, nowm: u64) {
+    unsafe {
+        var nt: i32 = 0
+        while nowm >= (*ls).t_tick + cl_ctx.TICK_MS && nt < 5 {
+            (*ls).t_tick = (*ls).t_tick + cl_ctx.TICK_MS
+            if c.have_pos { cl_tick.do_tick(c) }
+            nt = nt + 1
+        }
+        if nowm > (*ls).t_tick + 250 as u64 {
+            (*ls).tick_dropped = (*ls).tick_dropped + (nowm - (*ls).t_tick) / cl_ctx.TICK_MS
+            (*ls).t_tick = nowm
+        }
+    }
+}
+
+fn step_script(c: *mut cl_ctx.Ctx, ls: *mut LoopState) {
+    unsafe {
+        if (*ls).prog_on && c.n_ticks >= (*ls).last_prog + 10 as u64 {
+            (*ls).last_prog = c.n_ticks
+            cl_env.say(f"mcplay: progress ticks={c.n_ticks} pos={c.have_pos} chunks={c.n_chunks} fsview={mc_frame_split.fs_get(mc_frame_split.FS_VIEW)} cols={mc_world.world_count(&c.world)} ssec={mc_stream.stream_sections(&c.stm)} view={c.view} lod={c.lod} ground={c.pl.on_ground} y_mm={(c.pl.y * 1000.0) as i64} walked_mm={(c.wk.walked * 1000.0) as i64} steps={c.wk.steps}\n")
+        }
+        if (*ls).quit_file.length() > 0 && c.n_frames % 5 as u64 == 0 as u64 && fs.exists((*ls).quit_file) { c.closed = true }
+        cl_dig.dig_bot_tick(c)
+        if (*ls).spin_step != 0.0 { c.pl.yaw = c.pl.yaw + (*ls).spin_step }
+    }
+}
+
+// Partial tick for interpolation between the last two game ticks.
+fn tick_fraction(ls: *mut LoopState) -> f64 {
+    unsafe { return (cl_env.now_ms() - (*ls).t_tick) as f64 / (cl_ctx.TICK_MS as f64) }
+}
+
+fn step_pick(c: *mut cl_ctx.Ctx, ls: *mut LoopState) {
+    unsafe {
+        if !c.have_pos { return }
+        mc_input.player_set_camera_lerp(&c.pl, &c.cam, tick_fraction(ls))
+        if c.models_on {
+            c.hit = mc_model_pick.mp_pick_camera(&c.world, c.dim.min_y, &c.itb, &c.ms, &c.cam, mc_input.player_reach(&c.pl), &c.pk)
+        } else {
+            c.hit = mc_input.input_pick_camera(&c.world, c.dim.min_y, &c.itb, &c.cam, mc_input.player_reach(&c.pl), &c.pk)
+        }
+    }
+}
+
+fn step_third_person(c: *mut cl_ctx.Ctx, ls: *mut LoopState) {
+    unsafe {
+        if !c.have_pos || !mc_camera3p.mode_is_third(c.cam3_mode) { return }
+        var lx: f64 = 0.0
+        var ly: f64 = 0.0
+        var lz: f64 = 0.0
+        let lpt: f64 = tick_fraction(ls)
+        mc_input.player_lerp_pos(&c.pl, lpt, &lx, &ly, &lz)
+        mc_camera3p.cam3p_apply(&c.cam, &c.world, c.dim.min_y, &c.itb, lx, ly + mc_input.player_lerp_eye(&c.pl, lpt), lz,
+            c.pl.yaw, c.pl.pitch, c.cam3_mode, mc_camera3p.CAM_DISTANCE, &c.cam3)
+    }
+}
+
+fn step_world(c: *mut cl_ctx.Ctx, ls: *mut LoopState, m: *mut Marks) {
+    unsafe {
+        step_pick(c, ls)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_PICK, (*m).pl)
+        cl_use.pick_entity(c)
+        step_third_person(c, ls)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_PICKENT, (*m).pl)
+        cl_use.handle_mouse(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_MOUSE, (*m).pl)
+        (*m).tin = cl_env.now_ns()
+        cl_audio.audio_frame(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_AUDIO, (*m).pl)
+        (*m).t2 = cl_env.now_ns()
+        cl_ents.ents_step(c)
+        (*m).pl = mc_prof.prof_lap(mc_prof.PH_ENTS, (*m).pl)
+    }
+}
+
+fn step_picture(c: *mut cl_ctx.Ctx, m: *mut Marks) {
+    unsafe {
+        (*m).pf1 = cl_env.now_ns()
+        if c.gl {
+            (*m).d0 = gl_mc.glbe_draws(&c.gb)
+            (*m).tri0 = gl_mc.glbe_tris_submitted(&c.gb)
+            (*m).call0 = gl_mc.glbe_calls(&c.gb)
+        }
+        (*m).st0 = c.t_stream
+        cl_frame.draw_frame(c)
+        (*m).pf2 = cl_env.now_ns()
+        cl_frame.present(c)
+        (*m).pf3 = cl_env.now_ns()
+    }
+}
+
+fn record_split(c: *mut cl_ctx.Ctx, m: *mut Marks) {
+    unsafe {
+        let f0: u64 = (*m).f0
+        mc_frame_split.fs_frame((*m).t1 - f0, (*m).tin - (*m).t1, (*m).t2 - (*m).tin, (*m).pf1 - (*m).t2, (*m).pf2 - (*m).pf1, c.t_stream - (*m).st0, (*m).pf3 - (*m).pf2, (*m).pf3 - f0)
+        mc_frame_split.fs_stream(c.stm.st.cull_us, c.stm.st.submit_us, c.stm.st.upload_us, c.stm.st.draw_us, c.stm.st.visible as u64, c.stm.st.drawn as u64, c.stm.st.pending as u64, c.stm.st.inflight as u64, c.stm.st.drawn_trans as u64)
+        if c.gl { mc_frame_split.fs_gl(gl_mc.glbe_draws(&c.gb) - (*m).d0, gl_mc.glbe_tris_submitted(&c.gb) - (*m).tri0, gl_mc.glbe_calls(&c.gb) - (*m).call0) }
+    }
+}
+
+fn record_profile(c: *mut cl_ctx.Ctx, ls: *mut LoopState, m: *mut Marks) {
+    unsafe {
+        let p: *mut mc_prof.Prof = &(*ls).prof
+        let f0: u64 = (*m).f0
+        mc_prof.prof_rec(p, mc_prof.PH_NET, (*m).pf1 - f0)
+        mc_prof.prof_rec(p, mc_prof.PH_DRAW, (*m).pf2 - (*m).pf1)
+        mc_prof.prof_rec(p, mc_prof.PH_WORLD, c.t_stream - (*m).st0)
+        mc_prof.prof_rec(p, mc_prof.PH_PRESENT, (*m).pf3 - (*m).pf2)
+        mc_prof.prof_rec(p, mc_prof.PH_FRAME, (*m).pf3 - f0)
+        mc_prof.prof_rec(p, mc_prof.PH_CULL, c.stm.st.cull_us * 1000 as u64)
+        mc_prof.prof_rec(p, mc_prof.PH_SUBMIT, c.stm.st.submit_us * 1000 as u64)
+        mc_prof.prof_rec(p, mc_prof.PH_UPLOAD, c.stm.st.upload_us * 1000 as u64)
+        mc_prof.prof_rec(p, mc_prof.PH_SDRAW, c.stm.st.draw_us * 1000 as u64)
+        mc_prof.prof_rec(p, mc_prof.PH_VISIBLE, c.stm.st.visible as u64)
+        mc_prof.prof_rec(p, mc_prof.PH_GLN, gl_callstat.stat_calls() - (*m).gl_n0)
+        mc_prof.prof_rec(p, mc_prof.PH_GLT, gl_callstat.stat_ns() - (*m).gl_t0)
+        if c.gl {
+            mc_prof.prof_rec(p, mc_prof.PH_DRAWS, gl_mc.glbe_draws(&c.gb) - (*m).d0)
+            mc_prof.prof_rec(p, mc_prof.PH_TRIS, gl_mc.glbe_tris_submitted(&c.gb) - (*m).tri0)
+            mc_prof.prof_rec(p, mc_prof.PH_CALLS, gl_mc.glbe_calls(&c.gb) - (*m).call0)
+        }
+        mc_prof.prof_next(p)
+    }
+}
+
+fn count_frame(c: *mut cl_ctx.Ctx, ls: *mut LoopState, nowm: u64) {
+    unsafe {
+        c.n_frames = c.n_frames + 1 as u64
+        (*ls).f_fps = (*ls).f_fps + 1
+        if nowm - (*ls).t_fps >= 500 as u64 {
+            c.fps = ((*ls).f_fps as u64 * 1000 as u64 / (nowm - (*ls).t_fps)) as i32
+            (*ls).f_fps = 0
+            (*ls).t_fps = nowm
+        }
+        if (*ls).run_s > 0 && nowm - (*ls).t_start >= ((*ls).run_s as u64) * 1000 as u64 { c.closed = true }
+    }
+}
+
+fn wait_for_cap(c: *mut cl_ctx.Ctx, ls: *mut LoopState, f0: u64, nowm: u64) {
+    unsafe {
+        let spent: u64 = cl_env.now_ns() - f0
+        if (*ls).fstats_on && (*ls).fstats_n < FSTATS_CAP && nowm - (*ls).t_start >= FSTATS_WARMUP_MS {
+            rt.st64((*ls).fstats_buf, (*ls).fstats_n, spent)
+            (*ls).fstats_n = (*ls).fstats_n + 1
+        }
+        let frame_ns: u64 = cl_options.frame_limit_ns(c)
+        var left_ns: u64 = 0 as u64
+        if frame_ns > spent { left_ns = frame_ns - spent }
+        while left_ns > 0 as u64 && !c.closed {
+            if left_ns >= 1000000 as u64 { window.wait_event(c.wp, (left_ns / 1000000 as u64) as i64) }
+            let used_ns: u64 = cl_env.now_ns() - f0
+            if used_ns >= frame_ns { break }
+            left_ns = frame_ns - used_ns
+        }
+    }
+}
+
+fn loop_frame(c: *mut cl_ctx.Ctx, ls: *mut LoopState) {
+    unsafe {
+        let f0: u64 = cl_env.now_ns()
+        let period_ns: u64 = f0 - (*ls).f_prev
+        (*ls).f_prev = f0
+        var m: Marks = Marks { f0: f0, t1: 0, tin: 0, t2: 0, pf1: 0, pf2: 0, pf3: 0, st0: 0, pl: f0,
+            gl_n0: gl_callstat.stat_calls(), gl_t0: gl_callstat.stat_ns(), d0: 0, tri0: 0, call0: 0 }
+        step_input_and_net(c, ls, &m, period_ns)
+        let nowm: u64 = cl_env.now_ms()
+        step_ticks(c, ls, nowm)
+        m.pl = mc_prof.prof_lap(mc_prof.PH_TICKS, m.pl)
+        m.t1 = cl_env.now_ns()
+        step_script(c, ls)
+        step_world(c, ls, &m)
+        step_picture(c, &m)
+        record_split(c, &m)
+        if (*ls).prof.on && nowm - (*ls).t_start >= (*ls).prof_from_ms { record_profile(c, ls, &m) }
+        count_frame(c, ls, nowm)
+        wait_for_cap(c, ls, f0, nowm)
+    }
+}
+
+fn loop_run(c: *mut cl_ctx.Ctx, ls: *mut LoopState, s: cl_settings.Settings) {
+    loop_begin(c, ls, s)
+    unsafe {
+        while !c.closed && (*ls).alive { loop_frame(c, ls) }
+    }
+}

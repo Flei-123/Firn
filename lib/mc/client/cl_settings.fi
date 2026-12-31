@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_settings.fi -- what a session is configured to do: defaults, saved options, environment.
+
+import std.env
+import std.io
+import std.osinfo
+import mc.client.cl_env
+import mc.mc_lod_policy
+import mc.mc_packs
+import mc.mc_pause
+import mc.mc_workers
+
+export { Settings, settings_read, settings_plan }
+
+struct Settings {
+    view_req: i32,
+    view: i32,
+    lod: i32,
+    proto: i32,
+    w: i32,
+    h: i32,
+    run_s: i32,
+    use_res: bool,
+    models_on: bool,
+    want_stream: bool,
+    want_gl: bool,
+    gl_auto: bool,
+    n_workers: i32,
+}
+
+fn default_view(launch_view: i32) -> i32 {
+    var view_def: i32 = 6
+    if launch_view > 0 { view_def = launch_view }
+    if !env.has("MCPLAY_VIEW") && mc_pause.pause_wanted() {
+        let saved_view: i32 = mc_pause.pause_saved_view()
+        if saved_view > 0 { view_def = saved_view }
+    }
+    return view_def
+}
+
+// The half that is known before the connection; settings_plan fills in the rest.
+fn settings_read(launch_view: i32, launch_proto: i32) -> Settings {
+    var proto_def: i32 = 763
+    if launch_proto > 0 { proto_def = launch_proto }
+    let proto: i32 = cl_env.env_int("MCPLAY_PROTOCOL", proto_def)
+    let gl_auto: bool = osinfo.is_windows() && !env.has("MCPLAY_GL") && !env.has("MCPLAY_GFX")
+    let vk_first: bool = gl_auto && !cl_env.env_flag("MCPLAY_NO_VK", false)
+    return Settings {
+        view_req: cl_env.env_int("MCPLAY_VIEW", default_view(launch_view)),
+        view: 0, lod: 0, proto: proto,
+        w: cl_env.env_int("MCPLAY_W", 854),
+        h: cl_env.env_int("MCPLAY_H", 480),
+        run_s: cl_env.env_int("MCPLAY_RUN_S", 0),
+        use_res: mc_packs.res_vanilla_wanted(proto) || mc_packs.res_env_wanted(),
+        models_on: false, want_stream: false,
+        want_gl: cl_env.env_flag("MCPLAY_GL", gl_auto && !vk_first),
+        gl_auto: gl_auto,
+        n_workers: 0,
+    }
+}
+
+// MCPLAY_MODELS: unset / empty = auto (on when resource packs are loaded, also with LOD: models only in the full ring; on every back end;
+// without packs nothing changes), 1 = on (warns and falls back when a condition is missing), 0 = off (full cubes like before r244)
+fn models_wanted(use_res: bool) -> bool {
+    var on: bool = use_res
+    if env.has("MCPLAY_MODELS") {
+        let mv: str = env.get("MCPLAY_MODELS")
+        if mv.length() > 0 { on = mv.chars(0) == 49 as u8 }
+    }
+    if on && !use_res {
+        io.eprint_line("mcplay: MCPLAY_MODELS=1 needs resource packs (MC_PACKS / MC_PACK_CONFIG / MC_PACK_AUTO) -- ignored")
+        on = false
+    }
+    return on
+}
+
+fn settings_plan(s: *mut Settings) {
+    unsafe {
+        let plan: mc_lod_policy.LodPlan = mc_lod_policy.lod_plan((*s).view_req, cl_env.env_int("MCPLAY_LOD", mc_lod_policy.LOD_UNSET))
+        (*s).view = plan.view
+        (*s).lod = plan.lod
+        cl_env.say(f"mcplay: session start view={plan.view} lod={plan.lod} protocol={(*s).proto}\n")
+        (*s).models_on = models_wanted((*s).use_res)
+        // models go through mc_stream (stream_set_models, worker meshing) or, with MCPLAY_STREAM=0, through mc_render_world (g.wr)
+        (*s).want_stream = plan.lod > 0 || cl_env.env_flag("MCPLAY_STREAM", true)
+        // GL + Firn worker threads (r167): the thread runtime keeps its block behind `gs` in programs linked against glibc
+        // (thread.rs use_gs), so glibc's TLS (`fs`) stays intact and GL dispatch / dlopen(libEGL) work next to the mesher threads.
+        // Workers never call GL (upload only in `consume` on the render thread).
+        // Vulkan too (r199): with the r167 TLS fix the mesher threads run next to libvulkan_lvp (gate tools/mc/play/run_vk.sh checks workers=3 pool=true).
+        (*s).n_workers = cl_env.env_int("MCPLAY_WORKERS", mc_workers.workers_default())
+    }
+}
