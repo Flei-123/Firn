@@ -205,6 +205,8 @@ const S_REGS: u64 = 3968
 const S_REUSE_EPOCH: u64 = 2664
 // Threads that were caught by a stop and do not count as running again yet.
 const S_RESUMING: u64 = 2672
+// Smallest allocation budget of a cycle in bytes, 0 = MIN_LIMIT (gc_set_min_limit).
+const S_MIN_LIMIT: u64 = 2680
 // The thread table: pointer, number of slots, live threads, threads started.
 const S_THREAD_TAB: u64 = 1960
 const S_THREAD_MAX: u64 = 1968
@@ -2162,37 +2164,31 @@ fn __gc_sweep_blocks(c: u64, white: u32, weakmask: u64, report: u64) {
         let block: u64 = *((c +% 16) as *mut u64)
         var b: u64 = c +% CHUNK_HEADER
         let end: u64 = b +% (*((c +% 24) as *mut u64)) *% block
+        // Type and state are read and cleared as one word: a free block must never carry an old F_SLOTS.
+        let judged: u64 = ((M_MARK | F_FIN) as u64) << 32
+        let dead: u64 = (white as u64) << 32
         var head: u64 = 0
         var tail: u64 = 0
         var kept: u64 = 0
         var special: u64 = 0
         while b != end {
-            let tid: u32 = *(b as *mut u32)
-            if tid != 0 {
-                let word: u32 = *((b +% 4) as *mut u32)
-                if (word & M_MARK) != white {
-                    kept = kept +% 1
-                    if weakmask != 0 && __gc_weak_bit(weakmask, tid as u64) != 0 && __gc_weak_used(b, tid as u64) {
-                        special = 1
-                    }
-                    b = b +% block
-                    continue
-                }
-                if (word & F_FIN) != 0 {
-                    kept = kept +% 1
-                    special = 1
-                    b = b +% block
-                    continue
-                }
-                // type AND flags: a free block must never carry an old F_SLOTS
+            let word: u64 = *(b as *mut u64)
+            if (word & judged) == dead || (word & 4294967295) == 0 {
                 *(b as *mut u64) = 0
-                *((b +% 8) as *mut u64) = 0
+                *((b +% HEADER) as *mut u64) = head
+                if head == 0 {
+                    tail = b
+                }
+                head = b
+                b = b +% block
+                continue
             }
-            *((b +% HEADER) as *mut u64) = head
-            if head == 0 {
-                tail = b
+            kept = kept +% 1
+            if ((word >> 32) & (M_MARK as u64)) == white as u64 {
+                special = 1
+            } else if weakmask != 0 && __gc_weak_bit(weakmask, word & 4294967295) != 0 && __gc_weak_used(b, word & 4294967295) {
+                special = 1
             }
-            head = b
             b = b +% block
         }
         *((report +% SWR_HEAD) as *mut u64) = head
@@ -2573,19 +2569,12 @@ fn __gc_collect_now() -> u64 {
         __gc_st64(st + S_TOTAL, __gc_ld64(st + S_TOTAL) + __gc_ld64(st + S_SINCE))
         __gc_st64(st + S_SINCE, 0)
         // The next collection run when as much has been allocated since as is
-        // alive (at least MIN_LIMIT) -- that keeps the consumption bounded.
+        // alive (at least __gc_min_limit()) -- that keeps the consumption bounded.
         // Capped at the top (MAX_LIMIT): if the live set is collapsing right now
         // (a phase change), the old limit was huge and there was NEVER another
         // collection -- the dead chunks of the old phase stayed mapped (measured
         // in the phase test: 300 rounds, 3.8 MiB allocated, 0 runs).
-        var limit: u64 = __gc_grow_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes())
-        if limit < MIN_LIMIT {
-            limit = MIN_LIMIT
-        }
-        if limit > MAX_LIMIT {
-            limit = MAX_LIMIT
-        }
-        __gc_st64(st + S_LIMIT, limit)
+        __gc_st64(st + S_LIMIT, __gc_next_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes()))
         return duration
     }
 }
@@ -2847,14 +2836,7 @@ fn __gc_cycle_end() {
         __gc_drain()
         __gc_st64(st + S_LIVE, __gc_ld64(st + S_SWLEB))
         __gc_st64(st + S_LIVEBYTES, __gc_ld64(st + S_SWLEBB))
-        var limit: u64 = __gc_grow_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes())
-        if limit < MIN_LIMIT {
-            limit = MIN_LIMIT
-        }
-        if limit > MAX_LIMIT {
-            limit = MAX_LIMIT
-        }
-        __gc_st64(st + S_LIMIT, limit)
+        __gc_st64(st + S_LIMIT, __gc_next_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes()))
         __gc_st64(st + S_TOTAL, __gc_ld64(st + S_TOTAL) + __gc_ld64(st + S_SINCE))
         __gc_st64(st + S_SINCE, 0)
         __gc_st64(st + S_SCHRT, 0)
@@ -4382,6 +4364,45 @@ fn __gc_grow_limit(live: u64) -> u64 {
             den = GROW_DEN
         }
         return live * num / den
+    }
+}
+
+fn __gc_min_limit() -> u64 {
+    unsafe {
+        let chosen: u64 = __gc_ld64(__gc_state() as u64 + S_MIN_LIMIT)
+        if chosen == 0 {
+            return MIN_LIMIT
+        }
+        return chosen
+    }
+}
+
+// The allocation budget until the next cycle for a live set of `live` octets.
+fn __gc_next_limit(live: u64) -> u64 {
+    let limit: u64 = __gc_grow_limit(live)
+    if limit > MAX_LIMIT {
+        return MAX_LIMIT
+    }
+    let least: u64 = __gc_min_limit()
+    if limit < least {
+        return least
+    }
+    return limit
+}
+
+// The smallest distance between two cycles in freshly allocated octets, at most MAX_LIMIT; 0 restores
+// MIN_LIMIT. A program with a small live set and much short lived garbage marks the same objects less often.
+fn gc_set_min_limit(bytes: u64) {
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        var least: u64 = bytes
+        if least > MAX_LIMIT {
+            least = MAX_LIMIT
+        }
+        __gc_st64(st + S_MIN_LIMIT, least)
+        if __gc_ld64(st + S_LIMIT) < __gc_min_limit() {
+            __gc_st64(st + S_LIMIT, __gc_min_limit())
+        }
     }
 }
 

@@ -47,6 +47,7 @@ The runtime is pulled in automatically as soon as a `gc class` appears; no impor
 - Next cycle starts when bytes allocated since the last cycle reach `limit = live * num / den`, clamped to `[MIN_LIMIT = 1 MiB, MAX_LIMIT = 256 MiB]`.
 - **Default growth 2/1** (branch `staff/firn-mvfq84re`; before: 1/1). Peak heap is about 3x the live set.
 - `gc_set_growth(num, den)` changes it (`(0, 0)` restores the default). `gc_set_limit(n)` sets the threshold in bytes (`u64::MAX` = never start a cycle).
+- `gc_set_min_limit(bytes)` raises the lower clamp (`0` restores `MIN_LIMIT`): fewer cycles for a small live set with much garbage.
 - Slice budget: `SLICE_TRACE = 512` objects or `TIME_BUDGET_NS = 100000` (100 µs) per allocation step, clock probed every `TIME_PROBE = 16` objects.
 - `gc_cycle_finish()` ends a running cycle without starting a full mark.
 

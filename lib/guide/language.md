@@ -1648,6 +1648,15 @@ fn main() {
 
 `*T` and `*mut T` are raw pointers (C-like). Ordinary code does not need them; they appear in `fn(*T) -> bool` callbacks, in the std `vec_*` helpers, in FFI and in kernel code.
 
+Which memory style to use in new code, first match wins:
+
+1. Owned values: `Vec`, `Map`, structs, lent out as `&T` / `inout T` (section 13). The compiler checks moves and views, and there is no collector pause.
+2. Objects that point at each other (graphs, entities, trees with parent links): keep them in one `Vec` and refer to them by index or id. If ids are reused, store a generation next to the index.
+3. `gc class` / `Gc[T]` when the lifetime is really shared or cyclic and a collector pause does not matter, such as user interface state.
+4. Raw pointers with `rt.heap_alloc` / `rt.heap_free` only for FFI, devices, kernel code, or a hot path where a measurement shows that 1 or 2 is too slow. Keep them in one small module with a safe interface and say why in a comment.
+
+Existing raw-pointer code moves over when it is being reworked anyway. The checks cover safe code only: inside `unsafe` the program answers for itself, and there is no formal proof of the checker (`docs/SAFETY.md` lists what is guaranteed and what is not).
+
 - Dereferencing (`*p`, `*p = v`), pointer casts (`x as *mut T`, `p as u64`), pointer arithmetic, indexing a pointer, calling an `unsafe fn` and `asm` need `unsafe { .. }` (or an `unsafe fn`). So does handing a raw pointer to a `&T` parameter or a `*self` method. Without it the program does not compile (only its own files are checked, not libraries and dependencies; `--unsafe=warn` turns it down for code being moved over).
 - `p.field` on a pointer to a struct works without an explicit deref.
 - A raw pointer to a local must not outlive its frame: returning or storing it in a longer-lived place is a compile error (`#[allow_escape]` on the function disables the check). Passing the address of a local to an `extern fn` is the same error; put `#[allow_escape]` in front of the `extern fn` if it only uses the address during the call.
