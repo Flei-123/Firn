@@ -11,6 +11,8 @@
 #   4. a window event (close) is still seen at once while the loop is idle
 #   5. the loop did few rounds in all (it slept between the events)
 import os, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 probe = sys.argv[1]
 if not shutil.which("Xvfb"):
@@ -20,16 +22,7 @@ try:
 except ImportError:
     print("  skip: no python-xlib"); sys.exit(0)
 
-disp = None
-for n in range(180, 200):
-    if not os.path.exists("/tmp/.X11-unix/X%d" % n):
-        disp = n; break
-xvfb = subprocess.Popen(["Xvfb", ":%d" % disp, "-screen", "0", "640x480x24", "-nolisten", "tcp"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(50):
-    if os.path.exists("/tmp/.X11-unix/X%d" % disp): break
-    time.sleep(0.1)
-time.sleep(0.3)
+xvfb, disp = xserver.start(640, 480)
 bad = 0
 def fail(m):
     global bad

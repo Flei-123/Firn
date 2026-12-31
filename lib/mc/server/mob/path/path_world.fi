@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/path/path_world.fi -- the blocks as path finding reads them. A state getter instead of the server, so that the search can
+// run on a test grid against the vanilla classes.
+
+import std.math
+import mc.mc_bdata
+import mc.mc_registry
+import mc.server.ent.ent_move
+import mc.server.mob.mob_blocks
+
+export { PathWorld, pw_state, pw_class, pw_floor, pw_box_free, pw_property_true, pw_is_air, pw_water, pw_lava, pw_passable_land }
+
+const FLUID_KIND: i32 = 3
+const FLUID_WATER: i32 = 1
+const FLUID_LAVA: i32 = 2
+
+struct PathWorld {
+    ctx: u64,
+    state: fn(u64, i32, i32, i32) -> i32,
+    reg: *mut mc_registry.Registry,
+    facts: *mut mc_bdata.BlockData,
+    classes: *mut mob_blocks.BlockClasses,
+    min_y: i32,
+}
+
+fn pw_state(w: *mut PathWorld, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let get: fn(u64, i32, i32, i32) -> i32 = (*w).state
+        let s: i32 = get((*w).ctx, x, y, z)
+        if s < 0 { return 0 }
+        return s
+    }
+}
+
+// Class bits of the block of a state.
+fn pw_class(w: *mut PathWorld, state: i32) -> u32 {
+    unsafe { return mob_blocks.class_of((*w).classes, mc_registry.reg_block_of_state((*w).reg, state)) }
+}
+
+fn pw_is_air(w: *mut PathWorld, state: i32) -> bool { unsafe { return mc_bdata.bd_has((*w).facts, state, mc_bdata.BF_AIR) } }
+
+// The low two bits of the fluid record are the fluid kind.
+fn pw_water(w: *mut PathWorld, state: i32) -> bool { unsafe { return (mc_bdata.bd_fluid((*w).facts, state) & FLUID_KIND) == FLUID_WATER } }
+
+fn pw_lava(w: *mut PathWorld, state: i32) -> bool { unsafe { return (mc_bdata.bd_fluid((*w).facts, state) & FLUID_KIND) == FLUID_LAVA } }
+
+fn pw_passable_land(w: *mut PathWorld, state: i32) -> bool {
+    unsafe { return mc_bdata.bd_passable((*w).facts, state, mc_bdata.PATH_LAND) }
+}
+
+// Top of the collision shape of the block under (x, y, z); the block's own floor when it is empty (vanilla getFloorLevel).
+fn pw_floor(w: *mut PathWorld, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        let state: i32 = pw_state(w, x, y - 1, z)
+        let shape: i32 = mc_bdata.bd_shape((*w).facts, state)
+        var top: f64 = 0.0
+        var i: i32 = 0
+        while i < mc_bdata.bd_box_count((*w).facts, shape) {
+            top = math.fmax(top, mc_bdata.bd_box((*w).facts, shape, i).y1)
+            i = i + 1
+        }
+        return (y - 1) as f64 + top
+    }
+}
+
+fn collect(ctx: u64, x: i32, y: i32, z: i32, out: *mut ent_move.Boxes) {
+    unsafe {
+        let w: *mut PathWorld = ctx as *mut PathWorld
+        let shape: i32 = mc_bdata.bd_shape((*w).facts, pw_state(w, x, y, z))
+        var i: i32 = 0
+        while i < mc_bdata.bd_box_count((*w).facts, shape) {
+            let b: mc_bdata.Box = mc_bdata.bd_box((*w).facts, shape, i)
+            ent_move.boxes_add(out, ent_move.Aabb { lo: [x as f64 + b.x0, y as f64 + b.y0, z as f64 + b.z0],
+                    hi: [x as f64 + b.x1, y as f64 + b.y1, z as f64 + b.z1] })
+            i = i + 1
+        }
+    }
+}
+
+fn pw_box_free(w: *mut PathWorld, b: ent_move.Aabb) -> bool {
+    var m: ent_move.MoveWorld = ent_move.MoveWorld { ctx: w as u64, collect: collect }
+    return ent_move.box_free(&m, b)
+}
+
+fn same(p: u64, n: usize, want: str) -> bool {
+    if n != want.n { return false }
+    var i: usize = 0
+    while i < n {
+        if rt.ld8(p, i) != rt.ld8(want.p as u64, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// A boolean property of the state ("open", "lit") reads true.
+fn pw_property_true(w: *mut PathWorld, state: i32, name: str) -> bool {
+    unsafe {
+        let reg: *mut mc_registry.Registry = (*w).reg
+        let block: i32 = mc_registry.reg_block_of_state(reg, state)
+        if block < 0 { return false }
+        var i: i32 = 0
+        while i < mc_registry.reg_prop_count(reg, block) {
+            var n: usize = 0
+            let p: u64 = mc_registry.reg_prop_name(reg, block, i, &n)
+            if same(p, n, name) {
+                var out: rt.Buf = rt.buf_new()
+                mc_registry.reg_prop_value_name(reg, block, i, mc_registry.reg_state_prop_value(reg, state, i), &out)
+                let yes: bool = same(out.ptr, out.len, "true")
+                rt.buf_free(&out)
+                return yes
+            }
+            i = i + 1
+        }
+        return false
+    }
+}

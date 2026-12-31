@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/item/wear.fi -- wearing out the item in a slot: unbreaking, breaking (vanilla ItemStack.hurt / hurtAndBreak).
+
+import std.rt
+import mc.mc_registry
+import mc.mc_sem
+import mc.mc_encode
+import mc.mc_version
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_ver
+import mc.server.ent.ent_table
+import mc.server.inv.sv_inv
+import mc.server.item.durability
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.menu.sync
+
+export { wear_slot, mined, attack_cost }
+
+// Entity events that play the break sound and particles of an equipment slot.
+const BREAK_MAINHAND: i32 = 47
+const BREAK_OFFHAND: i32 = 48
+const BREAK_HEAD: i32 = 49
+// Armor ignores unbreaking in 60 of 100 cases before the level roll.
+const ARMOR_SHARE: f64 = 0.6
+
+fn wears_out_at(srv: *mut sv_state.Server, item: i32) -> i32 {
+    var n: usize = 0
+    let p: u64 = equip.name_of(srv, item, &n)
+    if p == 0 as u64 { return 0 }
+    return durability.max_damage(p, n)
+}
+
+// How many of `amount` points unbreaking swallows.
+fn spared(srv: *mut sv_state.Server, level: i32, amount: i32, armor: bool) -> i32 {
+    if level <= 0 { return 0 }
+    var n: i32 = 0
+    var i: i32 = 0
+    while i < amount {
+        var rolls: bool = true
+        unsafe { if armor && ent_table.rng_unit(&(*srv).ents) < ARMOR_SHARE { rolls = false } }
+        unsafe {
+            if rolls && (ent_table.rng_unit(&(*srv).ents) * ((level + 1) as f64)) as i32 > 0 { n = n + 1 }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn unbreaking_level(srv: *mut sv_state.Server, it: stack.Stack) -> i32 {
+    unsafe {
+        let level: fn(u64, stack.Stack, str) -> i32 = (*sv_ver.adapter_of(srv)).items.enchant_level
+        return level(srv as u64, it, "unbreaking")
+    }
+}
+
+fn break_event(s: *mut sv_state.Session, slot: i32) -> i32 {
+    if slot >= sv_inv.ARMOR_FIRST && slot < sv_inv.ARMOR_END { return BREAK_HEAD + slot - sv_inv.ARMOR_FIRST }
+    if slot == sv_inv.OFFHAND { return BREAK_OFFHAND }
+    return BREAK_MAINHAND
+}
+
+fn announce_break(srv: *mut sv_state.Server, s: *mut sv_state.Session, event: i32) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*s).eid as i64) }
+    mc_encode.vals_i64(&v, "entityStatus", event as i64)
+    var i: usize = 0
+    while i < sv_state.MAX_SESSIONS {
+        let o: *mut sv_state.Session = sv_state.session_at(srv, i)
+        if sv_state.session_in(srv, o) { sv_send.send_vals(srv, o, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_ENTITY_STATUS, &v) }
+        i = i + 1
+    }
+    rt.buf_free(&v)
+}
+
+fn wear_slot(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, amount: i32) {
+    let it: stack.Stack = sv_inv.slot_get(s, slot)
+    let max: i32 = wears_out_at(srv, it.item)
+    if max <= 0 || amount <= 0 || stack.is_none(it) { return }
+    let armor: bool = slot >= sv_inv.ARMOR_FIRST && slot < sv_inv.ARMOR_END
+    let taken: i32 = amount - spared(srv, unbreaking_level(srv, it), amount, armor)
+    if taken <= 0 { return }
+    var after: stack.Stack = it
+    after.damage = it.damage + taken
+    if after.damage >= max {
+        announce_break(srv, s, break_event(s, slot))
+        after = stack.with_count(it, it.count - 1)
+        after.damage = 0
+    }
+    sv_inv.slot_put(s, slot, after)
+    sync.push_slot(srv, s, slot)
+}
+
+// Points a tool loses for a block it broke (vanilla Item.mineBlock of the tool classes).
+fn mining_cost(srv: *mut sv_state.Server, item: i32) -> i32 {
+    var n: usize = 0
+    let p: u64 = equip.name_of(srv, item, &n)
+    if p == 0 as u64 { return 0 }
+    if equip.tail_is(p, n, "_sword") || equip.name_is(p, n, "trident") { return 2 }
+    if equip.tail_is(p, n, "_pickaxe") || equip.tail_is(p, n, "_axe") || equip.tail_is(p, n, "_shovel") || equip.tail_is(p, n, "_hoe") { return 1 }
+    if equip.name_is(p, n, "shears") { return 1 }
+    return 0
+}
+
+// Points a weapon or tool loses for a hit that landed on a living target (vanilla Item.hurtEnemy of the tool classes).
+fn attack_cost(srv: *mut sv_state.Server, item: i32) -> i32 {
+    var n: usize = 0
+    let p: u64 = equip.name_of(srv, item, &n)
+    if p == 0 as u64 { return 0 }
+    if equip.tail_is(p, n, "_sword") || equip.name_is(p, n, "trident") { return 1 }
+    if equip.tail_is(p, n, "_pickaxe") || equip.tail_is(p, n, "_axe") || equip.tail_is(p, n, "_shovel") || equip.tail_is(p, n, "_hoe") { return 2 }
+    return 0
+}
+
+// The player broke a block of `old_state` with what is in the main hand; blocks that break at once cost nothing.
+fn mined(srv: *mut sv_state.Server, s: *mut sv_state.Session, old_state: i32) {
+    var slot: i32 = 0
+    unsafe { slot = sv_inv.HOTBAR_FIRST + (*s).held }
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        let block: i32 = mc_registry.reg_block_of_state(&reg, old_state)
+        if block < 0 || mc_registry.reg_block_hardness_milli(&reg, block) == 0 { return }
+    }
+    wear_slot(srv, s, slot, mining_cost(srv, sv_inv.slot_item(s, slot)))
+}

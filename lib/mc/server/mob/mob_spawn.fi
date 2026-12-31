@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mob_spawn.fi -- creating one mob: entity, record, attributes of its type, variant and goals.
+
+import mc.mc_mobdata as md
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+
+export { mob_new, mob_named, set_health, set_age }
+
+const FULL_AIR: i32 = 300
+const BABY_SCALE: f64 = 0.5
+// Vanilla: one mob in twenty is left handed.
+const LEFT_HANDED_ONE_IN: u64 = 20
+
+fn attr(w: *mut mob_world.MobWorld, type_index: i32, name: str, fallback: f64) -> f64 {
+    unsafe { return md.md_attr(&(*w).data, type_index, name, fallback) }
+}
+
+fn load_attrs(w: *mut mob_world.MobWorld, type_index: i32, a: *mut mob_rec.Attrs) {
+    unsafe {
+        (*a).max_health = attr(w, type_index, "max_health", 20.0) as f32
+        (*a).speed = attr(w, type_index, "movement_speed", 0.7)
+        (*a).fly_speed = attr(w, type_index, "flying_speed", 0.4)
+        (*a).damage = attr(w, type_index, "attack_damage", 0.0) as f32
+        (*a).attack_knockback = attr(w, type_index, "attack_knockback", 0.0) as f32
+        (*a).armor = attr(w, type_index, "armor", 0.0) as f32
+        (*a).toughness = attr(w, type_index, "armor_toughness", 0.0) as f32
+        (*a).knockback_resist = attr(w, type_index, "knockback_resistance", 0.0)
+        (*a).follow_range = attr(w, type_index, "follow_range", 16.0)
+    }
+}
+
+fn set_health(e: *mut ent_table.Entity, health: f32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*m).health = health
+        if health > (*m).attrs.max_health { (*m).health = (*m).attrs.max_health }
+        (*e).meta_dirty = true
+    }
+}
+
+// Babies are half the size of their type.
+fn set_age(e: *mut ent_table.Entity, age: i32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let w: *mut mob_world.MobWorld = (*m).world as *mut mob_world.MobWorld
+        var scale: f64 = 1.0
+        if age < 0 { scale = BABY_SCALE }
+        (*e).width = md.md_fact(&(*w).data, (*m).type_index, md.FACT_WIDTH) as f64 / md.FIXED_ONE * scale
+        (*e).height = md.md_fact(&(*w).data, (*m).type_index, md.FACT_HEIGHT) as f64 / md.FIXED_ONE * scale
+        (*m).grow_age = age
+        (*e).meta_dirty = true
+    }
+}
+
+fn record(srv: *mut sv_state.Server, e: *mut ent_table.Entity, species: usize) {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        let sp: *mut mob_species.Species = mob_world.species_at(w, species)
+        let m: *mut mob_rec.Mob = mob_rec.mob_alloc()
+        (*m).species = sp as u64
+        (*m).world = w as u64
+        (*m).type_index = md.md_find(&(*w).data, (*sp).name)
+        load_attrs(w, (*m).type_index, &(*m).attrs)
+        (*m).health = (*m).attrs.max_health
+        (*m).air = FULL_AIR
+        (*m).body_yaw = (*e).yaw
+        if ent_table.rng_next(&(*srv).ents) % LEFT_HANDED_ONE_IN == 0 as u64 { (*m).flags = mob_rec.FLAG_LEFT_HANDED }
+        (*m).ai = st.ai_alloc() as u64
+        (*e).head_yaw = (*e).yaw
+        (*e).sent_head = (*e).yaw
+        (*e).data = m as u64
+    }
+}
+
+// Null when the table is full or this version has no such type. The species list must be bound (mob_registry.mobs_ensure).
+fn mob_new(srv: *mut sv_state.Server, species: usize, x: f64, y: f64, z: f64, yaw: f32) -> *mut ent_table.Entity {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        if w as u64 == 0 as u64 || species >= mob_world.species_count(w) { return 0 as *mut ent_table.Entity }
+        let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, mob_world.kind_of_species(species), x, y, z, yaw)
+        if e as u64 == 0 as u64 { return e }
+        record(srv, e, species)
+        let sp: *mut mob_species.Species = mob_world.species_at(w, species)
+        let init: fn(*mut sv_state.Server, *mut ent_table.Entity) = (*sp).init
+        init(srv, e)
+        let goals: fn(*mut sv_state.Server, *mut ent_table.Entity) = (*sp).goals
+        goals(srv, e)
+        return e
+    }
+}
+
+fn mob_named(srv: *mut sv_state.Server, name: str, x: f64, y: f64, z: f64, yaw: f32) -> *mut ent_table.Entity {
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        if w as u64 == 0 as u64 { return 0 as *mut ent_table.Entity }
+        let i: i32 = mob_world.species_find(w, name)
+        if i < 0 { return 0 as *mut ent_table.Entity }
+        return mob_new(srv, i as usize, x, y, z, yaw)
+    }
+}

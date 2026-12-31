@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_standing.fi -- things that stand or hang freely: torches, lanterns, signs, banners, heads, bells.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.bk_support
+import mc.server.block.place.pl_ctx
+import mc.server.block.place.pl_hooks
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_watch
+
+export { standing_bind }
+
+const FLAGS_ALL: i32 = 3
+
+// Signs and banners face the player, heads look the other way.
+fn place_board(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { return bk_query.with_int(rs, state, "rotation", pl_ctx.ctx_rotation_segment(((*c).yaw as f64) + 180.0)) }
+}
+
+fn place_head(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { return bk_query.with_int(rs, state, "rotation", pl_ctx.ctx_rotation_segment((*c).yaw as f64)) }
+}
+
+fn place_lantern(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < 6 {
+            let d: i32 = (*c).look[i]
+            if !rs_dir.dir_horizontal(d) {
+                let s: i32 = bk_query.with_flag(rs, state, "hanging", d == rs_dir.UP)
+                if pl_hooks.hook_survives(rs, (*c).x, (*c).y, (*c).z, s) { return s }
+            }
+            i += 1
+        }
+        return 0 - 1
+    }
+}
+
+fn lantern_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    if bk_query.flag_of(rs, state, "hanging") { return bk_support.under_center(rs, x, y, z, state) }
+    return bk_support.on_center(rs, x, y, z, state)
+}
+
+fn same_axis(a: i32, b: i32) -> bool { return a == b || a == rs_dir.dir_opposite(b) }
+
+fn yaw_direction(c: *mut pl_ctx.PlaceCtx) -> i32 { return pl_ctx.ctx_horizontal(c) }
+
+// The side the hanging sign above turns to, -1 when it is not a hanging sign or sits at an angle.
+fn hanging_axis(rs: *mut rs_core.Rs, above: i32) -> i32 {
+    if bk_query.family(rs, above) == mc_bfamily.FAM_WALL_HANGING_SIGN { return bk_query.facing_of(rs, above) }
+    if bk_query.family(rs, above) != mc_bfamily.FAM_CEILING_HANGING_SIGN { return 0 - 1 }
+    let r: i32 = bk_query.int_of(rs, above, "rotation")
+    if r == 0 { return rs_dir.SOUTH }
+    if r == 4 { return rs_dir.WEST }
+    if r == 8 { return rs_dir.NORTH }
+    if r == 12 { return rs_dir.EAST }
+    return 0 - 1
+}
+
+fn segment_of(d: i32) -> i32 {
+    if d == rs_dir.SOUTH { return 0 }
+    if d == rs_dir.WEST { return 4 }
+    if d == rs_dir.NORTH { return 8 }
+    return 12
+}
+
+// Chains in a V shape ("attached") when the block above has no flat bottom; under another sign the two line up.
+fn place_ceiling_sign(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let above: i32 = bk_query.state_at(rs, (*c).x, (*c).y + 1, (*c).z)
+        let look: i32 = yaw_direction(c)
+        var attached: bool = !bk_query.face_full(rs, above, rs_dir.DOWN) || (*c).sneaking
+        if bk_query.tagged(rs, above, mc_bfamily.TAG_ALL_HANGING_SIGNS) && !(*c).sneaking {
+            let other: i32 = hanging_axis(rs, above)
+            if other >= 0 && same_axis(other, look) { attached = false }
+        }
+        var turn: i32 = pl_ctx.ctx_rotation_segment(((*c).yaw as f64) + 180.0)
+        if !attached { turn = segment_of(rs_dir.dir_opposite(look)) }
+        let s: i32 = bk_query.with_flag(rs, state, "attached", attached)
+        return bk_query.with_int(rs, s, "rotation", turn)
+    }
+}
+
+// A wall hanging sign needs a wall or a sign next to it, left or right.
+fn wall_sign_fits(rs: *mut rs_core.Rs, state: i32, x: i32, y: i32, z: i32, side: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, bk_query.side_x(x, side), y, bk_query.side_z(z, side))
+    if bk_query.tagged(rs, n, mc_bfamily.TAG_WALL_HANGING_SIGNS) {
+        return same_axis(bk_query.facing_of(rs, n), bk_query.facing_of(rs, state))
+    }
+    return bk_query.sturdy(rs, n, rs_dir.dir_opposite(side))
+}
+
+fn place_wall_hanging_sign(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < 6 {
+            let d: i32 = (*c).look[i]
+            if rs_dir.dir_horizontal(d) && !same_axis(d, (*c).face) {
+                let facing: i32 = rs_dir.dir_opposite(d)
+                let s: i32 = bk_query.with_dir(rs, state, "facing", facing)
+                if wall_sign_fits(rs, s, (*c).x, (*c).y, (*c).z, rs_dir.dir_cw(facing)) || wall_sign_fits(rs, s, (*c).x, (*c).y, (*c).z, rs_dir.dir_ccw(facing)) {
+                    return s
+                }
+            }
+            i += 1
+        }
+        return 0 - 1
+    }
+}
+
+fn double_wall(rs: *mut rs_core.Rs, c: *mut pl_ctx.PlaceCtx, side: i32) -> bool {
+    unsafe {
+        let a: i32 = bk_query.state_at(rs, bk_query.side_x((*c).x, side), (*c).y, bk_query.side_z((*c).z, side))
+        let o: i32 = rs_dir.dir_opposite(side)
+        let b: i32 = bk_query.state_at(rs, bk_query.side_x((*c).x, o), (*c).y, bk_query.side_z((*c).z, o))
+        return bk_query.sturdy(rs, a, o) && bk_query.sturdy(rs, b, side)
+    }
+}
+
+fn place_wall_bell(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        var between: bool = double_wall(rs, c, rs_dir.EAST)
+        if (*c).face == rs_dir.NORTH || (*c).face == rs_dir.SOUTH { between = double_wall(rs, c, rs_dir.SOUTH) }
+        var s: i32 = bk_query.with_dir(rs, state, "facing", rs_dir.dir_opposite((*c).face))
+        if between { s = bk_query.with_text(rs, s, "attachment", "double_wall") } else { s = bk_query.with_text(rs, s, "attachment", "single_wall") }
+        if pl_hooks.hook_survives(rs, (*c).x, (*c).y, (*c).z, s) { return s }
+        if bk_query.sturdy(rs, bk_query.state_at(rs, (*c).x, (*c).y - 1, (*c).z), rs_dir.UP) {
+            s = bk_query.with_text(rs, s, "attachment", "floor")
+        } else {
+            s = bk_query.with_text(rs, s, "attachment", "ceiling")
+        }
+        if pl_hooks.hook_survives(rs, (*c).x, (*c).y, (*c).z, s) { return s }
+        return 0 - 1
+    }
+}
+
+fn place_bell(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        if rs_dir.dir_horizontal((*c).face) { return place_wall_bell(rs, state, c) }
+        var s: i32 = bk_query.with_dir(rs, state, "facing", pl_ctx.ctx_horizontal(c))
+        if (*c).face == rs_dir.DOWN { s = bk_query.with_text(rs, s, "attachment", "ceiling") } else { s = bk_query.with_text(rs, s, "attachment", "floor") }
+        if pl_hooks.hook_survives(rs, (*c).x, (*c).y, (*c).z, s) { return s }
+        return 0 - 1
+    }
+}
+
+fn bell_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    if bk_query.prop_is(rs, state, "attachment", "floor") { return bk_support.on_sturdy(rs, x, y, z, state) }
+    if bk_query.prop_is(rs, state, "attachment", "ceiling") { return bk_support.under_center(rs, x, y, z, state) }
+    let d: i32 = bk_query.facing_of(rs, state)
+    return bk_query.sturdy(rs, bk_query.state_at(rs, bk_query.side_x(x, d), y, bk_query.side_z(z, d)), rs_dir.dir_opposite(d))
+}
+
+fn watch_bell(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    if bk_query.prop_is(rs, state, "attachment", "floor") { return rs_watch.watch_down(rs, state) }
+    if bk_query.prop_is(rs, state, "attachment", "ceiling") { return rs_watch.watch_up(rs, state) }
+    if bk_query.prop_is(rs, state, "attachment", "double_wall") { return 0 }
+    return rs_watch.watch_front(rs, state)
+}
+
+// A wall bell joins or leaves the wall opposite of the one it hangs on.
+fn shape_bell(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    let facing: i32 = bk_query.facing_of(rs, state)
+    if !same_axis(d, facing) || !rs_dir.dir_horizontal(d) { return }
+    let n: i32 = bk_query.state_at(rs, bk_query.side_x(x, d), y, bk_query.side_z(z, d))
+    let firm: bool = bk_query.sturdy(rs, n, rs_dir.dir_opposite(d))
+    var next: i32 = state
+    if bk_query.prop_is(rs, state, "attachment", "double_wall") && !firm {
+        next = bk_query.with_dir(rs, bk_query.with_text(rs, state, "attachment", "single_wall"), "facing", rs_dir.dir_opposite(d))
+    } else if bk_query.prop_is(rs, state, "attachment", "single_wall") && d == rs_dir.dir_opposite(facing) && firm {
+        next = bk_query.with_text(rs, state, "attachment", "double_wall")
+    }
+    if next != state { rs_core.rs_set(rs, x, y, z, next, FLAGS_ALL) }
+}
+
+fn watch_lantern(rs: *mut rs_core.Rs, state: i32) -> i32 {
+    if bk_query.flag_of(rs, state, "hanging") { return rs_watch.watch_up(rs, state) }
+    return rs_watch.watch_down(rs, state)
+}
+
+fn hanging_sign_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.sturdy_center(rs, bk_query.state_at(rs, x, y + 1, z), rs_dir.DOWN)
+}
+
+fn register(rs: *mut rs_core.Rs, family: i32, place: fn(*mut rs_core.Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    survives: fn(*mut rs_core.Rs, i32, i32, i32, i32) -> bool, watch: fn(*mut rs_core.Rs, i32) -> i32) -> i32 {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.place_state = place
+    c.survives = survives
+    c.watch = watch
+    return rs_core.rs_register_family(rs, family, c)
+}
+
+fn standing_bind(rs: *mut rs_core.Rs) {
+    var torch: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    torch.survives = bk_support.on_center
+    torch.watch = rs_watch.watch_down
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_TORCH, torch)
+    register(rs, mc_bfamily.FAM_LANTERN, place_lantern, lantern_held, watch_lantern)
+    let board: i32 = register(rs, mc_bfamily.FAM_STANDING_SIGN, place_board, bk_support.on_solid, rs_watch.watch_down)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_BANNER, board)
+    var head: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    head.place_state = place_head
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_SKULL, head)
+    register(rs, mc_bfamily.FAM_CEILING_HANGING_SIGN, place_ceiling_sign, hanging_sign_held, rs_watch.watch_up)
+    // Vanilla checks a wall hanging sign's two sides only when placing it; afterwards it stays up without them.
+    var wall: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    wall.place_state = place_wall_hanging_sign
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_WALL_HANGING_SIGN, wall)
+    var bell: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    bell.place_state = place_bell
+    bell.survives = bell_held
+    bell.watch = watch_bell
+    bell.shape = shape_bell
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_BELL, bell)
+}

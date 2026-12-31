@@ -16,7 +16,6 @@
 
 use crate::fir::{Func, Module, Op, Term, Val};
 use crate::fx::HashMap;
-use crate::simd::SimdKind;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -121,7 +120,7 @@ fn summarize(f: &Func) -> Summary<'_> {
         for i in &b.insts {
             match &i.op {
                 Op::Load { .. } | Op::Cmp { .. } | Op::CopyMem { .. } | Op::MemCopy { .. } => {}
-                Op::Simd { kind: SimdKind::Load, .. } => {}
+                Op::Simd { kind, .. } if kind.loads() => {}
                 Op::Store { val, .. } => s.captured |= of(*val),
                 Op::Call { name, args } => {
                     for (arg, v) in args.iter().enumerate().filter(|(_, v)| of(**v) != 0) {

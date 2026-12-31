@@ -16,6 +16,11 @@ AVDHOME=$HOME/.android/avd
 EMU_WORK=""
 EMU_PID=""
 
+# false on a machine without SDK, AVD template or KVM: the device gates then report "not testable"
+emu_available() {
+    [ -x "$SDK/emulator/emulator" ] && [ -d "$AVDHOME/$AVD_TEMPLATE.avd" ] && [ -w /dev/kvm ]
+}
+
 emu_wait_boot() {
     for _ in $(seq $BOOT_POLLS); do
         [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && return 0
@@ -40,6 +45,10 @@ emu_start() {
 }
 
 emu_stop() {
-    $ADB emu kill >/dev/null 2>&1; sleep 2; kill $EMU_PID 2>/dev/null; $ADBX kill-server >/dev/null 2>&1
+    # callers run this from an EXIT trap under set -e: a process that is already gone must not fail the gate
+    $ADB emu kill >/dev/null 2>&1 || true
+    sleep 2
+    kill $EMU_PID 2>/dev/null || true
+    $ADBX kill-server >/dev/null 2>&1 || true
     rm -rf "$AVDHOME/$AVD.avd" "$AVDHOME/$AVD.ini" "$EMU_WORK"
 }

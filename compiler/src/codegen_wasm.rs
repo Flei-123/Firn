@@ -240,7 +240,7 @@ fn class(t: FTy) -> Option<VT> {
                 None
             }
         }
-        FTy::Void => None,
+        FTy::V256 | FTy::Void => None,
     }
 }
 
@@ -414,8 +414,9 @@ struct Gen<'a> {
     fidx: HashMap<String, u32>,
     /// extern call name -> (import index, signature)
     externs: HashMap<String, (u32, w::FuncType)>,
-    /// panic message -> address
-    msg_addr: HashMap<String, u32>,
+    /// panic message -> the two operands of its sites (`wasm_panic.rs`)
+    panic_args: HashMap<String, (u32, u32)>,
+    handler_reads_text: bool,
     gc_state: u32,
     stack_top: u32,
     stack_limit: u32,
@@ -482,6 +483,7 @@ struct RtData {
     lit_idx: u32,
     lit_len: u32,
     lit_close: u32,
+    panic_strings: u32,
     msg_overflow: (u32, u32),
     msg_futex: (u32, u32),
 }
@@ -857,7 +859,10 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
     }
     argv.extend_from_slice(b"wasm\0");
     let argv_off = img.put(&argv, 16);
-    let buf_off = img.put(&[0u8; 256], 16);
+    let handler_reads_text = crate::panic_rt::handler().is_some();
+    let mut sites = crate::wasm_panic::sites(if handler_reads_text { &[] } else { &msgs });
+    let buf_off = img.put(&vec![0u8; sites.room.max(256)], 16);
+    let strings_off = img.put(&sites.table, 4);
     let la = img.put(b" (a=", 1);
     let lb = img.put(b" b=", 1);
     let li = img.put(b" (index=", 1);
@@ -869,9 +874,11 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
     let mf_msg = format!("{}: futex wait in a program with a single thread would block forever\n", crate::brand::CLI);
     let mf_txt: &[u8] = mf_msg.as_bytes();
     let mf = img.put(mf_txt, 1);
-    let mut msg_off: Vec<(String, u32)> = Vec::new();
-    for s in &msgs {
-        msg_off.push((s.clone(), img.put(s.as_bytes(), 1)));
+    let mut whole: Vec<(&String, u32)> = Vec::new();
+    if handler_reads_text {
+        for msg in &msgs {
+            whole.push((msg, img.put(msg.as_bytes(), 1)));
+        }
     }
     // Lay the four sections out one behind the other.
     let mut at = DATA_BASE as u64;
@@ -888,6 +895,7 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
     rd.lit_idx = img.base[3] + li;
     rd.lit_len = img.base[3] + ll;
     rd.lit_close = img.base[3] + lc;
+    rd.panic_strings = img.base[3] + strings_off;
     rd.msg_overflow = (img.base[3] + mo, mo_txt.len() as u32);
     rd.msg_futex = (img.base[3] + mf, mf_txt.len() as u32);
     // argv[0] points at the name behind the block.
@@ -896,7 +904,10 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
         let o = argv_off as usize + 8;
         img.secs[3][o..o + 8].copy_from_slice(&name_addr.to_le_bytes());
     }
-    let msg_addr: HashMap<String, u32> = msg_off.iter().map(|(s, o)| (s.clone(), img.base[3] + o)).collect();
+    for (msg, off) in &whole {
+        sites.args.insert((*msg).clone(), (img.base[3] + off, msg.len() as u32));
+    }
+    let panic_args = sites.args;
     // Relocations: a data label is its address, a function is its TABLE
     // INDEX -- that is what a code address is in WebAssembly.
     let relocs = std::mem::take(&mut img.relocs);
@@ -1017,7 +1028,8 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
         by_name,
         fidx,
         externs,
-        msg_addr,
+        panic_args,
+        handler_reads_text,
         gc_state,
         stack_top,
         stack_limit,
@@ -1113,6 +1125,7 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
         lit_idx: rd.lit_idx,
         lit_len: rd.lit_len,
         lit_close: rd.lit_close,
+        panic_strings: rd.panic_strings,
         msg_overflow: rd.msg_overflow,
         msg_futex: rd.msg_futex,
         gc_init: if gc_active { g.fidx.get(crate::gc::FN_INIT).copied() } else { None },
@@ -1191,6 +1204,34 @@ fn single_consts(f: &Func) -> HashMap<Val, i128> {
         }
     }
     out
+}
+
+/// Values that never hold a heap address: stack slots, constants, addresses of globals and
+/// functions, and offsets inside those. Phi elimination gives one value several definitions
+/// (null on one path, an object on the other), so EVERY definition has to qualify.
+fn never_heap_address(f: &Func) -> Vec<bool> {
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    let mut fixed = vec![false; f.val_types.len()];
+    for d in insts().filter_map(|i| i.dst) {
+        fixed[d as usize] = true;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in insts() {
+            let Some(d) = i.dst else { continue };
+            let keeps = match &i.op {
+                Op::Alloca { .. } | Op::Const(_) | Op::GlobalAddr { .. } | Op::FnRef { .. } | Op::VtabAddr { .. } => true,
+                Op::PtrAdd { base, .. } => fixed[*base as usize],
+                _ => false,
+            };
+            if fixed[d as usize] && !keeps {
+                fixed[d as usize] = false;
+                changed = true;
+            }
+        }
+    }
+    fixed
 }
 
 /// Round OPT-GENERAL -- which values become expression trees.
@@ -1688,34 +1729,7 @@ impl<'a> Fx<'a> {
         // global/function/vtable address. Spilling them is pure code size: a
         // function with N allocas live over its whole body spilled N per call
         // (quadratic; one 260-call palette setup alone was 660 KB of module).
-        let mut statics = vec![false; n];
-        for b in &f.blocks {
-            for i in &b.insts {
-                if let Some(d) = i.dst {
-                    if matches!(
-                        i.op,
-                        Op::Alloca { .. } | Op::Const(_) | Op::GlobalAddr { .. } | Op::FnRef { .. } | Op::VtabAddr { .. }
-                    ) {
-                        statics[d as usize] = true;
-                    }
-                }
-            }
-        }
-        // an address inside such a slot or global (ptradd of a static base) is as static
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for b in &f.blocks {
-                for i in &b.insts {
-                    if let (Some(d), Op::PtrAdd { base, .. }) = (i.dst, &i.op) {
-                        if statics[*base as usize] && !statics[d as usize] {
-                            statics[d as usize] = true;
-                            grew = true;
-                        }
-                    }
-                }
-            }
-        }
+        let statics = never_heap_address(f);
         let mut idx = vec![usize::MAX; n];
         let mut cands: Vec<Val> = Vec::new();
         for v in 0..n {
@@ -2807,13 +2821,10 @@ impl<'a> Fx<'a> {
                 self.ins(Ins::I64Const(*len as i64));
                 self.num(w::I64_GE_U);
                 self.ins(Ins::If);
-                self.ins(Ins::I32Const(1));
-                self.msg(msg)?;
+                self.panic_head(true, msg, true)?;
                 self.ins(Ins::LocalGet(v));
                 self.ins(Ins::I64Const(*len as i64));
-                self.ins(Ins::I64Const(crate::panic_rt::PANIC_INDEX as i64));
-                self.ins(Ins::I32Const(1));
-                self.ins(Ins::Call(self.g.rt.panic));
+                self.panic_tail(crate::panic_rt::PANIC_INDEX, true);
                 self.ins(Ins::End);
                 self.get(*idx, class(ty).unwrap_or(VT::I64));
                 self.put(i, class(ty).unwrap_or(VT::I64));
@@ -2829,13 +2840,10 @@ impl<'a> Fx<'a> {
                 self.ins(Ins::LocalGet(n));
                 self.num(w::I64_GE_U);
                 self.ins(Ins::If);
-                self.ins(Ins::I32Const(1));
-                self.msg(msg)?;
+                self.panic_head(true, msg, true)?;
                 self.ins(Ins::LocalGet(v));
                 self.ins(Ins::LocalGet(n));
-                self.ins(Ins::I64Const(crate::panic_rt::PANIC_INDEX as i64));
-                self.ins(Ins::I32Const(1));
-                self.ins(Ins::Call(self.g.rt.panic));
+                self.panic_tail(crate::panic_rt::PANIC_INDEX, true);
                 self.ins(Ins::End);
                 self.get(*idx, class(ty).unwrap_or(VT::I64));
                 self.put(i, class(ty).unwrap_or(VT::I64));
@@ -3239,7 +3247,6 @@ impl<'a> Fx<'a> {
         Ok(())
     }
 
-    /// Address and length of a panic message, as two `i32`.
     fn mem_copy(&mut self, dst: Val, src: Val, n: Val, esz: u8) {
         let (load, store) = match esz {
             1 => (w::I32_LOAD8_U, w::I32_STORE8),
@@ -3315,11 +3322,23 @@ impl<'a> Fx<'a> {
         self.release(VT::I64, c);
     }
 
-    fn msg(&mut self, msg: &str) -> Result<(), String> {
-        let a = *self.g.msg_addr.get(msg).ok_or("internal error: panic message without data")?;
-        self.ins(Ins::I32Const(a as i32));
-        self.ins(Ins::I32Const(msg.len() as i32));
+    /// Start of a panic call; the two printed values follow on the stack
+    /// (`wasm_panic.rs` has the signatures).
+    fn panic_head(&mut self, index_form: bool, msg: &str, unsigned: bool) -> Result<(), String> {
+        let first = if self.g.handler_reads_text { u32::from(index_form) } else { crate::wasm_panic::flags(index_form, unsigned) };
+        self.ins(Ins::I32Const(first as i32));
+        let (m0, m1) = *self.g.panic_args.get(msg).ok_or("internal error: panic message without data")?;
+        self.ins(Ins::I32Const(m0 as i32));
+        self.ins(Ins::I32Const(m1 as i32));
         Ok(())
+    }
+
+    fn panic_tail(&mut self, code: u64, unsigned: bool) {
+        if self.g.handler_reads_text {
+            self.ins(Ins::I64Const(code as i64));
+            self.ins(Ins::I32Const(i32::from(unsigned)));
+        }
+        self.ins(Ins::Call(self.g.rt.panic));
     }
 
     fn call(&mut self, i: &Inst, name: &str, args: &[Val]) -> Result<(), String> {
@@ -3673,8 +3692,7 @@ impl<'a> Fx<'a> {
         self.ins(Ins::LocalSet(tb));
         self.overflow(op, ty, ta, tb, tr)?;
         self.ins(Ins::If);
-        self.ins(Ins::I32Const(0));
-        self.msg(msg)?;
+        self.panic_head(false, msg, !ty.signed())?;
         self.ins(Ins::LocalGet(ta));
         self.ins(Ins::LocalGet(tb));
         let code = match op {
@@ -3682,9 +3700,7 @@ impl<'a> Fx<'a> {
             BinOp::Sub => crate::panic_rt::PANIC_SUB,
             _ => crate::panic_rt::PANIC_MUL,
         };
-        self.ins(Ins::I64Const(code as i64));
-        self.ins(Ins::I32Const(if ty.signed() { 0 } else { 1 }));
-        self.ins(Ins::Call(self.g.rt.panic));
+        self.panic_tail(code, !ty.signed());
         self.ins(Ins::End);
         self.ins(Ins::LocalGet(tr));
         if vt == VT::I32 {
@@ -3710,13 +3726,10 @@ impl<'a> Fx<'a> {
         self.ins(Ins::LocalGet(tb));
         self.num(w::I64_EQZ);
         self.ins(Ins::If);
-        self.ins(Ins::I32Const(0));
-        self.msg(msg_zero)?;
+        self.panic_head(false, msg_zero, !ty.signed())?;
         self.ins(Ins::LocalGet(ta));
         self.ins(Ins::LocalGet(tb));
-        self.ins(Ins::I64Const(crate::panic_rt::PANIC_DIV0 as i64));
-        self.ins(Ins::I32Const(if ty.signed() { 0 } else { 1 }));
-        self.ins(Ins::Call(self.g.rt.panic));
+        self.panic_tail(crate::panic_rt::PANIC_DIV0, !ty.signed());
         self.ins(Ins::End);
         if ty.signed() {
             let (lo, _) = Self::range(ty);
@@ -3728,13 +3741,10 @@ impl<'a> Fx<'a> {
             self.num(w::I64_EQ);
             self.num(w::I32_AND);
             self.ins(Ins::If);
-            self.ins(Ins::I32Const(0));
-            self.msg(msg_range)?;
+            self.panic_head(false, msg_range, false)?;
             self.ins(Ins::LocalGet(ta));
             self.ins(Ins::LocalGet(tb));
-            self.ins(Ins::I64Const(crate::panic_rt::PANIC_DIV_OVERFLOW as i64));
-            self.ins(Ins::I32Const(0));
-            self.ins(Ins::Call(self.g.rt.panic));
+            self.panic_tail(crate::panic_rt::PANIC_DIV_OVERFLOW, false);
             self.ins(Ins::End);
         }
         // The division itself, at the type's own class.
@@ -3809,13 +3819,10 @@ impl<'a> Fx<'a> {
         self.ins(Ins::LocalGet(v));
         self.num(w::I64_NE);
         self.ins(Ins::If);
-        self.ins(Ins::I32Const(0));
-        self.msg(msg)?;
+        self.panic_head(false, msg, !from.signed())?;
         self.ins(Ins::LocalGet(v));
         self.ins(Ins::LocalGet(v));
-        self.ins(Ins::I64Const(crate::panic_rt::PANIC_CAST as i64));
-        self.ins(Ins::I32Const(if from.signed() { 0 } else { 1 }));
-        self.ins(Ins::Call(self.g.rt.panic));
+        self.panic_tail(crate::panic_rt::PANIC_CAST, !from.signed());
         self.ins(Ins::End);
         self.ins(Ins::LocalGet(v));
         if vt == VT::I32 {
@@ -4047,5 +4054,21 @@ mod tests {
         assert_eq!(&img.secs[0][..], b"Handle\0abx\ty\0");
         assert_eq!(img.labels["b"], (0, 7));
         assert_eq!(img.labels["c"], (0, 9));
+    }
+
+    /// Null on one path and an object on the other: phi elimination defines the value twice, and
+    /// the collector has to see it. An offset into a stack slot stays out of the root set.
+    #[test]
+    fn a_pointer_that_is_null_on_one_path_is_a_root() {
+        let mut f = Func::new("f", vec![FTy::Ptr], FTy::Void);
+        let merged = f.push(0, FTy::Ptr, Op::Const(0));
+        f.blocks[0].insts.push(Inst::new(Some(merged), FTy::Ptr, Op::Copy { src: 0 }));
+        let slot = f.push(0, FTy::Ptr, Op::Alloca { size: 8, align: 8 });
+        let off = f.push(0, FTy::I64, Op::Const(4));
+        let inside = f.push(0, FTy::Ptr, Op::PtrAdd { base: slot, off });
+        let field = f.push(0, FTy::Ptr, Op::PtrAdd { base: merged, off });
+        let fixed = never_heap_address(&f);
+        assert!(!fixed[0] && !fixed[merged as usize] && !fixed[field as usize]);
+        assert!(fixed[slot as usize] && fixed[inside as usize]);
     }
 }

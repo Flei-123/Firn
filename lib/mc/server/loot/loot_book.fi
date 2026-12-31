@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/loot/loot_book.fi -- the loot text of a version, indexed by block id, with the harvest rules that go with it.
+
+import std.rt
+import mc.mc_registry
+import mc.mc_dig
+import mc.server.loot.loot_text
+
+export { Book, book_empty, book_open, book_close, book_at }
+
+const NEWLINE: u8 = 10 as u8
+const TABLE_MARK: u8 = 66 as u8 // 'B'
+const WALL: str = "wall_"
+
+struct Book {
+    text: u64,
+    size: usize,
+    index: u64,
+    blocks: i32,
+    dig: mc_dig.DigData,
+}
+
+fn book_empty() -> Book {
+    return Book { text: 0 as u64, size: 0, index: 0 as u64, blocks: 0,
+        dig: mc_dig.DigData { blob: 0 as u64, nblocks: 0 as u32, nmat: 0 as u32, matdir_off: 0 as u32, blocks_off: 0 as u32 } }
+}
+
+// Index slot of a block: offset behind its `B` line, 0 when it drops nothing.
+fn put(b: *mut Book, block: i32, offset: usize) {
+    unsafe { rt.st32((*b).index, block as usize, offset as u32) }
+}
+
+fn book_at(b: *mut Book, block: i32) -> usize {
+    unsafe {
+        if block < 0 || block >= (*b).blocks { return 0 }
+        return rt.ld32((*b).index, block as usize) as usize
+    }
+}
+
+fn index_tables(b: *mut Book, reg: *mut mc_registry.Registry) {
+    unsafe {
+        let p: u64 = (*b).text
+        var at: usize = 0
+        while at < (*b).size {
+            let line: loot_text.Span = loot_text.span_until(p, at, (*b).size, NEWLINE)
+            if rt.ld8(p, at) == TABLE_MARK {
+                let block: i32 = mc_registry.reg_block_by_name(reg, p + (at + 2) as u64, line.to - at - 2)
+                if block >= 0 && block < (*b).blocks { put(b, block, line.to + 1) }
+            }
+            at = line.to + 1
+        }
+    }
+}
+
+// Wall variants (wall torch, wall sign, ...) have no table of their own: vanilla drops them like the standing block.
+fn standing_of(reg: *mut mc_registry.Registry, block: i32) -> i32 {
+    var n: usize = 0
+    let name: u64 = mc_registry.reg_block_name(reg, block, &n)
+    var i: usize = 0
+    while i + WALL.n <= n {
+        var ok: bool = false
+        unsafe { ok = rt.mem_eq(name + i as u64, WALL.p as u64, WALL.n) }
+        if ok {
+            var buf: rt.Buf = rt.buf_new()
+            var k: usize = 0
+            while k < n {
+                if k < i || k >= i + WALL.n { rt.buf_push(&buf, rt.ld8(name, k)) }
+                k = k + 1
+            }
+            let found: i32 = mc_registry.reg_block_by_name(reg, buf.ptr, buf.len)
+            rt.buf_free(&buf)
+            return found
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn book_open(text: str, reg: *mut mc_registry.Registry, dig: mc_dig.DigData) -> Book {
+    var b: Book = book_empty()
+    b.dig = dig
+    unsafe {
+        b.text = text.p as u64
+        b.size = text.n
+        b.blocks = mc_registry.reg_block_count(reg)
+    }
+    b.index = rt.heap_alloc((b.blocks as usize) * 4)
+    var block: i32 = 0
+    while block < b.blocks {
+        put(&b, block, 0)
+        block = block + 1
+    }
+    index_tables(&b, reg)
+    block = 0
+    while block < b.blocks {
+        if book_at(&b, block) == 0 { put(&b, block, book_at(&b, standing_of(reg, block))) }
+        block = block + 1
+    }
+    return b
+}
+
+fn book_close(b: *mut Book) {
+    unsafe {
+        if (*b).index != 0 as u64 { rt.heap_free((*b).index, ((*b).blocks as usize) * 4) }
+        (*b).index = 0 as u64
+        (*b).blocks = 0
+    }
+}

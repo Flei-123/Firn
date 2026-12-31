@@ -25,6 +25,8 @@ PROOF = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools/fui"))  # also under python3 -I
 import x11drv  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 for tool in ("Xvfb", "xdotool", "xwd"):
     if not shutil.which(tool):
@@ -47,14 +49,8 @@ def check(name, cond, extra=""):
 
 
 td = tempfile.mkdtemp(prefix="colordlg-live-")
-NUM = 60 + (os.getpid() % 100)
+xvfb, NUM = xserver.start(1024, 768)
 DISP = ":%d" % NUM
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1024x768x24"], stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL)
-for _ in range(60):
-    if os.path.exists("/tmp/.X11-unix/X%d" % NUM):
-        break
-    time.sleep(0.1)
 HOME = os.path.join(td, "home")
 os.makedirs(HOME)
 BASE_ENV = dict(os.environ, DISPLAY=DISP, HOME=HOME)

@@ -49,6 +49,9 @@ pub enum FTy {
     /// element type; it lives in an `xmm` register and has a sixteen byte
     /// aligned home in the frame.
     V128,
+    /// The 256-bit vector of a wide loop (`wide/`). No type of the language: only the vectorizer
+    /// makes such values, behind a test that the processor has AVX2.
+    V256,
     /// pointer (always 64 bits, untyped in FIR)
     Ptr,
     /// no value
@@ -63,6 +66,7 @@ impl FTy {
             FTy::I32 | FTy::U32 | FTy::F32 => 32,
             FTy::I64 | FTy::U64 | FTy::Ptr | FTy::F64 => 64,
             FTy::V128 => 128,
+            FTy::V256 => 256,
             FTy::Void => 0,
         }
     }
@@ -78,6 +82,13 @@ impl FTy {
     pub fn is_float(self) -> bool {
         matches!(self, FTy::F32 | FTy::F64)
     }
+    /// The integers: arithmetic on them wraps at their width.
+    pub fn is_int(self) -> bool {
+        self.signed() || matches!(self, FTy::U8 | FTy::U16 | FTy::U32 | FTy::U64)
+    }
+    pub fn is_vector(self) -> bool {
+        matches!(self, FTy::V128 | FTy::V256)
+    }
     pub fn name(self) -> &'static str {
         match self {
             FTy::I8 => "i8",
@@ -92,6 +103,7 @@ impl FTy {
             FTy::F64 => "f64",
             FTy::F32 => "f32",
             FTy::V128 => "v128",
+            FTy::V256 => "v256",
             FTy::Ptr => "ptr",
             FTy::Void => "void",
         }
@@ -465,7 +477,7 @@ impl Op {
             // a scalar `load` above (`dce` is the only user of this
             // question). `SimdKind::is_pure` stays false for it -- that one
             // is asked by `cse`, and there memory matters.
-            Op::Simd { kind, .. } => kind.is_pure() || *kind == crate::simd::SimdKind::Load,
+            Op::Simd { kind, .. } => kind.is_pure() || kind.loads(),
             // The state block is always there; rescuing the registers
             // writes memory, though, and must not fall away.
             Op::GcAddr { regs } => !*regs,

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/play/play_dig.fi -- the dig packet: start, abort and finish of breaking a block, and letting go of an item in use.
+
+import std.bytes
+import mc.mc_version
+import mc.server.play.play_fields
+import mc.server.play.play_reach
+import mc.server.sv_block_sync
+import mc.server.sv_blocks
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.use.use_food
+import mc.server.vitals.dig.block_break
+import mc.server.vitals.dig.dig_progress
+
+export { handle_dig }
+
+const STATUS_START: i32 = 0
+const STATUS_CANCEL: i32 = 1
+const STATUS_FINISH: i32 = 2
+const STATUS_RELEASE_USE: i32 = 5
+
+// Creative breaks at once; survival counts the time.
+fn dig_step(srv: *mut sv_state.Server, s: *mut sv_state.Session, status: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        if (*s).gamemode == sv_ver.GM_CREATIVE {
+            if status == STATUS_START { block_break.break_block(srv, s, x, y, z) }
+        } else if status == STATUS_START {
+            dig_progress.start(srv, s, x, y, z)
+        } else if status == STATUS_CANCEL {
+            dig_progress.abort(srv, s, x, y, z)
+        } else {
+            dig_progress.finish(srv, s, x, y, z)
+        }
+    }
+}
+
+fn may_dig(s: *mut sv_state.Session) -> bool {
+    unsafe { return (*s).gamemode == sv_ver.GM_SURVIVAL || (*s).gamemode == sv_ver.GM_CREATIVE }
+}
+
+fn handle_dig(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
+    var status: i32 = 0
+    var seq: i32 = 0
+    var x: i32 = 0
+    var y: i32 = 0
+    var z: i32 = 0
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "status", body, &status) { return }
+    if !play_fields.field_position(srv, id, body, &x, &y, &z) { return }
+    sv_send.field_varint(srv, mc_version.ST_PLAY, id, "sequence", body, &seq)
+    if status == STATUS_RELEASE_USE { use_food.release(s) }
+    if status > STATUS_FINISH { return }
+    // Out of reach vanilla stays silent; the acknowledgement alone takes back what the client predicted.
+    if play_reach.block_in_reach(s, x, y, z) {
+        if may_dig(s) && sv_blocks.block_in_height(srv, y) {
+            dig_step(srv, s, status, x, y, z)
+        } else {
+            sv_block_sync.sync_resend(srv, s, x, y, z)
+        }
+    }
+    sv_block_sync.sync_ack(s, seq)
+}

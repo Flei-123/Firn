@@ -29,7 +29,7 @@ for j in $(cd "$REF" && find libs -name "*natives-linux.jar"); do (cd "$NAT" && 
 CP=$(cat "$REF/cp.txt")
 Xvfb :$DV -screen 0 1280x720x24 >/dev/null 2>&1 & PIDS="$PIDS $!"
 Xvfb :$DM -screen 0 1280x720x24 >/dev/null 2>&1 & PIDS="$PIDS $!"
-sleep 2
+bash tools/mc/wait_display.sh $DV $DM
 ( cd "$REF" && DISPLAY=:$DV exec java -Xmx1G -Djava.library.path="$NAT" -Dorg.lwjgl.librarypath="$NAT" -cp "$CP:/root/.w5/jars/client-1.20.1.jar" net.minecraft.client.main.Main --username HB --version 1.20.1 --gameDir "$W/gd" --assetsDir "$REF/assets" --assetIndex 5 --accessToken 0 --uuid 0123456789abcdef0123456789abcdef --userType legacy --width 1280 --height 720 --quickPlayMultiplayer 127.0.0.1:$PORT >"$W/van.log" 2>&1 ) & VP=$!; PIDS="$PIDS $VP"
 for i in $(seq 90); do grep -q "joined the game" "$W/srv/logs/latest.log" 2>/dev/null && break; sleep 1; done
 sleep 8

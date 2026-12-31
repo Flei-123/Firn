@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_stamp.fi -- writes one jigsaw piece into the chunk being decorated.
+import mc.gen.mg_random
+import mc.gen.wgft_def
+import mc.gen.wgft_ctx
+import mc.gen.wgft_place
+import mc.gen.wgft_region
+import mc.gen.structure.st_names
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_state
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_process
+
+export { Loot, Resident, Contents, contents_empty, Stamp, stamp_piece }
+
+const MAX_LOOT: usize = 32
+const MAX_RESIDENTS: usize = 64
+
+// A container placed with its loot table; `table` is NO_NAME for containers without one.
+struct Loot {
+    x: i32,
+    y: i32,
+    z: i32,
+    table: i32,
+    seed: i64,
+}
+
+// An entity a template holds (villager, cat, golem, ...); the caller spawns it.
+struct Resident {
+    id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+}
+
+// What structures put into a chunk beyond its blocks.
+struct Contents {
+    nloot: usize,
+    loot: [Loot; 32],
+    nresidents: usize,
+    residents: [Resident; 64],
+}
+
+fn contents_empty() -> Contents {
+    return Contents { nloot: 0, loot: [Loot { x: 0, y: 0, z: 0, table: 0, seed: 0 as i64 }; 32],
+        nresidents: 0, residents: [Resident { id: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f }; 64] }
+}
+
+struct Stamp {
+    lib: *mut st_pool.Lib,
+    region: *mut wgft_region.Region,
+    rng: *mut mg_random.Rng,
+    seed: i64,
+    // 0 unless the decorated chunk is the one being generated.
+    out: *mut Contents,
+}
+
+fn holds_water(l: *st_pool.Lib, code: u16) -> bool {
+    unsafe {
+        let name: str = st_state.block_of_code((*l).states, code)
+        if name == "water" || name == "seagrass" || name == "tall_seagrass" { return true }
+        return name == "kelp" || name == "kelp_plant" || name == "bubble_column"
+    }
+}
+
+fn record_loot(s: *Stamp, c: *st_process.Cell, table: i32) {
+    unsafe {
+        // Drawn for every container, also outside the generated chunk: later draws depend on it.
+        let seed: i64 = mg_random.rng_next_long((*s).rng)
+        let out: *mut Contents = (*s).out
+        if out == (0 as *mut Contents) || (*out).nloot >= MAX_LOOT { return }
+        (*out).loot[(*out).nloot] = Loot { x: (*c).x, y: (*c).y, z: (*c).z, table: table, seed: seed }
+        (*out).nloot = (*out).nloot + 1
+    }
+}
+
+fn write_cell(s: *Stamp, c: *st_process.Cell, b: *st_tpl.TBlock, rot: i32) {
+    unsafe {
+        let l: *mut st_pool.Lib = (*s).lib
+        let r: *mut wgft_region.Region = (*s).region
+        if (*c).y <= (*r).min_y || (*c).y >= (*r).min_y + (*r).height { return }
+        var st: *st_state.State = st_state.state_at((*l).states, st_state.state_at((*l).states, (*c).state).rot[rot as usize])
+        let wet: bool = holds_water(l, wgft_region.block_at(r, (*c).x, (*c).y, (*c).z))
+        if wet { st = st_state.state_at((*l).states, (*st).wet) }
+        if (*b).has_nbt && ((*st).flags & st_state.F_CONTAINER) != 0 { record_loot(s, c, (*b).loot) }
+        wgft_region.set_block(r, (*c).x, (*c).y, (*c).z, (*st).code)
+    }
+}
+
+// The fixed processors around the pool's list: jigsaws turn into their final state, ignored blocks vanish.
+fn resolve_jigsaw(l: *st_pool.Lib, t: *st_tpl.Tpl, b: *st_tpl.TBlock) -> i32 {
+    unsafe {
+        if (*b).jig == st_tpl.NO_JIG { return (*b).state }
+        let state: i32 = (*st_tpl.tpl_jig(t, (*b).jig as usize)).final_state
+        if (st_state.state_at((*l).states, state).flags & st_state.F_VOID) != 0 { return st_state.NO_STATE }
+        return state
+    }
+}
+
+fn ignored(l: *st_pool.Lib, state: i32, legacy: bool) -> bool {
+    unsafe {
+        let flags: u8 = st_state.state_at((*l).states, state).flags
+        if (flags & st_state.F_STRUCT_BLOCK) != 0 { return true }
+        return legacy && (flags & st_state.F_AIR) != 0
+    }
+}
+
+fn stamp_block(s: *Stamp, e: *st_pool.Element, t: *st_tpl.Tpl, b: *st_tpl.TBlock, p: *st_piece.Piece) {
+    unsafe {
+        let l: *mut st_pool.Lib = (*s).lib
+        let r: *mut wgft_region.Region = (*s).region
+        let x: i32 = (*p).x + st_rot.rot_x((*p).rot, (*b).x, (*b).z)
+        let z: i32 = (*p).z + st_rot.rot_z((*p).rot, (*b).x, (*b).z)
+        // Processors keep x and z and draw per position, so other chunks' blocks can be skipped early.
+        if (x >> 4) != (*r).nx || (z >> 4) != (*r).nz { return }
+        let legacy: bool = (*e).kind == st_pool.EL_LEGACY
+        if !legacy && ignored(l, (*b).state, false) { return }
+        var c: st_process.Cell = st_process.Cell { x: x, y: (*p).y + (*b).y, z: z, state: resolve_jigsaw(l, t, b), original: (*b).state }
+        if c.state == st_state.NO_STATE { return }
+        st_process.process(l, (*e).proc, r, &c)
+        if c.state == st_state.NO_STATE { return }
+        // terrain_matching: every column follows the surface below it.
+        if (*e).terrain { c.y = wgft_region.height_of(r, wgft_def.HM_SURFACE_WG, x, z) - 1 + (*b).y }
+        if legacy && ignored(l, c.state, true) { return }
+        write_cell(s, &c, b, (*p).rot)
+    }
+}
+
+#[allow_fp]
+fn record_resident(s: *Stamp, e: *st_tpl.TEnt, p: *st_piece.Piece) {
+    unsafe {
+        let out: *mut Contents = (*s).out
+        let r: *wgft_region.Region = (*s).region
+        let bx: i32 = (*p).x + st_rot.rot_x((*p).rot, (*e).bx, (*e).bz)
+        let bz: i32 = (*p).z + st_rot.rot_z((*p).rot, (*e).bx, (*e).bz)
+        if (bx >> 4) != (*r).nx || (bz >> 4) != (*r).nz || (*out).nresidents >= MAX_RESIDENTS { return }
+        (*out).residents[(*out).nresidents] = Resident {
+            id: (*e).id,
+            x: ((*p).x as f64) + st_rot.rot_fx((*p).rot, (*e).x, (*e).z),
+            y: ((*p).y as f64) + (*e).y,
+            z: ((*p).z as f64) + st_rot.rot_fz((*p).rot, (*e).x, (*e).z),
+            yaw: (*e).yaw + ((90 * (*p).rot) as f32),
+        }
+        (*out).nresidents = (*out).nresidents + 1
+    }
+}
+
+fn stamp_template(s: *Stamp, e: *st_pool.Element, p: *st_piece.Piece) {
+    unsafe {
+        let t: *st_tpl.Tpl = st_tpl.tpl_at((*(*s).lib).tpls, (*e).tpl)
+        var i: usize = 0
+        while i < (*t).nblocks {
+            stamp_block(s, e, t, st_tpl.tpl_block(t, i), p)
+            i = i + 1
+        }
+        i = 0
+        while (*s).out != (0 as *mut Contents) && i < (*t).nent {
+            record_resident(s, st_tpl.tpl_ent(t, i), p)
+            i = i + 1
+        }
+    }
+}
+
+fn stamp_feature(s: *Stamp, e: *st_pool.Element, p: *st_piece.Piece) {
+    unsafe {
+        let r: *mut wgft_region.Region = (*s).region
+        if ((*p).x >> 4) != (*r).nx || ((*p).z >> 4) != (*r).nz { return }
+        let name: str = st_names.name_of((*(*s).lib).names, (*e).feature)
+        let ft: *wgft_def.FtDef = (*r).ft
+        let fi: i32 = wgft_def.find_feat(ft, name.p as u64, name.n)
+        if fi < 0 { return }
+        var c: wgft_ctx.PlaceCtx = wgft_ctx.PlaceCtx { r: r, rng: (*s).rng, f: &(*ft).feats[fi as usize], fi: fi, seed: (*s).seed }
+        wgft_place.run_feature(&c, (*p).x, (*p).y, (*p).z)
+    }
+}
+
+fn stamp_element(s: *Stamp, el: i32, p: *st_piece.Piece) {
+    unsafe {
+        let e: *st_pool.Element = st_pool.element_at((*s).lib, el)
+        if (*e).kind == st_pool.EL_SINGLE || (*e).kind == st_pool.EL_LEGACY { stamp_template(s, e, p) }
+        if (*e).kind == st_pool.EL_FEATURE { stamp_feature(s, e, p) }
+        var i: usize = 0
+        while (*e).kind == st_pool.EL_LIST && i < (*e).nsub {
+            stamp_element(s, (*e).sub[i], p)
+            i = i + 1
+        }
+    }
+}
+
+fn stamp_piece(s: *Stamp, p: *st_piece.Piece) {
+    unsafe { stamp_element(s, (*p).element, p) }
+}

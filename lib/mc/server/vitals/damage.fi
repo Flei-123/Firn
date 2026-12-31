@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/damage.fi -- the only way a player loses health (vanilla LivingEntity.hurt with Player's rules).
+
+import std.math
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.use.use_hand
+import mc.server.ent.ent_table
+import mc.server.vitals.vitals_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.kill_credit
+import mc.server.vitals.damage_math
+import mc.server.vitals.damage_fx
+import mc.server.vitals.armor
+import mc.server.vitals.hunger
+import mc.server.vitals.gamerules
+import mc.server.vitals.death
+import mc.server.vitals.world.sleep
+import mc.server.vitals.viewers
+import mc.server.vitals.effects.effect_state
+
+export { hurt_player, hurt_player_entity, is_alive }
+
+// Travel per tick: air friction, the same on an ordinary block (0.91 * 0.6), gravity and the drag on falling.
+const AIR_DRAG: f64 = 0.91
+const GROUND_DRAG: f64 = 0.546
+const FALL_DRAG: f64 = 0.98
+const GRAVITY: f64 = 0.08
+const KNOCKBACK: f64 = 0.4
+// A standing player's server side motion after gravity, which vanilla folds into the knockback.
+const REST_MOTION_Y: f64 = 0.0 - 0.0784000015258789
+const ARMOR_WEAR_DIVISOR: f32 = 4.0f
+const HELMET_SLOT: i32 = 5
+
+fn is_alive(s: *mut sv_state.Session) -> bool {
+    unsafe { return (*s).used && (*s).joined && !(*s).closing && !(*s).vit.dead && (*s).health > 0.0f }
+}
+
+fn rule(srv: *mut sv_state.Server, id: usize) -> bool {
+    unsafe { return gamerules.on(&(*sv_state.srv_root(srv)).rules, id) }
+}
+
+fn rule_forbids(srv: *mut sv_state.Server, kind: i32) -> bool {
+    if damage_kind.is_drowning(kind) { return !rule(srv, gamerules.DROWNING_DAMAGE) }
+    if damage_kind.is_fall(kind) { return !rule(srv, gamerules.FALL_DAMAGE) }
+    if damage_kind.is_fire(kind) { return !rule(srv, gamerules.FIRE_DAMAGE) }
+    if damage_kind.is_freezing(kind) { return !rule(srv, gamerules.FREEZE_DAMAGE) }
+    return false
+}
+
+fn is_immune(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32) -> bool {
+    if rule_forbids(srv, kind) { return true }
+    if damage_kind.bypasses_invulnerability(kind) { return false }
+    unsafe {
+        if damage_kind.is_fire(kind) && effect_state.level(&(*s).vit, effect_state.FIRE_RESISTANCE) > 0 { return true }
+        return !hunger.takes_damage_mode(s) || (*s).vit.spawn_shield > 0
+    }
+}
+
+fn scaled(srv: *mut sv_state.Server, kind: i32, amount: f32, attacker: *mut ent_table.Entity) -> f32 {
+    var by_mob: bool = false
+    unsafe { by_mob = attacker as u64 != 0 as u64 && (*attacker).kind != ent_table.KIND_PLAYER }
+    if !damage_kind.scales_always(kind) && !by_mob { return amount }
+    unsafe { return damage_math.after_difficulty(amount, (*sv_state.srv_root(srv)).cfg.difficulty) }
+}
+
+fn wear_armor(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, amount: f32, first: i32, last: i32) {
+    var wear: f32 = amount / ARMOR_WEAR_DIVISOR
+    if wear < 1.0f { wear = 1.0f }
+    var slot: i32 = first
+    while slot <= last {
+        if armor.wears_from_hit(srv, s, slot, damage_kind.is_fire(kind)) { use_hand.hand_wear(srv, s, slot, wear as i32) }
+        slot = slot + 1
+    }
+}
+
+fn reduced(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, amount: f32) -> f32 {
+    var left: f32 = amount
+    if !damage_kind.bypasses_armor(kind) {
+        let a: armor.Armor = armor.worn(srv, s)
+        wear_armor(srv, s, kind, left, HELMET_SLOT, HELMET_SLOT + 3)
+        left = damage_math.after_armor(left, a.points, a.toughness)
+    }
+    if damage_kind.bypasses_effects(kind) || damage_kind.bypasses_resistance(kind) { return left }
+    unsafe { return damage_math.after_resistance(left, effect_state.level(&(*s).vit, effect_state.RESISTANCE)) }
+}
+
+// Absorption soaks up what armor and effects let through; only health lost counts as effort.
+fn apply(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, amount: f32) {
+    var left: f32 = reduced(srv, s, kind, amount)
+    unsafe {
+        var soaked: f32 = (*s).vit.absorption
+        if soaked > left { soaked = left }
+        (*s).vit.absorption = (*s).vit.absorption - soaked
+        left = left - soaked
+        if left == 0.0f { return }
+        hunger.add_exhaustion(s, damage_kind.exhaustion(kind))
+        var health: f32 = (*s).health - left
+        if health < 0.0f { health = 0.0f }
+        (*s).health = health
+    }
+}
+
+fn set_motion(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: f64, y: f64, z: f64) {
+    let e: *mut ent_table.Entity = viewers.entity_of(srv, s)
+    if e as u64 == 0 as u64 { return }
+    unsafe {
+        (*e).vx = x
+        (*e).vy = y
+        (*e).vz = z
+    }
+}
+
+// Pushes the victim away from the attacker and tells its client where the hit came from.
+fn knock_back(srv: *mut sv_state.Server, s: *mut sv_state.Session, attacker: *mut ent_table.Entity) {
+    let strength: f64 = KNOCKBACK * (1.0 - armor.worn(srv, s).knockback_resistance as f64)
+    unsafe {
+        var dx: f64 = (*attacker).x - (*s).x
+        var dz: f64 = (*attacker).z - (*s).z
+        if dx * dx + dz * dz < 0.0001 {
+            dx = 0.01
+            dz = 0.0
+        }
+        let len: f64 = math.sqrt(dx * dx + dz * dz)
+        var vy: f64 = REST_MOTION_Y
+        if (*s).on_ground {
+            vy = REST_MOTION_Y / 2.0 + strength
+            if vy > KNOCKBACK { vy = KNOCKBACK }
+        }
+        set_motion(srv, s, 0.0 - dx / len * strength, vy, 0.0 - dz / len * strength)
+        damage_fx.hurt_animation(srv, s, (math.atan2(dz, dx) * 180.0 / math.PI()) as f32 - (*s).yaw)
+    }
+}
+
+// The velocity a hit sends. Vanilla sends an explosion's push only after the victim's next tick of travel (collide with the floor,
+// then gravity and drag); a dead body no longer travels, and a plain hit is that tick of a resting player.
+fn hit_velocity(s: *mut sv_state.Session) -> [f64; 3] {
+    unsafe {
+        let push: [f64; 3] = (*s).vit.blast_push
+        (*s).vit.blast_push = [0.0, 0.0, 0.0]
+        var v: [f64; 3] = [push[0], REST_MOTION_Y + push[1], push[2]]
+        let pushed: bool = push[0] != 0.0 || push[1] != 0.0 || push[2] != 0.0
+        if !pushed || (*s).health <= 0.0f { return v }
+        var drag: f64 = AIR_DRAG
+        if (*s).on_ground {
+            drag = GROUND_DRAG
+            if v[1] < 0.0 { v[1] = 0.0 }
+        }
+        return [v[0] * drag, (v[1] - GRAVITY) * FALL_DRAG, v[2] * drag]
+    }
+}
+
+fn show(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, attacker: *mut ent_table.Entity) {
+    damage_fx.damage_event(srv, s, kind, attacker)
+    if damage_kind.no_impact(kind) { return }
+    let v: [f64; 3] = hit_velocity(s)
+    set_motion(srv, s, v[0], v[1], v[2])
+    if attacker as u64 != 0 as u64 && !damage_kind.is_explosion(kind) { knock_back(srv, s, attacker) }
+    damage_fx.motion(srv, s)
+}
+
+// Vanilla's invulnerability window: during its first half only what exceeds the last hit gets through.
+// Returns false when nothing got through; `fresh` tells a new hit from a topped up one.
+fn take(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, amount: f32, fresh: *mut bool) -> bool {
+    unsafe {
+        *fresh = (*s).vit.invulnerable <= vitals_state.INVULNERABLE_TICKS / 2
+        if *fresh {
+            (*s).vit.invulnerable = vitals_state.INVULNERABLE_TICKS
+            apply(srv, s, kind, amount)
+        } else {
+            if amount <= (*s).vit.last_hurt { return false }
+            apply(srv, s, kind, amount - (*s).vit.last_hurt)
+        }
+        (*s).vit.last_hurt = amount
+        return true
+    }
+}
+
+fn hurt_player(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, amount: f32, attacker: *mut ent_table.Entity) -> bool {
+    if !damage_kind.valid(kind) || !is_alive(s) { return false }
+    let home: *mut sv_state.Server = sv_state.srv_dim(srv, s)
+    if is_immune(home, s, kind) { return false }
+    let dealt: f32 = scaled(home, kind, amount, attacker)
+    if dealt <= 0.0f { return false }
+    sleep.wake(home, s)
+    kill_credit.note(s, attacker)
+    var fresh: bool = false
+    if !take(home, s, kind, dealt, &fresh) { return false }
+    if damage_kind.damages_helmet(kind) && armor.has_helmet(s) { wear_armor(home, s, kind, dealt, HELMET_SLOT, HELMET_SLOT) }
+    if fresh { show(home, s, kind, attacker) }
+    var dead: bool = false
+    unsafe { dead = (*s).health <= 0.0f }
+    if dead {
+        if fresh { damage_fx.sound(home, s, damage_fx.DEATH_SOUND) }
+        death.die(home, s, kind, attacker)
+    } else if fresh {
+        damage_fx.sound(home, s, damage_fx.hurt_sound_name(kind))
+    }
+    return true
+}
+
+// The player kind's hook for ent_hurt.hurt_entity.
+fn hurt_player_entity(srv: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let server: *mut sv_state.Server = srv as *mut sv_state.Server
+        return hurt_player(server, sv_state.session_at(server, (*e).owner as usize), kind, amount, by)
+    }
+}

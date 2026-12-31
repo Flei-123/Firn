@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_effect.fi -- /effect give and /effect clear.
+
+import std.rt
+import std.text
+import brigadier.bmem as m
+import brigadier.text as tx
+import brigadier.exc as ex
+import brigadier.argtype as at
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_select
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.server.vitals.effects.effects
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effect_fx
+
+export { effect_register }
+
+const TICKS_PER_SECOND: i32 = 20
+const DEFAULT_TICKS: i32 = 600
+const MSG_GIVE_FAILED: str = "Unable to apply this effect (target is either immune to effects, or has something stronger)"
+const MSG_CLEAR_FAILED: str = "Target has no effects to remove"
+const MSG_NO_EFFECT: str = "Target doesn't have the requested effect"
+const MSG_UNKNOWN: str = "Unknown effect"
+
+fn effect_arg(c: *mut sv_cmd_state.Cmds, ctx: u64) -> i32 {
+    unsafe { return effect_state.find(text.field(tx.u16_to_str(&(*c).work, (*cu.arg_of(c, ctx, "effect")).s), ":", 1)) }
+}
+
+fn int_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str, fallback: i32) -> i32 {
+    let v: *mut at.Value = cu.arg_of(c, ctx, name)
+    if v as u64 == 0 as u64 { return fallback }
+    unsafe { return (*v).i as i32 }
+}
+
+// Instant effects count their seconds as ticks, like vanilla.
+fn duration_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, effect: i32) -> i32 {
+    if text.field(cu.path_of(c, ctx), " ", 4) == "infinite" { return effects.INFINITE }
+    let seconds: i32 = int_arg(c, ctx, "seconds", 0 - 1)
+    if effects.is_instant(effect) {
+        if seconds < 0 { return 1 }
+        return seconds
+    }
+    if seconds < 0 { return DEFAULT_TICKS }
+    return seconds * TICKS_PER_SECOND
+}
+
+// "<prefix><first target's name>", or the number of targets.
+fn reply_done(c: *mut sv_cmd_state.Cmds, prefix: str, list: *mut m.Arr[u64]) {
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, prefix)
+    let n: usize = m.arr_len[u64](list)
+    if n == 1 {
+        cu.push_name(&b, cu.session_of(list, 0))
+    } else {
+        rt.buf_push_dec_u64(&b, n as u64)
+        sv_send.push_str(&b, " targets")
+    }
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+}
+
+fn h_give(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_PLAYER, &list, err) { return 0 }
+        let effect: i32 = effect_arg(c, ctx)
+        if effect < 0 { return cu.fail(c, err, MSG_UNKNOWN) }
+        let ticks: i32 = duration_arg(c, ctx, effect)
+        var flags: i32 = effect_fx.FLAGS_SHOWN
+        if int_arg(c, ctx, "hideParticles", 0) != 0 { flags = effect_fx.FLAGS_HIDDEN }
+        var given: i32 = 0
+        var i: usize = 0
+        while i < m.arr_len[u64](&list) {
+            let t: *mut sv_state.Session = cu.session_of(&list, i)
+            if effects.apply(sv_state.srv_dim((*c).srv, t), t, effect, ticks, int_arg(c, ctx, "amplifier", 0), flags) { given = given + 1 }
+            i = i + 1
+        }
+        if given == 0 { return cu.fail(c, err, MSG_GIVE_FAILED) }
+        reply_done(c, "Applied effect to ", &list)
+        return given
+    }
+}
+
+// Effects removed from all targets; effect 0 means every one.
+fn take_away(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], effect: i32) -> i32 {
+    var removed: i32 = 0
+    var i: usize = 0
+    while i < m.arr_len[u64](list) {
+        let t: *mut sv_state.Session = cu.session_of(list, i)
+        unsafe {
+            let home: *mut sv_state.Server = sv_state.srv_dim((*c).srv, t)
+            if effect == 0 && effects.clear(home, t) > 0 { removed = removed + 1 }
+            if effect > 0 && effects.remove(home, t, effect) { removed = removed + 1 }
+        }
+        i = i + 1
+    }
+    return removed
+}
+
+fn clear_from(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], effect: i32, err: *mut ex.Exc) -> i32 {
+    let removed: i32 = take_away(c, list, effect)
+    if removed == 0 {
+        if effect > 0 { return cu.fail(c, err, MSG_NO_EFFECT) }
+        return cu.fail(c, err, MSG_CLEAR_FAILED)
+    }
+    reply_done(c, "Removed effects from ", list)
+    return removed
+}
+
+fn h_clear_self(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        m.arr_push[u64](&(*c).work, &list, (*c).cur as u64)
+        return clear_from(c, &list, 0, err)
+    }
+}
+
+fn h_clear_targets(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_PLAYER, &list, err) { return 0 }
+        var effect: i32 = 0
+        if cu.arg_of(c, ctx, "effect") as u64 != 0 as u64 { effect = effect_arg(c, ctx) }
+        if effect < 0 { return cu.fail(c, err, MSG_UNKNOWN) }
+        return clear_from(c, &list, effect, err)
+    }
+}
+
+fn effect_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "effect give targets effect", h_give)
+    cu.add(c, "effect give targets effect seconds", h_give)
+    cu.add(c, "effect give targets effect seconds amplifier", h_give)
+    cu.add(c, "effect give targets effect seconds amplifier hideParticles", h_give)
+    cu.add(c, "effect give targets effect infinite", h_give)
+    cu.add(c, "effect give targets effect infinite amplifier", h_give)
+    cu.add(c, "effect give targets effect infinite amplifier hideParticles", h_give)
+    cu.add(c, "effect clear", h_clear_self)
+    cu.add(c, "effect clear targets", h_clear_targets)
+    cu.add(c, "effect clear targets effect", h_clear_targets)
+}

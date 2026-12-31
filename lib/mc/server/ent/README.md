@@ -1,0 +1,8 @@
+# ent
+Entities of one dimension.
+- `ent_table.fi`: storage, packets of a version (`WireOps`). `ent_kind.fi`: one entry per kind (size, tracking, tick, metadata). `ent_kinds.fi` registers them.
+- `ent_spawn.fi`: the only way to create an entity. `ent_phase.fi`: players, ticks, tracking, removal. `ent_track.fi`: vanilla `ServerEntity` rules.
+- `ent_move.fi`: box against block shapes incl. step height; `ent_world.fi` feeds it the blocks; `ent_physics.fi` moves an entity; `ent_fluid.fi`: depth and current.
+- `ent_item.fi`, `ent_falling.fi`, `ent_crystal.fi`: kinds. `ent_meta.fi`: synced data as a list, written by the adapters.
+A new kind: own file with `*_kind()` and `*_tick`, one line in `ent_kinds.fi`, kind-specific state behind `Entity.data`, freed in `released`.
+Tests: `tests/6500_mc_ent_move.fi`; gates `tools/mc/server/ent_run.sh`, `ent_run_v777.sh`.

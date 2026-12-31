@@ -23,6 +23,7 @@
 // parses as two statements, not as a subtraction.
 
 import contractdesugar
+import effectset
 import rt
 import vec
 import intern
@@ -359,6 +360,7 @@ struct Parser {
     hgnr: i64,
     gtnr: i64,
     gunr: i64,
+    zonr: i64,
     // LOCAL NAMES, as a stack of scopes. A parameter or a local variable
     // SHADOWS an entry of the same name in the same file.
     local: Vec[u32],
@@ -470,7 +472,7 @@ fn par_new(lx: u64) -> Parser {
             pre_list: vec_new[u32](),
             comp_leaf: ast.NOTHING, comp_pre: vec_new[u32](),
             gen: 0, mu: 0, feh: 0, time: false, gcr: 0, ifr: 0, nogc_pending: 0, int_pending: 0, ph_pending: 0, mc_pending: 0, lay_pending: 0,
-            link_pending: 0, link_pending_set: false, export_pending: 0, tpoff: 0, sonr: -1, hgnr: -1, gtnr: -1, gunr: -1,
+            link_pending: 0, link_pending_set: false, export_pending: 0, tpoff: 0, sonr: -1, hgnr: -1, gtnr: -1, gunr: -1, zonr: -1,
             local: vec_new[u32](), llimit: vec_new[u32](),
             lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, local_name: NONE, scope: 0, scope_file: 0,
             hoist: vec_new[u32](),
@@ -2750,13 +2752,21 @@ fn cond_expr(p: *mut Parser) -> u32 {
 }
 
 // `requires COND` / `ensures COND` between result type and body (both words are
-// contextual): each becomes a marker statement that contractdesugar.fi takes
+// contextual; `needs` / `assumes` stand at the same place): each becomes a marker statement that contractdesugar.fi takes
 // out again, so the monomorphization copies conditions like any other code.
 fn contract_clauses(p: *mut Parser, markers: *mut Vec[u32]) {
     unsafe {
         while actual(p, A_IDENT) {
             let it: *mut intern.Interner = lexer.lex_names(lx(p))
-            var word: str = contractdesugar.MARK_REQUIRES
+            var word: str = effectset.MARK_NEEDS
+            if !contract_word(it, tok_nr(p, 0), word) {
+                word = effectset.MARK_ASSUMES
+            }
+            if contract_word(it, tok_nr(p, 0), word) {
+                vec_push[u32](markers, effect_clause(p, word))
+                continue
+            }
+            word = contractdesugar.MARK_REQUIRES
             if !contract_word(it, tok_nr(p, 0), word) {
                 word = contractdesugar.MARK_ENSURES
                 if !contract_word(it, tok_nr(p, 0), word) { return }
@@ -2774,6 +2784,96 @@ fn contract_clauses(p: *mut Parser, markers: *mut Vec[u32]) {
             ast.stmt_pos_set(par_tree(p), st, at)
             vec_push[u32](markers, st)
         }
+    }
+}
+
+// `needs SET` / `assumes SET` (compiler/src/effects/parse.rs): the marker takes
+// the set as a bit mask. Its position carries the length of the whole clause,
+// as far as it stands on one line.
+fn effect_clause(p: *mut Parser, word: str) -> u32 {
+    unsafe {
+        let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        let start: u64 = at_pos(p, 0)
+        var end: u64 = start
+        var end_len: u32 = tok_span(p)
+        var set: u64 = 0
+        next_bump(p)
+        while true {
+            if !actual(p, A_IDENT) {
+                effect_expected(p, 0)
+                break
+            }
+            let one: u64 = effect_word(it, tok_nr(p, 0))
+            if one == effectset.NO_RESOURCE {
+                effect_expected(p, tok_nr(p, 0))
+            } else {
+                set = set | one
+            }
+            end = at_pos(p, 0)
+            end_len = tok_span(p)
+            next_bump(p)
+            if !eat(p, A_COMMA) { break }
+        }
+        var length: u32 = 1
+        if ast.pos_line(end) == ast.pos_line(start) {
+            length = ast.pos_col(end) - ast.pos_col(start) + end_len
+        }
+        let at: u64 = start
+        let mask: u32 = ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, set)
+        ast.expr_pos_set(par_tree(p), mask, at)
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        vec_push[u32](&args, mask)
+        let off: u32 = list_store(p, &args)
+        let name: u32 = intern.intern_number(it, word.p as u64, word.n) as u32
+        let call: u32 = ast.expr_new(par_tree(p), ast.E_CALL, name, off, 1, 0)
+        ast.expr_pos_set(par_tree(p), call, at)
+        ast.expr_len_set(par_tree(p), call, length)
+        let st: u32 = ast.stmt_new(par_tree(p), ast.S_EXPR, call, 0, 0, 0)
+        ast.stmt_pos_set(par_tree(p), st, at)
+        return st
+    }
+}
+
+// `unknown resource 'x': expected ..`, or without a word just `expected ..`.
+fn effect_expected(p: *mut Parser, word: u32) {
+    unsafe {
+        if (*p).err == 0 {
+            let it: *mut intern.Interner = lexer.lex_names(lx(p))
+            var head: str = "unknown resource '"
+            var middle: str = "': "
+            var rest: str = "expected 'nothing' or one of "
+            var comma: str = ", "
+            rt.buf_clear(&(*p).dmsg)
+            if word != 0 {
+                rt.buf_push_bytes(&(*p).dmsg, head.p as u64, head.n)
+                rt.buf_push_bytes(&(*p).dmsg, intern.intern_ptr(it, word), intern.intern_length(it, word))
+                rt.buf_push_bytes(&(*p).dmsg, middle.p as u64, middle.n)
+            }
+            rt.buf_push_bytes(&(*p).dmsg, rest.p as u64, rest.n)
+            var i: usize = 0
+            while i < effectset.RESOURCES {
+                let name: str = effectset.name_of(i)
+                if i > 0 { rt.buf_push_bytes(&(*p).dmsg, comma.p as u64, comma.n) }
+                rt.buf_push_bytes(&(*p).dmsg, name.p as u64, name.n)
+                i = i + 1
+            }
+        }
+        complain_done(p)
+    }
+}
+
+fn effect_word(it: *mut intern.Interner, name: u32) -> u64 {
+    unsafe {
+        var i: usize = 0
+        while i < effectset.RESOURCES {
+            let word: str = effectset.name_of(i)
+            if intern.intern_equal(it, name, word.p as u64, word.n) { return 1 << (i as u64) }
+            i = i + 1
+        }
+        var nothing: str = "nothing"
+        if intern.intern_equal(it, name, nothing.p as u64, nothing.n) { return 0 }
+        return effectset.NO_RESOURCE
     }
 }
 
@@ -5291,8 +5391,8 @@ fn interpolation_core(p: *mut Parser) -> u32 {
 }
 
 // `size_of[TypeName]()`, `has_gc[TypeName]()`, `gc_track[TypeName](p, n)`,
-// `gc_untrack[TypeName](p)` -- the intrinsic name has been read, the `[` is next.
-// `kind`: 0 = size_of, 1 = has_gc, 2 = gc_track, 3 = gc_untrack.
+// `gc_untrack[TypeName](p)`, `zero_of[TypeName]()` -- the name has been read, the `[` is next.
+// `kind`: 0 = size_of, 1 = has_gc, 2 = gc_track, 3 = gc_untrack, 4 = zero_of.
 //
 // DELIBERATELY ONLY A TYPE NAME, not a full type expression, as in `sizeof.rs`.
 fn size_of_expr(p: *mut Parser, kind: u32) -> u32 {
@@ -5314,7 +5414,7 @@ fn size_of_expr(p: *mut Parser, kind: u32) -> u32 {
     let t: u32 = ast.ty_new(par_tree(p), ast.T_NAME, tn, 0)
     let name: u32 = mono.gen_intr_name(gn(p), kind, t)
     let num: u64 = ((t as u64) + 1) | ((kind as u64) << 32)
-    if kind < 2 {
+    if kind < 2 || kind == 4 {
         if !expect(p, A_RPAREN) {
             return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
         }
@@ -5704,6 +5804,9 @@ fn ident_primary(p: *mut Parser) -> u32 {
         }
         if (*p).gunr >= 0 && nr as i64 == (*p).gunr && actual(p, A_LBRACKET) {
             return size_of_expr(p, 3)
+        }
+        if (*p).zonr >= 0 && nr as i64 == (*p).zonr && actual(p, A_LBRACKET) {
+            return size_of_expr(p, 4)
         }
         if has_gen(p) && (actual(p, A_LBRACKET) || (actual(p, A_DOT) && near(p, 1) == A_IDENT && near(p, 2) == A_LBRACKET)) {
             let gsx: u32 = generic_struct_primary(p, nr)
@@ -8444,6 +8547,7 @@ fn fn_decl(p: *mut Parser) {
                 return
             }
             fn_template(p, raw)
+            mono.gen_fn_at_set(gn(p), fn_at)
             return
         }
         let is_async: bool = async_take(p)
@@ -8476,8 +8580,13 @@ fn fn_decl(p: *mut Parser) {
         if is_extern {
             loc_off(p)
             var cx18: [u8; 32] = "after an 'extern fn' declaration"
+            var foreign_markers: Vec[u32] = vec_new[u32]()
+            defer vec_free[u32](&foreign_markers)
+            contract_clauses(p, &foreign_markers)
             expect_in(p, A_SEMI, (&cx18[0]) as u64, 32)
             let empty_body: u32 = ast.block_new(par_tree(p), 0, 0)
+            // `assumes` of a foreign function; effects.fi takes it off again.
+            contract_attach(p, empty_body, &foreign_markers)
             var ls: u32 = 0
             if (*p).link_pending_set { ls = 1 }
             // ROUND ARM-FREESTANDING: `#[arch(...)]` for another machine. The
@@ -9286,7 +9395,9 @@ fn type_intrinsic_word(p: *mut Parser, nr: u32) -> bool {
         var hg: [u8; 6] = "has_gc"
         var gt: [u8; 8] = "gc_track"
         var gu: [u8; 10] = "gc_untrack"
+        var zo: [u8; 7] = "zero_of"
         return intern.intern_equal(itn, nr, (&so[0]) as u64, 7) ||
+        intern.intern_equal(itn, nr, (&zo[0]) as u64, 7) ||
         intern.intern_equal(itn, nr, (&hg[0]) as u64, 6) ||
         intern.intern_equal(itn, nr, (&gt[0]) as u64, 8) ||
         intern.intern_equal(itn, nr, (&gu[0]) as u64, 10)
@@ -11002,6 +11113,8 @@ fn par_run(p: *mut Parser) {
             (*p).gtnr = intern.intern_find(lexer.lex_names(lx(p)), (&gt[0]) as u64, 8)
             var gu: [u8; 10] = "gc_untrack"
             (*p).gunr = intern.intern_find(lexer.lex_names(lx(p)), (&gu[0]) as u64, 10)
+            var zo: [u8; 7] = "zero_of"
+            (*p).zonr = intern.intern_find(lexer.lex_names(lx(p)), (&zo[0]) as u64, 7)
         }
         extensions_search(p)
         own_search(p)

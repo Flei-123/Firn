@@ -1164,7 +1164,7 @@ pub(crate) fn remove_dead_stores(f: &mut Func) -> usize {
 /// `release-fast` on `main`).
 fn clobbers_memory(op: &Op) -> bool {
     if let Op::Simd { kind, .. } = op {
-        return matches!(kind, crate::simd::SimdKind::Store | crate::simd::SimdKind::Store64);
+        return kind.stores();
     }
     matches!(
         op,

@@ -28,6 +28,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `std/format.fi` | numbered placeholders `{0}` `{1}` (`{{` `}}` literal braces) for `str` arguments, 0 to 5 arguments | `import std.format`, `format.format2("{0}-{1}", a.to_str(), b.to_str())`
 - `std/testkit.fi` | assertions for `#[test]`
 - `std/derive.fi` | runtime of `#[derive(Debug, Eq, Ord, Hash, Clone, Default)]` (docs/DERIVE.md): interfaces Debug/Hash/Clone for scalars, str helpers | `#[derive(Debug, Eq)] struct P { x: i32 }`, `p.debug()`
+- `std/derive_read.fi` | reading side of `#[derive(Json)]`: what a generated `T.from_json(text)` calls (errors `JsonReadError`), on `std/json.fi` | `Point.from_json(s) catch fallback`
 - `std/mock.fi` | spies with scripted returns, argument asserts, ordered call log | `mock.spy_call2(mock.spy_from_ctx(ctx), a, b)`, `mock.assert_calls(&spy, 2)`, `mock.assert_log(&log, "a,b")`
 
 ## Crypto (lib/std/crypto)
@@ -94,6 +95,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `lib/toolchain/` (the `firn` driver: installer and projects) with `lib/toolchain/pkg/` (git dependencies, package index, SemVer, lock/pins; docs/PACKAGES.md); `tools/firn/firn` is the source-tree front door; `tools/pin/` (PIN-POLICY.md)
 - `lib/diagnostics/` (diagnostic codes `codes.tsv`, `firn explain` pages, `firn fix`, `firn mcp`; gate `tools/diagcodes/run.sh`, docs/errors)
 - Test: `firnc --test`, `lib/test/runner.fi`, `tools/testrunner/`; gate `bash test.sh --stage N` (tools/teststages/README.md)
+- Property tests with shrinking: `#[test]` with parameters and `--test-contracts` (docs/PROPERTY-TESTS.md); compiler `compiler/src/proptest/`, runtime `std/prop/`; gate `tools/proptest/run.sh`
 - Coverage `tools/coverage/firncov` (docs/COVERAGE.md); lint `tools/lint/run.sh`; format `tools/fmt/premerge.sh`; LSP `firnc --lsp` (tools/lsp); debugger docs/DEBUGGER.md, VS Code debug adapter `tools/dap/dap_server.py` (`bash tools/dap/run.sh`)
 - Language: generics state `docs/GENERICS.md`, async plan `docs/design/async-await.md`, `docs/FIR.md`, interfaces `docs/ROUND46.md`, tuples `docs/TUPLES.md`, aliases `docs/TYPE_ALIASES.md`, errors `docs/ERROR_UNIONS.md`, closures `docs/CLOSURES.md`
 

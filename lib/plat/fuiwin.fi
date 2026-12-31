@@ -34,6 +34,7 @@ import paint.canvas
 import paint.gl
 import fui.painter
 import fui.theme
+import fui.safearea
 import fui.syspref
 import fui.themeio.themefollow
 import fui.gpu
@@ -51,7 +52,7 @@ import fui.event
 export {
     Window, window_new, window_open, window_run, window_close,
     window_canvas, window_painter, window_w, window_h,
-    window_window, window_set_font, window_log, window_full, window_apply_cursor,
+    window_window, window_event, window_set_font, window_log, window_full, window_apply_cursor,
     window_images, window_last_px, now_ms,
     // fUi tempo, stage 2b: THE GPU (see "ON THE GPU" below)
     window_set_gpu, window_gpu,
@@ -333,9 +334,25 @@ fn pointer_record(fx: *mut Window, w: *mut fuiwirt.Host, p: *mut pointers.Pointe
         && (*fx).pdown > 0 {
             (*fx).pdown = (*fx).pdown - 1
         }
+        if (*p).secondary != 0 as u32 {
+            context_record(w, p)
+            return
+        }
         // pointers.PK_* and fuiwirt.PE_* are the same numbers
         let c: u32 = fuiwirt.host_pointer_p(w, (*p).kind, (*p).id, (*p).ptype,
             (*p).primary != 0 as u32, (*p).x, (*p).y, (*p).pressure, (*p).t)
+    }
+}
+
+// The context button of a mouse takes the path the X11 and web hosts use: a right press on the host.
+// The router does not hear it, so it cannot become a tap or a long press.
+fn context_record(w: *mut fuiwirt.Host, p: *mut pointers.Pointer) {
+    unsafe {
+        if (*p).kind == pointers.PK_DOWN {
+            let c: u32 = fuiwirt.host_pointer_down(w, (*p).x, (*p).y, fuiwirt.BTN_RIGHT)
+        } else if (*p).kind == pointers.PK_UP {
+            let c: u32 = fuiwirt.host_pointer_up(w, (*p).x, (*p).y, fuiwirt.BTN_RIGHT)
+        }
     }
 }
 
@@ -789,14 +806,14 @@ fn window_system_look(fx: *mut Window, m: *mut theme.Theme) {
 
 fn insets_sync(fx: *mut Window) {
     unsafe {
-        if !(*fx).hm_ins {
-            return
-        }
         var o: [f64; 4] = [0.0; 4]
-        if host_insets(fx, &o) {
+        if !host_insets(fx, &o) {
+            o = [0.0; 4]
+        }
+        // popups keep off the system bars even when the program did not ask to be padded
+        safearea.set(o[0], o[1], o[2], o[3])
+        if (*fx).hm_ins {
             (*fx).hm_cb((*fx).hm_ud, o[0], o[1], o[2], o[3])
-        } else {
-            (*fx).hm_cb((*fx).hm_ud, 0.0, 0.0, 0.0, 0.0)
         }
     }
 }
@@ -1036,10 +1053,16 @@ fn fork(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
     k: u32) -> bool {
     unsafe {
         let f: *mut window.Window = &(*fx).f
-        let a: u32 = window.ev_a(f)
-        let x: f64 = window.ev_x(f) as f64
-        let y: f64 = window.ev_y(f) as f64
-        let s: u32 = window.ev_state(f)
+        return window_event(fx, w, m, k, window.ev_a(f), window.ev_state(f), window.ev_x(f) as f64, window.ev_y(f) as f64)
+    }
+}
+
+// One event with its values, in the program window's pixels: also the way of the
+// pointer on a popup that stands for a part of the page (a toast).
+fn window_event(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
+    k: u32, a: u32, s: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let f: *mut window.Window = &(*fx).f
         let routed: bool = fuiwirt.host_router(w) as u64 != 0 as u64
         var nm: [u8; 8] = "ereignis"
         line(fx, (&nm[0]) as u64, 8, k as i64, a as i64, x as i64, y as i64)
@@ -1186,12 +1209,17 @@ fn window_step(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
     unsafe {
         let f: *mut window.Window = &(*fx).f
         var runs: bool = true
-        // WHY before the events: they are handled with the host's clock, which after a long sleep is as old as the sleep
-        fw_tick(w)
+        // WHY before the events: they are handled with the host's clock, which after a long sleep is as old as the sleep.
+        // Clock only: timers run after the events (below).
+        fuiwirt.host_set_clock(w, now_ms())
+        var pressed: bool = false
         user_theme_step(fx, w, m)
         if (*fx).real {
             var pr: pointers.Pointer = pointers.ptr_blank()
             while window.next_pointer(f, (&pr) as u64) {
+                if pr.kind == pointers.PK_DOWN {
+                    pressed = true
+                }
                 pointer_record(fx, w, &pr)
             }
         }
@@ -1210,7 +1238,11 @@ fn window_step(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
         if akt != fuiwirt.KEINER {
             aktion(ud, fx, akt)
         }
-        fw_tick(w)
+        // A press delivered late looks held for long already, while its lift or first move is still on the
+        // way. Its timers run from the next turn on, after whatever else has arrived.
+        if !pressed {
+            fw_tick(w)
+        }
         if fuiwirt.host_dirty(w) {
             // A partial repaint builds on the canvas of the last frame, which
             // only the plain CPU path keeps: on the GPU and with a present hook

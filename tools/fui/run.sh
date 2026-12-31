@@ -16,6 +16,8 @@ set -e
 cd "$(dirname "$0")/../.."
 export FIRNLIB="$(pwd)/lib"
 FIRNC="${FIRNC:-$(pwd)/compiler/target/release/firnc}"
+# the scripts this run calls (tools/dialog, ...) would else fall back to another tree's compiler
+export FIRNC
 # THE FREESTANDING TARGET, AND WHAT HAPPENS IF IT IS MISSING. Formerly there stood
 # here: if "x86_64-none" does not exist, then just without --target. That made
 # section 1 SILENTLY green on every compiler state without a freestanding target,
@@ -37,6 +39,16 @@ mkdir -p "$W"
 
 build() {
     "$FIRNC" --opt-level=dev -o "$W/$1" "tools/fui/$1_main.fi"
+}
+
+# A gate that needs something the machine may lack (emulator, Wine, private D-Bus):
+# exit 77 = not testable, anything else but 0 fails the run.
+gate_or_skip() {
+    gate_rc=0
+    gate_log="$W/$(basename "$1" .sh).log"
+    FIRNC="$FIRNC" bash "$1" >"$gate_log" 2>&1 || gate_rc=$?
+    tail -n 4 "$gate_log"
+    if [ "$gate_rc" != 0 ] && [ "$gate_rc" != 77 ]; then echo "$1 FAILED ($gate_rc)"; exit 1; fi
 }
 
 echo "== 0. ONE FOCUS RING GEOMETRY: CALLERS GIVE THE BODY =="
@@ -193,6 +205,22 @@ FUI_THEME_DIR="$W/editor-home" "$W/themeedit"
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditui" tools/fui/themeeditui_main.fi
 mkdir -p "$W/editorui-home"
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditui"
+# Rows of app.list by keyboard and for a screen reader.
+build listkeys
+"$W/listkeys"
+# The saved theme on the web: two windows of one origin, apply, undo, reload, broken theme.
+if command -v chromium >/dev/null 2>&1; then
+    bash tools/fui/themeweb.sh
+else
+    echo "  SKIP: chromium missing -- the web theme is not run"
+fi
+# The theme chooser that apps embed (lib/fui/themepick).
+build themepick
+mkdir -p "$W/themepick-home"
+FUI_THEME_DIR="$W/themepick-home" "$W/themepick"
+# The saved theme on Windows and Android.
+gate_or_skip tools/fui/themewine.sh
+gate_or_skip tools/fui/themeandroid.sh
 # Partial repaint gives byte for byte the picture of a full repaint (with its own negative control).
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
 mkdir -p "$W/repaint-home"
@@ -878,6 +906,10 @@ echo "== 18p7. CONTEXT MENUS (lib/fui/action.fi, ctxmenu.fi, menuview.fi, ctxstd
 #               optimised, like tempo)
 build ctxmenu
 "$W/ctxmenu"
+# Long press and the mouse context button through the window host, then on a device.
+build ctxpress
+"$W/ctxpress"
+gate_or_skip tools/android/ctxmenu_check.sh
 build menuview
 "$W/menuview"
 "$FIRNC" --opt-level=release-fast -o "$W/menuview_fast" tools/fui/menuview_main.fi
@@ -1025,7 +1057,7 @@ build screenax
 "$W/screenax"
 build screenaxbench
 "$W/screenaxbench"
-FIRNC="$FIRNC" sh tools/fui/screenax.sh; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 77 ] || exit 1
+gate_or_skip tools/fui/screenax.sh
 "$FIRNC" --opt-level=dev -o "$W/fuiapp_chat" examples/fui_apps/chat/main.fi
 for th in light dark; do
     "$W/fuiapp_chat" --theme $th --shot "$W/chat-$th.png"
@@ -1091,6 +1123,8 @@ if command -v chromium >/dev/null 2>&1; then
 else
     echo "  chromium missing -- skipped"
 fi
+echo "== 18p5c2. THE WEB BUILDS STAY WITHIN THEIR SIZE BUDGET (tools/wasm/sizegate.sh) =="
+FIRNC="$FIRNC" bash tools/wasm/sizegate.sh || exit 1
 echo "== 18p5d. THE APPS IN THE BROWSER, OPERATED (tools/wasm/inputgate.sh): input, context menus, services =="
 bash tools/wasm/onedriver.sh || exit 1
 if command -v chromium >/dev/null 2>&1; then
@@ -1295,14 +1329,8 @@ grep -q "FONTPICK choice=mono loaded=1 " "$W/fontpick.out" || { echo "fontpick: 
 grep -q "FONTPICK choice=inter loaded=0 .* files=0" "$W/fontpick.out" || { echo "fontpick: missing web fonts not reported"; exit 1; }
 # W10: the AT-SPI bridge on a private dbus-daemon, headless and in a real window (own Xvfb);
 # exit 77 = prerequisites missing (not testable), anything else but 0 fails the run
-rc=0
-FIRNC="$FIRNC" sh tools/fui/atspi.sh >"$W/atspi.log" 2>&1 || rc=$?
-tail -n 4 "$W/atspi.log"
-if [ "$rc" != 0 ] && [ "$rc" != 77 ]; then echo "atspi FAILED ($rc)"; exit 1; fi
-rc=0
-FIRNC="$FIRNC" sh tools/fui/atspiset.sh >"$W/atspiset.log" 2>&1 || rc=$?
-tail -n 3 "$W/atspiset.log"
-if [ "$rc" != 0 ] && [ "$rc" != 77 ]; then echo "atspiset FAILED ($rc)"; exit 1; fi
+gate_or_skip tools/fui/atspi.sh
+gate_or_skip tools/fui/atspiset.sh
 # W23-c: the UIA COM glue (Windows-only program), cross-built and run under Wine; skipped without Wine
 if [ -x /usr/lib/wine/wine64 ]; then
     rc=0
@@ -1312,10 +1340,7 @@ if [ -x /usr/lib/wine/wine64 ]; then
     FIRNC="$FIRNC" sh tools/fui/uiatextcom.sh >"$W/uiatextcom.log" 2>&1 || rc=$?
     tail -n 2 "$W/uiatextcom.log"
     if [ "$rc" != 0 ]; then echo "uiatextcom FAILED ($rc)"; exit 1; fi
-    rc=0
-    FIRNC="$FIRNC" bash tools/fui/appwin_wine.sh >"$W/appwin_wine.log" 2>&1 || rc=$?
-    tail -n 3 "$W/appwin_wine.log"
-    if [ "$rc" != 0 ] && [ "$rc" != 77 ]; then echo "appwin_wine FAILED ($rc)"; exit 1; fi
+    gate_or_skip tools/fui/appwin_wine.sh
 else
     echo "  uiacom: wine missing, skipped"
 fi
@@ -1447,11 +1472,11 @@ done
 echo "  all tools/fui/*_main.fi, demos/*/main.fi and examples/*/main.fi compile  OK"
 # W37: programs in their OWN folder (tools/fui/<name>/main.fi). Directly under tools/fui a Windows build would pick up
 # tools/fui/window/backend.fi (X11) instead of the Win32 backend -- so the Windows-capable ones live in a subfolder.
-for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi; do
+for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi tools/fui/toastlive/main.fi; do
     "$FIRNC" --opt-level=dev -o "$W/baupruefung" "$f" >/dev/null
     "$FIRNC" --opt-level=dev --target=x86_64-windows -o "$W/baupruefung.exe" "$f" >/dev/null
 done
-echo "  tools/fui/uialive, gpuhost and popwinlive (Linux + Windows) compile  OK"
+echo "  tools/fui/uialive, gpuhost, popwinlive and toastlive (Linux + Windows) compile  OK"
 missing_any=0
 for f in tools/fui/*_main.fi demos/fuidemo/main.fi; do
     n=$(basename "$f" _main.fi)
@@ -2115,6 +2140,11 @@ build popwin
 python3 tools/fui/popwinlive.py "$W/popwinlive_app" "$W/popwinlive"
 "$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/popwinlive_app.exe" tools/fui/popwinlive/main.fi
 python3 tools/fui/popwinlive.py "$W/popwinlive_app.exe" "$W/popwinlive_wine"
+# r172: toasts that reach outside a small window, on both back ends
+"$FIRNC" --opt-level=release-safe -o "$W/toastlive_app" tools/fui/toastlive/main.fi
+python3 tools/fui/toastlive.py "$W/toastlive_app" "$W/toastlive"
+"$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/toastlive_app.exe" tools/fui/toastlive/main.fi
+python3 tools/fui/toastlive.py "$W/toastlive_app.exe" "$W/toastlive_wine"
 
 echo
 echo "== 18q3. fui.app VIRTUAL LIST (app.vlist_new, r631) =="

@@ -570,14 +570,10 @@ pub(super) fn foldable_addresses(
                     match &f.blocks[bj].insts[jj].op {
                         Op::Load { addr } => *addr == d,
                         Op::Store { addr, val } => *addr == d && *val != d,
-                        Op::Simd { kind: crate::simd::SimdKind::Load, args, .. } => {
+                        Op::Simd { kind, args, .. } if kind.loads() => {
                             args.len() == 1 && args[0] == d
                         }
-                        Op::Simd {
-                            kind: crate::simd::SimdKind::Store | crate::simd::SimdKind::Store64,
-                            args,
-                            ..
-                        } => args.len() == 2 && args[0] == d && args[1] != d,
+                        Op::Simd { kind, args, .. } if kind.stores() => args.len() == 2 && args[0] == d && args[1] != d,
                         _ => false,
                     }
                 });

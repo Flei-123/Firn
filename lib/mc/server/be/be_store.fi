@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/be_store.fi -- position -> block entity record, one store per dimension. A record never moves while it exists.
+
+import std.rt
+import mc.server.sv_edits
+import mc.server.item.stack
+
+export { Record, Store, store_new, find, insert, remove, count, at_index, LOOT_MAX }
+
+const LOOT_MAX: usize = 64
+
+struct Record {
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: i32,
+    items: [stack.Stack; 27],
+    // per kind state: furnace lit left, lit total, cook progress, cook total, stored experience in thousandths; hopper cooldown
+    data: [i32; 8],
+    // name of a loot table not rolled yet (vanilla "LootTable"), with its seed
+    loot: [u8; 64],
+    loot_n: usize,
+    loot_seed: i64,
+    // bumped on every change, so open windows know to resend
+    version: u32,
+    // the version the comparators around it have seen
+    signalled: u32,
+}
+
+struct Store {
+    // array of *mut Record
+    list: u64,
+    n: usize,
+    cap: usize,
+    // position -> list index + 1
+    index: sv_edits.Edits,
+    // the saved records of the dimension are read in
+    loaded: bool,
+}
+
+fn store_new() -> Store {
+    return Store { list: 0, n: 0, cap: 0, index: sv_edits.edits_new(), loaded: false }
+}
+
+fn count(st: *mut Store) -> usize {
+    unsafe { return (*st).n }
+}
+
+fn at_index(st: *mut Store, i: usize) -> *mut Record {
+    unsafe { return rt.ld64((*st).list, i) as *mut Record }
+}
+
+fn find(st: *mut Store, x: i32, y: i32, z: i32) -> *mut Record {
+    var v: i32 = 0
+    unsafe {
+        if !sv_edits.edits_get(&(*st).index, x, y, z, &v) || v <= 0 { return 0 as *mut Record }
+    }
+    return at_index(st, (v - 1) as usize)
+}
+
+fn grow(st: *mut Store) {
+    unsafe {
+        var cap: usize = (*st).cap * 2
+        if cap == 0 { cap = 64 }
+        let list: u64 = rt.heap_alloc(cap * 8)
+        if (*st).cap > 0 {
+            rt.mem_copy(list, (*st).list, (*st).n * 8)
+            rt.heap_free((*st).list, (*st).cap * 8)
+        }
+        (*st).list = list
+        (*st).cap = cap
+    }
+}
+
+fn empty_record(x: i32, y: i32, z: i32, kind: i32) -> Record {
+    return Record { x: x, y: y, z: z, kind: kind, items: [stack.none(); 27], data: [0; 8], loot: [0 as u8; 64], loot_n: 0, loot_seed: 0, version: 0 as u32, signalled: 0 as u32 }
+}
+
+// A new empty record; an existing one at the position is returned as it is.
+fn insert(st: *mut Store, x: i32, y: i32, z: i32, kind: i32) -> *mut Record {
+    let have: *mut Record = find(st, x, y, z)
+    if have as u64 != 0 as u64 { return have }
+    unsafe {
+        if (*st).n == (*st).cap { grow(st) }
+        let r: *mut Record = rt.heap_alloc(size_of[Record]()) as *mut Record
+        *r = empty_record(x, y, z, kind)
+        rt.st64((*st).list, (*st).n, r as u64)
+        (*st).n = (*st).n + 1
+        sv_edits.edits_set(&(*st).index, x, y, z, (*st).n as i32)
+        return r
+    }
+}
+
+fn remove(st: *mut Store, x: i32, y: i32, z: i32) {
+    var v: i32 = 0
+    unsafe {
+        if !sv_edits.edits_get(&(*st).index, x, y, z, &v) || v <= 0 { return }
+        let i: usize = (v - 1) as usize
+        let gone: *mut Record = at_index(st, i)
+        let last: *mut Record = at_index(st, (*st).n - 1)
+        if i != (*st).n - 1 {
+            rt.st64((*st).list, i, last as u64)
+            sv_edits.edits_set(&(*st).index, (*last).x, (*last).y, (*last).z, v)
+        }
+        (*st).n = (*st).n - 1
+        sv_edits.edits_set(&(*st).index, x, y, z, 0)
+        rt.heap_free(gone as u64, size_of[Record]())
+    }
+}

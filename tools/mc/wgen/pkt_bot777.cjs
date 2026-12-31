@@ -2,17 +2,19 @@
 const net = require('net')
 const zlib = require('zlib')
 
+const { ServerClock } = require('../botlib/server_clock.cjs')
+const { Arrivals } = require('../botlib/arrivals.cjs')
+const clock = new ServerClock()
+const arrivals = new Arrivals(clock)
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
-const C2S = { teleportConfirm: 0, chatCommand: 7, tickEnd: 13, keepAlive: 28, positionLook: 31, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
+const C2S = { teleportConfirm: 0, chatCommand: 7, clientCommand: 12, tickEnd: 13, keepAlive: 28, positionLook: 31, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
 const OBSIDIAN = 394
 const FLINT = 1005
 const S2C = { mapChunk: 46, login: 50, position: 73, respawn: 84, keepAlive: 45, disconnect: 0x1d }
 
-const PROTO = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '../../mcgen/data_extra/pc/26.3/protocol.json'), 'utf8'))
-const NAMES = {}
-for (const [k, v] of Object.entries(PROTO.play.toClient.types.packet[1][0].type[1].mappings)) NAMES[parseInt(k, 16)] = v.replace(/^packet_/, '')
+const { NAMES } = require('./play_names777.cjs')
 const out = { marks: [], errors: [] }
 let mark = { cmd: 'join', packets: [] }
 out.marks.push(mark)
@@ -83,9 +85,10 @@ function send(id, body) {
 }
 
 
+let ownId = -1
 function onLogin(body) {
   const c = new Cur(body)
-  c.i32()
+  ownId = c.i32()
   c.u8()
   const nw = c.varint()
   for (let i = 0; i < nw; i++) c.string()
@@ -119,7 +122,7 @@ function onPosition(body) {
   if (!started) {
     started = true
     tickTimer = setInterval(() => send(C2S.tickEnd, Buffer.alloc(0)), 50)
-    setTimeout(run, 4000)
+    run()
   }
 }
 
@@ -151,41 +154,66 @@ const ACTIONS = {
     for (const x of [10, 11]) frame.push([x, 149, 0], [x, 153, 0])
     for (const x of [9, 12]) for (const y of [150, 151, 152]) frame.push([x, y, 0])
     for (const [x, y, z] of frame) { place(x, y, z); await sleep(60) }
-    await sleep(500)
+    await clock.seconds(1)
   },
   async ignite() {
     send(C2S.heldItem, i16(1))
     await sleep(300)
     place(10, 150, 0)
-    await sleep(1000)
+    await clock.seconds(1)
   },
   async enter() {
-    move(10.5, 150, 0.5)
-    await sleep(3500)
+    await arrivals.after(() => move(10.5, 150, 0.5))
   },
   async leave() {
     const there = pos
     move(there.x, there.y, there.z + 3)
-    await sleep(1500)
-    move(there.x, there.y, there.z)
-    await sleep(3500)
+    await clock.seconds(1)
+    await arrivals.after(() => move(there.x, there.y, there.z))
+  },
+  async endenter() {
+    send(C2S.chatCommand, str('setblock 20 150 20 minecraft:end_portal'))
+    await clock.seconds(1)
+    await arrivals.after(() => move(20.5, 150, 20.5))
+    await clock.seconds(SETTLE_S)
+  },
+  async endwin() {
+    // two blocks beside the player: a portal placed on the player would act before the bot has moved into it
+    send(C2S.chatCommand, str('setblock 100 50 2 minecraft:end_portal'))
+    await clock.seconds(1)
+    move(100.5, 50, 2.5)
+    await clock.seconds(1)
+    move(100.6, 50, 2.5)
+    await clock.seconds(3)
+  },
+  async endrespawn() {
+    await arrivals.after(() => send(C2S.clientCommand, varint(0)))
   },
 }
 
-function run() {
-  cmds.forEach((cmd, i) => setTimeout(() => {
-    mark = { cmd, packets: [] }
-    out.marks.push(mark)
-    if (cmd.startsWith('raw:')) { ACTIONS[cmd.slice(4)]().catch((e) => out.errors.push(String(e))); return }
-    send(C2S.chatCommand, str(cmd))
-  }, i * 7000))
-  setTimeout(finish, cmds.length * 7000 + 3000)
+const SETTLE_S = 3
+async function step(cmd) {
+  mark = { cmd: cmd, packets: [] }
+  out.marks.push(mark)
+  if (cmd.startsWith('raw:')) await ACTIONS[cmd.slice(4)]()
+  else send(C2S.chatCommand, str(cmd))
+  await clock.seconds(SETTLE_S)
+}
+async function run() {
+  try {
+    await clock.seconds(SETTLE_S)
+    for (const cmd of cmds) await step(cmd)
+  } catch (e) { out.errors.push(String(e)) }
+  finish()
 }
 
 function describe(id, body) {
   const name = NAMES[id] || ('id' + id)
   if (SKIP.has(name)) return null
+  // the status of animals nearby is not part of what the server does to this player
+  if (name === 'entity_status' && body.readInt32BE(0) !== ownId) return null
   if (id === S2C.position) return 'position'
+  if (name === 'game_state_change') return 'game_state_change ' + body[0] + ' ' + body.readFloatBE(1)
   if (id === S2C.respawn) return 'respawn ' + body.toString('latin1').match(/minecraft:[a-z_]+/g).slice(0, 2).join(' ')
   if (id === S2C.login) return 'login'
   if (name === 'difficulty') return 'difficulty ' + JSON.stringify({ difficulty: body[0], difficultyLocked: body[1] !== 0 })
@@ -197,9 +225,12 @@ function describe(id, body) {
 function onPlay(id, body) {
   if (id === S2C.login) onLogin(body)
   else if (id === S2C.respawn) onRespawn(body)
+  if (id === S2C.respawn) arrivals.respawn()
+  else if (id === S2C.position) arrivals.position()
   let d = describe(id, body)
   if (d && (id === S2C.login || id === S2C.respawn)) d += ' ' + JSON.stringify({ hashedSeed: lastSeed })
   if (d) mark.packets.push(d)
+  if (NAMES[id] === 'update_time') clock.beat()
   if (id === S2C.keepAlive) send(C2S.keepAlive, body.subarray(0, 8))
   else if (id === S2C.position) onPosition(body)
   else if (id === S2C.disconnect) out.errors.push('disconnect ' + body.toString('hex'))
@@ -265,4 +296,4 @@ sock.on('data', (d) => {
 })
 sock.on('error', (e) => { out.errors.push('socket ' + e.message); finish() })
 sock.on('close', finish)
-setTimeout(finish, 110000)
+setTimeout(() => { out.errors.push('bot gave up'); finish() }, 900000)

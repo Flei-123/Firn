@@ -1591,7 +1591,7 @@ impl<'a> Lower<'a> {
         }
         // HOOK sizeof: `size_of[T]()` is a constant — at run time nothing of
         // it is left (sizeof.rs)
-        if let Some(r) = crate::sizeof::lower_hook(self, name, args, span) {
+        if let Some(r) = crate::sizeof::lower_hook(self, name, args, dest) {
             return r;
         }
         // HOOK kern: inline assembler and MMIO (core.rs, round 52)
@@ -1840,6 +1840,9 @@ impl<'a> Lower<'a> {
                     vals.push(tmp);
                 }
             }
+        }
+        if dispatch.is_some() {
+            crate::effects::note_dyn_call(self.f.loc_stamp);
         }
         let op = match (dispatch, indirect) {
             (Some((target, _)), _) => Op::CallIndirect { target: target, args: vals },
@@ -3098,7 +3101,10 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
     };
     for (i, d) in prog.funcs.iter().enumerate() {
         if d.has_body()
-            && (crate::core::has_interrupt(d) || crate::prune::is_entry(&d.name) || recheck::was_lowered(&d.name))
+            && (crate::core::has_interrupt(d)
+                || crate::prune::is_entry(&d.name)
+                || crate::effects::is_root(&d.name)
+                || recheck::was_lowered(&d.name))
         {
             push(i, &mut queued, &mut stack);
         }

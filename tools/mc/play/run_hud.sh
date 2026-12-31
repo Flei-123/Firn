@@ -58,7 +58,7 @@ for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break;
 grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did not start"; }
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 ${HUD_XVFB:-1024x600x24} >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 export FIRN_AUDIO=null MCPLAY_AUDIO=0 MCPLAY_FPS=30 MCPLAY_W=854 MCPLAY_H=${HUD_WIN_H:-480} MCPLAY_LOG=- MCPLAY_CREATIVE=0
 CHECK=tools/mc/play/hud_check.py

@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/tick/tick_sched.fi -- scheduled ticks like vanilla LevelTicks: one pending tick per (position, kind), run order
+// (due tick, priority, insertion). A tick is collected before it runs, so whatever a running tick schedules waits for a later tick.
+
+import std.rt
+
+export { Sched, Tick, sched_new, sched_free, sched_add, sched_pending, sched_this_tick, sched_begin, sched_next, sched_count, MAX_PER_TICK }
+
+const MAX_PER_TICK: usize = 65536
+const MIN_CAP: usize = 64
+// Heap and run list entry: due, order (priority above sequence), packed position, kind.
+const ENTRY_WORDS: usize = 4
+const ENTRY_BYTES: usize = 32
+const W_DUE: usize = 0
+const W_ORDER: usize = 1
+const W_POS: usize = 2
+const W_KIND: usize = 3
+const PRIO_BIAS: i32 = 8
+const PRIO_SHIFT: u64 = 56
+const XZ_MASK: i64 = 67108863
+const XZ_SIGN: i64 = 33554432
+const XZ_SPAN: i64 = 67108864
+const Y_BIAS: i32 = 2048
+
+struct Tick {
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: i32,
+}
+
+// Open addressing with linear probing: position and kind + 1 per slot, kind word 0 means empty.
+struct TickSet {
+    slots: u64,
+    cap: usize,
+    n: usize,
+}
+
+struct Sched {
+    now: i64,
+    seq: u64,
+    heap: u64,
+    cap: usize,
+    n: usize,
+    pending: TickSet,
+    run: u64,
+    run_cap: usize,
+    run_n: usize,
+    run_at: usize,
+    running: TickSet,
+}
+
+fn pack_pos(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = ((x as i64) & XZ_MASK) as u64
+    let uz: u64 = ((z as i64) & XZ_MASK) as u64
+    return (ux << 38 as u64) | (uz << 12 as u64) | ((y + Y_BIAS) as u64)
+}
+
+fn signed_xz(raw: u64) -> i32 {
+    let v: i64 = (raw as i64) & XZ_MASK
+    if v >= XZ_SIGN { return (v - XZ_SPAN) as i32 }
+    return v as i32
+}
+
+fn unpack(pos: u64, kind: u64) -> Tick {
+    return Tick { x: signed_xz(pos >> 38 as u64), y: ((pos & 4095 as u64) as i32) - Y_BIAS, z: signed_xz((pos >> 12 as u64) & XZ_MASK as u64), kind: kind as i32 }
+}
+
+fn set_new(cap: usize) -> TickSet {
+    let p: u64 = rt.heap_alloc(cap * 16)
+    rt.mem_set(p, 0 as u8, cap * 16)
+    return TickSet { slots: p, cap: cap, n: 0 }
+}
+
+fn set_free(s: *mut TickSet) {
+    unsafe { rt.heap_free((*s).slots, (*s).cap * 16) }
+}
+
+fn set_home(s: *mut TickSet, pos: u64, tag: u64) -> usize {
+    var h: u64 = (pos ^ (tag << 52 as u64)) *% 11400714819323198485 as u64
+    h = h ^ (h >> 29 as u64)
+    unsafe { return (h % ((*s).cap as u64)) as usize }
+}
+
+// Slot that holds the key, or the empty slot where it belongs.
+fn set_slot(s: *mut TickSet, pos: u64, tag: u64) -> usize {
+    unsafe {
+        var i: usize = set_home(s, pos, tag)
+        while rt.ld64((*s).slots, i * 2 + 1) != 0 as u64 {
+            if rt.ld64((*s).slots, i * 2) == pos && rt.ld64((*s).slots, i * 2 + 1) == tag { return i }
+            i = i + 1
+            if i == (*s).cap { i = 0 }
+        }
+        return i
+    }
+}
+
+fn set_has(s: *mut TickSet, pos: u64, tag: u64) -> bool {
+    let i: usize = set_slot(s, pos, tag)
+    unsafe { return rt.ld64((*s).slots, i * 2 + 1) != 0 as u64 }
+}
+
+fn set_grow(s: *mut TickSet) {
+    unsafe {
+        var next: TickSet = set_new((*s).cap * 2)
+        var i: usize = 0
+        while i < (*s).cap {
+            let tag: u64 = rt.ld64((*s).slots, i * 2 + 1)
+            if tag != 0 as u64 { set_add(&next, rt.ld64((*s).slots, i * 2), tag) }
+            i = i + 1
+        }
+        set_free(s)
+        *s = next
+    }
+}
+
+fn set_add(s: *mut TickSet, pos: u64, tag: u64) -> bool {
+    unsafe {
+        if (*s).n * 2 >= (*s).cap { set_grow(s) }
+        let i: usize = set_slot(s, pos, tag)
+        if rt.ld64((*s).slots, i * 2 + 1) != 0 as u64 { return false }
+        rt.st64((*s).slots, i * 2, pos)
+        rt.st64((*s).slots, i * 2 + 1, tag)
+        (*s).n = (*s).n + 1
+        return true
+    }
+}
+
+// Backward shift keeps every probe chain free of holes, so no tombstones pile up over a long uptime.
+fn set_remove(s: *mut TickSet, pos: u64, tag: u64) {
+    unsafe {
+        var hole: usize = set_slot(s, pos, tag)
+        if rt.ld64((*s).slots, hole * 2 + 1) == 0 as u64 { return }
+        var i: usize = hole
+        while true {
+            i = i + 1
+            if i == (*s).cap { i = 0 }
+            let t: u64 = rt.ld64((*s).slots, i * 2 + 1)
+            if t == 0 as u64 { break }
+            let home: usize = set_home(s, rt.ld64((*s).slots, i * 2), t)
+            let from_home: usize = (i + (*s).cap - home) % (*s).cap
+            let from_hole: usize = (i + (*s).cap - hole) % (*s).cap
+            if from_home >= from_hole {
+                rt.st64((*s).slots, hole * 2, rt.ld64((*s).slots, i * 2))
+                rt.st64((*s).slots, hole * 2 + 1, t)
+                hole = i
+            }
+        }
+        rt.st64((*s).slots, hole * 2 + 1, 0 as u64)
+        (*s).n = (*s).n - 1
+    }
+}
+
+fn sched_new() -> Sched {
+    return Sched { now: 0, seq: 0, heap: rt.heap_alloc(MIN_CAP * ENTRY_BYTES), cap: MIN_CAP, n: 0, pending: set_new(MIN_CAP * 2),
+        run: rt.heap_alloc(MIN_CAP * ENTRY_BYTES), run_cap: MIN_CAP, run_n: 0, run_at: 0, running: set_new(MIN_CAP * 2) }
+}
+
+fn sched_free(s: *mut Sched) {
+    unsafe {
+        rt.heap_free((*s).heap, (*s).cap * ENTRY_BYTES)
+        rt.heap_free((*s).run, (*s).run_cap * ENTRY_BYTES)
+        set_free(&(*s).pending)
+        set_free(&(*s).running)
+    }
+}
+
+fn sched_count(s: *mut Sched) -> usize { unsafe { return (*s).n } }
+
+fn word(base: u64, i: usize, w: usize) -> u64 { return rt.ld64(base, i * ENTRY_WORDS + w) }
+
+fn entry_copy(dst: u64, d: usize, src: u64, i: usize) {
+    rt.mem_copy(dst + (d * ENTRY_BYTES) as u64, src + (i * ENTRY_BYTES) as u64, ENTRY_BYTES)
+}
+
+fn entry_swap(base: u64, a: usize, b: usize) {
+    var w: usize = 0
+    while w < ENTRY_WORDS {
+        let t: u64 = word(base, a, w)
+        rt.st64(base, a * ENTRY_WORDS + w, word(base, b, w))
+        rt.st64(base, b * ENTRY_WORDS + w, t)
+        w = w + 1
+    }
+}
+
+fn before(base: u64, a: usize, b: usize) -> bool {
+    let da: u64 = word(base, a, W_DUE)
+    let db: u64 = word(base, b, W_DUE)
+    if da != db { return da < db }
+    return word(base, a, W_ORDER) < word(base, b, W_ORDER)
+}
+
+fn grown(base: u64, cap: usize) -> u64 {
+    let p: u64 = rt.heap_alloc(cap * 2 * ENTRY_BYTES)
+    rt.mem_copy(p, base, cap * ENTRY_BYTES)
+    rt.heap_free(base, cap * ENTRY_BYTES)
+    return p
+}
+
+fn heap_push(s: *mut Sched, due: i64, order: u64, pos: u64, kind: i32) {
+    unsafe {
+        if (*s).n == (*s).cap {
+            (*s).heap = grown((*s).heap, (*s).cap)
+            (*s).cap = (*s).cap * 2
+        }
+        var i: usize = (*s).n
+        rt.st64((*s).heap, i * ENTRY_WORDS + W_DUE, due as u64)
+        rt.st64((*s).heap, i * ENTRY_WORDS + W_ORDER, order)
+        rt.st64((*s).heap, i * ENTRY_WORDS + W_POS, pos)
+        rt.st64((*s).heap, i * ENTRY_WORDS + W_KIND, kind as u64)
+        (*s).n = (*s).n + 1
+        while i > 0 && before((*s).heap, i, (i - 1) / 2) {
+            entry_swap((*s).heap, i, (i - 1) / 2)
+            i = (i - 1) / 2
+        }
+    }
+}
+
+fn heap_drop_first(s: *mut Sched) {
+    unsafe {
+        (*s).n = (*s).n - 1
+        if (*s).n == 0 { return }
+        entry_copy((*s).heap, 0, (*s).heap, (*s).n)
+        var i: usize = 0
+        while true {
+            var m: usize = i
+            let l: usize = i * 2 + 1
+            if l < (*s).n && before((*s).heap, l, m) { m = l }
+            if l + 1 < (*s).n && before((*s).heap, l + 1, m) { m = l + 1 }
+            if m == i { return }
+            entry_swap((*s).heap, i, m)
+            i = m
+        }
+    }
+}
+
+fn tag_of(kind: i32) -> u64 { return (kind as u64) + 1 as u64 }
+
+// Delay counts from the current tick; prio runs from -3 (first) to 3. A second tick for the same position and kind is ignored.
+fn sched_add(s: *mut Sched, x: i32, y: i32, z: i32, kind: i32, delay: i32, prio: i32) -> bool {
+    unsafe {
+        let pos: u64 = pack_pos(x, y, z)
+        if !set_add(&(*s).pending, pos, tag_of(kind)) { return false }
+        let order: u64 = (((prio + PRIO_BIAS) as u64) << PRIO_SHIFT) | (*s).seq
+        (*s).seq = (*s).seq + 1
+        heap_push(s, (*s).now + delay as i64, order, pos, kind)
+        return true
+    }
+}
+
+fn sched_pending(s: *mut Sched, x: i32, y: i32, z: i32, kind: i32) -> bool {
+    unsafe { return set_has(&(*s).pending, pack_pos(x, y, z), tag_of(kind)) }
+}
+
+// Collected for the running tick and not run yet.
+fn sched_this_tick(s: *mut Sched, x: i32, y: i32, z: i32, kind: i32) -> bool {
+    unsafe { return set_has(&(*s).running, pack_pos(x, y, z), tag_of(kind)) }
+}
+
+fn run_push(s: *mut Sched) {
+    unsafe {
+        if (*s).run_n == (*s).run_cap {
+            (*s).run = grown((*s).run, (*s).run_cap)
+            (*s).run_cap = (*s).run_cap * 2
+        }
+        entry_copy((*s).run, (*s).run_n, (*s).heap, 0)
+        (*s).run_n = (*s).run_n + 1
+    }
+}
+
+fn sched_begin(s: *mut Sched) {
+    unsafe {
+        (*s).now = (*s).now + 1
+        (*s).run_n = 0
+        (*s).run_at = 0
+        while (*s).n > 0 && (*s).run_n < MAX_PER_TICK && word((*s).heap, 0, W_DUE) as i64 <= (*s).now {
+            let pos: u64 = word((*s).heap, 0, W_POS)
+            let tag: u64 = tag_of(word((*s).heap, 0, W_KIND) as i32)
+            run_push(s)
+            heap_drop_first(s)
+            set_remove(&(*s).pending, pos, tag)
+            set_add(&(*s).running, pos, tag)
+        }
+    }
+}
+
+fn sched_next(s: *mut Sched, out: *mut Tick) -> bool {
+    unsafe {
+        if (*s).run_at >= (*s).run_n { return false }
+        let pos: u64 = word((*s).run, (*s).run_at, W_POS)
+        let kind: u64 = word((*s).run, (*s).run_at, W_KIND)
+        (*s).run_at = (*s).run_at + 1
+        set_remove(&(*s).running, pos, tag_of(kind as i32))
+        *out = unpack(pos, kind)
+        return true
+    }
+}

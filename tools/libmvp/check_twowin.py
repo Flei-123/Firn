@@ -5,6 +5,8 @@
 # their titles and colours, closing one leaves the other running, closing
 # the other ends the program.
 import os, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 probe = sys.argv[1]
 if not shutil.which("Xvfb"):
     print("  skip: no Xvfb"); sys.exit(0)
@@ -12,16 +14,7 @@ try:
     from Xlib import display, X, protocol
 except ImportError:
     print("  skip: no python-xlib"); sys.exit(0)
-disp = None
-for n in range(160, 180):
-    if not os.path.exists("/tmp/.X11-unix/X%d" % n):
-        disp = n; break
-xvfb = subprocess.Popen(["Xvfb", ":%d" % disp, "-screen", "0", "640x480x24", "-nolisten", "tcp"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(50):
-    if os.path.exists("/tmp/.X11-unix/X%d" % disp): break
-    time.sleep(0.1)
-time.sleep(0.3)
+xvfb, disp = xserver.start(640, 480)
 bad = 0
 def fail(m):
     global bad

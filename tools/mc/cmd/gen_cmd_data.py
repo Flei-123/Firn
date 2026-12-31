@@ -23,19 +23,21 @@ def entity_types(report_dir):
     return sorted(registries["minecraft:entity_type"]["entries"])
 
 
-ASK_SERVER = "minecraft:ask_server"
-
-
-def needs_ask_server(node, name):
-    parser = node.get("parser")
-    if parser == "minecraft:resource_location" and name == "timemarker":
-        return True
-    return parser == "minecraft:resource" and node.get("properties", {}).get("registry") == "minecraft:timeline"
+# The vanilla reports do not say which suggestion provider a node uses, so these rules mirror the
+# command classes of the real server. (parser, registry or argument name) -> provider.
+SUGGESTIONS = {
+    ("minecraft:resource_location", "timemarker"): "minecraft:ask_server",
+    ("minecraft:resource", "minecraft:timeline"): "minecraft:ask_server",
+    ("minecraft:resource", "minecraft:entity_type"): "minecraft:summonable_entities",
+}
 
 
 def mark_suggestions(node, name):
-    if node.get("type") == "argument" and needs_ask_server(node, name):
-        node["suggestions"] = ASK_SERVER
+    if node.get("type") == "argument":
+        qualifier = node.get("properties", {}).get("registry", name)
+        provider = SUGGESTIONS.get((node.get("parser"), qualifier))
+        if provider:
+            node["suggestions"] = provider
     for key, child in node.get("children", {}).items():
         mark_suggestions(child, key)
 
@@ -91,16 +93,16 @@ def emit_registry(data_dir):
     ]
     for v in versions:
         lines.append("import mc.cmd.data.cmd_data_v%d" % v)
-    lines += ["", "export { data_for, entity_types_for, levels_for }", "", "fn data_for(protocol: i32, json: *mut str, parsers: *mut str) -> bool {"]
+    lines += ["", "export { data_for, entity_types_for, levels_for }", "", "fn data_for(protocol: i32, json: *mut str, parsers: *mut str) -> bool {", "    unsafe {"]
     for v in versions:
         lines += [
-            "    if protocol == %d {" % v,
-            "        *json = cmd_data_v%d.cmd_json()" % v,
-            "        *parsers = cmd_data_v%d.cmd_parsers()" % v,
-            "        return true",
-            "    }",
+            "        if protocol == %d {" % v,
+            "            *json = cmd_data_v%d.cmd_json()" % v,
+            "            *parsers = cmd_data_v%d.cmd_parsers()" % v,
+            "            return true",
+            "        }",
         ]
-    lines += ["    return false", "}"]
+    lines += ["        return false", "    }", "}"]
     for fn, getter in (("entity_types_for", "cmd_entity_types"), ("levels_for", "cmd_levels")):
         lines += ["", "fn %s(protocol: i32) -> str {" % fn]
         for v in versions:

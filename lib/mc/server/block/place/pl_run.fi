@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/place/pl_run.fi -- one right click with a block item, as vanilla BlockItem.place does it: pick the cell,
+// ask the block family for its state, check support and room, set it, then the second half.
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.bk_terrain
+import mc.server.block.place.pl_ctx
+import mc.server.block.place.pl_hooks
+import mc.server.block.place.pl_obstruct
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.sv_state
+
+export { Click, place_click }
+
+const FLAGS_ALL: i32 = 3
+// Beds and the cell above a tall plant are written without shape updates (vanilla flags).
+const FLAGS_NO_SHAPE: i32 = 17
+const FLAGS_SEND_ONLY: i32 = 18
+const SCAFFOLD_REACH: i32 = 7
+
+// The clicked block, the face and the point on it, as the packet carries them.
+struct Click {
+    x: i32,
+    y: i32,
+    z: i32,
+    face: i32,
+    cursor_x: f64,
+    cursor_y: f64,
+    cursor_z: f64,
+    item: i32,
+}
+
+fn in_world(rs: *mut rs_core.Rs, y: i32) -> bool {
+    unsafe { return y >= (*rs).min_y && y < (*rs).max_y }
+}
+
+// Moves the context to the cell and keeps the click point relative to it.
+fn aim(ctx: *mut pl_ctx.PlaceCtx, click: *mut Click, x: i32, y: i32, z: i32) {
+    unsafe {
+        (*ctx).x = x
+        (*ctx).y = y
+        (*ctx).z = z
+        (*ctx).hit_x = ((*click).x - x) as f64 + (*click).cursor_x
+        (*ctx).hit_y = ((*click).y - y) as f64 + (*click).cursor_y
+        (*ctx).hit_z = ((*click).z - z) as f64 + (*click).cursor_z
+    }
+}
+
+// The clicked block itself when it gives way, else the cell in front of the face.
+fn pick_cell(rs: *mut rs_core.Rs, ctx: *mut pl_ctx.PlaceCtx, click: *mut Click) -> bool {
+    unsafe {
+        let x: i32 = (*click).x
+        let y: i32 = (*click).y
+        let z: i32 = (*click).z
+        aim(ctx, click, x, y, z)
+        (*ctx).replacing = true
+        let clicked: i32 = bk_query.state_at(rs, x, y, z)
+        if pl_hooks.hook_replaceable(rs, clicked, ctx) { return true }
+        let f: i32 = (*click).face
+        aim(ctx, click, bk_query.side_x(x, f), bk_query.side_y(y, f), bk_query.side_z(z, f))
+        (*ctx).replacing = false
+        if !in_world(rs, (*ctx).y) { return false }
+        return pl_hooks.hook_replaceable(rs, bk_query.state_at(rs, (*ctx).x, (*ctx).y, (*ctx).z), ctx)
+    }
+}
+
+// Clicking scaffolding with scaffolding grows the column or bridge at its far end.
+fn extend_scaffold(rs: *mut rs_core.Rs, ctx: *mut pl_ctx.PlaceCtx, click: *mut Click) -> bool {
+    unsafe {
+        if bk_query.family_at(rs, (*ctx).x, (*ctx).y, (*ctx).z) != mc_bfamily.FAM_SCAFFOLDING {
+            return bk_terrain.scaffold_distance(rs, (*ctx).x, (*ctx).y, (*ctx).z) != bk_terrain.SCAFFOLD_LIMIT
+        }
+        var d: i32 = rs_dir.UP
+        if (*ctx).sneaking {
+            d = (*click).face
+        } else if (*click).face == rs_dir.UP {
+            d = pl_ctx.ctx_horizontal(ctx)
+        }
+        var x: i32 = (*ctx).x
+        var y: i32 = (*ctx).y
+        var z: i32 = (*ctx).z
+        var sideways: i32 = 0
+        while sideways < SCAFFOLD_REACH {
+            x = bk_query.side_x(x, d)
+            y = bk_query.side_y(y, d)
+            z = bk_query.side_z(z, d)
+            if !in_world(rs, y) { return false }
+            let s: i32 = bk_query.state_at(rs, x, y, z)
+            if bk_query.family(rs, s) != mc_bfamily.FAM_SCAFFOLDING {
+                aim(ctx, click, x, y, z)
+                return pl_hooks.hook_replaceable(rs, s, ctx)
+            }
+            if rs_dir.dir_horizontal(d) { sideways += 1 }
+        }
+        return false
+    }
+}
+
+// Default state of the block with the water of the cell; families adjust it from there.
+fn base_state(rs: *mut rs_core.Rs, block: i32, ctx: *mut pl_ctx.PlaceCtx) -> i32 {
+    let s: i32 = rs_core.block_default_state(rs, block)
+    unsafe { return bk_query.with_flag(rs, s, "waterlogged", bk_query.water_source_at(rs, (*ctx).x, (*ctx).y, (*ctx).z)) }
+}
+
+fn holds(rs: *mut rs_core.Rs, ctx: *mut pl_ctx.PlaceCtx, state: i32) -> bool {
+    unsafe { return pl_hooks.hook_survives(rs, (*ctx).x, (*ctx).y, (*ctx).z, state) }
+}
+
+fn plain_state(rs: *mut rs_core.Rs, block: i32, ctx: *mut pl_ctx.PlaceCtx) -> i32 {
+    let s: i32 = pl_hooks.hook_place_state(rs, base_state(rs, block, ctx), ctx)
+    if s < 0 || !holds(rs, ctx, s) { return 0 - 1 }
+    return s
+}
+
+// Torches, signs, banners and heads: walk the looked-at directions, the floor block for the one that holds it (down, or up for
+// hanging signs), the wall block for the others.
+fn wall_or_floor(rs: *mut rs_core.Rs, block: i32, wall: i32, hold_dir: i32, ctx: *mut pl_ctx.PlaceCtx) -> i32 {
+    let on_wall: i32 = pl_hooks.hook_place_state(rs, base_state(rs, wall, ctx), ctx)
+    var i: usize = 0
+    while i < 6 {
+        unsafe {
+            let d: i32 = (*ctx).look[i]
+            i += 1
+            if d == rs_dir.dir_opposite(hold_dir) { continue }
+        }
+        var s: i32 = on_wall
+        unsafe { if (*ctx).look[i - 1] == hold_dir { s = pl_hooks.hook_place_state(rs, base_state(rs, block, ctx), ctx) } }
+        if s >= 0 && holds(rs, ctx, s) { return s }
+    }
+    return 0 - 1
+}
+
+fn chosen_state(rs: *mut rs_core.Rs, ctx: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let kind: i32 = mc_bdata.bd_item_kind(&(*rs).facts, (*ctx).item)
+        let wall: i32 = mc_bdata.bd_item_wall(&(*rs).facts, (*ctx).item)
+        if wall >= 0 && kind == mc_bfamily.ITEM_WALL_DOWN { return wall_or_floor(rs, (*ctx).item_block, wall, rs_dir.DOWN, ctx) }
+        if wall >= 0 && kind == mc_bfamily.ITEM_WALL_UP { return wall_or_floor(rs, (*ctx).item_block, wall, rs_dir.UP, ctx) }
+        return plain_state(rs, (*ctx).item_block, ctx)
+    }
+}
+
+fn write(rs: *mut rs_core.Rs, ctx: *mut pl_ctx.PlaceCtx, state: i32) {
+    unsafe {
+        let x: i32 = (*ctx).x
+        let y: i32 = (*ctx).y
+        let z: i32 = (*ctx).z
+        let kind: i32 = mc_bdata.bd_item_kind(&(*rs).facts, (*ctx).item)
+        if kind == mc_bfamily.ITEM_DOUBLE_HIGH {
+            var clear: i32 = 0
+            if bk_query.water_at(rs, x, y + 1, z) { clear = bk_query.default_of(rs, "water") }
+            rs_core.rs_set(rs, x, y + 1, z, clear, FLAGS_NO_SHAPE)
+        }
+        var flags: i32 = FLAGS_ALL
+        if kind == mc_bfamily.ITEM_BED { flags = FLAGS_SEND_ONLY }
+        rs_core.rs_set(rs, x, y, z, state, flags)
+        let now: i32 = bk_query.state_at(rs, x, y, z)
+        if rs_core.rs_same_block(rs, now, state) { pl_hooks.hook_placed_by(rs, x, y, z, now) }
+    }
+}
+
+// The player facts of `ctx` are filled by the caller; true when a block went into the world.
+fn place_click(srv: *mut sv_state.Server, ctx: *mut pl_ctx.PlaceCtx, click: *mut Click) -> bool {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let block: i32 = mc_bdata.bd_item_block(&(*rs).facts, (*click).item)
+        if block < 0 || (mc_bdata.bd_item_kind(&(*rs).facts, (*click).item) == mc_bfamily.ITEM_GAME_MASTER && !(*ctx).game_master) { return false }
+        (*ctx).face = (*click).face
+        (*ctx).item = (*click).item
+        (*ctx).item_block = block
+        if !pick_cell(rs, ctx, click) { return false }
+        pl_ctx.ctx_order_look(ctx)
+        if mc_bdata.bd_item_kind(&(*rs).facts, (*click).item) == mc_bfamily.ITEM_SCAFFOLD {
+            if !extend_scaffold(rs, ctx, click) { return false }
+        }
+        if !in_world(rs, (*ctx).y) { return false }
+        let state: i32 = chosen_state(rs, ctx)
+        if state <= 0 || !pl_obstruct.unobstructed(srv, state, (*ctx).x, (*ctx).y, (*ctx).z) { return false }
+        write(rs, ctx, state)
+        return true
+    }
+}

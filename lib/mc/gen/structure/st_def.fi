@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_def.fi -- the structure definitions (worldgen/structure/*.json).
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.wgbio_source
+import mc.gen.structure.st_json
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_biomes
+import mc.gen.structure.st_names
+import mc.gen.structure.st_text
+
+export {
+    Structure, Defs, defs_new, defs_free, defs_load, def_at, def_find, step_count_before,
+    TERRAIN_NONE, TERRAIN_BEARD_THIN, TERRAIN_BEARD_BOX, TERRAIN_BURY,
+}
+
+// Sorted like the data pack registry: the position within a generation step seeds its random.
+const STRUCTURE_NAMES: str = "ancient_city bastion_remnant buried_treasure desert_pyramid end_city fortress igloo jungle_pyramid mansion mineshaft mineshaft_mesa monument nether_fossil ocean_ruin_cold ocean_ruin_warm pillager_outpost ruined_portal ruined_portal_desert ruined_portal_jungle ruined_portal_mountain ruined_portal_nether ruined_portal_ocean ruined_portal_swamp shipwreck shipwreck_beached stronghold swamp_hut trail_ruins village_desert village_plains village_savanna village_snowy village_taiga"
+const STEPS: str = "raw_generation lakes local_modifications underground_structures surface_structures strongholds underground_ores underground_decoration fluid_springs vegetal_decoration top_layer_modification"
+const MAX_STRUCTURES: usize = 40
+const TERRAIN_NONE: i32 = 0
+const TERRAIN_BEARD_THIN: i32 = 1
+const TERRAIN_BEARD_BOX: i32 = 2
+const TERRAIN_BURY: i32 = 3
+
+struct Structure {
+    name: i32,
+    step: i32,
+    terrain: i32,
+    biomes: st_biomes.BiomeMask,
+    // False for types that are not ported: they take part in the weighted choice but never start.
+    supported: bool,
+    pool: i32,
+    start_jigsaw: i32,
+    size: i32,
+    start_y: i32,
+    project: bool,
+    max_distance: i32,
+    expansion: bool,
+}
+
+struct Defs {
+    n: usize,
+    s: [Structure; 40],
+}
+
+fn defs_new() -> *mut Defs {
+    let d: *mut Defs = rt.heap_alloc(wgdf_graph.wg_size_of[Defs]()) as *mut Defs
+    rt.mem_set(d as u64, 0 as u8, wgdf_graph.wg_size_of[Defs]())
+    return d
+}
+
+fn defs_free(d: *mut Defs) { rt.heap_free(d as u64, wgdf_graph.wg_size_of[Defs]()) }
+
+fn def_at(d: *Defs, i: usize) -> *Structure {
+    unsafe { return &(*d).s[i] }
+}
+
+fn def_find(d: *Defs, names: *st_names.Names, name: str) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < (*d).n {
+            if st_names.name_of(names, (*d).s[i].name) == name { return i as i32 }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+}
+
+// Index of a structure among those of its generation step.
+fn step_count_before(d: *Defs, which: usize) -> i32 {
+    unsafe {
+        var n: i32 = 0
+        var i: usize = 0
+        while i < which {
+            if (*d).s[i].step == (*d).s[which].step { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+fn word_index(list: str, word: str) -> i32 {
+    var at: usize = 0
+    var k: i32 = 0
+    while at < list.n {
+        let end: usize = st_text.str_find(list, 32 as u8, at)
+        if st_text.str_range(list, at, end) == word { return k }
+        at = end + 1
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+fn terrain_of(name: str) -> i32 {
+    if name == "beard_thin" { return TERRAIN_BEARD_THIN }
+    if name == "beard_box" { return TERRAIN_BEARD_BOX }
+    if name == "bury" { return TERRAIN_BURY }
+    return TERRAIN_NONE
+}
+
+fn jigsaw_load(doc: *mut st_json.Doc, lib: *mut st_pool.Lib, s: *mut Structure) {
+    unsafe {
+        let top: u32 = st_json.top(doc)
+        (*s).size = st_json.int_field(doc, top, "size", 0)
+        (*s).max_distance = st_json.int_field(doc, top, "max_distance_from_center", 80)
+        (*s).expansion = st_json.bool_field(doc, top, "use_expansion_hack")
+        (*s).project = st_json.field(doc, top, "project_start_to_heightmap") != st_json.NONE
+        (*s).start_y = st_json.int_field(doc, st_json.field(doc, top, "start_height"), "absolute", 0)
+        let start: str = st_json.bare_field(doc, top, "start_jigsaw_name")
+        (*s).start_jigsaw = st_names.NO_NAME
+        if start.n > 0 { (*s).start_jigsaw = st_names.intern((*lib).names, start) }
+        (*s).pool = st_pool.pool_closure(lib, st_json.bare_field(doc, top, "start_pool"))
+        (*s).supported = (*s).pool != st_pool.NO_POOL
+    }
+}
+
+// Only the listed structures are prepared for generation; the others keep their biome data.
+fn wanted(list: str, name: str) -> bool {
+    return word_index(list, name) >= 0
+}
+
+fn def_load(root: str, name: str, lib: *mut st_pool.Lib, bio: *mut wgbio_source.BioSource, enabled: str, s: *mut Structure) -> bool {
+    unsafe {
+        var doc: st_json.Doc = st_json.doc_blank()
+        var ok: bool = st_json.doc_open(root, "structure", name, &doc)
+        if ok {
+            let top: u32 = st_json.top(&doc)
+            (*s).name = st_names.intern((*lib).names, name)
+            (*s).step = word_index(STEPS, st_json.text_field(&doc, top, "step"))
+            (*s).terrain = terrain_of(st_json.text_field(&doc, top, "terrain_adaptation"))
+            var tag: str = st_json.text_field(&doc, top, "biomes")
+            if tag.n > 0 && st_text.str_find(tag, 35 as u8, 0) == 0 { tag = st_text.str_range(tag, 1, tag.n) }
+            ok = st_biomes.biome_mask(root, tag, bio, &(*s).biomes) && (*s).step >= 0
+            (*s).supported = false
+            if ok && st_json.bare_field(&doc, top, "type") == "jigsaw" && wanted(enabled, name) { jigsaw_load(&doc, lib, s) }
+        }
+        st_json.doc_close(&doc)
+        return ok
+    }
+}
+
+// `enabled` is a space separated list of the structure names to prepare.
+fn defs_load(d: *mut Defs, root: str, lib: *mut st_pool.Lib, bio: *mut wgbio_source.BioSource, enabled: str) -> bool {
+    unsafe {
+        var at: usize = 0
+        (*d).n = 0
+        while at < STRUCTURE_NAMES.n && (*d).n < MAX_STRUCTURES {
+            let end: usize = st_text.str_find(STRUCTURE_NAMES, 32 as u8, at)
+            let name: str = st_text.str_range(STRUCTURE_NAMES, at, end)
+            if !def_load(root, name, lib, bio, enabled, &(*d).s[(*d).n]) { return false }
+            (*d).n = (*d).n + 1
+            at = end + 1
+        }
+        return true
+    }
+}

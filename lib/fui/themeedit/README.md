@@ -15,13 +15,14 @@ It changes what programs look like only through `fui.themeio.themeact`.
 | `themeedit_session.fi` | shared state, live preview, revert, status line |
 | `themeedit_draft.fi` | the theme being edited (no window) |
 | `themeedit_contrast.fi` | one text pair: ratio and correction (no window) |
-| `themeedit_problem.fi` | a refused theme as one translated sentence |
 | `themeedit_text.fi` | every word the code shows (`uistr.t`) |
-| `themeedit_picture.fi` | thumbnail, swatch and text-pair pixels |
-| `themeedit_library.fi` | the rows of the theme gallery |
+| `themeedit_library.fi` | the cards of the theme gallery, over the catalog of `lib/fui/themepick` |
 | `themeedit_adjust.fi`, `themeedit_colors.fi` | what the settings show and do |
 | `themeedit_checks.fi` | contrast verdict with one-click correction, rows of all pairs |
 | `themeedit_commands.fi`, `themeedit_files.fi` | actions, import and export |
+
+Shared with the theme chooser (`lib/fui/themepick`): the list, the pictures, the sentence for a
+refused file and choosing a file.
 
 Rules: nothing may move under the pointer when a message appears or a theme is
 added; the editor is painted by the theme it edits, so it uses theme roles only.

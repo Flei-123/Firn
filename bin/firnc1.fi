@@ -66,6 +66,9 @@ import racecheck
 import contractdesugar
 import contractprove
 import contracttable
+import effects
+import effectclauses
+import effectrequire
 
 // ---------------------------------------------------------- module system
 //
@@ -1452,6 +1455,8 @@ fn main(start: u64) -> i32 {
         var ed_opt: [u8; 11] = "--edition=\0"
         var el_opt: [u8; 10] = "--env-log\0"
         var ng_opt: [u8; 8] = "--no-gc\0"
+        var rn_opt: [u8; 16] = "--require-needs\0"
+        var require_needs: bool = false
         var borrow_opt: [u8; 10] = "--borrow=\0"
         var no_opt: [u8; 9] = "--no-opt\0"
         var lv_dev: [u8; 16] = "--opt-level=dev\0"
@@ -1581,6 +1586,8 @@ fn main(start: u64) -> i32 {
                 if borrow_level == borrow.LEVEL_UNKNOWN {
                     return 2
                 }
+            } else if arg_is(a, an, (&rn_opt[0]) as u64) {
+                require_needs = true
             } else if arg_is(a, an, (&ng_opt[0]) as u64) {
                 no_gc = true
             } else if arg_is(a, an, (&lk_opt[0]) as u64) {
@@ -2158,6 +2165,9 @@ fn main(start: u64) -> i32 {
                 ml_uname(&ml, vec_at[u32](&ml.imp_target, ik) as usize))
         }
 
+        var effect_messages: report.Pend = report.pend_new()
+        defer report.pend_free(&effect_messages)
+
         // --- SECOND PASS: compile the modules.
         var user_files: Vec[u32] = vec_new[u32]()
         defer vec_free[u32](&user_files)
@@ -2188,6 +2198,7 @@ fn main(start: u64) -> i32 {
             parser.par_if_set(&mp, (&ifreg) as u64)
             parser.par_env_set(&mp, start, rt.buf_ptr(&env_allow), rt.buf_len(&env_allow), (&env_notes) as u64)
             parser.par_time_set(&mp)
+            let file_mark: effectrequire.Mark = effectrequire.mark(tree, &g)
             asyncfn.run(&mp)
             let bad: bool = parser.par_not_core(&mp)
             let bad_line: u32 = parser.par_not_core_line(&mp)
@@ -2207,6 +2218,11 @@ fn main(start: u64) -> i32 {
             if fail > 0 {
                 var stg: [u8; 19] = "the parser (module)"
                 return stage_failed((&stg[0]) as u64, 19)
+            }
+            if require_needs && is_user_file(&w, &sr, &mpath, root_package) {
+                var own: effectrequire.File = effectrequire.File { b: tree, it: it, g: &g, pend: &effect_messages,
+                    from: file_mark, alias: alias }
+                effectrequire.exported(&own)
             }
             oi = oi + 1
         }
@@ -2236,8 +2252,14 @@ fn main(start: u64) -> i32 {
         parser.par_env_set(&p, start, rt.buf_ptr(&env_allow), rt.buf_len(&env_allow), (&env_notes) as u64)
         parser.par_time_set(&p)
         gc.gc_root_begin(&gcreg)
+        let root_mark: effectrequire.Mark = effectrequire.mark(tree, &g)
         asyncfn.run(&p)
         gc.gc_root_end(&gcreg)
+        if require_needs && is_user_file(&w, &sr, &root_path, root_package) {
+            var own: effectrequire.File = effectrequire.File { b: tree, it: it, g: &g, pend: &effect_messages,
+                from: root_mark, alias: ast.NOTHING }
+            effectrequire.exported(&own)
+        }
         // ROUND FIRN-ENV: the manifest of `--env-log`. It is printed as soon as
         // the root file is read, because `__env_or` is resolved WHILE parsing
         // and there is nothing left to add afterwards. Which variables were
@@ -2424,6 +2446,14 @@ fn main(start: u64) -> i32 {
             return stage_failed((&stg[0]) as u64, 17)
         }
 
+        // Before the contracts split a function: the clause belongs to its name.
+        var clauses: effectclauses.Clauses = effectclauses.clauses_new()
+        defer effectclauses.clauses_free(&clauses)
+        effectclauses.run(tree, it, &clauses, &effect_messages)
+        if render_pend(&effect_messages, tree) {
+            var stg: [u8; 16] = "the type checker"
+            return stage_failed((&stg[0]) as u64, 16)
+        }
         var contracts: contracttable.Table = contracttable.table_new()
         defer contracttable.table_free(&contracts)
         contractdesugar.run(tree, it, &contracts)
@@ -2512,7 +2542,10 @@ fn main(start: u64) -> i32 {
         var el_name: [u8; 16] = "FIRN_EAGER_LOWER"
         let eager: bool = prune_on && env_is_one(start, (&el_name[0]) as u64, 16)
         if prune_on && !eager {
-            prune.lower_reach(&lo, it, tree as u64, (&ifreg) as u64)
+            var checked_roots: Vec[u32] = vec_new[u32]()
+            defer vec_free[u32](&checked_roots)
+            effectclauses.checked_names(&clauses, &checked_roots)
+            prune.lower_reach(&lo, it, tree as u64, (&ifreg) as u64, &checked_roots)
         } else {
             lower.low_run(&lo)
         }
@@ -2525,6 +2558,12 @@ fn main(start: u64) -> i32 {
         }
 
         asyncsplit.run(lower.low_fir(&lo), it, lower.low_bodies(&lo))
+
+        effects.check(lower.low_fir(&lo), it, tree, &clauses, &effect_messages)
+        if render_pend(&effect_messages, tree) {
+            var stg: [u8; 16] = "the type checker"
+            return stage_failed((&stg[0]) as u64, 16)
+        }
 
         if eager && !lower.low_unsuitable(&lo) {
             prune.prune_fir(lower.low_fir(&lo), it, tree as u64, (&ifreg) as u64)

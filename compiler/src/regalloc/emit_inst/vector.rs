@@ -65,7 +65,17 @@ fn binary_mnemonic(kind: crate::simd::SimdKind) -> Option<&'static str> {
     })
 }
 
-fn emit_vector_binary(e: &mut Emitter, ra: &Ra, i: &Inst, m: &str, args: &[Val], imm: Option<u8>) -> Result<(), String> {
+/// `m a, b` and `m b, a` give the same lanes.
+pub(super) fn commutes(kind: crate::simd::SimdKind) -> bool {
+    use crate::simd::SimdKind as K;
+    matches!(
+        kind,
+        K::Add8 | K::Add16 | K::Add32 | K::Add64 | K::And | K::Or | K::Xor | K::AddF32 | K::MulF32 | K::AddF64 | K::MulF64
+    )
+}
+
+fn emit_vector_binary(e: &mut Emitter, ra: &Ra, i: &Inst, kind: crate::simd::SimdKind, args: &[Val], imm: Option<u8>) -> Result<(), String> {
+    let m = binary_mnemonic(kind).ok_or("internal error: no vector instruction of two operands")?;
     let d = i.dst.ok_or("internal error: vector arithmetic without target")?;
     // `shufps` carries an 8-bit immediate after the operands.
     let tail = imm.map_or(String::new(), |k| format!(", {}", k));
@@ -76,15 +86,19 @@ fn emit_vector_binary(e: &mut Emitter, ra: &Ra, i: &Inst, m: &str, args: &[Val],
         e.line(&format!("v{} {}, {}, {}{}", m, w, sa, sb, tail));
         ra.v_out(e, d, w);
     } else {
-        // If the second operand lies in the destination register, it is
-        // saved beforehand -- otherwise the copy of the first
-        // would overwrite it.
-        let mut ob = ra.vo(args[1]);
-        if is_xmm_reg(&ob) && ob == w {
-            e.line(&format!("movaps xmm1, {}", ob));
-            ob = "xmm1".to_string();
+        // If the second operand lies in the destination register, the operands
+        // swap where the lanes allow it; otherwise it is saved beforehand,
+        // because the copy of the first would overwrite it.
+        let (mut first, mut ob) = (args[0], ra.vo(args[1]));
+        if is_xmm_reg(&ob) && ob == w && ra.vo(first) != w {
+            if commutes(kind) {
+                (first, ob) = (args[1], ra.vo(args[0]));
+            } else {
+                e.line(&format!("movaps xmm1, {}", ob));
+                ob = "xmm1".to_string();
+            }
         }
-        ra.v_into(e, w, args[0]);
+        ra.v_into(e, w, first);
         e.line(&format!("{} {}, {}{}", m, w, ob, tail));
         ra.v_out(e, d, w);
     }
@@ -132,9 +146,9 @@ pub(super) fn emit_vector(
     imm: &u8,
 ) -> Result<(), String> {
     use crate::simd::SimdKind as K;
-    if let Some(m) = binary_mnemonic(*kind) {
+    if binary_mnemonic(*kind).is_some() {
         let tail = matches!(kind, K::ShufF32).then_some(*imm);
-        return emit_vector_binary(e, ra, i, m, args, tail);
+        return emit_vector_binary(e, ra, i, *kind, args, tail);
     }
     match kind {
         K::Load => {
@@ -313,6 +327,13 @@ pub(super) fn emit_vector_to_scalar(
             if t == "rax" {
                 ra.store_dst(e, d, "rax");
             }
+        }
+        crate::simd::SimdKind::MoveMaskF32 | crate::simd::SimdKind::MoveMaskF64 => {
+            let d = i.dst.ok_or("internal error: movemask without target")?;
+            let q = ra.v_reg(e, args[0], "xmm0");
+            let m = if *kind == crate::simd::SimdKind::MoveMaskF32 { "movmskps" } else { "movmskpd" };
+            e.line(&format!("{} eax, {}", m, q));
+            ra.store_dst(e, d, "rax");
         }
         _ => return Err("internal error: v128 reached the register path".to_string()),
     }

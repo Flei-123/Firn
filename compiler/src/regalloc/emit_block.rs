@@ -34,11 +34,13 @@ pub(super) fn emit_block(
     }
     let mergeable = cmp_br_mergeable(ra, b);
     let n = if mergeable { b.insts.len() - 1 } else { b.insts.len() };
-    let load_fold_at = cmp_load_fold(ra, b).map(|fold| fold.load_at);
+    let absorbed = absorbed_by_branch(ra, b);
+    // A fold that pairs two instructions must not reach into the one the branch emits itself.
+    let fold_end = absorbed.map_or(n, |at| at.min(n));
     let mut folded = 0usize;
     let mut rmw_skip = 0usize;
     for (ii, i) in b.insts[..n].iter().enumerate() {
-        if load_fold_at == Some(ii) {
+        if absorbed == Some(ii) {
             continue;
         }
         if rmw_skip > 0 {
@@ -62,7 +64,7 @@ pub(super) fn emit_block(
             folded = taken;
             continue;
         }
-        if ii + 1 < n && (fold_load(e, ra, b, ii)? || fold_checked_load(e, ra, b, ii, site)) {
+        if ii + 1 < fold_end && (fold_load(e, ra, b, ii)? || fold_wide_load(e, ra, b, ii)? || fold_checked_load(e, ra, b, ii, site)) {
             folded = 1;
             continue;
         }
@@ -174,9 +176,9 @@ pub(super) fn emit_block(
                         && std::env::var_os("FIRN_NO_ROTATE").is_none()
                         && !crate::pgo::instrument::enabled()
                     {
-                        let load_fold_at = cmp_load_fold(ra, tb).map(|fold| fold.load_at);
+                        let absorbed = absorbed_by_branch(ra, tb);
                         for (ii, i) in tb.insts[..tb.insts.len() - 1].iter().enumerate() {
-                            if load_fold_at == Some(ii) {
+                            if absorbed == Some(ii) {
                                 continue;
                             }
                             e.loc_at(i.loc);

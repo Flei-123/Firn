@@ -9,17 +9,20 @@ import nameidx
 import cvalue
 import cops
 import constmatch
+import constfloat
+import construnplace
 
-export { Run, run_new, run_free, run_call, run_failed, run_pos, run_width, run_msg_ptr, run_msg_len,
-    run_node_int, run_pool, run_tree_types, fail_begin, put_text, put_int,
+export { Run, run_new, run_free, run_failed, run_pos, run_width, run_msg_ptr, run_msg_len,
+    run_node_int, run_float, run_pool, run_tree_types, fail_begin, put_text, put_int,
     // the interpreter as constmatch.fi needs it
     names, expr, value, stmt, block, block_from, declare, frame_on, frame_off, fail_expr, const_find,
-    const_number, F_NEXT, F_RET }
+    const_number, F_NEXT, F_RET,
+    // the interpreter as construnplace.fi needs it
+    tree, slot_find, shape_for, expr_width, fail_stmt, fail_op, put_name }
 
 const NOTHING: u32 = 4294967295
 const MAX_STEPS: u64 = 2000000
 const MAX_DEPTH: i64 = 64
-const MAX_ARRAY_LEN: i64 = 4194304
 
 const F_NEXT: u32 = 0
 const F_RET: u32 = 1
@@ -30,6 +33,9 @@ const U_NEG: u32 = 0
 const U_NOT: u32 = 1
 const U_BITNOT: u32 = 4
 
+const B_DIV: u32 = 3
+const B_EQ: u32 = 10
+const B_GE: u32 = 15
 const B_LAND: u32 = 16
 const B_LOR: u32 = 17
 
@@ -55,6 +61,7 @@ struct Run {
     msg: rt.Buf,
     ret: u32,
     in_const: bool,
+    fk: u32, // constfloat kind of the number `expr` returned last
 }
 
 fn run_new(tree: u64, it: u64, tt: u64, cfirst: u64, cvalue_vec: u64, ctype: u64) -> Run {
@@ -63,7 +70,7 @@ fn run_new(tree: u64, it: u64, tt: u64, cfirst: u64, cvalue_vec: u64, ctype: u64
         pool: cvalue.pool_new(), shapes: cvalue.shapes_new(),
         sname: vec_new[u32](), snode: vec_new[u32](), sshape: vec_new[u32](), flimit: vec_new[u32](),
         base: 0, steps: 0, err: false, errpos: 0, errwidth: 1, msg: rt.buf_new(),
-        ret: NOTHING, in_const: false,
+        ret: NOTHING, in_const: false, fk: 0,
     }
 }
 
@@ -175,17 +182,34 @@ fn shape_for(z: *mut Run, t: u32) -> u32 {
     unsafe { return cvalue.shape_of(&(*z).shapes, tree(z), names(z), t) }
 }
 
+// The number in `node` (an integer or the bits of a float), with its kind.
 fn node_int(z: *mut Run, node: u32, e: u32) -> i64 {
     unsafe {
-        if cvalue.pool_is_arr(&(*z).pool, node) {
+        let kind: u32 = cvalue.pool_kind(&(*z).pool, node)
+        (*z).fk = constfloat.F_INT
+        if kind == cvalue.KIND_ARR {
             fail_expr(z, e, "an array cannot be used as a number here")
             return 0
         }
+        if kind == cvalue.KIND_STRUCT {
+            fail_expr(z, e, "a struct cannot be used as a number here")
+            return 0
+        }
+        if kind == cvalue.KIND_FLOAT { (*z).fk = cvalue.pool_len(&(*z).pool, node) }
         return cvalue.pool_val(&(*z).pool, node)
     }
 }
 
 fn run_node_int(z: *mut Run, node: u32, e: u32) -> i64 { return node_int(z, node, e) }
+
+// The bits of the float in `node`; false when it holds something else.
+fn run_float(z: *mut Run, node: u32, out: *mut u64) -> bool {
+    unsafe {
+        if cvalue.pool_kind(&(*z).pool, node) != cvalue.KIND_FLOAT { return false }
+        *out = cvalue.pool_val(&(*z).pool, node) as u64
+        return true
+    }
+}
 
 // The number of the constant called `name`; -1: none.
 fn const_find(z: *mut Run, name: u32) -> i64 {
@@ -216,15 +240,14 @@ fn const_ident(z: *mut Run, e: u32) -> i64 {
         }
         let kt: u32 = vec_at[u32]((*z).ctype as *mut Vec[u32], i as usize)
         let kk: u32 = types.ty_kind(run_tree_types(z), kt)
-        if kk == types.K_F64 || kk == types.K_F32 {
-            if fail_begin(z, ast.expr_pos(tree(z), e), expr_width(z, e), true) {
-                put_text(z, "'")
-                put_name(z, name)
-                put_text(z, "' is a floating point constant, and floating point is not yet possible at compile time")
-            }
-            return 0
+        let raw: u64 = vec_at[u64]((*z).cvalue as *mut Vec[u64], i as usize)
+        (*z).fk = constfloat.F_INT
+        if kk == types.K_F64 { (*z).fk = constfloat.F_64 }
+        if kk == types.K_F32 {
+            (*z).fk = constfloat.F_32
+            return constfloat.bits_of_f64(constfloat.f32_of_bits(raw as u32) as f64) as i64
         }
-        return vec_at[u64]((*z).cvalue as *mut Vec[u64], i as usize) as i64
+        return raw as i64
     }
 }
 
@@ -242,6 +265,11 @@ fn unary(z: *mut Run, e: u32, depth: i64) -> i64 {
         let op: u32 = ast.e_a(b, e)
         let v: i64 = expr(z, ast.e_b(b, e), depth)
         if (*z).err {
+            return 0
+        }
+        if (*z).fk != constfloat.F_INT {
+            if op == U_NEG { return (v as u64 ^ constfloat.SIGN_BIT) as i64 }
+            fail_expr(z, e, "this operator does not exist for floating point")
             return 0
         }
         if op == U_NEG { return 0 -% v }
@@ -269,12 +297,26 @@ fn binary(z: *mut Run, e: u32, depth: i64) -> i64 {
         if (*z).err {
             return 0
         }
+        if (*z).fk != constfloat.F_INT {
+            return float_binary(z, e, left, right)
+        }
         var code: u32 = cops.ERR_NONE
         let r: i64 = cops.compute(op, left, right, &code)
         if code != cops.ERR_NONE {
             fail_op(z, ast.expr_pos(b, e), expr_width(z, e), code)
         }
         return r
+    }
+}
+
+fn float_binary(z: *mut Run, e: u32, left: i64, right: i64) -> i64 {
+    unsafe {
+        let op: u32 = ast.e_a(tree(z), e)
+        if op > B_DIV && (op < B_EQ || op > B_GE) {
+            fail_expr(z, e, "this operator does not exist for floating point")
+            return 0
+        }
+        return constfloat.binary(op, left as u64, right as u64, &(*z).fk) as i64
     }
 }
 
@@ -299,179 +341,69 @@ fn cast(z: *mut Run, e: u32, depth: i64) -> i64 {
         }
         let shape: u32 = shape_for(z, ast.e_b(b, e))
         let sk: u32 = cvalue.shape_kind(&(*z).shapes, shape)
+        if sk == cvalue.SH_FLOAT {
+            var x: u64 = v as u64
+            if (*z).fk == constfloat.F_INT { x = constfloat.bits_of_f64(v as f64) }
+            (*z).fk = cvalue.shape_type(&(*z).shapes, shape)
+            return constfloat.round_to(x, (*z).fk) as i64
+        }
+        var whole: i64 = v
+        if (*z).fk != constfloat.F_INT {
+            whole = float_to_int(z, e, v as u64)
+        }
         if sk == cvalue.SH_INT {
-            return cvalue.cut(v, cvalue.shape_type(&(*z).shapes, shape))
+            return cvalue.cut(whole, cvalue.shape_type(&(*z).shapes, shape))
         }
         if sk == cvalue.SH_BOOL {
-            if v != 0 { return 1 }
+            if whole != 0 { return 1 }
             return 0
         }
-        return v
+        return whole
     }
 }
 
-fn expr(z: *mut Run, e: u32, depth: i64) -> i64 {
-    let b: *mut ast.Tree = tree(z)
-    let k: u32 = ast.e_kind(b, e)
-    if k == ast.E_INT { return ast.e_number(b, e) as i64 }
-    if k == ast.E_BOOL { return ast.e_a(b, e) as i64 }
-    if k == ast.E_FLOAT || k == ast.E_FLOAT32 {
-        fail_expr(z, e, "floating point is not yet possible at compile time")
-        return 0
-    }
-    if k == ast.E_ID { return ident_value(z, e) }
-    if k == ast.E_UN { return unary(z, e, depth) }
-    if k == ast.E_BIN { return binary(z, e, depth) }
-    if k == ast.E_AS { return cast(z, e, depth) }
-    if k == ast.E_IDX || k == ast.E_CALL {
-        var node: u32 = NOTHING
-        if k == ast.E_IDX {
-            node = read_ref(z, e, depth)
-        } else {
-            node = call_expr(z, e, depth)
-        }
-        if node == NOTHING {
-            return 0
-        }
-        return node_int(z, node, e)
-    }
-    fail_expr(z, e, "only literals, names, operators, conversions, array indexing and calls are allowed here")
+fn float_to_int(z: *mut Run, e: u32, bits: u64) -> i64 {
+    unsafe { (*z).fk = constfloat.F_INT }
+    let x: f64 = constfloat.f64_of_bits(bits)
+    // A NaN fails both comparisons.
+    if x > -9223372036854775807.0 && x < 9223372036854775807.0 { return x as i64 }
+    fail_expr(z, e, "the floating point value does not fit an integer")
     return 0
 }
 
-fn array_literal(z: *mut Run, e: u32, depth: i64) -> u32 {
+fn expr(z: *mut Run, e: u32, depth: i64) -> i64 {
     unsafe {
         let b: *mut ast.Tree = tree(z)
-        let off: u32 = ast.e_b(b, e)
-        let n: u32 = ast.e_c(b, e)
-        var items: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&items)
-        var i: u32 = 0
-        while i < n {
-            let item: u32 = value(z, ast.child_at(b, off + i), depth)
-            if item == NOTHING {
-                return NOTHING
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID { return ident_value(z, e) }
+        if k == ast.E_UN { return unary(z, e, depth) }
+        if k == ast.E_BIN { return binary(z, e, depth) }
+        if k == ast.E_AS { return cast(z, e, depth) }
+        (*z).fk = constfloat.F_INT
+        if k == ast.E_INT { return ast.e_number(b, e) as i64 }
+        if k == ast.E_BOOL { return ast.e_a(b, e) as i64 }
+        if k == ast.E_FLOAT {
+            (*z).fk = constfloat.F_64
+            return ast.e_number(b, e) as i64
+        }
+        if k == ast.E_FLOAT32 {
+            (*z).fk = constfloat.F_32
+            return constfloat.bits_of_f64(constfloat.f32_of_bits(ast.e_number(b, e) as u32) as f64) as i64
+        }
+        if k == ast.E_IDX || k == ast.E_FIELD || k == ast.E_CALL {
+            var node: u32 = NOTHING
+            if k == ast.E_CALL {
+                node = call_expr(z, e, depth)
+            } else {
+                node = construnplace.read_ref(z, e, depth)
             }
-            vec_push[u32](&items, item)
-            i = i + 1
-        }
-        let out: u32 = cvalue.pool_arr(&(*z).pool, n)
-        i = 0
-        while i < n {
-            cvalue.pool_set_kid(&(*z).pool, out, i, vec_at[u32](&items, i as usize))
-            i = i + 1
-        }
-        return out
-    }
-}
-
-fn array_repeat(z: *mut Run, e: u32, depth: i64) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = tree(z)
-        let count: u32 = ast.e_b(b, e)
-        let n: i64 = expr(z, count, depth)
-        if (*z).err {
-            return NOTHING
-        }
-        if n < 0 || n > MAX_ARRAY_LEN {
-            if fail_begin(z, ast.expr_pos(b, count), expr_width(z, count), true) {
-                put_text(z, "array length ")
-                put_int(z, n)
-                put_text(z, " is not in 0..=4194304")
+            if node == NOTHING {
+                return 0
             }
-            return NOTHING
+            return node_int(z, node, e)
         }
-        let one: u32 = value(z, ast.e_a(b, e), depth)
-        if one == NOTHING {
-            return NOTHING
-        }
-        let out: u32 = cvalue.pool_arr(&(*z).pool, n as u32)
-        var i: u32 = 0
-        while i < n as u32 {
-            var item: u32 = one
-            if i > 0 {
-                item = cvalue.pool_clone(&(*z).pool, one)
-            }
-            cvalue.pool_set_kid(&(*z).pool, out, i, item)
-            i = i + 1
-        }
-        return out
-    }
-}
-
-fn index_root(z: *mut Run, e: u32, depth: i64, path: *mut Vec[i64]) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = tree(z)
-        var exprs: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&exprs)
-        var cur: u32 = e
-        while ast.e_kind(b, cur) == ast.E_IDX {
-            vec_push[u32](&exprs, ast.e_b(b, cur))
-            cur = ast.e_a(b, cur)
-        }
-        var i: usize = vec_len[u32](&exprs)
-        while i > 0 {
-            i = i - 1
-            let v: i64 = expr(z, vec_at[u32](&exprs, i), depth)
-            if (*z).err {
-                return NOTHING
-            }
-            vec_push[i64](path, v)
-        }
-        return cur
-    }
-}
-
-fn follow(z: *mut Run, root: u32, path: *mut Vec[i64], count: usize, pos: u64) -> u32 {
-    unsafe {
-        var cur: u32 = root
-        var i: usize = 0
-        while i < count {
-            let idx: i64 = vec_at[i64](path, i)
-            if !cvalue.pool_is_arr(&(*z).pool, cur) {
-                if fail_begin(z, pos, 1, true) {
-                    put_text(z, "only an array can be indexed")
-                }
-                return NOTHING
-            }
-            let n: u32 = cvalue.pool_len(&(*z).pool, cur)
-            if idx < 0 || idx >= n as i64 {
-                if fail_begin(z, pos, 1, true) {
-                    put_text(z, "index ")
-                    put_int(z, idx)
-                    put_text(z, " is out of range for an array of ")
-                    put_int(z, n as i64)
-                    put_text(z, " elements")
-                }
-                return NOTHING
-            }
-            cur = cvalue.pool_kid(&(*z).pool, cur, idx as u32)
-            i = i + 1
-        }
-        return cur
-    }
-}
-
-fn read_ref(z: *mut Run, e: u32, depth: i64) -> u32 {
-    unsafe {
-        var path: Vec[i64] = vec_new[i64]()
-        defer vec_free[i64](&path)
-        let root: u32 = index_root(z, e, depth, &path)
-        if (*z).err {
-            return NOTHING
-        }
-        let pos: u64 = ast.expr_pos(tree(z), e)
-        if ast.e_kind(tree(z), root) == ast.E_ID {
-            let slot: i64 = slot_find(z, ast.e_a(tree(z), root))
-            if slot >= 0 {
-                return follow(z, vec_at[u32](&(*z).snode, slot as usize), &path, vec_len[i64](&path), pos)
-            }
-        }
-        let base: u32 = value(z, root, depth)
-        if base == NOTHING {
-            return NOTHING
-        }
-        return follow(z, base, &path, vec_len[i64](&path), pos)
+        fail_expr(z, e, "only literals, names, operators, conversions, indexing, fields and calls are allowed here")
+        return 0
     }
 }
 
@@ -479,8 +411,9 @@ fn value(z: *mut Run, e: u32, depth: i64) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(z)
         let k: u32 = ast.e_kind(b, e)
-        if k == ast.E_ALIT { return array_literal(z, e, depth) }
-        if k == ast.E_AWDH { return array_repeat(z, e, depth) }
+        if k == ast.E_ALIT { return construnplace.array_literal(z, e, depth) }
+        if k == ast.E_AWDH { return construnplace.array_repeat(z, e, depth) }
+        if k == ast.E_SLIT { return construnplace.struct_literal(z, e, depth) }
         if k == ast.E_TEXT { return value(z, ast.e_a(b, e), depth) }
         if k == ast.E_ID {
             let slot: i64 = slot_find(z, ast.e_a(b, e))
@@ -488,8 +421,8 @@ fn value(z: *mut Run, e: u32, depth: i64) -> u32 {
                 return cvalue.pool_clone(&(*z).pool, vec_at[u32](&(*z).snode, slot as usize))
             }
         }
-        if k == ast.E_IDX {
-            let node: u32 = read_ref(z, e, depth)
+        if k == ast.E_IDX || k == ast.E_FIELD {
+            let node: u32 = construnplace.read_ref(z, e, depth)
             if node == NOTHING {
                 return NOTHING
             }
@@ -500,6 +433,7 @@ fn value(z: *mut Run, e: u32, depth: i64) -> u32 {
         if (*z).err {
             return NOTHING
         }
+        if (*z).fk != constfloat.F_INT { return cvalue.pool_float(&(*z).pool, v as u64, (*z).fk) }
         return cvalue.pool_int(&(*z).pool, v)
     }
 }
@@ -618,17 +552,6 @@ fn relocate(z: *mut Run, node: u32, mark: u64) -> u32 {
     unsafe { cvalue.pool_reset(&(*z).pool, mark) }
     var at: usize = 0
     unsafe { return cvalue.pool_load(&(*z).pool, &saved, &at) }
-}
-
-fn run_call(z: *mut Run, e: u32, ints: *mut Vec[i64]) -> u32 {
-    var args: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&args)
-    var i: usize = 0
-    while i < vec_len[i64](ints) {
-        unsafe { vec_push[u32](&args, cvalue.pool_int(&(*z).pool, vec_at[i64](ints, i))) }
-        i = i + 1
-    }
-    return call_value(z, e, &args, 0)
 }
 
 fn step(z: *mut Run, si: u32) -> bool {
@@ -772,7 +695,7 @@ fn assign_stmt(z: *mut Run, si: u32, depth: i64) -> u32 {
             if v == NOTHING {
                 return F_RET
             }
-            store_value(z, si, depth, v)
+            construnplace.store_value(z, si, depth, v)
         } else {
             var delta: i64 = 1
             var op: u32 = 0
@@ -785,105 +708,12 @@ fn assign_stmt(z: *mut Run, si: u32, depth: i64) -> u32 {
             if (*z).err {
                 return F_RET
             }
-            update_cell(z, si, depth, op, delta)
+            construnplace.update_cell(z, si, depth, op, delta)
         }
         if (*z).err {
             return F_RET
         }
         return F_NEXT
-    }
-}
-
-fn locate(z: *mut Run, si: u32, depth: i64, path: *mut Vec[i64]) -> i64 {
-    unsafe {
-        let b: *mut ast.Tree = tree(z)
-        let root: u32 = index_root(z, ast.s_a(b, si), depth, path)
-        if (*z).err {
-            return -1
-        }
-        if ast.e_kind(b, root) != ast.E_ID {
-            fail_stmt(z, si, "only assignments to a local variable or an element of one (no field, no pointer)")
-            return -1
-        }
-        let slot: i64 = slot_find(z, ast.e_a(b, root))
-        if slot < 0 {
-            if fail_begin(z, ast.stmt_pos(b, si), 1, true) {
-                put_text(z, "'")
-                put_name(z, ast.e_a(b, root))
-                put_text(z, "' is not a local variable")
-            }
-        }
-        return slot
-    }
-}
-
-fn store_value(z: *mut Run, si: u32, depth: i64, v: u32) {
-    unsafe {
-        var path: Vec[i64] = vec_new[i64]()
-        defer vec_free[i64](&path)
-        let slot: i64 = locate(z, si, depth, &path)
-        if slot < 0 {
-            return
-        }
-        let count: usize = vec_len[i64](&path)
-        let shape: u32 = cvalue.shape_elem(&(*z).shapes, vec_at[u32](&(*z).sshape, slot as usize), count)
-        cvalue.coerce(&(*z).pool, &(*z).shapes, v, shape)
-        let pos: u64 = ast.stmt_pos(tree(z), si)
-        if count == 0 {
-            vec_set[u32](&(*z).snode, slot as usize, v)
-            return
-        }
-        let parent: u32 = follow(z, vec_at[u32](&(*z).snode, slot as usize), &path, count - 1, pos)
-        if parent == NOTHING {
-            return
-        }
-        let idx: i64 = vec_at[i64](&path, count - 1)
-        if follow_one(z, parent, idx, pos) == NOTHING {
-            return
-        }
-        cvalue.pool_set_kid(&(*z).pool, parent, idx as u32, v)
-    }
-}
-
-fn follow_one(z: *mut Run, parent: u32, idx: i64, pos: u64) -> u32 {
-    var one: Vec[i64] = vec_new[i64]()
-    defer vec_free[i64](&one)
-    vec_push[i64](&one, idx)
-    return follow(z, parent, &one, 1, pos)
-}
-
-fn update_cell(z: *mut Run, si: u32, depth: i64, op: u32, delta: i64) {
-    unsafe {
-        var path: Vec[i64] = vec_new[i64]()
-        defer vec_free[i64](&path)
-        let slot: i64 = locate(z, si, depth, &path)
-        if slot < 0 {
-            return
-        }
-        let count: usize = vec_len[i64](&path)
-        let pos: u64 = ast.stmt_pos(tree(z), si)
-        let cell: u32 = follow(z, vec_at[u32](&(*z).snode, slot as usize), &path, count, pos)
-        if cell == NOTHING {
-            return
-        }
-        if cvalue.pool_is_arr(&(*z).pool, cell) {
-            fail_stmt(z, si, "an array cannot be used as a number here")
-            return
-        }
-        var next: i64 = 0
-        if ast.s_kind(tree(z), si) == ast.S_STEP {
-            next = cvalue.pool_val(&(*z).pool, cell) +% delta
-        } else {
-            var code: u32 = cops.ERR_NONE
-            next = cops.compute(op, cvalue.pool_val(&(*z).pool, cell), delta, &code)
-            if code != cops.ERR_NONE {
-                fail_op(z, pos, 1, code)
-                return
-            }
-        }
-        let shape: u32 = cvalue.shape_elem(&(*z).shapes, vec_at[u32](&(*z).sshape, slot as usize), count)
-        cvalue.pool_set_val(&(*z).pool, cell, next)
-        cvalue.coerce(&(*z).pool, &(*z).shapes, cell, shape)
     }
 }
 

@@ -74,7 +74,7 @@ impl Scan<'_> {
         // accumulator before the copies inside the loop had their turn.
         for bi in deepest_loops_first(f) {
             for (ii, i) in f.blocks[bi].insts.iter().enumerate() {
-                let Some((t, p, two_address)) = self.copy_like(i, bi, ii) else {
+                let Some((t, p, two_address)) = self.copy_like(&groups, i, bi, ii) else {
                     continue;
                 };
                 let verdict = self.may_merge(&mut groups, i, (bi, ii), t, p, two_address);
@@ -91,8 +91,7 @@ impl Scan<'_> {
 
     /// Source and target if `i` is a copy or is emitted as "copy + operation";
     /// the flag says which of the two.
-    fn copy_like(&self, i: &Inst, bi: usize, ii: usize) -> Option<(Val, Val, bool)> {
-        let f = self.f;
+    fn copy_like(&self, groups: &Groups, i: &Inst, bi: usize, ii: usize) -> Option<(Val, Val, bool)> {
         // ROUND TEMPO 10 -- THE TWO-OPERAND FORM IS ALSO A
         // COPY.
         //
@@ -109,10 +108,10 @@ impl Scan<'_> {
         // is exactly the question "does `a` die here".
         Some(match (&i.op, i.dst) {
             (Op::Copy { src }, Some(p)) => (*src, p, false),
-            (Op::Bin(op, a, _), Some(p))
+            (Op::Bin(op, a, b), Some(p))
                 if i.ty.is_float() && two_address_bin(*op) =>
             {
-                (*a, p, true)
+                (self.in_place_operand(groups, *op, *a, *b, (bi, ii)), p, true)
             }
             // WIN B: the integer two-operand forms (`mov d, a` + `xor d, b`)
             // are copies just the same. Only operations that are really
@@ -120,7 +119,7 @@ impl Scan<'_> {
             // operand, `imul` register form, shifts and rotates (`shift.rs`).
             (Op::Bin(op, a, b), Some(p))
                 if !i.ty.is_float()
-                    && i.ty != FTy::V128
+                    && !i.ty.is_vector()
                     && i.ty.bits() >= 32
                     && std::env::var_os("FIRN_NO_COAL_INT").is_none()
                     && match op {
@@ -133,16 +132,10 @@ impl Scan<'_> {
                         _ => false,
                     } =>
             {
-                if !live_after(f, &self.live, *a, bi, ii)
-                    || !int_commutative_bin(*op)
-                    || self.alloc.imms.contains_key(a)
-                    || self.alloc.imms.contains_key(b)
-                    || *a == *b
-                    || live_after(f, &self.live, *b, bi, ii)
-                {
+                if self.alloc.imms.contains_key(a) || self.alloc.imms.contains_key(b) {
                     (*a, p, true)
                 } else {
-                    (*b, p, true)
+                    (self.in_place_operand(groups, *op, *a, *b, (bi, ii)), p, true)
                 }
             }
             // `checked_direct`: `add d, b` + `jo`; its panic arm gets `a` back out of `d`.
@@ -159,8 +152,8 @@ impl Scan<'_> {
                 if !i.ty.is_float()
                     && !from.is_float()
                     && i.ty != FTy::Bool
-                    && i.ty != FTy::V128
-                    && *from != FTy::V128
+                    && !i.ty.is_vector()
+                    && !from.is_vector()
                     && !self.alloc.imms.contains_key(src)
                     && std::env::var_os("FIRN_NO_COALESCE_INT").is_none() =>
             {
@@ -173,6 +166,22 @@ impl Scan<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// The operand a two-operand form computes into. Commutative operators may take the second
+    /// one: when only it dies here, or when it is the loop variable the result flows back to
+    /// (`zi = 2.0 * zr * zi + ci` then needs no copy on the back edge).
+    fn in_place_operand(&self, groups: &Groups, op: BinOp, a: Val, b: Val, at: (usize, usize)) -> Val {
+        let dies = |v: Val| !live_after(self.f, &self.live, v, at.0, at.1);
+        if a == b || !commutative(op) || !dies(b) {
+            return a;
+        }
+        let carried = |v: Val| groups.defs.get(v as usize).is_some_and(|&n| n > 1);
+        if !dies(a) || (carried(b) && !carried(a)) {
+            b
+        } else {
+            a
+        }
     }
 
     fn may_merge(

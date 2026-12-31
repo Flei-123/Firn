@@ -73,6 +73,7 @@ if [ -z "${WG_NO_GEN:-}" ]; then
     bash tools/mc/wgen/carver_gate.sh || ERR=1
     bash tools/mc/wgen/jset_gate.sh || ERR=1
     bash tools/mc/wgen/feature_gate.sh || ERR=1
+    bash tools/mc/wgen/structure_gate.sh || ERR=1
     bash tools/mc/wgen/scan_gate.sh || ERR=1
     bash tools/mc/wgen/persist_gate.sh || ERR=1
     PERSIST_PROTO=777 bash tools/mc/wgen/persist_gate.sh || ERR=1

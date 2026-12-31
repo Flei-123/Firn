@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/env/probe.fi -- what a player's box touches right now.
+
+import std.math
+import std.rt
+import mc.mc_bdata
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.fluid.fl_state
+import mc.server.fluid.fl_push
+import mc.server.vitals.env.pose
+
+export { Touch, look, block_name, ends_with, HALF_WIDTH }
+
+const HALF_WIDTH: f64 = 0.3
+// Vanilla deflates the box by this before asking which cells it is inside.
+const SKIN: f64 = 0.0000001
+// The box that must be free to breathe: 0.8 of the width, flat, at eye height.
+const EYE_HALF: f64 = 0.24
+// How far below the feet the block one stands on is looked for.
+const BELOW: f64 = 0.2
+
+struct Touch {
+    water: bool,
+    eye_water: bool,
+    lava: bool,
+    // Damage per hit of the fire or campfire stood in, 0 for none.
+    fire: f32,
+    campfire: f32,
+    cactus: bool,
+    berry: bool,
+    powder_snow: bool,
+    cobweb: bool,
+    climbing: bool,
+    suffocating: bool,
+    magma_below: bool,
+}
+
+fn cell(v: f64) -> i32 { return math.floor(v) as i32 }
+
+fn block_name(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> str {
+    let state: i32 = sv_blocks.block_get(srv, x, y, z)
+    if state <= 0 { return "air" }
+    var n: usize = 0
+    unsafe {
+        let reg: *mut mc_registry.Registry = &(*srv).ents.reg
+        let p: u64 = mc_registry.reg_block_name(reg, mc_registry.reg_block_of_state(reg, state), &n)
+        return str { p: p as *mut u8, n: n }
+    }
+}
+
+fn ends_with(s: str, tail: str) -> bool {
+    if s.n < tail.n { return false }
+    unsafe { return rt.mem_eq(s.p as u64 + (s.n - tail.n) as u64, tail.p as u64, tail.n) }
+}
+
+fn is_climbable(name: str) -> bool {
+    return name == "ladder" || name == "vine" || name == "scaffolding" || name == "weeping_vines" || name == "weeping_vines_plant"
+    || name == "twisting_vines" || name == "twisting_vines_plant" || name == "cave_vines" || name == "cave_vines_plant"
+}
+
+fn add_block(t: *mut Touch, name: str) {
+    unsafe {
+        if name == "fire" { (*t).fire = 1.0f }
+        if name == "soul_fire" { (*t).fire = 2.0f }
+        if name == "campfire" { (*t).campfire = 1.0f }
+        if name == "soul_campfire" { (*t).campfire = 2.0f }
+        if name == "cactus" { (*t).cactus = true }
+        if name == "sweet_berry_bush" { (*t).berry = true }
+        if name == "powder_snow" { (*t).powder_snow = true }
+        if name == "cobweb" { (*t).cobweb = true }
+    }
+}
+
+fn add_fluid(t: *mut Touch, srv: *mut sv_state.Server, x: i32, y: i32, z: i32, floor_y: f64) {
+    unsafe {
+        let kind: i32 = fl_state.fl_kind(fl_state.fl_at(&(*srv).rs, x, y, z))
+        if kind != fl_state.WATER && kind != fl_state.LAVA { return }
+        if (y as f64) + fl_push.fluid_height(&(*srv).rs, x, y, z) < floor_y { return }
+        if kind == fl_state.WATER { (*t).water = true } else { (*t).lava = true }
+    }
+}
+
+fn scan_body(t: *mut Touch, srv: *mut sv_state.Server, s: *mut sv_state.Session, height: f64) {
+    unsafe {
+        let y0: i32 = cell((*s).y + SKIN)
+        var y: i32 = y0
+        while y <= cell((*s).y + height - SKIN) {
+            var x: i32 = cell((*s).x - HALF_WIDTH + SKIN)
+            while x <= cell((*s).x + HALF_WIDTH - SKIN) {
+                var z: i32 = cell((*s).z - HALF_WIDTH + SKIN)
+                while z <= cell((*s).z + HALF_WIDTH - SKIN) {
+                    add_block(t, block_name(srv, x, y, z))
+                    add_fluid(t, srv, x, y, z, (*s).y + SKIN)
+                    z = z + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        (*t).climbing = is_climbable(block_name(srv, cell((*s).x), y0, cell((*s).z)))
+    }
+}
+
+// A full or partial block whose shape reaches into the eye box smothers.
+fn smothers(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, cx: f64, eye: f64, cz: f64) -> bool {
+    unsafe {
+        let state: i32 = sv_blocks.block_get(srv, x, y, z)
+        let facts: *mut mc_bdata.BlockData = &(*srv).rs.facts
+        if state <= 0 || !mc_bdata.bd_has(facts, state, mc_bdata.BF_SUFFOCATING) { return false }
+        let shape: i32 = mc_bdata.bd_shape(facts, state)
+        var i: i32 = 0
+        while i < mc_bdata.bd_box_count(facts, shape) {
+            let b: mc_bdata.Box = mc_bdata.bd_box(facts, shape, i)
+            if (x as f64) + b.x0 < cx + EYE_HALF && (x as f64) + b.x1 > cx - EYE_HALF && (y as f64) + b.y0 < eye && (y as f64) + b.y1 > eye
+            && (z as f64) + b.z0 < cz + EYE_HALF && (z as f64) + b.z1 > cz - EYE_HALF { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn scan_eyes(t: *mut Touch, srv: *mut sv_state.Server, s: *mut sv_state.Session, eye: f64) {
+    unsafe {
+        let y: i32 = cell(eye)
+        var x: i32 = cell((*s).x - EYE_HALF)
+        while x <= cell((*s).x + EYE_HALF) {
+            var z: i32 = cell((*s).z - EYE_HALF)
+            while z <= cell((*s).z + EYE_HALF) {
+                if smothers(srv, x, y, z, (*s).x, eye, (*s).z) { (*t).suffocating = true }
+                z = z + 1
+            }
+            x = x + 1
+        }
+        let ex: i32 = cell((*s).x)
+        let ez: i32 = cell((*s).z)
+        if fl_state.fl_kind(fl_state.fl_at(&(*srv).rs, ex, y, ez)) == fl_state.WATER {
+            (*t).eye_water = (y as f64) + fl_push.fluid_height(&(*srv).rs, ex, y, ez) > eye
+        }
+    }
+}
+
+fn look(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> Touch {
+    var t: Touch = Touch { water: false, eye_water: false, lava: false, fire: 0.0f, campfire: 0.0f, cactus: false, berry: false,
+        powder_snow: false, cobweb: false, climbing: false, suffocating: false, magma_below: false }
+    unsafe {
+        scan_body(&t, srv, s, pose.height_of((*s).vit.pose))
+        scan_eyes(&t, srv, s, (*s).y + pose.eye_of((*s).vit.pose))
+        t.magma_below = (*s).on_ground && block_name(srv, cell((*s).x), cell((*s).y - BELOW), cell((*s).z)) == "magma_block"
+    }
+    return t
+}

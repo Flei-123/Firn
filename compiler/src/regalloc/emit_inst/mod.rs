@@ -11,6 +11,7 @@ mod memory;
 mod symbol;
 mod thread;
 mod vector;
+mod wide;
 
 use call::*;
 use checked::*;
@@ -20,6 +21,8 @@ use memory::*;
 use symbol::*;
 use thread::*;
 use vector::*;
+pub(super) use wide::fold_wide_load;
+use wide::emit_wide;
 
 pub(super) fn emit_inst(
     e: &mut Emitter,
@@ -29,6 +32,7 @@ pub(super) fn emit_inst(
 ) -> Result<(), String> {
     let ty = i.ty;
     match &i.op {
+        _ if crate::wide::is_wide(ra.f, i) => emit_wide(e, ra, i)?,
         Op::Simd { kind, args, imm } if v128_ra_kind(*kind) => emit_vector(e, ra, i, kind, args, imm)?,
         Op::Load { addr } if ty == FTy::V128 => emit_vector_load(e, ra, i, addr)?,
         Op::Store { addr, val } if ty == FTy::V128 => emit_vector_store(e, ra, addr, val)?,

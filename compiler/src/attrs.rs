@@ -86,6 +86,13 @@ pub const ATTRS: &[AttrInfo] = &[
         what: "interrupt entry point: save all registers, iretq (SPEC 2)",
     },
     AttrInfo {
+        name: "compute",
+        target: Target::Func,
+        args: 1,
+        implemented: true,
+        what: "compute kernel with work group size N: --emit=spirv translates it (spirv/)",
+    },
+    AttrInfo {
         name: "arch",
         target: Target::Func,
         args: 1,
@@ -353,6 +360,7 @@ mod tests {
         // Plus #[unchecked] -- no overflow/index/shift checks in one function
         // body (lower.rs::lower_fn, checkmode.rs, SPEC 14.2).
         // Plus #[no_panic] -- every check has to be proven (docs/CONTRACTS.md).
+        // Plus #[compute] -- the function `--emit=spirv` translates (spirv/).
         let u: Vec<&str> = ATTRS.iter().filter(|a| a.implemented).map(|a| a.name).collect();
         assert_eq!(
             u,
@@ -361,6 +369,7 @@ mod tests {
                 "no_gc",
                 "test",
                 "interrupt",
+                "compute",
                 "arch",
                 "link_name",
                 "link_lib",

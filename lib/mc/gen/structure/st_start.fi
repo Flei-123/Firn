@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_start.fi -- structure starts of a chunk (weighted choice per set) and their cache.
+// Not thread safe: collect starts and references before the decoration threads run.
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.mg_random
+import mc.gen.mg_wgen
+import mc.gen.structure.st_set
+import mc.gen.structure.st_place
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_text
+import mc.gen.structure.st_def
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_world
+import mc.gen.structure.st_names
+import mc.gen.structure.st_generate
+
+export { Start, Starts, starts_new, starts_free, starts_at_chunk, starts_references, starts_trim, start_count, start_at, MAX_RINGS }
+
+const CACHE_SLOTS: usize = 8192
+const CACHE_LIMIT: usize = 6000
+const MAX_PER_CHUNK: usize = 4
+const MAX_RINGS: usize = 128
+// Vanilla looks this many chunks around a chunk for structures reaching into it.
+const REFERENCE_RADIUS: i32 = 8
+const TERRAIN_MARGIN: i32 = 12
+
+struct Start {
+    def: usize,
+    cx: i32,
+    cz: i32,
+    box: st_rot.Box,
+    pieces: st_piece.Pieces,
+}
+
+struct Entry {
+    used: bool,
+    cx: i32,
+    cz: i32,
+    n: usize,
+    starts: [u64; 4],
+}
+
+struct Starts {
+    lib: *mut st_pool.Lib,
+    world: *mut st_world.World,
+    sets: *st_set.SetTable,
+    defs: *st_def.Defs,
+    seed: i64,
+    rings: [i32; 256],
+    nrings: i32,
+    used: usize,
+    cache: [Entry; 8192],
+}
+
+fn starts_new(lib: *mut st_pool.Lib, world: *mut st_world.World, sets: *st_set.SetTable, defs: *st_def.Defs, seed: i64) -> *mut Starts {
+    unsafe {
+        let s: *mut Starts = rt.heap_alloc(wgdf_graph.wg_size_of[Starts]()) as *mut Starts
+        rt.mem_set(s as u64, 0 as u8, wgdf_graph.wg_size_of[Starts]())
+        (*s).lib = lib
+        (*s).world = world
+        (*s).sets = sets
+        (*s).defs = defs
+        (*s).seed = seed
+        return s
+    }
+}
+
+fn start_free(p: u64) {
+    unsafe {
+        let st: *mut Start = p as *mut Start
+        st_piece.pieces_free(&(*st).pieces)
+        rt.heap_free(p, wgdf_graph.wg_size_of[Start]())
+    }
+}
+
+fn cache_clear(s: *mut Starts) {
+    unsafe {
+        var i: usize = 0
+        while i < CACHE_SLOTS {
+            var k: usize = 0
+            while (*s).cache[i].used && k < (*s).cache[i].n {
+                start_free((*s).cache[i].starts[k])
+                k = k + 1
+            }
+            (*s).cache[i].used = false
+            i = i + 1
+        }
+        (*s).used = 0
+    }
+}
+
+// Drops the empty entries (cheap to recompute) and keeps the assembled starts.
+fn starts_trim(s: *mut Starts) {
+    unsafe {
+        if (*s).used < CACHE_LIMIT { return }
+        let bytes: usize = CACHE_SLOTS * wgdf_graph.wg_size_of[Entry]()
+        let old: u64 = rt.heap_alloc(bytes)
+        rt.mem_copy(old, (&(*s).cache[0]) as u64, bytes)
+        rt.mem_set((&(*s).cache[0]) as u64, 0 as u8, bytes)
+        (*s).used = 0
+        var i: usize = 0
+        while i < CACHE_SLOTS {
+            let e: *Entry = (old + ((i * wgdf_graph.wg_size_of[Entry]()) as u64)) as *Entry
+            if (*e).used && (*e).n > 0 {
+                (*s).cache[slot_of(s, (*e).cx, (*e).cz)] = *e
+                (*s).used = (*s).used + 1
+            }
+            i = i + 1
+        }
+        rt.heap_free(old, bytes)
+        if (*s).used >= CACHE_LIMIT / 2 { cache_clear(s) }
+    }
+}
+
+fn starts_free(s: *mut Starts) {
+    cache_clear(s)
+    rt.heap_free(s as u64, wgdf_graph.wg_size_of[Starts]())
+}
+
+fn start_count(e: *Entry) -> usize { unsafe { return (*e).n } }
+
+fn start_at(e: *Entry, i: usize) -> *Start {
+    unsafe { return (*e).starts[i] as *Start }
+}
+
+fn def_of_entry(s: *Starts, set: *st_set.StructureSet, k: usize) -> i32 {
+    unsafe {
+        let name: str = str { p: &(*set).entries[k][0], n: (*set).entry_len[k] }
+        return st_def.def_find((*s).defs, (*(*s).lib).names, name)
+    }
+}
+
+// Appends a start to `e` when the structure generates here.
+fn try_start(s: *mut Starts, def: i32, e: *mut Entry) -> bool {
+    unsafe {
+        let st: *mut Start = rt.heap_alloc(wgdf_graph.wg_size_of[Start]()) as *mut Start
+        (*st).def = def as usize
+        (*st).cx = (*e).cx
+        (*st).cz = (*e).cz
+        (*st).pieces = st_piece.pieces_new()
+        var q: st_generate.Request = st_generate.Request { lib: (*s).lib, world: (*s).world, def: st_def.def_at((*s).defs, def as usize), seed: (*s).seed, cx: (*e).cx, cz: (*e).cz }
+        if (*e).n >= MAX_PER_CHUNK || !st_generate.generate(&q, &(*st).pieces) {
+            start_free(st as u64)
+            return false
+        }
+        (*st).box = (*st_piece.piece_at(&(*st).pieces, 0)).box
+        var i: usize = 1
+        while i < (*st).pieces.n {
+            st_rot.box_encapsulate(&(*st).box, &(*st_piece.piece_at(&(*st).pieces, i)).box)
+            i = i + 1
+        }
+        if (*q.def).terrain != st_def.TERRAIN_NONE { st_rot.box_inflate(&(*st).box, TERRAIN_MARGIN) }
+        (*e).starts[(*e).n] = st as u64
+        (*e).n = (*e).n + 1
+        return true
+    }
+}
+
+// Vanilla draws entries by weight until one generates; an unported type ends the draw, so nothing wrong is built.
+fn choose_start(s: *mut Starts, set: *st_set.StructureSet, e: *mut Entry) {
+    unsafe {
+        var left: [i32; 8] = [0; 8]
+        var n: usize = (*set).n_entries
+        var total: i32 = 0
+        var i: usize = 0
+        while i < n {
+            left[i] = i as i32
+            total = total + (*set).weight[i]
+            i = i + 1
+        }
+        var rng: mg_random.Rng = mg_random.rng_legacy(0)
+        mg_wgen.set_large_feature_seed(&rng, (*s).seed, (*e).cx, (*e).cz)
+        while n > 0 {
+            var k: usize = 0
+            if (*set).n_entries > 1 {
+                var roll: i32 = mg_random.rng_next_int_bound(&rng, total)
+                while k < n {
+                    roll = roll - (*set).weight[left[k] as usize]
+                    if roll < 0 { break }
+                    k = k + 1
+                }
+            }
+            let entry: usize = left[k] as usize
+            let def: i32 = def_of_entry(s, set, entry)
+            if def < 0 || !(*st_def.def_at((*s).defs, def as usize)).supported { return }
+            if try_start(s, def, e) { return }
+            total = total - (*set).weight[entry]
+            while k + 1 < n {
+                left[k] = left[k + 1]
+                k = k + 1
+            }
+            n = n - 1
+        }
+    }
+}
+
+fn set_is_here(s: *Starts, set: usize, cx: i32, cz: i32) -> bool {
+    unsafe {
+        let sets: *st_set.SetTable = (*s).sets
+        if (*sets).sets[set].kind == st_set.KIND_SPREAD { return st_place.is_structure_chunk(sets, set, (*s).seed, cx, cz) }
+        var i: i32 = 0
+        while i < (*s).nrings {
+            if (*s).rings[(i * 2) as usize] == cx && (*s).rings[(i * 2 + 1) as usize] == cz { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn slot_of(s: *Starts, cx: i32, cz: i32) -> usize {
+    let h: u64 = ((cx as u64) *% 2654435761) +% ((cz as u64) *% 2246822519)
+    var i: usize = ((h >> 8) as usize) % CACHE_SLOTS
+    unsafe {
+        while (*s).cache[i].used && ((*s).cache[i].cx != cx || (*s).cache[i].cz != cz) {
+            i = (i + 1) % CACHE_SLOTS
+        }
+    }
+    return i
+}
+
+// The starts anchored in chunk (cx, cz); computed once.
+fn starts_at_chunk(s: *mut Starts, cx: i32, cz: i32) -> *Entry {
+    unsafe {
+        let i: usize = slot_of(s, cx, cz)
+        let e: *mut Entry = &(*s).cache[i]
+        if (*e).used { return e }
+        (*e).used = true
+        (*e).cx = cx
+        (*e).cz = cz
+        (*e).n = 0
+        (*s).used = (*s).used + 1
+        var set: usize = 0
+        while set < (*(*s).sets).n {
+            if set_is_here(s, set, cx, cz) { choose_start(s, &(*(*s).sets).sets[set], e) }
+            set = set + 1
+        }
+        return e
+    }
+}
+
+// Starts whose box reaches into chunk (cx, cz); returns how many pointers were written.
+fn starts_references(s: *mut Starts, cx: i32, cz: i32, out: *mut [u64; 16]) -> usize {
+    unsafe {
+        let area: st_rot.Box = st_rot.Box { x0: cx * 16, y0: 0 - 1000000, z0: cz * 16, x1: cx * 16 + 15, y1: 1000000, z1: cz * 16 + 15 }
+        var n: usize = 0
+        var x: i32 = cx - REFERENCE_RADIUS
+        while x <= cx + REFERENCE_RADIUS {
+            var z: i32 = cz - REFERENCE_RADIUS
+            while z <= cz + REFERENCE_RADIUS {
+                let e: *Entry = starts_at_chunk(s, x, z)
+                var k: usize = 0
+                while k < (*e).n {
+                    let st: *Start = start_at(e, k)
+                    if st_rot.box_intersects(&(*st).box, &area) && n < 16 {
+                        (*out)[n] = st as u64
+                        n = n + 1
+                    }
+                    k = k + 1
+                }
+                z = z + 1
+            }
+            x = x + 1
+        }
+        return n
+    }
+}

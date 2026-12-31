@@ -14,6 +14,8 @@
 #      paints the same pixels through PutImage
 # Without Xvfb, xdotool, xwd, strace or unshare: SKIP (exit 0).
 import os, shutil, struct, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 PROG = sys.argv[1]
 MIN_COLOURS = 50  # an empty root window has one colour, the demo page hundreds
@@ -29,13 +31,6 @@ def chk(name, ok, got):
     if not ok:
         bad += 1
     print("  %s %s (%s)" % ("ok  " if ok else "FAIL", name, got), flush=True)
-
-
-def free_display():
-    for n in range(181, 260):
-        if not os.path.exists("/tmp/.X%d-lock" % n) and not os.path.exists("/tmp/.X11-unix/X%d" % n):
-            return n
-    raise SystemExit("no free display")
 
 
 def pixels(xwd):
@@ -63,15 +58,9 @@ def settled_screen(env, seconds=30.0):
 
 
 def run(label, xvfb_prefix=(), xvfb_extra=(), env_extra=None):
-    d = free_display()
-    xv = subprocess.Popen(list(xvfb_prefix) + ["Xvfb", ":%d" % d, "-screen", "0", "1280x800x24", "-nolisten", "tcp"] + list(xvfb_extra),
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    xv, d = xserver.start(1280, 800, options=xvfb_extra, prefix=xvfb_prefix)
     env = dict(os.environ, DISPLAY=":%d" % d)
     env.update(env_extra or {})
-    for _ in range(100):
-        if subprocess.run(["xdotool", "getmouselocation"], env=env, capture_output=True).returncode == 0:
-            break
-        time.sleep(0.1)
     log = "/tmp/x11shm-%d-%s.strace" % (os.getpid(), label)
     demo = subprocess.Popen(["strace", "-f", "-e", "trace=shmget,shmat,shmctl,shmdt", "-o", log, PROG, "--anzeige=%d" % d],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

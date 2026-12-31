@@ -1,30 +1,64 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_worldgen.fi -- what generation puts into a chunk besides blocks, applied once per chunk: end crystals,
+// structure loot and structure residents. Caller: sv_chunks.fi, right after the chunk's blocks are kept.
+
 import mc.gen.wgft_crystal
+import mc.gen.structure.st_stamp
 import mc.server.sv_state
 import mc.server.sv_dim
 import mc.server.sv_edits
 import mc.server.sv_gen
+import mc.server.be.be_generated
+import mc.server.mob.mob_residents
 import mc.server.ent.ent_table
-import mc.server.ent.ent_crystal
+import mc.server.ent.ent_spawn
 
 export { worldgen_entities }
 
-fn worldgen_ready(srv: *mut sv_state.Server) -> bool {
-    unsafe { return (*srv).dim_kind == sv_dim.DIM_END && (*srv).gen_world && !(*srv).world.uniform && (*srv).world.ctx != 0 as u64 }
+// A world that is not flat and not read from a save: its source context is the generator's.
+fn generated(srv: *mut sv_state.Server) -> bool {
+    unsafe { return !(*srv).world.uniform && (*srv).world.ctx != 0 as u64 && ((*srv).gen_world || (*srv).world_dir.len == 0) }
+}
+
+// True the first time only; the mark is saved with the entities.
+fn claim(srv: *mut sv_state.Server, cx: i32, cz: i32) -> bool {
+    unsafe {
+        var seen: i32 = 0
+        if sv_edits.edits_get(&(*srv).ent_seen, cx, 0, cz, &seen) { return false }
+        sv_edits.edits_set(&(*srv).ent_seen, cx, 0, cz, 1)
+        (*srv).ent_dirty = true
+        return true
+    }
+}
+
+fn crystals(srv: *mut sv_state.Server, cx: i32, cz: i32) {
+    unsafe {
+        if !claim(srv, cx, cz) { return }
+        var c: wgft_crystal.CrystalSpawn = wgft_crystal.CrystalSpawn { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f }
+        if !sv_gen.gen_end_crystal((*srv).world.ctx, cx, cz, &c) { return }
+        ent_spawn.spawn_entity(srv, ent_table.KIND_CRYSTAL, c.x, c.y, c.z, c.yaw)
+    }
+}
+
+fn structure_contents(srv: *mut sv_state.Server, cx: i32, cz: i32) {
+    unsafe {
+        var all: st_stamp.Contents = st_stamp.contents_empty()
+        if !sv_gen.gen_contents((*srv).world.ctx, cx, cz, &all) { return }
+        if all.nloot + all.nresidents == 0 || !claim(srv, cx, cz) { return }
+        var i: usize = 0
+        while i < all.nloot {
+            let l: st_stamp.Loot = all.loot[i]
+            be_generated.set_generated_loot(srv, l.x, l.y, l.z, sv_gen.gen_content_name((*srv).world.ctx, l.table), l.seed)
+            i = i + 1
+        }
+        mob_residents.residents_spawn(srv, &all)
+    }
 }
 
 fn worldgen_entities(srv: *mut sv_state.Server, cx: i32, cz: i32) {
     unsafe {
-        if !worldgen_ready(srv) { return }
-        var seen: i32 = 0
-        if sv_edits.edits_get(&(*srv).ent_seen, cx, 0, cz, &seen) { return }
-        sv_edits.edits_set(&(*srv).ent_seen, cx, 0, cz, 1)
-        (*srv).ent_dirty = true
-        var c: wgft_crystal.CrystalSpawn = wgft_crystal.CrystalSpawn { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f }
-        if !sv_gen.gen_end_crystal((*srv).world.ctx, cx, cz, &c) { return }
-        let root: *mut sv_state.Server = sv_state.srv_root(srv)
-        let eid: i32 = (*root).next_eid
-        (*root).next_eid = eid + 1
-        ent_crystal.crystal_spawn(&(*srv).ents, eid, c.x, c.y, c.z, c.yaw)
+        if !generated(srv) { return }
+        if (*srv).dim_kind == sv_dim.DIM_END { crystals(srv, cx, cz) }
+        if (*srv).dim_kind == sv_dim.DIM_OVERWORLD { structure_contents(srv, cx, cz) }
     }
 }

@@ -24,6 +24,6 @@ Rules and limits:
 - `Debug` allocates through the GC: call `gc_init()` first.
 - Operators `<` `>` work on structs only (operators.rs); on enums call `a.cmp(b)`.
 - firnc1 supports every derive on structs and enums (`tests/6771_derive_core.fi`, `tests/6784_derive_json.fi`, `tests/6796_derive_generic_enum.fi` run under both compilers).
-- `Json` writes text through `std.derive`, it does not build a `std.json` tree; reading (`from_json`) is not generated. Not yet: firnc1 `Json`, `PartialEq` aliases, `Vec` fields.
+- `Json` writes text through `std.derive`. A non-generic struct whose fields are integers, floats, `bool`, `str` or such structs of the same file also gets `T.from_json(str) -> derive_read.JsonReadError!T` (`std.derive_read`, on `std.json`). Enums, generic structs, `Vec` and array fields are not read back.
 
 Tests: `tests/6771_derive_core.fi` (firnc0, all derives), `tests/6772_derive_struct_enum_basic.fi` (both compilers), `tests/diff/derive_basic.fi`, `tests/diff/neg_derive_*.fi`, `tests/neg/derive_*.fi`.

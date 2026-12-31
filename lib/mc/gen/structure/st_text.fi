@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_text.fi -- canonical block state text "name[k=v,...]" (keys sorted) and its rotation.
+import std.rt
+import mc.gen.structure.st_rot
+
+export { Text, text_clear, text_push, text_str, str_range, str_find, str_ends, Props, props_add, props_compose, props_parse, rotate_text }
+
+const TEXT_CAP: usize = 192
+const MAX_PROPS: usize = 12
+
+struct Text {
+    b: [u8; 192],
+    n: usize,
+}
+
+struct Props {
+    name: str,
+    k: [str; 12],
+    v: [str; 12],
+    n: usize,
+}
+
+fn text_clear(t: *mut Text) { unsafe { (*t).n = 0 } }
+
+fn text_push(t: *mut Text, s: str) {
+    unsafe {
+        if (*t).n + s.n > TEXT_CAP { return }
+        rt.mem_copy((&(*t).b[0]) as u64 + ((*t).n as u64), s.p as u64, s.n)
+        (*t).n = (*t).n + s.n
+    }
+}
+
+fn text_str(t: *Text) -> str {
+    unsafe { return str { p: &(*t).b[0], n: (*t).n } }
+}
+
+fn str_range(s: str, from: usize, to: usize) -> str {
+    unsafe { return str { p: ((s.p as u64) + (from as u64)) as *u8, n: to - from } }
+}
+
+// Index of the first byte `c` at or after `from`, or s.n.
+fn str_find(s: str, c: u8, from: usize) -> usize {
+    var i: usize = from
+    while i < s.n {
+        unsafe { if rt.ld8(s.p as u64, i) == c { return i } }
+        i = i + 1
+    }
+    return s.n
+}
+
+fn str_ends(s: str, tail: str) -> bool {
+    if s.n < tail.n { return false }
+    return str_range(s, s.n - tail.n, s.n) == tail
+}
+
+fn str_less(a: str, b: str) -> bool {
+    var i: usize = 0
+    while i < a.n && i < b.n {
+        unsafe {
+            let x: u8 = rt.ld8(a.p as u64, i)
+            let y: u8 = rt.ld8(b.p as u64, i)
+            if x != y { return x < y }
+        }
+        i = i + 1
+    }
+    return a.n < b.n
+}
+
+// Insertion keeps the keys sorted, so composing yields one spelling per state.
+fn props_add(p: *mut Props, k: str, v: str) {
+    unsafe {
+        if (*p).n >= MAX_PROPS { return }
+        var i: usize = (*p).n
+        while i > 0 && str_less(k, (*p).k[i - 1]) {
+            (*p).k[i] = (*p).k[i - 1]
+            (*p).v[i] = (*p).v[i - 1]
+            i = i - 1
+        }
+        (*p).k[i] = k
+        (*p).v[i] = v
+        (*p).n = (*p).n + 1
+    }
+}
+
+// Default spellings the terrain generator already uses without properties.
+fn is_implicit(name: str, k: str, v: str) -> bool {
+    if (name == "water" || name == "lava") && k == "level" && v == "0" { return true }
+    return (name == "grass_block" || name == "podzol" || name == "mycelium") && k == "snowy" && v == "false"
+}
+
+fn props_compose(p: *Props, out: *mut Text) {
+    unsafe {
+        text_clear(out)
+        text_push(out, (*p).name)
+        var shown: usize = 0
+        var i: usize = 0
+        while i < (*p).n {
+            if !is_implicit((*p).name, (*p).k[i], (*p).v[i]) {
+                if shown == 0 { text_push(out, "[") } else { text_push(out, ",") }
+                text_push(out, (*p).k[i])
+                text_push(out, "=")
+                text_push(out, (*p).v[i])
+                shown = shown + 1
+            }
+            i = i + 1
+        }
+        if shown > 0 { text_push(out, "]") }
+    }
+}
+
+// The slices point into `s`, which must outlive `out`.
+fn props_parse(s: str, out: *mut Props) {
+    unsafe {
+        let open: usize = str_find(s, 91 as u8, 0)
+        (*out).name = str_range(s, 0, open)
+        (*out).n = 0
+        var at: usize = open + 1
+        while at < s.n {
+            let eq: usize = str_find(s, 61 as u8, at)
+            var end: usize = str_find(s, 44 as u8, eq)
+            if end == s.n { end = s.n - 1 }
+            if eq < end { props_add(out, str_range(s, at, eq), str_range(s, eq + 1, end)) }
+            at = end + 1
+        }
+    }
+}
+
+fn dir_index(s: str) -> i32 {
+    if s == "north" { return 0 }
+    if s == "east" { return 1 }
+    if s == "south" { return 2 }
+    if s == "west" { return 3 }
+    return 0 - 1
+}
+
+fn dir_name(i: i32) -> str {
+    if i == 0 { return "north" }
+    if i == 1 { return "east" }
+    if i == 2 { return "south" }
+    return "west"
+}
+
+fn rotate_dir(s: str, rot: i32) -> str {
+    let d: i32 = dir_index(s)
+    if d < 0 { return s }
+    return dir_name((d + rot) % 4)
+}
+
+fn rail_pair(a: i32, b: i32) -> str {
+    // Vanilla rail shape names are ordered north/south first, then east/west.
+    if (a == 0 && b == 2) || (a == 2 && b == 0) { return "north_south" }
+    if (a == 1 && b == 3) || (a == 3 && b == 1) { return "east_west" }
+    var first: i32 = a
+    var second: i32 = b
+    if a == 1 || a == 3 {
+        first = b
+        second = a
+    }
+    if first == 0 && second == 1 { return "north_east" }
+    if first == 0 { return "north_west" }
+    if second == 1 { return "south_east" }
+    return "south_west"
+}
+
+fn rotate_shape(v: str, rot: i32) -> str {
+    if str_find(v, 95 as u8, 0) == v.n { return v }
+    let cut: usize = str_find(v, 95 as u8, 0)
+    let head: str = str_range(v, 0, cut)
+    let tail: str = str_range(v, cut + 1, v.n)
+    if head == "ascending" {
+        let d: str = rotate_dir(tail, rot)
+        if d == "north" { return "ascending_north" }
+        if d == "east" { return "ascending_east" }
+        if d == "south" { return "ascending_south" }
+        return "ascending_west"
+    }
+    let a: i32 = dir_index(head)
+    let b: i32 = dir_index(tail)
+    if a < 0 || b < 0 { return v }
+    return rail_pair((a + rot) % 4, (b + rot) % 4)
+}
+
+fn rotate_sign(v: str, rot: i32) -> str {
+    let sixteen: str = "0123456789101112131415"
+    var n: i32 = 0
+    var i: usize = 0
+    while i < v.n {
+        unsafe { n = n * 10 + ((rt.ld8(v.p as u64, i) as i32) - 48) }
+        i = i + 1
+    }
+    let r: i32 = (n + 4 * rot) % 16
+    if r < 10 { return str_range(sixteen, r as usize, (r + 1) as usize) }
+    let at: usize = (10 + (r - 10) * 2) as usize
+    return str_range(sixteen, at, at + 2)
+}
+
+// "orientation" of jigsaw blocks is "<front>_<top>".
+fn rotate_pair(v: str, rot: i32, out: *mut Text) {
+    let cut: usize = str_find(v, 95 as u8, 0)
+    text_clear(out)
+    text_push(out, rotate_dir(str_range(v, 0, cut), rot))
+    text_push(out, "_")
+    text_push(out, rotate_dir(str_range(v, cut + 1, v.n), rot))
+}
+
+fn rotate_value(k: str, v: str, rot: i32, pair: *mut Text) -> str {
+    if k == "facing" { return rotate_dir(v, rot) }
+    if k == "axis" && (rot == st_rot.ROT_CW90 || rot == st_rot.ROT_CCW90) {
+        if v == "x" { return "z" }
+        if v == "z" { return "x" }
+        return v
+    }
+    if k == "rotation" { return rotate_sign(v, rot) }
+    if k == "shape" { return rotate_shape(v, rot) }
+    if k == "orientation" {
+        rotate_pair(v, rot, pair)
+        return text_str(pair)
+    }
+    return v
+}
+
+// Vanilla 1.20.1 blocks that have a direction but never override rotate(): a structure places them as its template says.
+fn never_turns(name: str) -> bool {
+    var at: usize = 0
+    if str_find(name, 58 as u8, 0) < name.n { at = str_find(name, 58 as u8, 0) + 1 }
+    let id: str = str_range(name, at, name.n)
+    return id == "bell" || id == "bee_nest" || id == "beehive" || id == "decorated_pot" || id == "fire" || id == "chorus_plant"
+}
+
+fn rotate_text(s: str, rot: i32, out: *mut Text) {
+    var p: Props = Props { name: "", k: [""; 12], v: [""; 12], n: 0 }
+    var q: Props = Props { name: "", k: [""; 12], v: [""; 12], n: 0 }
+    var pair: Text = Text { b: [0; 192], n: 0 }
+    props_parse(s, &p)
+    if never_turns(p.name) {
+        text_clear(out)
+        text_push(out, s)
+        return
+    }
+    q.name = p.name
+    var i: usize = 0
+    while i < p.n {
+        let side: str = rotate_dir(p.k[i], rot)
+        props_add(&q, side, rotate_value(p.k[i], p.v[i], rot, &pair))
+        i = i + 1
+    }
+    props_compose(&q, out)
+}

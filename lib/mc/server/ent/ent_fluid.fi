@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_fluid.fi -- how deep an entity stands in water and lava, and the current that carries it.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.fluid.fl_push
+import mc.server.fluid.fl_state
+import mc.server.sv_dim
+import mc.server.sv_state
+
+export { fluid_drift }
+
+const SHRINK: f64 = 0.001
+const WATER_PUSH: f64 = 0.014
+const LAVA_PUSH: f64 = 0.0023333333333333335
+const LAVA_PUSH_NETHER: f64 = 0.007
+const SHALLOW: f64 = 0.4
+const SLOW: f64 = 0.003
+const LEAST_PUSH: f64 = 0.0045
+
+struct Contact {
+    depth: f64,
+    push: [f64; 3],
+    cells: i32,
+}
+
+fn cell(v: f64) -> i32 { return math.floor(v) as i32 }
+
+fn touch(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32) -> Contact {
+    unsafe {
+        var c: Contact = Contact { depth: 0.0, push: [0.0; 3], cells: 0 }
+        let half: f64 = (*e).width / 2.0 - SHRINK
+        let floor_y: f64 = (*e).y + SHRINK
+        var y: i32 = cell(floor_y)
+        while (y as f64) < (*e).y + (*e).height - SHRINK {
+            var x: i32 = cell((*e).x - half)
+            while (x as f64) < (*e).x + half {
+                var z: i32 = cell((*e).z - half)
+                while (z as f64) < (*e).z + half {
+                    if fl_state.fl_kind(fl_state.fl_at(&(*srv).rs, x, y, z)) == kind { add_cell(srv, &c, x, y, z, floor_y) }
+                    z = z + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        return c
+    }
+}
+
+fn add_cell(srv: *mut sv_state.Server, c: *mut Contact, x: i32, y: i32, z: i32, floor_y: f64) {
+    unsafe {
+        let top: f64 = (y as f64) + fl_push.fluid_height(&(*srv).rs, x, y, z)
+        if top < floor_y { return }
+        (*c).depth = math.fmax(top - floor_y, (*c).depth)
+        let v: [f64; 3] = fl_push.fluid_flow(&(*srv).rs, x, y, z)
+        var scale: f64 = 1.0
+        if (*c).depth < SHALLOW { scale = (*c).depth }
+        (*c).push = [(*c).push[0] + v[0] * scale, (*c).push[1] + v[1] * scale, (*c).push[2] + v[2] * scale]
+        (*c).cells = (*c).cells + 1
+    }
+}
+
+fn drift(e: *mut ent_table.Entity, c: *mut Contact, strength: f64) {
+    unsafe {
+        if (*c).cells == 0 { return }
+        var v: [f64; 3] = fl_push.unit([(*c).push[0] / ((*c).cells as f64), (*c).push[1] / ((*c).cells as f64), (*c).push[2] / ((*c).cells as f64)])
+        if v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0 { return }
+        var s: f64 = strength
+        if math.fabs((*e).vx) < SLOW && math.fabs((*e).vz) < SLOW && s < LEAST_PUSH { s = LEAST_PUSH }
+        (*e).vx = (*e).vx + v[0] * s
+        (*e).vy = (*e).vy + v[1] * s
+        (*e).vz = (*e).vz + v[2] * s
+    }
+}
+
+// Sets water_depth and lava_depth and adds the current to the velocity.
+fn fluid_drift(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var water: Contact = touch(srv, e, fl_state.WATER)
+        var lava: Contact = touch(srv, e, fl_state.LAVA)
+        var lava_push: f64 = LAVA_PUSH
+        if (*srv).dim_kind == sv_dim.DIM_NETHER { lava_push = LAVA_PUSH_NETHER }
+        drift(e, &water, WATER_PUSH)
+        drift(e, &lava, lava_push)
+        (*e).water_depth = water.depth
+        (*e).lava_depth = lava.depth
+    }
+}

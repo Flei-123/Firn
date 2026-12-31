@@ -50,6 +50,9 @@ const FAKE_NOTIFICATION = (permission) => `
 async function page(browser, port, permission) {
     const ctx = await browser.newContext();
     const p = await ctx.newPage();
+    // WHY here: Playwright switches chooser interception on with the first listener, without waiting for it.
+    // A key press right behind a late subscription lets headless Chromium cancel the chooser itself.
+    p.on('filechooser', () => {});
     await p.addInitScript(FAKE_NOTIFICATION(permission));
     p.on('pageerror', (e) => console.log('page error: ' + e.message));
     await p.goto('http://127.0.0.1:' + port + '/?wasm=probe.wasm&w=400&h=300');

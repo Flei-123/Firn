@@ -53,7 +53,7 @@ for gr in "doDaylightCycle false" "doMobSpawning false" "doWeatherCycle false"; 
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 # r223: the script waits on the client's SIM time (`progress` lines: ticks, pos, ground, walked_mm), never on the wall clock -- under load (fps 4) a
 # fixed sleep walked nothing / acted before the join. The client ends when the script is done (QUIT_FILE); MCPLAY_RUN_S is only the safety net.

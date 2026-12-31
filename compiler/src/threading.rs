@@ -88,7 +88,7 @@ fn disturbs_memory(op: &Op) -> bool {
     // TEMPO 15: the vector stores, the second atomic, the inline assembler
     // and MMIO write memory too (the same gap `mem2reg::clobbers_memory` had).
     if let Op::Simd { kind, .. } = op {
-        return matches!(kind, crate::simd::SimdKind::Store | crate::simd::SimdKind::Store64);
+        return kind.stores();
     }
     matches!(
         op,

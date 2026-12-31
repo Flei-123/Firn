@@ -1,5 +1,5 @@
-mod liveness;
-mod normalize;
+pub(crate) mod liveness;
+pub(crate) mod normalize;
 mod rules;
 #[cfg(test)]
 mod rule_tests;

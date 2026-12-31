@@ -274,7 +274,7 @@ fetched in the panic arm.
 
 ## 24.12.2026: checked loops vectorise
 
-A loop with checked `+ -` on lanes or a checked sum becomes a vector loop (`vectorize_guard.rs`). The vector
+A loop with checked `+ -` on lanes or a checked sum becomes a vector loop (`vectorize/guard.rs`). The vector
 loop never panics. It proves that no iteration it covers would have panicked and leaves the rest to the
 scalar loop, which keeps every check, so the panic happens at the same place with the same message.
 
@@ -333,3 +333,38 @@ turns into a loop (`fib`). `jsonscan` now runs at the speed of release-fast; wha
 Comparison base: `rustc -O` uses SSE2 only on x86-64. What keeps the vector loops behind it: the checked
 lane addition costs an overflow test per block (`rustc -O` wraps), and `vecsub` `smear` reloads the `Vec`
 header every round because nothing proves that its stores miss the header.
+
+## 30.12.2026: against `rustc -O` with the same vector width
+
+`bench/rust_suite.sh` now builds both sides for SSE2 by default (`SIMD=avx2` for both wide). Before, Firn
+used its AVX2 loops against Rust's SSE2 ones, which flattered the vector pairs. Instructions, release-safe,
+37 pairs, `firnc` at `f984cdc25` against the changes of r1178:
+
+| | `rustc -O` | `rustc -O -C overflow-checks=on` |
+|---|---:|---:|
+| average | 1.058x -> 1.017x | 1.043x -> 0.998x |
+| worst | 2.07x -> 1.84x | 2.05x -> 1.82x |
+
+| pair | `rustc -O` | checked Rust |
+|---|---:|---:|
+| vecforeign | 2.07 -> 1.84 | 2.05 -> 1.82 |
+| vecsum | 1.66 -> 1.27 | 1.66 -> 1.27 |
+| vecsub | 1.51 -> 1.39 | 1.51 -> 1.39 |
+| fannkuch | 1.38 -> 1.38 | 1.31 -> 1.30 |
+| matmul | 1.37 -> 1.37 | 0.35 -> 0.35 |
+| bitmap | 1.29 -> 1.16 | 1.46 -> 1.30 |
+| nbody | 1.27 -> 1.12 | 1.27 -> 1.12 |
+| mandelbrot | 1.24 -> 1.17 | 1.24 -> 1.17 |
+
+What changed: four SSE2 vectors per pass for 64-bit lanes; `and` + compare with zero is one `test`; a
+compare that only steers branches is repeated per branch (`cmpclone.rs`); commutative operations compute
+into the loop variable; several `static` arrays behind one index are addressed as `[symbol + i*8]`; the
+frame pointer also goes with an odd number of pushes.
+
+What is left above 1.2x:
+
+- `vecforeign`, `vecsum`: the checked lane addition and the checked sum need 6 and 2 extra instructions per
+  two elements; `rustc -O` wraps.
+- `matmul`: two `jo` per element in a loop of five instructions.
+- `vecsub`: its scalar loop is not unrolled, because the trip count is only known at run time.
+- `fannkuch`: the swap loop runs 8 instructions per swap; LLVM unrolls it completely.

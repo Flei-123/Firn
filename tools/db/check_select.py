@@ -50,6 +50,13 @@ def make_db(path):
         c.execute("INSERT INTO t3 VALUES (?,?,?)", (random.choice([None, random.choice(words)]), random.choice([None, random.randint(0, 9)]), z))
     for i in range(1, 61):
         c.execute("INSERT INTO t4 VALUES (?,?,?)", (i * 3, random.choice(["g1", "g2", "g3", None]), random.choice([None, random.randint(1, 20)])))
+    # enough rows that the tree and its index have interior pages
+    c.executescript("""
+    CREATE TABLE t5(id INTEGER PRIMARY KEY, a INTEGER, t TEXT);
+    CREATE INDEX t5_a ON t5(a);
+    """)
+    for i in range(1, 6001):
+        c.execute("INSERT INTO t5 VALUES (?,?,?)", (i * 2, random.choice([None, random.randint(0, 700)]), "x" * random.randint(0, 60)))
     c.commit()
     c.close()
 
@@ -163,6 +170,37 @@ q("SELECT id FROM t1 WHERE (a > 40 OR a < -40) AND b IS NOT NULL ORDER BY id", T
 q("SELECT count(*), a IS NULL FROM t1 GROUP BY a IS NULL")
 q("SELECT lower(b) l, count(*) FROM t1 GROUP BY lower(b) ORDER BY l", True)
 q("SELECT 5 % 3, -7 / 2, 7.5 / 2, 2 * 3.5")
+
+# ORDER BY served by the scan: every LIMIT query here can stream from the rowid or an
+# index; both directions, ties, NULLs, bounds and offsets
+for direction in ("ASC", "DESC"):
+    for col in ("id", "a", "b"):
+        q(f"SELECT id, a, b FROM t1 ORDER BY {col} {direction} LIMIT 30", True)
+        q(f"SELECT id FROM t1 ORDER BY {col} {direction} LIMIT 9 OFFSET 40", True)
+        q(f"SELECT {col} FROM t1 ORDER BY {col} {direction} LIMIT 500", True)
+    q(f"SELECT id, a FROM t1 ORDER BY a {direction}, id {direction} LIMIT 25", True)
+    q(f"SELECT id, a FROM t1 WHERE a = 3 ORDER BY id {direction} LIMIT 10", True)
+    q(f"SELECT id, a FROM t1 WHERE a = 3 ORDER BY a, id {direction}", True)
+    for where in ("a > 3", "a >= 3", "a < 3", "a <= 3", "a > -10 AND a < 4", "a BETWEEN 0 AND 5", "a > 1000", "a < -1000"):
+        q(f"SELECT id, a, c FROM t1 WHERE {where} ORDER BY a {direction} LIMIT 40", True)
+    for where in ("id > 100", "id >= 100 AND id < 120", "id <= 5", "id > 9223372036854775807", "id < 0", "id = 7"):
+        q(f"SELECT id, a FROM t1 WHERE {where} ORDER BY id {direction} LIMIT 12", True)
+    q(f"SELECT x, y, z FROM t3 ORDER BY x {direction}, y {direction} LIMIT 60", True)
+    q(f"SELECT y, z FROM t3 WHERE x = 'alpha' ORDER BY y {direction} LIMIT 60", True)
+    q(f"SELECT z FROM t3 ORDER BY z {direction} LIMIT 20", True)
+    q(f"SELECT k, v FROM t4 ORDER BY k {direction} LIMIT 1000", True)
+    q(f"SELECT id, a FROM t5 ORDER BY a {direction} LIMIT 2000 OFFSET 1500", True)
+    q(f"SELECT id, a FROM t5 ORDER BY id {direction} LIMIT 700 OFFSET 2900", True)
+    q(f"SELECT id, a FROM t5 WHERE a BETWEEN 100 AND 400 ORDER BY a {direction} LIMIT 3000", True)
+    q(f"SELECT id, a FROM t5 WHERE a = 77 ORDER BY id {direction}", True)
+    q(f"SELECT id FROM t5 WHERE id > 3001 AND id <= 9000 ORDER BY id {direction}", True)
+q("SELECT id, a FROM t1 ORDER BY a NULLS LAST, id LIMIT 30", True)
+q("SELECT id, a FROM t1 ORDER BY a DESC NULLS FIRST, id LIMIT 30", True)
+q("SELECT x, y, z FROM t3 ORDER BY x, y DESC, z LIMIT 40", True)
+q("SELECT id, b FROM t1 ORDER BY b COLLATE NOCASE, id LIMIT 30", True)
+q("SELECT id, a FROM t1 ORDER BY a LIMIT 0", True)
+q("SELECT id, a FROM t1 ORDER BY a LIMIT -1 OFFSET 230", True)
+q("SELECT count(*) FROM (SELECT a, id FROM t1 ORDER BY a, id LIMIT 100)")
 
 with tempfile.TemporaryDirectory() as d:
     path = os.path.join(d, "s.db")

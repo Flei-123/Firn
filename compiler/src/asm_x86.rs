@@ -1166,7 +1166,7 @@ fn is_symbolish(s: &str) -> bool {
     }
     // a size word introduces an address
     let low = s.to_ascii_lowercase();
-    for w in ["byte ptr", "word ptr", "dword ptr", "qword ptr", "xmmword ptr"] {
+    for w in ["byte ptr", "word ptr", "dword ptr", "qword ptr", "xmmword ptr", "ymmword ptr"] {
         if low.starts_with(w) {
             return false;
         }
@@ -1342,6 +1342,7 @@ fn hint_width(o: &str) -> Option<u16> {
         ("dword ptr", 32),
         ("qword ptr", 64),
         ("xmmword ptr", 128),
+        ("ymmword ptr", 256),
     ] {
         if low.starts_with(w) {
             return Some(bits);
@@ -1407,6 +1408,7 @@ fn parse_operand(
         ("dword ptr", 32),
         ("qword ptr", 64),
         ("xmmword ptr", 128),
+        ("ymmword ptr", 256),
     ] {
         if low.starts_with(w) {
             bits = b;
@@ -1669,6 +1671,7 @@ fn sse_table(m: &str) -> Option<(u8, u8, u8, SseForm)> {
         "rcpps" => (0x00, 0, 0x53, Rm),
         "rsqrtps" => (0x00, 0, 0x52, Rm),
         "movmskps" => (0x00, 0, 0x50, Rm),
+        "movmskpd" => (0x66, 0, 0x50, Rm),
         "pmovmskb" => (0x66, 0, 0xD7, Rm),
         "punpcklwd" => (0x66, 0, 0x61, Rm),
         "punpckhwd" => (0x66, 0, 0x69, Rm),
@@ -2001,6 +2004,7 @@ mod tests {
             ("shufps xmm1, xmm2, 0x1b", "0f c6 ca 1b"),
             ("movmskps eax, xmm3", "0f 50 c3"),
             ("movmskps eax, xmm9", "41 0f 50 c1"),
+            ("movmskpd eax, xmm9", "66 41 0f 50 c1"),
             ("pmovmskb eax, xmm3", "66 0f d7 c3"),
             ("pmovmskb ecx, xmm1", "66 0f d7 c9"),
             ("punpcklwd xmm1, xmm2", "66 0f 61 ca"),

@@ -327,6 +327,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "the load of `a[i] += b[i]` moves next to its addition, which becomes `add [mem], reg` (FIRN_NO_LOADSINK=1 switches it off); late pass on x86-64",
     },
     PassInfo {
+        name: "cmpclone",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "a comparison that only steers branches is repeated in front of each branch instead of kept as a boolean (FIRN_NO_CMPCLONE=1 switches it off); late pass on x86-64",
+    },
+    PassInfo {
         name: "wrapbr",
         scope: Scope::Func,
         debug_preserving: false,
@@ -549,6 +555,26 @@ impl PassClock {
 /// `only` (an index listed twice runs twice, like the serial loops did).
 /// Several threads when `parfn` allows it (r948); the result is the same as
 /// the serial loop. Pass timings (`FIRN_PASS_TIMINGS`) force the serial path.
+/// A closure handed through several layers is a known record only once all of them are
+/// embedded: call it directly then, and embed the body like any other leaf.
+fn call_inlined_closures(m: &mut Module, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) {
+    let t = std::time::Instant::now();
+    let mut changed = crate::closure_spec::devirtualize(m);
+    if changed.is_empty() {
+        return;
+    }
+    let (inlined, more) = crate::inline::inline_module_again(m);
+    st.inlined += inlined;
+    clk.add("closure-spec", t);
+    changed.extend(more);
+    changed.sort();
+    changed.dedup();
+    for &ci in &changed {
+        phi_check(&m.funcs[ci], "devirtualize");
+    }
+    optimize_batch(&mut m.funcs, Some(&changed), st, cfg, clk);
+}
+
 fn optimize_batch(funcs: &mut [Func], only: Option<&[usize]>, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) {
     if clk.on || crate::parfn::threads() <= 1 {
         match only {
@@ -740,6 +766,9 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
                 phi_check(&m.funcs[ci], "inline_once");
             }
             optimize_batch(&mut m.funcs, Some(&changed), &mut st, cfg, &mut clk);
+        }
+        if cfg.runs("closure-spec") {
+            call_inlined_closures(m, &mut st, cfg, &mut clk);
         }
     }
     stage.mark("inline once + batch");
@@ -1121,7 +1150,8 @@ fn optimize_func_inner(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &m
         if cfg.runs("thread-bool") && fx.due(7) {
             let clock = std::time::Instant::now();
             let t = crate::threading::thread_bool_cells(f)
-                + crate::threading::thread_bool_phis(f);
+                + crate::threading::thread_bool_phis(f)
+                + crate::jumpthread::run(f);
             st.threaded += t;
             clk.add2("thread-bool", clock, t > 0);
             fx.note(7, t > 0);
@@ -1250,6 +1280,7 @@ fn tyk(t: FTy) -> u8 {
         FTy::Ptr => 10,
         FTy::Void => 11,
         FTy::V128 => 14,
+        FTy::V256 => 15,
     }
 }
 

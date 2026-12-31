@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
-# tools/mc/server/rs_run.sh [stage1|stage2] -- redstone vs vanilla 1.20.1: creative bot builds circuits and operates them; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block.
+# tools/mc/server/rs_run.sh [stage1|stage2|fluid|place|support] -- block behaviour vs vanilla 1.20.1: creative bot builds circuits or pours fluids; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block; fluid: water and lava (spread, slopes, sources, waterlogging, hardening, draining); place: every block item set in several situations, final states compared (PLACE_FILTER=<item regex> narrows it).; support: the support of every block is taken away, states and drops compared.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
 STAGE=${1:-stage1}
-case "$STAGE" in stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;; *) echo "usage: rs_run.sh [stage1|stage2]"; exit 2 ;; esac
+case "$STAGE" in stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;;
+fluid) BOT=bot_fluid.cjs; CHECK=check_fluid.cjs ;; place|support) BOT=bot_place.cjs; CHECK=check_place.cjs ;;
+*) echo "usage: rs_run.sh [stage1|stage2|fluid|place|support]"; exit 2 ;; esac
+# The long stage walks far and must not be disturbed by random ticks.
+VIEW=8; SIM=4; TICKS=3000; BOT_ARGS=""; RULES=""; FIRN_ARGS=""; RULES_BOT=RuleBot
+case "$STAGE" in place|support)
+  VIEW=10; SIM=10; TICKS=48000; BOT_ARGS=${PLACE_FILTER:-}; FIRN_ARGS="--ops $RULES_BOT:4"
+  # Console commands for BOTH servers. The daylight detector reads the sun, so it stands still at noon.
+  RULES="gamerule randomTickSpeed 0|gamerule doTileDrops false|gamerule doWeatherCycle false|gamerule doDaylightCycle false|time set noon" ;;
+esac
+if [ "$STAGE" = support ]; then export PLACE_CASES="$TOOLS/support_cases.cjs"; RULES=${RULES/gamerule doTileDrops false|/}; fi
 W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
@@ -21,8 +31,9 @@ cat > "$W/vanilla/server.properties" <<PROPS
 online-mode=false
 server-port=$VPORT
 level-type=flat
-view-distance=8
-simulation-distance=4
+view-distance=$VIEW
+allow-flight=true
+simulation-distance=$SIM
 spawn-protection=0
 enforce-secure-profile=false
 spawn-monsters=false
@@ -39,16 +50,25 @@ VPID=$!
 $FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
 for i in $(seq 1 120); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
-"$W/mcsrv" --port "$FPORT" --mode 1 --ticks 3000 > "$W/f.out" 2>&1 &
+sleep 2
+# apply_rules <fd of a server console>
+apply_rules() { local IFS='|' rule; for rule in $RULES; do echo "$rule" >&"$1"; done; }
+apply_rules 3
+node "$TOOLS/$BOT" 127.0.0.1 "$VPORT" $BOT_ARGS > "$W/vanilla.json" 2>"$W/vbot.err"
+# Started only now: its tick budget must not run out while the vanilla bot works.
+"$W/mcsrv" --port "$FPORT" --mode 1 --ticks "$TICKS" ${FIRN_ARGS} > "$W/f.out" 2>&1 &
 FPID=$!
 sleep 2
-node "$TOOLS/$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
-node "$TOOLS/$BOT" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
+# The Firn server takes the same rules from an operator that only sets them and leaves again.
+if [ -n "$RULES" ]; then
+  echo "$RULES" | tr '|' '\n' > "$W/rules.txt"
+  node "$TOOLS/cmd_bot.cjs" 127.0.0.1 "$FPORT" "$RULES_BOT" "$W/rules.txt" "$W/rules.json" 2>"$W/rbot.err" || { echo "  FAIL  set the rules on Firn"; head -5 "$W/rbot.err"; exit 1; }
+fi
+node "$TOOLS/$BOT" 127.0.0.1 "$FPORT" $BOT_ARGS > "$W/firn.json" 2>"$W/fbot.err"
 echo "vanilla:"; node "$TOOLS/$CHECK" "$W/vanilla.json" || ERR=1
 echo "firn vs vanilla:"; node "$TOOLS/$CHECK" "$W/firn.json" "$W/vanilla.json" || ERR=1
 echo "negative control (wrong expectation must fail):"
 if node "$TOOLS/$CHECK" "$W/firn.json" - wrong >/dev/null; then echo "  FAIL  wrong expectation not detected"; ERR=1; else echo "  ok    wrong expectation detected"; fi
-echo stop >&3
-wait $VPID 2>/dev/null
-[ -n "${RS_KEEP:-}" ] && mkdir -p "$RS_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/f.out "$RS_KEEP"/ 2>/dev/null
+# Both worlds are thrown away, so the servers are killed by the cleanup instead of saving them.
+[ -n "${RS_KEEP:-}" ] && mkdir -p "$RS_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/f.out "$W"/vanilla/server.out "$RS_KEEP"/ 2>/dev/null
 exit $ERR

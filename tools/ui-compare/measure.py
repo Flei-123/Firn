@@ -47,6 +47,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 HERE = os.environ.get("UIVGL_DIR", SCRIPTS)  # data/shots/results/apps root
@@ -66,17 +68,8 @@ def stats(vals, nd=2):
 # ---------------------------------------------------------------- Xvfb
 class Xvfb:
     def __init__(self):
-        r, w = os.pipe()
-        self.p = subprocess.Popen(
-            ["Xvfb", "-displayfd", str(w), "-screen", "0", "%dx%dx24" % (W, H), "-nolisten", "tcp", "-ac"],
-            pass_fds=(w,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        os.close(w)
-        buf = b""
-        t0 = time.time()
-        while not buf.endswith(b"\n") and time.time() - t0 < 10:
-            buf += os.read(r, 32)
-        os.close(r)
-        self.display = ":" + buf.decode().strip()
+        self.p, number = xserver.start(W, H, options=("-ac",), start_new_session=True)
+        self.display = ":%d" % number
 
     def close(self):
         try:

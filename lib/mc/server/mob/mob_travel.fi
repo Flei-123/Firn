@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mob_travel.fi -- one tick of movement of a living entity from its input (vanilla 1.20.1 LivingEntity.aiStep and travel).
+
+import std.math
+import mc.mc_bdata
+import mc.mc_registry
+import mc.server.ent.ent_fluid
+import mc.server.ent.ent_move
+import mc.server.ent.ent_physics
+import mc.server.ent.ent_table
+import mc.server.ent.ent_world
+import mc.server.mob.mob_blocks
+import mc.server.mob.mob_math
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { travel_step, settle_velocity, jump_step, in_water, in_lava, block_feet_class, box_is_free }
+
+// The float constants of vanilla, widened the way Java widens them.
+const GRAVITY: f64 = 0.08
+const DRAG_Y: f32 = 0.98f
+const AIR_FRICTION: f32 = 0.91f
+const INPUT_DAMP: f32 = 0.98f
+// 0.21600002F / friction^3 turns block friction into ground acceleration.
+const GROUND_ACCEL: f32 = 0.21600002f
+const FLYING_SPEED: f32 = 0.02f
+const WATER_SLOWDOWN: f32 = 0.8f
+const WATER_ACCEL: f32 = 0.02f
+const JUMP_POWER: f32 = 0.42f
+const SWIM_UP: f64 = 0.03999999910593033
+const CLIMB_UP: f64 = 0.2
+const CLIMB_LIMIT: f64 = 0.15000000596046448
+const LEAVE_WATER_PUSH: f64 = 0.30000001192092896
+const LEAVE_WATER_LIFT: f64 = 0.6000000238418579
+const STILL: f64 = 0.003
+const SHALLOW_EYE: f64 = 0.4
+const JUMP_PAUSE: i32 = 10
+
+fn mob_of(e: *mut ent_table.Entity) -> *mut mob_rec.Mob { return mob_rec.mob_of(e) }
+
+fn in_water(e: *mut ent_table.Entity) -> bool { unsafe { return (*e).water_depth > 0.0 } }
+
+fn in_lava(e: *mut ent_table.Entity) -> bool { unsafe { return (*e).lava_depth > 0.0 } }
+
+fn state_at(srv: *mut sv_state.Server, x: f64, y: f64, z: f64) -> i32 {
+    return sv_blocks.block_get(srv, math.floor(x) as i32, math.floor(y) as i32, math.floor(z) as i32)
+}
+
+fn block_of(srv: *mut sv_state.Server, state: i32) -> i32 {
+    unsafe {
+        if state < 0 { return 0 - 1 }
+        return mc_registry.reg_block_of_state(&(*srv).rs.reg, state)
+    }
+}
+
+// Class bits of the block the entity's feet are in.
+fn block_feet_class(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> u32 {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        return mob_blocks.class_of(&(*w).classes, block_of(srv, state_at(srv, (*e).x, (*e).y, (*e).z)))
+    }
+}
+
+fn climbing(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    return (block_feet_class(srv, e) & mob_blocks.CL_CLIMBABLE) != 0 as u32
+}
+
+// Speed or jump factor of the block at the feet, falling back to the one stood on (soul sand, honey).
+fn factor(srv: *mut sv_state.Server, e: *mut ent_table.Entity, jump: bool) -> f64 {
+    unsafe {
+        let facts: *mut mc_bdata.BlockData = &(*srv).rs.facts
+        var state: i32 = state_at(srv, (*e).x, (*e).y, (*e).z)
+        var f: f64 = 1.0
+        var i: i32 = 0
+        while i < 2 && f == 1.0 {
+            let b: i32 = block_of(srv, state)
+            if b >= 0 {
+                if jump { f = mc_bdata.bd_jump(facts, b) } else { f = mc_bdata.bd_speed(facts, b) }
+            }
+            state = ent_physics.block_below(srv, e)
+            i = i + 1
+        }
+        return f
+    }
+}
+
+// Velocity below the threshold stops; vanilla does this before the AI runs.
+fn settle_velocity(e: *mut ent_table.Entity) {
+    unsafe {
+        if math.fabs((*e).vx) < STILL { (*e).vx = 0.0 }
+        if math.fabs((*e).vy) < STILL { (*e).vy = 0.0 }
+        if math.fabs((*e).vz) < STILL { (*e).vz = 0.0 }
+    }
+}
+
+fn jump_from_ground(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        (*e).vy = (JUMP_POWER * (factor(srv, e, true) as f32)) as f64
+        (*e).impulse = true
+    }
+}
+
+// The jump the controls asked for: off the ground, or a swim stroke in a fluid.
+fn jump_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, eye: f64) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_of(e)
+        if (*m).jump_delay > 0 { (*m).jump_delay = (*m).jump_delay - 1 }
+        if !(*m).jumping {
+            (*m).jump_delay = 0
+            return
+        }
+        var depth: f64 = (*e).water_depth
+        if in_lava(e) { depth = (*e).lava_depth }
+        var threshold: f64 = SHALLOW_EYE
+        if eye < SHALLOW_EYE { threshold = 0.0 }
+        let deep: bool = !(*e).on_ground || depth > threshold
+        if (in_water(e) || in_lava(e)) && depth > 0.0 && deep {
+            (*e).vy = (*e).vy + SWIM_UP
+        } else if (*e).on_ground && (*m).jump_delay == 0 {
+            jump_from_ground(srv, e)
+            (*m).jump_delay = JUMP_PAUSE
+        }
+    }
+}
+
+// vanilla Entity.moveRelative: the input, turned by the yaw, added to the velocity.
+fn move_relative(e: *mut ent_table.Entity, speed: f32, xx: f64, zz: f64) {
+    unsafe {
+        let sq: f64 = xx * xx + zz * zz
+        if sq < 0.0000001 { return }
+        var x: f64 = xx
+        var z: f64 = zz
+        if sq > 1.0 {
+            let len: f64 = math.sqrt(sq)
+            x = x / len
+            z = z / len
+        }
+        x = x * (speed as f64)
+        z = z * (speed as f64)
+        let sin: f64 = mob_math.msin((*e).yaw)
+        let cos: f64 = mob_math.mcos((*e).yaw)
+        (*e).vx = (*e).vx + x * cos - z * sin
+        (*e).vz = (*e).vz + z * cos + x * sin
+    }
+}
+
+// Moves and keeps what the next tick needs: wall contact and fall distance. Returns the fall that ended.
+fn move_body(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64) -> f32 {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_of(e)
+        let before: f64 = (*e).y
+        let moved: ent_move.Motion = ent_physics.entity_move(srv, e, step)
+        (*m).horizontal_collision = moved.blocked
+        let dy: f64 = (*e).y - before
+        var landed: f32 = 0.0f
+        if (*e).on_ground {
+            landed = (*m).fall_distance
+            (*m).fall_distance = 0.0f
+        } else if dy < 0.0 {
+            (*m).fall_distance = (*m).fall_distance - (dy as f32)
+        }
+        let f: f64 = factor(srv, e, false)
+        (*e).vx = (*e).vx * f
+        (*e).vz = (*e).vz * f
+        return landed
+    }
+}
+
+fn box_is_free(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: [f64; 3]) -> bool {
+    var w: ent_move.MoveWorld = ent_world.world_for_entities(srv)
+    return ent_move.box_free(&w, ent_move.aabb_shift(ent_physics.entity_box(e), d))
+}
+
+// Swimming against a bank lifts the mob out of the fluid.
+fn leave_fluid(srv: *mut sv_state.Server, e: *mut ent_table.Entity, start_y: f64) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_of(e)
+        if !(*m).horizontal_collision { return }
+        let lift: f64 = (*e).vy + LEAVE_WATER_LIFT - (*e).y + start_y
+        if box_is_free(srv, e, [(*e).vx, lift, (*e).vz]) { (*e).vy = LEAVE_WATER_PUSH }
+    }
+}
+
+// Gravity in a fluid is a sixteenth, and settles at a slow sink.
+fn fluid_fall(e: *mut ent_table.Entity, falling: bool, gravity: f64) {
+    unsafe {
+        if gravity == 0.0 { return }
+        let sink: f64 = (*e).vy - gravity / 16.0
+        if falling && math.fabs((*e).vy - 0.005) >= STILL && math.fabs(sink) < STILL {
+            (*e).vy = 0.0 - STILL
+        } else {
+            (*e).vy = sink
+        }
+    }
+}
+
+fn travel_water(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64, gravity: f64, xx: f64, zz: f64) -> f32 {
+    unsafe {
+        let start: f64 = (*e).y
+        let falling: bool = (*e).vy <= 0.0
+        move_relative(e, WATER_ACCEL, xx, zz)
+        let landed: f32 = move_body(srv, e, step)
+        if (*mob_of(e)).horizontal_collision && climbing(srv, e) { (*e).vy = CLIMB_UP }
+        (*e).vx = (*e).vx * (WATER_SLOWDOWN as f64)
+        (*e).vy = (*e).vy * (WATER_SLOWDOWN as f64)
+        (*e).vz = (*e).vz * (WATER_SLOWDOWN as f64)
+        fluid_fall(e, falling, gravity)
+        leave_fluid(srv, e, start)
+        return landed
+    }
+}
+
+fn travel_lava(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64, gravity: f64, eye: f64, xx: f64, zz: f64) -> f32 {
+    unsafe {
+        let start: f64 = (*e).y
+        let falling: bool = (*e).vy <= 0.0
+        move_relative(e, WATER_ACCEL, xx, zz)
+        let landed: f32 = move_body(srv, e, step)
+        var threshold: f64 = SHALLOW_EYE
+        if eye < SHALLOW_EYE { threshold = 0.0 }
+        if (*e).lava_depth <= threshold {
+            (*e).vx = (*e).vx * 0.5
+            (*e).vy = (*e).vy * (WATER_SLOWDOWN as f64)
+            (*e).vz = (*e).vz * 0.5
+            fluid_fall(e, falling, gravity)
+        } else {
+            (*e).vx = (*e).vx * 0.5
+            (*e).vy = (*e).vy * 0.5
+            (*e).vz = (*e).vz * 0.5
+        }
+        (*e).vy = (*e).vy - gravity / 4.0
+        leave_fluid(srv, e, start)
+        (*mob_of(e)).fall_distance = (*mob_of(e)).fall_distance * 0.5f
+        return landed
+    }
+}
+
+fn clamp_climb(v: f64) -> f64 { return math.fmax(math.fmin(v, CLIMB_LIMIT), 0.0 - CLIMB_LIMIT) }
+
+fn travel_ground(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64, gravity: f64, xx: f64, zz: f64) -> f32 {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_of(e)
+        let friction: f32 = ent_physics.ground_friction(srv, e) as f32
+        var drag: f32 = AIR_FRICTION
+        var accel: f32 = FLYING_SPEED
+        if (*e).on_ground {
+            drag = friction * AIR_FRICTION
+            accel = (*m).speed * (GROUND_ACCEL / (friction * friction * friction))
+        }
+        move_relative(e, accel, xx, zz)
+        if climbing(srv, e) {
+            (*m).fall_distance = 0.0f
+            (*e).vx = clamp_climb((*e).vx)
+            (*e).vz = clamp_climb((*e).vz)
+            (*e).vy = math.fmax((*e).vy, 0.0 - CLIMB_LIMIT)
+        }
+        let landed: f32 = move_body(srv, e, step)
+        if ((*m).horizontal_collision || (*m).jumping) && climbing(srv, e) { (*e).vy = CLIMB_UP }
+        (*e).vx = (*e).vx * (drag as f64)
+        (*e).vy = ((*e).vy - gravity) * (DRAG_Y as f64)
+        (*e).vz = (*e).vz * (drag as f64)
+        return landed
+    }
+}
+
+// One movement tick from the input in the record. Returns the distance of a fall that ended in this tick.
+fn travel_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, sp: *mut mob_species.Species, eye: f64) -> f32 {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_of(e)
+        (*m).xxa = (*m).xxa * INPUT_DAMP
+        (*m).zza = (*m).zza * INPUT_DAMP
+        let xx: f64 = (*m).xxa as f64
+        let zz: f64 = (*m).zza as f64
+        var gravity: f64 = GRAVITY
+        if ((*sp).flags & mob_species.SP_NO_GRAVITY) != 0 as u32 { gravity = 0.0 }
+        if in_water(e) {
+            (*m).fall_distance = 0.0f
+            return travel_water(srv, e, (*sp).step, gravity, xx, zz)
+        }
+        if in_lava(e) { return travel_lava(srv, e, (*sp).step, gravity, eye, xx, zz) }
+        return travel_ground(srv, e, (*sp).step, gravity, xx, zz)
+    }
+}

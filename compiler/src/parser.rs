@@ -131,7 +131,7 @@ fn starts_stmt(k: &TokKind) -> bool {
 /// **ROUND 68** — the tokens that carry an expression over a line break.
 /// Every one of them is INFIX ONLY: no statement of the language may begin
 /// with it, so the reading is unambiguous. See `Parser::cont`.
-fn continues_line(k: &TokKind) -> bool {
+pub(crate) fn continues_line(k: &TokKind) -> bool {
     matches!(
         k,
         TokKind::Plus
@@ -2601,7 +2601,7 @@ compute it",
         // from `#[link_name(c_symbol)]` if present, otherwise the bare
         // Firn name (no `_F0.` mangling — `modules::symbol`).
         if is_extern {
-            if !contracts.is_empty() {
+            if crate::contracts::parse::has_contract(&contracts) {
                 self.error_here("'extern fn' cannot carry 'requires' or 'ensures'".to_string());
             }
             if self.at(&TokKind::LBrace) {
@@ -2621,7 +2621,9 @@ compute it",
             self.recovering = false;
             let link_name = attrs.iter().find(|a| a.name == "link_name")
                 .and_then(|a| a.args.first().cloned());
-            let body = Block { stmts: Vec::new(), span: start, end: start };
+            let mut body = Block { stmts: Vec::new(), span: start, end: start };
+            // `assumes` of a foreign function; `effects::prepare` takes it off again.
+            crate::contracts::parse::attach(contracts, &mut body);
             prog.funcs.push(FnDecl {
                 name,
                 params,

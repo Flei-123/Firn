@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_stack.fi -- blocks that take more of themselves into the same cell: slabs, candles, pickles, eggs,
+// petals and snow layers.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.bk_support
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_watch
+
+export { stack_bind }
+
+const MAX_PIECES: i32 = 4
+const MAX_LAYERS: i32 = 8
+
+fn same_item(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> bool {
+    unsafe { return bk_query.block_of(rs, state) == (*c).item_block }
+}
+
+// The state already in the cell when it is the block being placed, -1 otherwise.
+fn present(rs: *mut rs_core.Rs, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let cur: i32 = bk_query.state_at(rs, (*c).x, (*c).y, (*c).z)
+        if cur > 0 && same_item(rs, cur, c) { return cur }
+        return 0 - 1
+    }
+}
+
+fn place_slab(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    let old: i32 = present(rs, c)
+    if old >= 0 { return bk_query.with_flag(rs, bk_query.with_text(rs, old, "type", "double"), "waterlogged", false) }
+    unsafe {
+        let top: bool = (*c).face == rs_dir.DOWN || ((*c).face != rs_dir.UP && (*c).hit_y > 0.5)
+        if top { return bk_query.with_text(rs, state, "type", "top") }
+        return bk_query.with_text(rs, state, "type", "bottom")
+    }
+}
+
+fn replace_slab(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    if bk_query.prop_is(rs, state, "type", "double") || !same_item(rs, state, c) { return rs_core.REPLACE_NO }
+    unsafe {
+        if !(*c).replacing { return rs_core.REPLACE_YES }
+        let upper: bool = (*c).hit_y > 0.5
+        let side: bool = rs_dir.dir_horizontal((*c).face)
+        var fills: bool = (*c).face == rs_dir.DOWN || (!upper && side)
+        if bk_query.prop_is(rs, state, "type", "bottom") { fills = (*c).face == rs_dir.UP || (upper && side) }
+        if fills { return rs_core.REPLACE_YES }
+        return rs_core.REPLACE_NO
+    }
+}
+
+fn more_of(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx, prop: str) -> i32 {
+    unsafe {
+        if !(*c).sneaking && same_item(rs, state, c) && bk_query.int_of(rs, state, prop) < MAX_PIECES { return rs_core.REPLACE_YES }
+    }
+    return rs_core.REPLACE_DEFAULT
+}
+
+fn add_one(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx, prop: str) -> i32 {
+    let old: i32 = present(rs, c)
+    if old < 0 { return state }
+    var n: i32 = bk_query.int_of(rs, old, prop) + 1
+    if n > MAX_PIECES { n = MAX_PIECES }
+    return bk_query.with_int(rs, old, prop, n)
+}
+
+fn place_candle(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return add_one(rs, state, c, "candles") }
+fn replace_candle(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return more_of(rs, state, c, "candles") }
+fn place_pickle(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return add_one(rs, state, c, "pickles") }
+fn replace_pickle(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return more_of(rs, state, c, "pickles") }
+fn place_egg(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return add_one(rs, state, c, "eggs") }
+fn replace_egg(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return more_of(rs, state, c, "eggs") }
+fn replace_petals(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return more_of(rs, state, c, "flower_amount") }
+
+fn place_petals(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    if present(rs, c) >= 0 { return add_one(rs, state, c, "flower_amount") }
+    return bk_query.with_dir(rs, state, "facing", rs_dir.dir_opposite(pl_ctx.ctx_horizontal(c)))
+}
+
+fn place_snow(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    let old: i32 = present(rs, c)
+    if old < 0 { return state }
+    var n: i32 = bk_query.int_of(rs, old, "layers") + 1
+    if n > MAX_LAYERS { n = MAX_LAYERS }
+    return bk_query.with_int(rs, old, "layers", n)
+}
+
+fn replace_snow(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    let layers: i32 = bk_query.int_of(rs, state, "layers")
+    if !same_item(rs, state, c) || layers >= MAX_LAYERS {
+        if layers == 1 { return rs_core.REPLACE_YES }
+        return rs_core.REPLACE_NO
+    }
+    unsafe { if (*c).replacing && (*c).face != rs_dir.UP { return rs_core.REPLACE_NO } }
+    return rs_core.REPLACE_YES
+}
+
+fn snow_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, x, y - 1, z)
+    if bk_query.tagged(rs, n, mc_bfamily.TAG_SNOW_LAYER_CANNOT_SURVIVE_ON) { return false }
+    if bk_query.tagged(rs, n, mc_bfamily.TAG_SNOW_LAYER_CAN_SURVIVE_ON) { return true }
+    if bk_query.face_full(rs, n, rs_dir.UP) { return true }
+    return bk_query.family(rs, n) == mc_bfamily.FAM_SNOW_LAYER && bk_query.int_of(rs, n, "layers") == MAX_LAYERS
+}
+
+fn register(rs: *mut rs_core.Rs, family: i32, place: fn(*mut rs_core.Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    replace: fn(*mut rs_core.Rs, i32, *mut pl_ctx.PlaceCtx) -> i32, survives: fn(*mut rs_core.Rs, i32, i32, i32, i32) -> bool,
+    watch: fn(*mut rs_core.Rs, i32) -> i32) {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.place_state = place
+    c.replaceable = replace
+    c.survives = survives
+    c.watch = watch
+    rs_core.rs_register_family(rs, family, c)
+}
+
+// Slabs, candles and turtle eggs stay where they are when the block below goes.
+fn never(rs: *mut rs_core.Rs, state: i32) -> i32 { return 0 }
+
+fn anywhere(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool { return true }
+
+fn stack_bind(rs: *mut rs_core.Rs) {
+    register(rs, mc_bfamily.FAM_SLAB, place_slab, replace_slab, anywhere, never)
+    register(rs, mc_bfamily.FAM_CANDLE, place_candle, replace_candle, bk_support.on_center, never)
+    register(rs, mc_bfamily.FAM_SEA_PICKLE, place_pickle, replace_pickle, pickle_held, rs_watch.watch_any)
+    register(rs, mc_bfamily.FAM_TURTLE_EGG, place_egg, replace_egg, anywhere, never)
+    register(rs, mc_bfamily.FAM_PINK_PETALS, place_petals, replace_petals, petals_held, rs_watch.watch_any)
+    register(rs, mc_bfamily.FAM_SNOW_LAYER, place_snow, replace_snow, snow_held, rs_watch.watch_any)
+}
+
+fn pickle_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, x, y - 1, z)
+    return bk_query.face_has_top(rs, n) || bk_query.sturdy(rs, n, rs_dir.UP)
+}
+
+fn petals_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, x, y - 1, z)
+    return bk_query.tagged(rs, n, mc_bfamily.TAG_DIRT) || bk_query.family(rs, n) == mc_bfamily.FAM_FARM
+}

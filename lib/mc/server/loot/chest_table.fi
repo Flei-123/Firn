@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/loot/chest_table.fi -- rolls a chest loot table of the data directory the way vanilla 1.20.1 does: the same
+// random draws in the same order, so a seeded chest holds what vanilla's holds.
+
+import std.math
+import mc.mc_registry
+import mc.gen.mg_random
+import mc.gen.structure.st_json
+import mc.server.item.stack
+import mc.server.inv.sv_inv
+import mc.server.sv_state
+
+export { Haul, haul_empty, roll_table, MAX_STACKS }
+
+const MAX_STACKS: usize = 64
+
+struct Haul {
+    stacks: [stack.Stack; 64],
+    n: usize,
+}
+
+struct Roll {
+    srv: *mut sv_state.Server,
+    doc: st_json.Doc,
+    rng: *mut mg_random.Rng,
+    haul: *mut Haul,
+}
+
+fn haul_empty() -> Haul { return Haul { stacks: [stack.none(); 64], n: 0 } }
+
+// Vanilla Mth.nextInt: no draw when there is nothing to choose.
+fn between(r: *mut Roll, lo: i32, hi: i32) -> i32 {
+    unsafe {
+        if lo >= hi { return lo }
+        return mg_random.rng_next_int_bound((*r).rng, hi - lo + 1) + lo
+    }
+}
+
+// A number provider as getInt: a constant, or a uniform range.
+fn number(r: *mut Roll, node: u32, key: str) -> i32 {
+    unsafe {
+        let at: u32 = st_json.field(&(*r).doc, node, key)
+        if at == st_json.NONE { return 0 }
+        if st_json.field(&(*r).doc, at, "max") == st_json.NONE { return math.floor(st_json.float_field(&(*r).doc, node, key, 0.0f) as f64 + 0.5) as i32 }
+        let lo: i32 = number(r, at, "min")
+        let hi: i32 = number(r, at, "max")
+        return between(r, lo, hi)
+    }
+}
+
+// Max level of every discoverable enchantment in registry order (what enchant_randomly picks from for a book).
+fn enchant_max(k: i32) -> i32 {
+    let max: [i32; 37] = [4, 4, 4, 4, 4, 3, 1, 3, 3, 2, 1, 5, 5, 5, 2, 2, 3, 3, 5, 1, 3, 3, 5, 2, 1, 1, 3, 3, 3, 5, 3, 1, 1, 3, 4, 1, 1]
+    return max[k as usize]
+}
+
+// The draws of the item functions. Only the count changes the stack; enchantment and instrument data are not attached yet.
+fn apply_functions(r: *mut Roll, entry: u32, count: i32) -> i32 {
+    unsafe {
+        var left: i32 = count
+        let list: u32 = st_json.field(&(*r).doc, entry, "functions")
+        var i: usize = 0
+        while i < st_json.count(&(*r).doc, list) {
+            let f: u32 = st_json.item(&(*r).doc, list, i)
+            let kind: str = st_json.bare_field(&(*r).doc, f, "function")
+            if kind == "set_count" { left = number(r, f, "count") }
+            if kind == "enchant_randomly" {
+                let pick: i32 = mg_random.rng_next_int_bound((*r).rng, 37)
+                between(r, 1, enchant_max(pick))
+            }
+            // The regular goat horns are four.
+            if kind == "set_instrument" { mg_random.rng_next_int_bound((*r).rng, 4) }
+            i = i + 1
+        }
+        return left
+    }
+}
+
+// Appends the item, split into stacks no larger than it allows.
+fn give(r: *mut Roll, name: str, count: i32) {
+    unsafe {
+        let item: i32 = mc_registry.reg_item_by_name(&(*(*r).srv).ents.reg, name.p as u64, name.n)
+        if item <= 0 { return }
+        let max: i32 = sv_inv.stack_max((*r).srv, item)
+        var left: i32 = count
+        while left > 0 && (*(*r).haul).n < MAX_STACKS {
+            var part: i32 = left
+            if part > max { part = max }
+            (*(*r).haul).stacks[(*(*r).haul).n] = stack.of(item, part)
+            (*(*r).haul).n = (*(*r).haul).n + 1
+            left = left - part
+        }
+    }
+}
+
+fn weight_of(r: *mut Roll, entry: u32) -> i32 {
+    unsafe { return st_json.int_field(&(*r).doc, entry, "weight", 1) }
+}
+
+fn produce(r: *mut Roll, entry: u32) {
+    unsafe {
+        // "empty" entries only take their share of the weight.
+        if st_json.bare_field(&(*r).doc, entry, "type") != "item" { return }
+        let count: i32 = apply_functions(r, entry, 1)
+        give(r, st_json.bare_field(&(*r).doc, entry, "name"), count)
+    }
+}
+
+// One roll of a pool: a weighted choice, without a draw when there is only one entry.
+fn pick(r: *mut Roll, entries: u32) {
+    unsafe {
+        let n: usize = st_json.count(&(*r).doc, entries)
+        var total: i32 = 0
+        var i: usize = 0
+        while i < n {
+            total = total + weight_of(r, st_json.item(&(*r).doc, entries, i))
+            i = i + 1
+        }
+        if total <= 0 { return }
+        if n == 1 {
+            produce(r, st_json.item(&(*r).doc, entries, 0))
+            return
+        }
+        var left: i32 = mg_random.rng_next_int_bound((*r).rng, total)
+        i = 0
+        while i < n {
+            let entry: u32 = st_json.item(&(*r).doc, entries, i)
+            left = left - weight_of(r, entry)
+            if left < 0 {
+                produce(r, entry)
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn roll_pools(r: *mut Roll) {
+    unsafe {
+        let pools: u32 = st_json.field(&(*r).doc, st_json.top(&(*r).doc), "pools")
+        var i: usize = 0
+        while i < st_json.count(&(*r).doc, pools) {
+            let pool: u32 = st_json.item(&(*r).doc, pools, i)
+            var rolls: i32 = number(r, pool, "rolls")
+            let entries: u32 = st_json.field(&(*r).doc, pool, "entries")
+            while rolls > 0 {
+                pick(r, entries)
+                rolls = rolls - 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// False when the data directory has no such table; `table` is a name below loot_tables/.
+fn roll_table(srv: *mut sv_state.Server, data_root: str, table: str, rng: *mut mg_random.Rng, out: *mut Haul) -> bool {
+    var r: Roll = Roll { srv: srv, doc: st_json.doc_blank(), rng: rng, haul: out }
+    let found: bool = st_json.doc_open(data_root, "loot_tables", table, &r.doc)
+    if found { roll_pools(&r) }
+    st_json.doc_close(&r.doc)
+    return found
+}

@@ -148,7 +148,7 @@ impl<'a> Table<'a> {
     pub(super) fn asm(&self) -> String {
         let mut s = format!("{}\n.Lstk_table:\n{}    .byte 0\n.Lstk_ctx:\n", crate::target::rodata(), self.records);
         for c in &self.contexts {
-            let _ = writeln!(s, "    .long {}\n    .short {}, {}, {}", c.line, c.name, c.file, c.parent);
+            let _ = writeln!(s, "    .long {}, {}, {}, {}", c.line, c.name, c.file, c.parent);
         }
         s.push_str(".text\n");
         s
@@ -167,6 +167,24 @@ fn display_name(name: &str) -> &str {
 mod tests {
     use super::*;
     use crate::fir::Loc;
+
+    #[test]
+    fn context_ids_past_16_bits_are_kept() {
+        const COUNT: u32 = 65_537;
+        let files = vec!["a.fi".to_string()];
+        let at = |line, inl| Loc { file: 0, line, col: 1, inl };
+        let mut inlined: Vec<InlinedAt> =
+            (1..=COUNT).map(|line| InlinedAt { func: "g".to_string(), call: at(line, 0) }).collect();
+        // one level deeper than the last of them: its parent id needs 17 bits, as in Certus
+        inlined.push(InlinedAt { func: "h".to_string(), call: at(9, COUNT) });
+        let owner = Owner { name: "f", frame: 0, inlined: &inlined };
+        let mut t = Table::new(".La", &files, 8);
+        for inl in 1..=COUNT + 1 {
+            t.add(".L1", Pos { file: 1, line: 3, inl }, &owner, inl == 1);
+        }
+        let s = t.asm();
+        assert!(s.contains(&format!(".long 9, 10, 8, {}\n", COUNT)), "{}", &s[s.len() - 200..]);
+    }
 
     #[test]
     fn a_header_comes_once_and_chains_are_shared() {

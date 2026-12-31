@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_connect.fi -- blocks that reach out to their neighbours: fences, panes, fence gates, tripwire, chorus.
+
+import mc.mc_bfamily
+import mc.server.block.bk_chorus
+import mc.server.block.bk_query
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_watch
+import mc.server.rs.rs_power
+
+export { connect_bind, connect_exception, gate_connects }
+
+// Full faces that fences, panes and walls still do not attach to.
+fn connect_exception(rs: *mut rs_core.Rs, state: i32) -> bool {
+    let f: i32 = bk_query.family(rs, state)
+    if f == mc_bfamily.FAM_LEAVES || f == mc_bfamily.FAM_MANGROVE_LEAVES || f == mc_bfamily.FAM_CARVED_PUMPKIN { return true }
+    if bk_query.tagged(rs, state, mc_bfamily.TAG_SHULKER_BOXES) { return true }
+    return bk_query.is_named(rs, state, "barrier") || bk_query.is_named(rs, state, "melon") || bk_query.is_named(rs, state, "pumpkin")
+}
+
+// `toward` points from the neighbour back to the connecting block.
+fn gate_connects(rs: *mut rs_core.Rs, state: i32, toward: i32) -> bool {
+    if bk_query.family(rs, state) != mc_bfamily.FAM_FENCE_GATE { return false }
+    let facing: i32 = bk_query.facing_of(rs, state)
+    let side: i32 = rs_dir.dir_cw(toward)
+    return facing == side || facing == rs_dir.dir_opposite(side)
+}
+
+fn solid_side(rs: *mut rs_core.Rs, n: i32, toward: i32) -> bool {
+    return !connect_exception(rs, n) && bk_query.sturdy(rs, n, toward)
+}
+
+fn fence_connects(rs: *mut rs_core.Rs, me: i32, n: i32, toward: i32) -> bool {
+    if solid_side(rs, n, toward) || gate_connects(rs, n, toward) { return true }
+    let wood: bool = bk_query.tagged(rs, me, mc_bfamily.TAG_WOODEN_FENCES)
+    return bk_query.tagged(rs, n, mc_bfamily.TAG_FENCES) && bk_query.tagged(rs, n, mc_bfamily.TAG_WOODEN_FENCES) == wood
+}
+
+fn pane_connects(rs: *mut rs_core.Rs, me: i32, n: i32, toward: i32) -> bool {
+    return solid_side(rs, n, toward) || bk_query.family(rs, n) == mc_bfamily.FAM_IRON_BARS || bk_query.tagged(rs, n, mc_bfamily.TAG_WALLS)
+}
+
+fn wire_connects(rs: *mut rs_core.Rs, me: i32, n: i32, toward: i32) -> bool {
+    if bk_query.family(rs, n) == mc_bfamily.FAM_TRIP_WIRE_HOOK { return bk_query.facing_of(rs, n) == toward }
+    return bk_query.family(rs, n) == mc_bfamily.FAM_TRIP_WIRE
+}
+
+fn chorus_connects(rs: *mut rs_core.Rs, me: i32, n: i32, toward: i32) -> bool {
+    let f: i32 = bk_query.family(rs, n)
+    if f == mc_bfamily.FAM_CHORUS_PLANT || f == mc_bfamily.FAM_CHORUS_FLOWER { return true }
+    return toward == rs_dir.UP && bk_query.is_named(rs, n, "end_stone")
+}
+
+// Sets one side of `state` from the neighbour in direction d.
+fn side(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32,
+    test: fn(*mut rs_core.Rs, i32, i32, i32) -> bool) -> i32 {
+    let n: i32 = bk_query.state_at(rs, bk_query.side_x(x, d), bk_query.side_y(y, d), bk_query.side_z(z, d))
+    return bk_query.with_flag(rs, state, rs_dir.dir_name(d), test(rs, state, n, rs_dir.dir_opposite(d)))
+}
+
+fn all_sides(rs: *mut rs_core.Rs, c: *mut pl_ctx.PlaceCtx, state: i32, first: i32,
+    test: fn(*mut rs_core.Rs, i32, i32, i32) -> bool) -> i32 {
+    var s: i32 = state
+    var d: i32 = first
+    while d < 6 {
+        unsafe { s = side(rs, (*c).x, (*c).y, (*c).z, s, d, test) }
+        d += 1
+    }
+    return s
+}
+
+fn place_fence(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return all_sides(rs, c, state, rs_dir.NORTH, fence_connects) }
+fn place_pane(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return all_sides(rs, c, state, rs_dir.NORTH, pane_connects) }
+fn place_wire(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return all_sides(rs, c, state, rs_dir.NORTH, wire_connects) }
+fn place_chorus(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return all_sides(rs, c, state, rs_dir.DOWN, chorus_connects) }
+
+fn keep(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, old: i32, new: i32) {
+    if new != old { rs_core.rs_set(rs, x, y, z, new, 2) }
+}
+
+fn shape_fence(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if rs_dir.dir_horizontal(d) { keep(rs, x, y, z, state, side(rs, x, y, z, state, d, fence_connects)) }
+}
+
+fn shape_pane(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if rs_dir.dir_horizontal(d) { keep(rs, x, y, z, state, side(rs, x, y, z, state, d, pane_connects)) }
+}
+
+fn shape_wire(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if rs_dir.dir_horizontal(d) { keep(rs, x, y, z, state, side(rs, x, y, z, state, d, wire_connects)) }
+}
+
+fn shape_chorus(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    keep(rs, x, y, z, state, side(rs, x, y, z, state, d, chorus_connects))
+}
+
+fn walls_beside(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, facing: i32) -> bool {
+    let a: i32 = rs_dir.dir_cw(facing)
+    let b: i32 = rs_dir.dir_opposite(a)
+    if bk_query.tagged_at(rs, bk_query.side_x(x, a), y, bk_query.side_z(z, a), mc_bfamily.TAG_WALLS) { return true }
+    return bk_query.tagged_at(rs, bk_query.side_x(x, b), y, bk_query.side_z(z, b), mc_bfamily.TAG_WALLS)
+}
+
+fn place_gate(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let facing: i32 = pl_ctx.ctx_horizontal(c)
+        let powered: bool = rs_power.rs_has_neighbor_signal(rs, (*c).x, (*c).y, (*c).z)
+        var s: i32 = bk_query.with_dir(rs, state, "facing", facing)
+        s = bk_query.with_flag(rs, s, "open", powered)
+        s = bk_query.with_flag(rs, s, "powered", powered)
+        return bk_query.with_flag(rs, s, "in_wall", walls_beside(rs, (*c).x, (*c).y, (*c).z, facing))
+    }
+}
+
+// Between two walls the gate sits lower.
+fn shape_gate(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    let facing: i32 = bk_query.facing_of(rs, state)
+    let side_a: i32 = rs_dir.dir_cw(facing)
+    if d != side_a && d != rs_dir.dir_opposite(side_a) { return }
+    keep(rs, x, y, z, state, bk_query.with_flag(rs, state, "in_wall", walls_beside(rs, x, y, z, facing)))
+}
+
+fn register(rs: *mut rs_core.Rs, family: i32, place: fn(*mut rs_core.Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    shape: fn(*mut rs_core.Rs, i32, i32, i32, i32, i32)) {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.place_state = place
+    c.shape = shape
+    rs_core.rs_register_family(rs, family, c)
+}
+
+fn connect_bind(rs: *mut rs_core.Rs) {
+    register(rs, mc_bfamily.FAM_FENCE, place_fence, shape_fence)
+    register(rs, mc_bfamily.FAM_IRON_BARS, place_pane, shape_pane)
+    register(rs, mc_bfamily.FAM_TRIP_WIRE, place_wire, shape_wire)
+    register(rs, mc_bfamily.FAM_FENCE_GATE, place_gate, shape_gate)
+    var chorus: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    chorus.place_state = place_chorus
+    chorus.survives = bk_chorus.chorus_plant_held
+    chorus.watch = rs_watch.watch_any
+    chorus.break_delay = 1
+    chorus.shape = shape_chorus
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_CHORUS_PLANT, chorus)
+}

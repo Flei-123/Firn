@@ -155,7 +155,7 @@ export {
     r_sysmenu,
     r_screen, r_centre,
     // r168: a POPUP window of its own (override-redirect, grabs pointer + keys)
-    r_popup, r_popup_place, r_origin, r_is_popup,
+    r_popup, r_popup_place, r_origin, r_is_popup, r_on_screen,
     // ROUND C-033: so that the acceptance can check the key layout.
     // It was what uncovered the missing colon.
     key_ascii,
@@ -347,6 +347,8 @@ struct Platte {
     // window extras (mini-app round): mapped by r_show/r_set_visible, wish for always-on-top, frameless,
     // and the global hotkeys (id, X key code, modifier bits of window.HK_*)
     shown: bool,
+    // UnmapNotify seen without a later MapNotify: minimised (by the window manager) or hidden
+    unmapped: bool,
     topmost: bool,
     frameless: bool,
     hk_n: usize,
@@ -379,7 +381,7 @@ fn surface_new() -> Platte {
         cur_mode: 0 as u32, cur_shape: 0 as u32, cur_blank: 0 as u32, cur_glyph: [0 as u32; 10], cur_font: 0 as u32,
         grab_on: false, raw_sel: false, raw_on: false, warp_only: false,
         rdx: 0.0, rdy: 0.0, raw_n: 0, raw_h: 0, raw_hc: false, wdx: 0, wdy: 0, wlx: 0, wly: 0, wvalid: false, wecho: false, unfocused: false,
-        shown: false, topmost: false, frameless: false, hk_n: 0, hk_id: [0 as u32; 8], hk_code: [0 as u32; 8], hk_mods: [0 as u32; 8] }
+        shown: false, unmapped: false, topmost: false, frameless: false, hk_n: 0, hk_id: [0 as u32; 8], hk_code: [0 as u32; 8], hk_mods: [0 as u32; 8] }
 }
 
 fn in_nothing(ud: u64) {}
@@ -3676,6 +3678,19 @@ fn r_next(x: *mut Platte, k: *mut u32, a: *mut u32, ox: *mut u32,
                 }
                 continue
             }
+            if code == 18 as u8 || code == 19 as u8 { // UnmapNotify / MapNotify
+                let q: u64 = (*x).rb.ptr + ((*x).rpos - consume) as u64
+                if ld32le(q, 8) == (*x).win {
+                    (*x).unmapped = code == 18 as u8
+                    *k = window.EV_EXPOSE // wakes the loop so popup windows follow
+                    *a = 0 as u32
+                    *ox = 0 as u32
+                    *oy = 0 as u32
+                    *os = 0 as u32
+                    return true
+                }
+                continue
+            }
             if code != 1 as u8 && code != 0 as u8 {
                 let q: u64 = (*x).rb.ptr + ((*x).rpos - consume) as u64
                 if decode_event(q, (*x).a_delete, &(*x).km, (*x).full, k, a,
@@ -4107,6 +4122,17 @@ fn compact(x: *mut Platte, at: usize, size: usize) {
                 (*x).spos = at
             }
         }
+    }
+}
+
+// Returns once the server has processed every request sent so far.
+fn sync_server(x: *mut Platte) {
+    var r: rt.Buf = rt.buf_new()
+    req_fence(&r)
+    if send_request(x, &r) {
+        var reply: rt.Buf = rt.buf_new()
+        unsafe { wait_record(x, 1 as u32, (*x).seq, 2000, &reply) }
+        rt.buf_free(&reply)
     }
 }
 
@@ -5100,6 +5126,9 @@ fn xdnd_message(x: *mut Platte, ev: u64) -> u32 {
                 act = (*x).a_xcopy
             }
             send_client_message(x, src, (*x).a_xfin, (*x).win, fl, act, 0 as u32, 0 as u32)
+            // WHY: a program may exit on this drop; closing with input unread makes
+            // the server drop our unprocessed requests, and the source waits forever
+            sync_server(x)
         }
         (*x).dnd_src = 0
         (*x).dnd_ok = false
@@ -6016,6 +6045,10 @@ fn r_set_visible(x: *mut Platte, on: bool) -> bool {
         }
         return r_present(x)
     }
+}
+
+fn r_on_screen(x: *mut Platte) -> bool {
+    unsafe { return !(*x).unmapped }
 }
 
 fn r_is_visible(x: *mut Platte) -> bool {

@@ -12,6 +12,7 @@ Node and headless-Chromium test harnesses for `--target=wasm32-browser`.
 - `cdp.py`: THE headless Chromium driver (DevTools protocol, file server, input, screenshots); `onedriver.sh` turns red on a second copy. `report.py`: the OK/FAILED lines.
 - `webcheck.py` / `appcheck.py` / `gpucheck.py` / `editorcheck.py` / `kitcheck.py` / `touchcheck.py`: pixel and interaction checks against `demos/webdemo/` and `demos/webapp/` (run by `webdemo.sh`, `appdemo.sh`, `screenapps.sh`).
 - `screenapps.sh`: every screen app as wasm, pixel-equal to the native shot.
+- `sizegate.sh` + `size_budget.tsv` (`tools/fui/run.sh`): web build size of the settings and gallery apps against a fixed budget.
 - `inputgate.sh` (`tools/fui/run.sh` 18p5d): operates the apps through `page.py` -- `screeninput.py` (screen apps), `menucheck.py` (context menus), `servicecheck.py` (svcdemo), `phonecheck.py` (emulated phone: soft keyboard focus; Shift/Ctrl+click; programs in `probe/`) -- and proves it can turn red.
 - `threadcheck.py`: the browser half of `test_threads.sh`.
 

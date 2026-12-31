@@ -8,7 +8,7 @@
 | `std.simd` | `lib/std/simd.fi` | named wrappers, `hsum_f32`, `dot4`, masks, packs |
 | `std.cpu` | `lib/std/cpu.fi` | `has_sse41`, `has_avx2`, ... (aarch64: NEON bits, AVX2 always 0) |
 | `std.lanes.*` | `lib/std/lanes/` | typed vectors, methods instead of intrinsic names |
-| Auto-vectorizer | `vectorize_emit.rs`, `vec2reg.rs` | SSE2 `vecsum`, `vecforeign` |
+| Auto-vectorizer | `vectorize/emit.rs`, `vec2reg.rs` | SSE2 `vecsum`, `vecforeign` |
 | Inline assembly | `core.rs`, SPEC 14.1.asm | x86-64 and aarch64 |
 
 ## std.lanes

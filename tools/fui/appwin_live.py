@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 import os, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python3 -I
 import x11drv  # noqa: E402
@@ -21,13 +23,6 @@ def check(text, ok):
     print("  %s %s" % ("ok   " if ok else "WRONG", text), flush=True)
 
 
-def free_display():
-    for n in range(200, 260):
-        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n):
-            return n
-    raise SystemExit("no free display")
-
-
 def windows(env, name):
     r = subprocess.run(["xdotool", "search", "--name", name], env=env, capture_output=True, text=True)
     return r.stdout.split()
@@ -42,16 +37,10 @@ def wait_for(env, name, present, seconds):
     return False
 
 
-n = free_display()
+server, n = xserver.start(1024, 768, options=("-noreset",))
 env = dict(os.environ, DISPLAY=":%d" % n)
 env.pop("XAUTHORITY", None)
-server = subprocess.Popen(["Xvfb", ":%d" % n, "-screen", "0", "1024x768x24", "-nolisten", "tcp", "-noreset"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
-    for _ in range(100):
-        if os.path.exists("/tmp/.X11-unix/X%d" % n):
-            break
-        time.sleep(0.05)
     prog = subprocess.Popen([PROG, "--attended"], env=env, stdout=subprocess.PIPE, text=True)
     check("main window appears", wait_for(env, "Live main", True, 10))
     check("child window appears", wait_for(env, "Live child", True, 10))

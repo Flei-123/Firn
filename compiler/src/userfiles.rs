@@ -12,9 +12,10 @@ pub(crate) fn ids(files: &[SourceFile], world: &World) -> HashSet<u32> {
     let cwd = package_world::cwd();
     let package_of = |p: &Path| world.package_of(&package_world::absolute(&p.display().to_string(), &cwd));
     let root_package = files.first().and_then(|f| package_of(&f.path));
+    let libraries = modules::LibraryDirs::find();
     files
         .iter()
-        .filter(|f| !is_runtime(&f.path) && !modules::is_library_file(&f.path))
+        .filter(|f| !is_runtime(&f.path) && !libraries.holds(&f.path))
         .filter(|f| world.is_empty() || package_of(&f.path) == root_package)
         .map(|f| f.id)
         .collect()

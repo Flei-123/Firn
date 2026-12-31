@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/use/use_bucket.fi -- filling and emptying buckets (vanilla 1.20.1 BucketItem).
+
+import mc.mc_bdata
+import mc.mc_registry
+import mc.server.fluid.fl_flow
+import mc.server.fluid.fl_state
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_state
+import mc.server.sv_state
+import mc.server.use.use_hand
+import mc.server.world.ray
+
+export { bucket_use }
+
+const FLAGS_ALL: i32 = 3
+const EVENT_FIZZ: i32 = 1501
+
+fn item_named(srv: *mut sv_state.Server, name: str) -> i32 {
+    unsafe { return mc_registry.reg_item_by_name(&(*srv).rs.reg, name.p as u64, name.n) }
+}
+
+fn take_fluid(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let state: i32 = rs_core.rs_get(rs, x, y, z)
+        let fluid: i32 = fl_state.fl_of(rs, state)
+        if !fl_state.fl_is_source(fluid) { return fl_state.NONE }
+        if fl_state.fl_is_liquid_block(rs, state) {
+            rs_core.rs_set(rs, x, y, z, 0, FLAGS_ALL)
+        } else if rs_state.sbool(&(*rs).reg, state, "waterlogged") {
+            rs_core.rs_set(rs, x, y, z, rs_state.sset_bool(&(*rs).reg, state, "waterlogged", false), FLAGS_ALL)
+        } else {
+            return fl_state.NONE
+        }
+        return fl_state.fl_kind(fluid)
+    }
+}
+
+fn takes_water(rs: *mut rs_core.Rs, state: i32) -> bool {
+    unsafe { return mc_bdata.bd_has(&(*rs).facts, state, mc_bdata.BF_LIQUID_CONTAINER) }
+}
+
+fn pour(rs: *mut rs_core.Rs, kind: i32, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let state: i32 = rs_core.rs_get(rs, x, y, z)
+        let source: i32 = fl_state.fl_source(kind)
+        let yields: bool = mc_bdata.bd_has(&(*rs).facts, state, mc_bdata.BF_REPLACEABLE) || !mc_bdata.bd_has(&(*rs).facts, state, mc_bdata.BF_SOLID)
+        let into: bool = kind == fl_state.WATER && takes_water(rs, state)
+        if !yields && !(into && mc_bdata.bd_has(&(*rs).facts, state, mc_bdata.BF_HOLDS_SOURCE)) { return false }
+        if kind == fl_state.WATER && (*rs).nether {
+            (*rs).event((*rs).ctx, EVENT_FIZZ, x, y, z, 0)
+            return true
+        }
+        if into {
+            if !rs_state.sbool(&(*rs).reg, state, "waterlogged") {
+                rs_core.rs_set(rs, x, y, z, rs_state.sset_bool(&(*rs).reg, state, "waterlogged", true), FLAGS_ALL)
+                fl_flow.flow_schedule(rs, x, y, z, kind, fl_flow.flow_delay(rs, kind))
+            }
+            return true
+        }
+        if state != 0 && !fl_state.fl_is_liquid_block(rs, state) { rs_core.rs_break(rs, x, y, z, true) }
+        return rs_core.rs_set(rs, x, y, z, fl_state.fl_block_state(rs, source), FLAGS_ALL) || fl_state.fl_is_source(fl_state.fl_of(rs, state))
+    }
+}
+
+fn empty_bucket(rs: *mut rs_core.Rs, kind: i32, h: *mut ray.RayHit) -> bool {
+    unsafe {
+        if kind == fl_state.WATER && takes_water(rs, rs_core.rs_get(rs, (*h).x, (*h).y, (*h).z)) && pour(rs, kind, (*h).x, (*h).y, (*h).z) { return true }
+        return pour(rs, kind, (*h).x + rs_dir.dir_dx((*h).face), (*h).y + rs_dir.dir_dy((*h).face), (*h).z + rs_dir.dir_dz((*h).face))
+    }
+}
+
+fn fill(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32) {
+    unsafe {
+        var h: ray.RayHit = use_hand.hand_aim(srv, s, ray.FLUID_SOURCE)
+        if !h.hit { return }
+        let kind: i32 = take_fluid(&(*srv).rs, h.x, h.y, h.z)
+        if kind == fl_state.WATER { use_hand.hand_exchange(srv, s, slot, item_named(srv, "water_bucket")) }
+        if kind == fl_state.LAVA { use_hand.hand_exchange(srv, s, slot, item_named(srv, "lava_bucket")) }
+    }
+}
+
+fn bucket_use(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, item: i32) -> bool {
+    unsafe {
+        let empty: i32 = item_named(srv, "bucket")
+        if item == empty {
+            fill(srv, s, slot)
+            return true
+        }
+        var kind: i32 = fl_state.NONE
+        if item == item_named(srv, "water_bucket") { kind = fl_state.WATER }
+        if item == item_named(srv, "lava_bucket") { kind = fl_state.LAVA }
+        if kind == fl_state.NONE { return false }
+        var h: ray.RayHit = use_hand.hand_aim(srv, s, ray.FLUID_NONE)
+        if h.hit && empty_bucket(&(*srv).rs, kind, &h) { use_hand.hand_exchange(srv, s, slot, empty) }
+        return true
+    }
+}

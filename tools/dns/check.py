@@ -80,6 +80,9 @@ def start_fake_dns(logpath):
     return p, int(m.group(1))
 
 
+NET_TRIES = 5
+
+
 def questions(logpath):
     out = []
     for ln in open(logpath):
@@ -145,7 +148,8 @@ def part_a(tmp):
         s = '127.0.0.1:%d' % port
         names = ['plain.test', 'plain.test', 'chain.test', 'big.test', 'nx.test',
                  'nx.test', 'fail.test', 'a..b', 'plain.test.', 'PLAIN.TEST']
-        lines, rc = run_dns(['-s', s, '-w', '300', '-r', '2'] + names)
+        # a long first timeout: on a loaded machine 300 ms ran out and the resent question looked like a cache miss
+        lines, rc = run_dns(['-s', s, '-w', '10000', '-r', '2'] + names)
         check(rc == 0 and len(lines) == len(names), 'one line per name', repr(lines))
         if len(lines) == len(names):
             check(re.fullmatch(r'plain\.test OK udp 60 0 192\.0\.2\.1', lines[0]), 'plain A answer', lines[0])
@@ -384,8 +388,12 @@ def part_d():
         return
     for host in ('expired.badssl.com', 'wrong.host.badssl.com', 'self-signed.badssl.com',
                  'untrusted-root.badssl.com'):
-        res = run_http(['G https://%s/' % host])
-        err = [r for r in res if 'ERR' in r]
+        # Connect means the host was not reached, so it says nothing about the certificate: ask again
+        for attempt in range(NET_TRIES):
+            res = run_http(['G https://%s/' % host])
+            err = [r for r in res if 'ERR' in r]
+            if not (err and err[0]['ERR'] == 'Connect'):
+                break
         check(err and err[0]['ERR'] == 'Tls' and not any('STATUS' in r for r in res),
               'COUNTER-CHECK: https://%s is not fetched (Tls)' % host, repr(res))
 

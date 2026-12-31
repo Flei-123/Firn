@@ -49,6 +49,7 @@ class LiveWindow:
         if self.wine:
             self._boot_wine()
             cmd = ["wine", prog]
+        self.wm = None
         self.app = subprocess.Popen(cmd, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if self.wine or place:
             self._find_window(title, None if self.wine else place)
@@ -94,7 +95,25 @@ class LiveWindow:
         self.close()
         sys.exit(0 if self.bad == 0 else 1)
 
+    def start_wm(self):
+        """A window manager (openbox) on this display, for what only one does (minimise);
+        false when none is installed."""
+        if shutil.which("openbox") is None:
+            return False
+        self.wm = subprocess.Popen(["openbox"], env=self.env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            check = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env=self.env,
+                                   capture_output=True, text=True).stdout
+            if "window id" in check:
+                return True
+            time.sleep(0.2)
+        return False
+
     def close(self):
+        if self.wm:
+            self.wm.terminate()
         self.app.terminate()
         try:
             self.app.wait(3)

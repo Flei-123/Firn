@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/loot/loot_cond.fi -- what is known about one break, and whether a condition of the loot text holds for it.
+
+import std.rt
+import mc.mc_registry
+import mc.server.ent.ent_table
+import mc.server.rs.rs_state
+import mc.server.loot.loot_text
+
+export { Break, holds, below }
+
+const BAR: u8 = 124 as u8 // '|'
+const COMMA: u8 = 44 as u8
+const COLON: u8 = 58 as u8
+const NOT: u8 = 33 as u8 // '!'
+const PER_MILLION: i32 = 1000000
+
+// `tool` is the item id in the breaking hand, 0 for none or for a break without a player.
+struct Break {
+    reg: *mut mc_registry.Registry,
+    random: *mut ent_table.Table,
+    text: u64,
+    state: i32,
+    tool: i32,
+    silk: bool,
+    fortune: i32,
+    // Broken by a player, not by the world.
+    by_entity: bool,
+}
+
+// Uniform in 0..n-1.
+fn below(c: *mut Break, n: i32) -> i32 {
+    unsafe {
+        if n <= 1 { return 0 }
+        return (ent_table.rng_unit((*c).random) * (n as f64)) as i32
+    }
+}
+
+fn chance(c: *mut Break, per_million: i32) -> bool {
+    return below(c, PER_MILLION) < per_million
+}
+
+fn tool_in(c: *mut Break, list: loot_text.Span) -> bool {
+    unsafe {
+        var at: usize = list.from
+        while at < list.to && (*c).tool > 0 {
+            let name: loot_text.Span = loot_text.span_until((*c).text, at, list.to, COMMA)
+            if mc_registry.reg_item_by_name((*c).reg, (*c).text + name.from as u64, name.to - name.from) == (*c).tool { return true }
+            at = name.to + 1
+        }
+        return false
+    }
+}
+
+// The chance at the fortune level, the last one for higher levels.
+fn fortune_chance(c: *mut Break, list: loot_text.Span) -> bool {
+    unsafe {
+        var at: usize = list.from
+        var level: i32 = 0
+        var value: i32 = 0
+        while at < list.to && level <= (*c).fortune {
+            let item: loot_text.Span = loot_text.span_until((*c).text, at, list.to, COMMA)
+            value = loot_text.span_num((*c).text, item)
+            at = item.to + 1
+            level = level + 1
+        }
+        return chance(c, value)
+    }
+}
+
+// `property:value` of the broken state.
+fn state_is(c: *mut Break, atom: loot_text.Span) -> bool {
+    unsafe {
+        let p: u64 = (*c).text
+        let name: loot_text.Span = loot_text.span_until(p, atom.from, atom.to, COLON)
+        let block: i32 = mc_registry.reg_block_of_state((*c).reg, (*c).state)
+        var i: i32 = 0
+        while i < mc_registry.reg_prop_count((*c).reg, block) {
+            var n: usize = 0
+            let own: u64 = mc_registry.reg_prop_name((*c).reg, block, i, &n)
+            if n == name.to - name.from && rt.mem_eq(own, p + name.from as u64, n) {
+                let v: i32 = rs_state.value_find((*c).reg, block, i, p + (name.to + 1) as u64, atom.to - name.to - 1)
+                return v >= 0 && v == mc_registry.reg_state_prop_value((*c).reg, (*c).state, i)
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn atom_holds(c: *mut Break, atom: loot_text.Span) -> bool {
+    unsafe {
+        let p: u64 = (*c).text
+        if loot_text.span_is(p, atom, "silk") { return (*c).silk }
+        if loot_text.span_is(p, atom, "entity") { return (*c).by_entity }
+        var ok: bool = false
+        var rest: loot_text.Span = loot_text.span_skip(p, atom, "tool=", &ok)
+        if ok { return tool_in(c, rest) }
+        rest = loot_text.span_skip(p, atom, "chance:", &ok)
+        if ok { return chance(c, loot_text.span_num(p, rest)) }
+        rest = loot_text.span_skip(p, atom, "fortune:", &ok)
+        if ok { return fortune_chance(c, rest) }
+        return state_is(c, atom)
+    }
+}
+
+// `[!]atom[|atom]`: one of the atoms, or none of them behind `!`.
+fn holds(c: *mut Break, cond: loot_text.Span) -> bool {
+    unsafe {
+        let p: u64 = (*c).text
+        let negated: bool = cond.from < cond.to && rt.ld8(p, cond.from) == NOT
+        var at: usize = cond.from
+        if negated { at = at + 1 }
+        while at < cond.to {
+            let atom: loot_text.Span = loot_text.span_until(p, at, cond.to, BAR)
+            if atom_holds(c, atom) { return !negated }
+            at = atom.to + 1
+        }
+        return negated
+    }
+}

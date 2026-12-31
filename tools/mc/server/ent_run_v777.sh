@@ -5,7 +5,7 @@
 # Env: FIRNC, MC_VIEW (3), PROTO (777). Prints `RESULT mc-server-ent-v777: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
+FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
 export FIRNLIB="$(pwd)/lib"
 PROTO=${PROTO:-777}
@@ -37,7 +37,7 @@ DA=$(bash tools/mc/pick_display.sh 90 50)
 Xvfb :$DA -screen 0 1024x600x24 >"$W/xa.log" 2>&1 & XA_PID=$!
 DB=$(bash tools/mc/pick_display.sh 150 50)
 Xvfb :$DB -screen 0 1024x600x24 >"$W/xb.log" 2>&1 & XB_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DA $DB
 COMMON="MCPLAY_DIG_LOG=${MCPLAY_DIG_LOG:-0} MCPLAY_PROTOCOL=$PROTO MCPLAY_GL=0 MCPLAY_VSYNC=0 MCPLAY_AUDIO=0 MCPLAY_PROGRESS=1 MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 MCPLAY_RUN_S=90"
 prog() { grep -o "progress .*" "$W/$1.out" 2>/dev/null | tail -1 | grep -o " $2=[^ ]*" | cut -d= -f2; }
 wait_ticks() { local t0 t; t0=$(prog "$1" ticks); t0=${t0:-0}; for i in $(seq 1 $(( ${3:-120} * 10 ))); do t=$(prog "$1" ticks); [ "${t:-0}" -ge $(( t0 + $2 )) ] && return 0; sleep 0.1; done; echo "  WARN  wait_ticks $2 timed out"; return 1; }

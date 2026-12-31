@@ -15,7 +15,7 @@ register-aware emission path. Design notes live in the module doc of `mod.rs`.
   `candidates.rs`, `int_registers.rs` / `float_registers.rs`, `cell_alias.rs`, `call_saves.rs`.
 - Emission: `driver.rs` -> `emit_func.rs` -> `block_order.rs`, `emit_block.rs`, `emit_inst/` (dispatch in
   `mod.rs`, one file per kind of instruction),
-  with helpers `context.rs` (`Ra`), `address.rs`, `cmp_branch.rs`, `emit_bin.rs`,
+  with helpers `context.rs` (`Ra`), `address.rs`, `cmp_branch.rs`, `test_fuse.rs`, `emit_bin.rs`,
   `checked_ops.rs`, `checked_mul.rs`, `div_const.rs`, `shift.rs`, `moves.rs`, `inline_asm.rs` (clobbers and emission of `asm(...)`), `platform_ops.rs`, `load_op.rs`, `checked_load_op.rs`, `nocode.rs`;
   text peepholes in `peephole.rs`.
 - Siblings share items through `use super::*;` (`mod.rs` glob-imports every submodule).

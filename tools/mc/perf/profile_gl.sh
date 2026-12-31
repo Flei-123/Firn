@@ -51,7 +51,7 @@ if [ -n "${PROF_BIOME:-}" ]; then
 fi
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 ERR=0

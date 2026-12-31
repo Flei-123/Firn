@@ -38,9 +38,11 @@ VPID=$!
 $FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
 for i in $(seq 1 120); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
-"$W/mcsrv" --port "$FPORT" --mode 0 --ticks 1200 > "$W/f.out" 2>&1 &
+# No --ticks: the vanilla bot runs first, so a tick budget could end this server before its own bot arrives; cleanup kills it.
+"$W/mcsrv" --port "$FPORT" --mode 0 > "$W/f.out" 2>&1 &
 FPID=$!
-sleep 2
+for i in $(seq 1 600); do grep -q 'listening on' "$W/f.out" 2>/dev/null && break; sleep 0.1; done
+grep -q 'listening on' "$W/f.out" || { echo "  FAIL  firn server did not start"; cat "$W/f.out"; exit 1; }
 node "$TOOLS/bot_ent.cjs" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
 node "$TOOLS/bot_ent.cjs" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
 echo "vanilla:"; node "$TOOLS/check_ent.cjs" "$W/vanilla.json" dirt || ERR=1

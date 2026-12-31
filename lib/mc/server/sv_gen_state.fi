@@ -2,15 +2,19 @@
 import std.rt
 import std.bytes
 import mc.server.sv_state
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.item.tag_pool
 
 export { gen_state_save_player, gen_state_load_player, gen_state_save_clock, gen_state_load_clock }
 
 const CLOCK_FILE: str = "firn_clock.bin"
-const PLAYER_SIZE: usize = 424
-const PLAYER_SIZE_DIM: usize = 428
+// Player files: the current form carries a second magic; the two older ones (item ids and counts only) are told apart by size.
+const OLD_SIZE: usize = 424
+const OLD_SIZE_DIM: usize = 428
 const CLOCK_SIZE: usize = 16
-const SLOTS: usize = 46
 const MAGIC: i32 = 1179796562
+const MAGIC_STACKS: i32 = 1179796563
 const HEX: str = "0123456789abcdef"
 
 fn push_hex(b: *mut rt.Buf, v: u64) {
@@ -43,10 +47,68 @@ fn clock_path(srv: *mut sv_state.Server, out: *mut rt.Buf) {
     rt.buf_push(out, 0 as u8)
 }
 
+// item, count, damage, tag length, tag octets: the tag number itself only lives as long as the process.
+fn put_stack(srv: *mut sv_state.Server, b: *mut bytes.Bytes, it: stack.Stack) {
+    var n: usize = 0
+    var blob: u64 = 0
+    unsafe { blob = tag_pool.pool_blob(&(*sv_state.srv_root(srv)).tags, it.tag, &n) }
+    bytes.put_i32(b, it.item)
+    bytes.put_i32(b, it.count)
+    bytes.put_i32(b, it.damage)
+    bytes.put_i32(b, n as i32)
+    bytes.put_raw(b, blob, n)
+}
+
+fn put_stacks(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    for i in 0..46 { put_stack(srv, b, sv_inv.slot_get(s, i as i32)) }
+    for i in 0..27 {
+        unsafe { put_stack(srv, b, (*s).ender[i as usize]) }
+    }
+}
+
+fn take_tag(srv: *mut sv_state.Server, b: *mut bytes.Bytes) -> i32 {
+    let n: i32 = bytes.get_i32(b) catch 0
+    unsafe {
+        if n < 0 || (n as usize) > (*b).len - (*b).pos {
+            (*b).bad = true
+            return 0
+        }
+        let at: u64 = (*b).data + (*b).pos as u64
+        (*b).pos = (*b).pos + n as usize
+        return tag_pool.pool_intern(&(*sv_state.srv_root(srv)).tags, at, n as usize)
+    }
+}
+
+fn take_stack(srv: *mut sv_state.Server, b: *mut bytes.Bytes) -> stack.Stack {
+    var it: stack.Stack = stack.none()
+    it.item = bytes.get_i32(b) catch 0
+    it.count = bytes.get_i32(b) catch 0
+    it.damage = bytes.get_i32(b) catch 0
+    it.tag = take_tag(srv, b)
+    return it
+}
+
+fn take_stacks(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    for i in 0..46 { sv_inv.slot_put(s, i as i32, take_stack(srv, b)) }
+    for i in 0..27 {
+        let it: stack.Stack = take_stack(srv, b)
+        unsafe { (*s).ender[i as usize] = it }
+    }
+}
+
+fn take_old_stacks(s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    var items: [i32; 46] = [0; 46]
+    for i in 0..46 { items[i as usize] = bytes.get_i32(b) catch 0 }
+    for i in 0..46 {
+        let count: i32 = bytes.get_i32(b) catch 0
+        sv_inv.slot_set(s, i as i32, items[i as usize], count)
+    }
+}
+
 fn gen_state_save_player(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
     unsafe {
         var b: bytes.Bytes = bytes.bytes_new()
-        bytes.put_i32(&b, MAGIC)
+        bytes.put_i32(&b, MAGIC_STACKS)
         bytes.put_i32(&b, (*s).gamemode)
         bytes.put_f64(&b, (*s).x)
         bytes.put_f64(&b, (*s).y)
@@ -57,17 +119,9 @@ fn gen_state_save_player(srv: *mut sv_state.Server, s: *mut sv_state.Session) ->
         bytes.put_f32(&b, (*s).health)
         bytes.put_i32(&b, (*s).food)
         bytes.put_f32(&b, (*s).saturation)
-        var i: usize = 0
-        while i < SLOTS {
-            bytes.put_i32(&b, (*s).inv[i])
-            i = i + 1
-        }
-        i = 0
-        while i < SLOTS {
-            bytes.put_i32(&b, (*s).inv_n[i])
-            i = i + 1
-        }
+        put_stacks(srv, s, &b)
         bytes.put_i32(&b, (*s).dim)
+        bytes.put_i32(&b, (*s).portal_cd)
         var path: rt.Buf = rt.buf_new()
         player_path(srv, s, &path)
         let ok: bool = rt.write_file(rt.buf_ptr(&path), bytes.bytes_ptr(&b), bytes.bytes_len(&b))
@@ -77,48 +131,65 @@ fn gen_state_save_player(srv: *mut sv_state.Server, s: *mut sv_state.Session) ->
     }
 }
 
-fn gen_state_load_player(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+fn load_body(b: *mut bytes.Bytes, s: *mut sv_state.Session) {
     unsafe {
-        var path: rt.Buf = rt.buf_new()
-        player_path(srv, s, &path)
-        var raw: rt.Buf = rt.buf_new()
-        var ok: bool = rt.read_file(rt.buf_ptr(&path), &raw)
-        rt.buf_free(&path)
-        if ok && rt.buf_len(&raw) != PLAYER_SIZE && rt.buf_len(&raw) != PLAYER_SIZE_DIM { ok = false }
-        if ok {
-            var b: bytes.Bytes = bytes.Bytes { data: rt.buf_ptr(&raw), cap: rt.buf_len(&raw), len: rt.buf_len(&raw), pos: 0, bad: false }
-            let magic: i32 = bytes.get_i32(&b) catch 0
-            if magic != MAGIC { ok = false }
-            if ok {
-                (*s).gamemode = bytes.get_i32(&b) catch 1
-                (*s).x = bytes.get_f64(&b) catch 0.0
-                (*s).y = bytes.get_f64(&b) catch 0.0
-                (*s).z = bytes.get_f64(&b) catch 0.0
-                (*s).yaw = bytes.get_f32(&b) catch 0.0f
-                (*s).pitch = bytes.get_f32(&b) catch 0.0f
-                (*s).held = bytes.get_i32(&b) catch 0
-                (*s).health = bytes.get_f32(&b) catch 20.0f
-                (*s).food = bytes.get_i32(&b) catch 20
-                (*s).saturation = bytes.get_f32(&b) catch 5.0f
-                var i: usize = 0
-                while i < SLOTS {
-                    (*s).inv[i] = bytes.get_i32(&b) catch 0
-                    i = i + 1
-                }
-                i = 0
-                while i < SLOTS {
-                    (*s).inv_n[i] = bytes.get_i32(&b) catch 0
-                    i = i + 1
-                }
-                if rt.buf_len(&raw) == PLAYER_SIZE_DIM {
-                    (*s).pending_dim = bytes.get_i32(&b) catch (0 - 1)
-                    if (*s).pending_dim == (*srv).dim_kind { (*s).pending_dim = 0 - 1 }
-                }
-            }
-        }
-        rt.buf_free(&raw)
-        return ok
+        (*s).gamemode = bytes.get_i32(b) catch 1
+        (*s).x = bytes.get_f64(b) catch 0.0
+        (*s).y = bytes.get_f64(b) catch 0.0
+        (*s).z = bytes.get_f64(b) catch 0.0
+        (*s).yaw = bytes.get_f32(b) catch 0.0f
+        (*s).pitch = bytes.get_f32(b) catch 0.0f
+        (*s).held = bytes.get_i32(b) catch 0
+        (*s).health = bytes.get_f32(b) catch 20.0f
+        (*s).food = bytes.get_i32(b) catch 20
+        (*s).saturation = bytes.get_f32(b) catch 5.0f
     }
+}
+
+fn load_dim(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    unsafe {
+        (*s).pending_dim = bytes.get_i32(b) catch (0 - 1)
+        if (*s).pending_dim == (*srv).dim_kind { (*s).pending_dim = 0 - 1 }
+    }
+}
+
+// Without it a player who left while standing in a portal travels back the moment they rejoin. Vanilla keeps it too.
+// Files written before the field existed end right after the dimension.
+fn load_portal_cooldown(s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    unsafe {
+        if (*b).len - (*b).pos < 4 { return }
+        (*s).portal_cd = bytes.get_i32(b) catch 0
+    }
+}
+
+fn parse_player(srv: *mut sv_state.Server, s: *mut sv_state.Session, raw: *mut rt.Buf) -> bool {
+    var len: usize = 0
+    unsafe { len = (*raw).len }
+    var b: bytes.Bytes = bytes.Bytes { data: rt.buf_ptr(raw), cap: len, len: len, pos: 0, bad: false }
+    let magic: i32 = bytes.get_i32(&b) catch 0
+    if magic == MAGIC_STACKS {
+        load_body(&b, s)
+        take_stacks(srv, s, &b)
+        load_dim(srv, s, &b)
+        load_portal_cooldown(s, &b)
+        return !b.bad
+    }
+    if magic != MAGIC || (len != OLD_SIZE && len != OLD_SIZE_DIM) { return false }
+    load_body(&b, s)
+    take_old_stacks(s, &b)
+    if len == OLD_SIZE_DIM { load_dim(srv, s, &b) }
+    return true
+}
+
+fn gen_state_load_player(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    player_path(srv, s, &path)
+    var raw: rt.Buf = rt.buf_new()
+    var ok: bool = rt.read_file(rt.buf_ptr(&path), &raw)
+    rt.buf_free(&path)
+    if ok { ok = parse_player(srv, s, &raw) }
+    rt.buf_free(&raw)
+    return ok
 }
 
 fn gen_state_save_clock(srv: *mut sv_state.Server) -> bool {

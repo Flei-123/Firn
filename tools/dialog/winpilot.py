@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 import os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 WINE = shutil.which("wine") or shutil.which("wine64")
 
@@ -42,13 +44,8 @@ class Session:
     def __init__(self, main_exe, pilot_exe):
         self.main = os.path.abspath(main_exe)
         self.pilot = os.path.abspath(pilot_exe)
-        number = 120 + (os.getpid() % 60)
+        self.xvfb, number = xserver.start(1024, 768)
         display = ":%d" % number
-        self.xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1024x768x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(50):
-            if os.path.exists("/tmp/.X11-unix/X%d" % number):
-                break
-            time.sleep(0.1)
         self.env = dict(os.environ, DISPLAY=display, WINEDEBUG="-all")
         self.env.setdefault("WINEPREFIX", wine_prefix())
         self.dir = tempfile.mkdtemp(prefix="winpilot-")

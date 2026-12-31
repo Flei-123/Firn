@@ -1,0 +1,9 @@
+# tools/mc/server
+
+Gates that run the same node bot against the real vanilla server and the Firn server and compare.
+
+- Entry points: `run.sh` (protocol, join, commands, save, edits, redstone, inventory; stages in `stage_*.sh`), `run_cmd777.sh`,
+  `rs_run.sh`, `box_run.sh`, `inv_run.sh`, `vitals_run.sh`, `mob_run.sh`, `ent_run.sh`.
+- `cmd_subset.txt`: the commands the Firn server implements. Every command comparison (tree, tab complete) uses this one
+  list; add a command here when the server gains it (and to `tools/mc/cmd/gen_cmd_data.py`'s arguments).
+- Run long gates through `/root/jarvis/bin/heavy`.

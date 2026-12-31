@@ -4,7 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 TOOLS=tools/mc/server
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 JAR=${JAR:-/root/.w5/jars/server-26.3.jar}
 JAVA=${JAVA:-/root/tools/jdk25/bin/java}
 REPORTS=${MC_REPORTS:-/root/.w5/rep-26.3/out/reports}
@@ -33,15 +33,17 @@ node $TOOLS/bot777.cjs 127.0.0.1 $FPORT Bot "$W/cmds.txt" "$W/fir.json" > "$W/bf
 B2=$!
 wait $B1 $B2
 ERR=0
-python3 -I - "$W" "$REPORTS/registries.json" "$TOOLS/cmd_tree_cmp.py" <<'PY' || ERR=1
+# 26.3 renamed the game rules; the 777 tree does not declare /gamerule.
+CMD_SUBSET=$(tr ',' '\n' < "$TOOLS/cmd_subset.txt" | grep -vx gamerule | paste -sd,)
+python3 -I - "$W" "$REPORTS/registries.json" "$TOOLS/cmd_tree_cmp.py" "$CMD_SUBSET" <<'PY' || ERR=1
 import json, subprocess, sys
-w, reg, cmp = sys.argv[1:4]
+w, reg, cmp, subset = sys.argv[1:5]
 for n in ("van", "fir"):
     r = json.load(open("%s/%s.json" % (w, n)))
     if not r["declare"]:
         print("  FAIL  %s: no declare_commands" % n); sys.exit(1)
     json.dump(["10" + r["declare"]], open("%s/%s_decl.json" % (w, n), "w"))
-p = subprocess.run([sys.executable, "-I", cmp, w + "/van_decl.json", w + "/fir_decl.json", reg, "gamemode,say,teleport,time,tp"], capture_output=True, text=True)
+p = subprocess.run([sys.executable, "-I", cmp, w + "/van_decl.json", w + "/fir_decl.json", reg, subset], capture_output=True, text=True)
 print("  %s  declare_commands: %s" % ("ok  " if p.returncode == 0 else "FAIL", (p.stdout.strip().splitlines() or ["?"])[0]))
 if p.returncode:
     print(p.stdout[:800]); sys.exit(1)

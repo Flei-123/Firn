@@ -1,6 +1,13 @@
 'use strict'
 const net = require('net')
 const zlib = require('zlib')
+const { ServerClock } = require('../botlib/server_clock.cjs')
+const { Arrivals } = require('../botlib/arrivals.cjs')
+const { runDimScript } = require('./dim_script.cjs')
+const { NAMES } = require('./play_names777.cjs')
+const GIVE_UP_MS = 900000
+const clock = new ServerClock()
+const arrivals = new Arrivals(clock)
 
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
@@ -112,25 +119,19 @@ function onPosition(body) {
   }
 }
 
-const cmds = [
-  'tp 9 52 9',
-  'execute in minecraft:the_nether run tp 8 70 8',
-  'execute in minecraft:overworld run tp 0 120 0',
-  'execute in minecraft:the_end run tp 100 49 0',
-  'execute in minecraft:the_nether run tp 8 70 8',
-]
-if (process.env.DIM_CMDS) { cmds.length = 0; cmds.push(...JSON.parse(process.env.DIM_CMDS)) }
-
-function run() {
-  cmds.forEach((cmd, i) => setTimeout(() => send(C2S.chatCommand, str(cmd)), 3000 + i * 6000))
-  setTimeout(finish, 3000 + cmds.length * 6000 + 4000)
+async function run() {
+  try {
+    await runDimScript({ clock, arrivals, send: (command) => send(C2S.chatCommand, str(command)), dimension: () => current, chunks: () => out.chunks[current] || 0 })
+  } catch (e) { out.errors.push(String(e)) }
+  finish()
 }
 
 function onPlay(id, body) {
   if (id === S2C.keepAlive) send(C2S.keepAlive, body.subarray(0, 8))
   else if (id === S2C.login) onLogin(body)
-  else if (id === S2C.respawn) onRespawn(body)
-  else if (id === S2C.position) onPosition(body)
+  else if (id === S2C.respawn) { onRespawn(body); arrivals.respawn() }
+  else if (id === S2C.position) { arrivals.position(); onPosition(body) }
+  else if (NAMES[id] === 'update_time') clock.beat()
   else if (id === S2C.mapChunk) out.chunks[current] = (out.chunks[current] || 0) + 1
   else if (id === S2C.disconnect) out.errors.push('disconnect ' + body.toString('hex'))
 }
@@ -196,4 +197,4 @@ sock.on('data', (d) => {
 })
 sock.on('error', (e) => { out.errors.push('socket ' + e.message); finish() })
 sock.on('close', finish)
-setTimeout(finish, 70000)
+setTimeout(() => { out.errors.push('bot gave up'); finish() }, GIVE_UP_MS)

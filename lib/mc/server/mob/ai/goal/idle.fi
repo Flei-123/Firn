@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/idle.fi -- what every creature does with nothing to do: keep its head above water, wander, look around.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_travel
+import mc.server.sv_state
+
+export { float_goal, wander_goal, watch_player_goal, look_around_goal }
+
+const FLOAT_DEPTH: f64 = 0.4
+// Vanilla RandomStrollGoal 120, look goals 2 %; goals are evaluated every other tick.
+const WANDER_INTERVAL: i32 = 60
+const WANDER_IDLE_LIMIT: i32 = 100
+const WANDER_REACH: i32 = 10
+const WANDER_RISE: i32 = 7
+const WANDER_TRIES: i32 = 10
+const LOOK_CHANCE: i32 = 50
+const LOOK_MIN: i32 = 20
+const AROUND_MIN: i32 = 10
+const WATCH_RANGE: f64 = 8.0
+
+fn can_float(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return (mob_travel.in_water(e) && (*e).water_depth > FLOAT_DEPTH) || mob_travel.in_lava(e) }
+}
+
+fn float_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { if sense.roll(srv, 10) < 8 { (*st.ai_of(e)).jump = true } }
+}
+
+fn float_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_JUMP, can_float)
+    g.tick = float_tick
+    g.every_tick = true
+    return g
+}
+
+fn pick_point(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).x = (*e).x + (sense.roll(srv, 2 * WANDER_REACH + 1) - WANDER_REACH) as f64
+        (*g).y = (*e).y + (sense.roll(srv, 2 * WANDER_RISE + 1) - WANDER_RISE) as f64
+        (*g).z = (*e).z + (sense.roll(srv, 2 * WANDER_REACH + 1) - WANDER_REACH) as f64
+    }
+}
+
+fn can_wander(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        if (*mob_rec.mob_of(e)).idle_ticks >= WANDER_IDLE_LIMIT || !sense.chance(srv, WANDER_INTERVAL) { return false }
+        pick_point(srv, e, g)
+        return true
+    }
+}
+
+fn walking(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return !nav.nav_done(st.ai_of(e)) }
+
+fn wander_start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        var i: i32 = 0
+        while i < WANDER_TRIES && !nav.nav_to(srv, e, (*g).x, (*g).y, (*g).z, 0, (*g).speed) {
+            pick_point(srv, e, g)
+            i = i + 1
+        }
+    }
+}
+
+fn wander_stop(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { nav.nav_stop(st.ai_of(e)) }
+
+fn wander_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_wander)
+    g.can_continue = walking
+    g.start = wander_start
+    g.stop = wander_stop
+    g.speed = speed
+    return g
+}
+
+fn can_watch(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        if !sense.chance(srv, LOOK_CHANCE) { return false }
+        let p: *mut ent_table.Entity = sense.nearest_player(srv, e, (*g).range, sense.is_player)
+        if p as u64 == 0 as u64 { return false }
+        (*g).eid = (*p).eid
+        return true
+    }
+}
+
+fn watch_continue(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*g).eid)
+        if p as u64 == 0 as u64 { return false }
+        let dx: f64 = (*p).x - (*e).x
+        let dz: f64 = (*p).z - (*e).z
+        return dx * dx + dz * dz <= (*g).range * (*g).range && (*g).timer > 0
+    }
+}
+
+fn watch_start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { (*g).timer = LOOK_MIN + sense.roll(srv, LOOK_MIN) }
+}
+
+fn watch_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = (*g).timer - 1
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*g).eid)
+        if p as u64 != 0 as u64 { controls.look_at(st.ai_of(e), (*p).x, sense.eye_of(srv, p), (*p).z) }
+    }
+}
+
+fn watch_player_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_LOOK, can_watch)
+    g.can_continue = watch_continue
+    g.start = watch_start
+    g.tick = watch_tick
+    g.range = WATCH_RANGE
+    return g
+}
+
+fn can_glance(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return sense.chance(srv, LOOK_CHANCE) }
+
+fn glancing(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { unsafe { return (*g).timer >= 0 } }
+
+fn glance_start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let angle: f64 = sense.roll(srv, 3600) as f64 / 3600.0 * 2.0 * math.PI()
+        (*g).x = math.cos(angle)
+        (*g).z = math.sin(angle)
+        (*g).timer = AROUND_MIN + sense.roll(srv, AROUND_MIN)
+    }
+}
+
+fn glance_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = (*g).timer - 1
+        controls.look_at(st.ai_of(e), (*e).x + (*g).x, sense.eye_of(srv, e), (*e).z + (*g).z)
+    }
+}
+
+fn look_around_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, can_glance)
+    g.can_continue = glancing
+    g.start = glance_start
+    g.tick = glance_tick
+    return g
+}

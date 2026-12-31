@@ -1,115 +1,160 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_move.fi -- moving a box through the world: collision with the real shapes of the blocks (vanilla Entity.collide).
 
 import std.math
 
-export { Aabb, aabb_at, move_box, MoveWorld }
+export { Aabb, Boxes, Motion, MoveWorld, aabb_at, aabb_shift, boxes_add, move_box, box_free }
+
+const EPS: f64 = 0.0000001
+const BOX_CAP: usize = 256
 
 struct Aabb {
     lo: [f64; 3],
     hi: [f64; 3],
 }
 
-struct MoveWorld {
-    ctx: u64,
-    solid: fn(u64, i32, i32, i32) -> bool,
+struct Boxes {
+    n: usize,
+    at: [Aabb; 256],
 }
 
-const EPS: f64 = 0.0000001
+// `collect` adds the collision boxes of one block, in world coordinates.
+struct MoveWorld {
+    ctx: u64,
+    collect: fn(u64, i32, i32, i32, *mut Boxes),
+}
+
+struct Motion {
+    d: [f64; 3],
+    // Down onto something.
+    landed: bool,
+    // Stopped by a wall.
+    blocked: bool,
+}
 
 fn aabb_at(x: f64, y: f64, z: f64, w: f64, h: f64) -> Aabb {
     return Aabb { lo: [x - w / 2.0, y, z - w / 2.0], hi: [x + w / 2.0, y + h, z + w / 2.0] }
 }
 
-fn cell_lo(v: f64) -> i32 { return math.floor(v + EPS) as i32 }
+fn aabb_shift(b: Aabb, d: [f64; 3]) -> Aabb {
+    return Aabb { lo: [b.lo[0] + d[0], b.lo[1] + d[1], b.lo[2] + d[2]], hi: [b.hi[0] + d[0], b.hi[1] + d[1], b.hi[2] + d[2]] }
+}
 
-fn cell_hi(v: f64) -> i32 { return math.floor(v - EPS) as i32 }
-
-fn solid_at(w: *mut MoveWorld, axis: usize, a: i32, b: i32, c: i32) -> bool {
+fn boxes_add(b: *mut Boxes, a: Aabb) {
     unsafe {
-        let f: fn(u64, i32, i32, i32) -> bool = (*w).solid
-        if axis == 0 { return f((*w).ctx, a, b, c) }
-        if axis == 1 { return f((*w).ctx, c, a, b) }
-        return f((*w).ctx, b, c, a)
+        if (*b).n >= BOX_CAP { return }
+        (*b).at[(*b).n] = a
+        (*b).n = (*b).n + 1
     }
 }
 
-fn clip_axis(w: *mut MoveWorld, bx: *mut Aabb, axis: usize, d: f64) -> f64 {
+fn low(v: f64, d: f64) -> i32 { return math.floor(math.fmin(v, v + d) - EPS) as i32 }
+
+fn high(v: f64, d: f64) -> i32 { return math.floor(math.fmax(v, v + d) + EPS) as i32 }
+
+// Everything the box could touch on its way; one block further down, since fences stand higher than their block.
+fn gather(w: *mut MoveWorld, b: *mut Aabb, d: [f64; 3], up: f64, out: *mut Boxes) {
     unsafe {
-        if d == 0.0 { return 0.0 }
-        let o1: usize = (axis + 1) % 3
-        let o2: usize = (axis + 2) % 3
-        let l1: i32 = cell_lo((*bx).lo[o1])
-        let h1: i32 = cell_hi((*bx).hi[o1])
-        let l2: i32 = cell_lo((*bx).lo[o2])
-        let h2: i32 = cell_hi((*bx).hi[o2])
-        if d > 0.0 {
-            let start: i32 = cell_hi((*bx).hi[axis]) + 1
-            let stop: i32 = cell_hi((*bx).hi[axis] + d)
-            var k: i32 = start
-            while k <= stop {
-                var u: i32 = l1
-                while u <= h1 {
-                    var v: i32 = l2
-                    while v <= h2 {
-                        if solid_at(w, axis, k, u, v) {
-                            let lim: f64 = (k as f64) - (*bx).hi[axis]
-                            if lim < d { return lim }
-                            return d
-                        }
-                        v = v + 1
-                    }
-                    u = u + 1
+        let collect: fn(u64, i32, i32, i32, *mut Boxes) = (*w).collect
+        var y: i32 = low((*b).lo[1], d[1]) - 1
+        while y <= high((*b).hi[1] + up, d[1]) {
+            var x: i32 = low((*b).lo[0], d[0])
+            while x <= high((*b).hi[0], d[0]) {
+                var z: i32 = low((*b).lo[2], d[2])
+                while z <= high((*b).hi[2], d[2]) {
+                    collect((*w).ctx, x, y, z, out)
+                    z = z + 1
                 }
-                k = k + 1
+                x = x + 1
             }
-            return d
+            y = y + 1
         }
-        let start: i32 = cell_lo((*bx).lo[axis]) - 1
-        let stop: i32 = cell_lo((*bx).lo[axis] + d)
-        var k: i32 = start
-        while k >= stop {
-            var u: i32 = l1
-            while u <= h1 {
-                var v: i32 = l2
-                while v <= h2 {
-                    if solid_at(w, axis, k, u, v) {
-                        let lim: f64 = ((k + 1) as f64) - (*bx).lo[axis]
-                        if lim > d { return lim }
-                        return d
-                    }
-                    v = v + 1
-                }
-                u = u + 1
+    }
+}
+
+fn overlaps(a: *mut Aabb, b: *mut Aabb, axis: usize) -> bool {
+    unsafe { return (*a).hi[axis] - EPS > (*b).lo[axis] && (*a).lo[axis] + EPS < (*b).hi[axis] }
+}
+
+fn clip_axis(boxes: *mut Boxes, b: *mut Aabb, axis: usize, dist: f64) -> f64 {
+    unsafe {
+        var d: f64 = dist
+        var i: usize = 0
+        while i < (*boxes).n {
+            if math.fabs(d) < EPS { return 0.0 }
+            let o: *mut Aabb = &(*boxes).at[i]
+            if overlaps(b, o, (axis + 1) % 3) && overlaps(b, o, (axis + 2) % 3) {
+                let ahead: f64 = (*o).lo[axis] - (*b).hi[axis]
+                let behind: f64 = (*o).hi[axis] - (*b).lo[axis]
+                if d > 0.0 && ahead >= 0.0 - EPS { d = math.fmin(d, ahead) }
+                if d < 0.0 && behind <= EPS { d = math.fmax(d, behind) }
             }
-            k = k - 1
+            i = i + 1
         }
         return d
     }
 }
 
-fn shift(bx: *mut Aabb, axis: usize, d: f64) {
-    unsafe { (*bx).lo[axis] = (*bx).lo[axis] + d }
-    unsafe { (*bx).hi[axis] = (*bx).hi[axis] + d }
+// Vertical first, then the longer horizontal axis.
+fn slide(boxes: *mut Boxes, b: Aabb, want: [f64; 3]) -> [f64; 3] {
+    var at: Aabb = b
+    var got: [f64; 3] = [0.0; 3]
+    var order: [usize; 3] = [1, 0, 2]
+    if math.fabs(want[0]) < math.fabs(want[2]) { order = [1, 2, 0] }
+    var i: usize = 0
+    while i < 3 {
+        let a: usize = order[i]
+        if want[a] != 0.0 {
+            got[a] = clip_axis(boxes, &at, a, want[a])
+            var step: [f64; 3] = [0.0; 3]
+            step[a] = got[a]
+            at = aabb_shift(at, step)
+        }
+        i = i + 1
+    }
+    return got
 }
 
-fn move_box(w: *mut MoveWorld, bx: *mut Aabb, dx: f64, dy: f64, dz: f64, out: *mut [f64; 3]) -> bool {
-    let mut_y: f64 = clip_axis(w, bx, 1, dy)
-    shift(bx, 1, mut_y)
-    var rx: f64 = dx
-    var rz: f64 = dz
-    if math.fabs(dx) >= math.fabs(dz) {
-        rx = clip_axis(w, bx, 0, dx)
-        shift(bx, 0, rx)
-        rz = clip_axis(w, bx, 2, dz)
-        shift(bx, 2, rz)
-    } else {
-        rz = clip_axis(w, bx, 2, dz)
-        shift(bx, 2, rz)
-        rx = clip_axis(w, bx, 0, dx)
-        shift(bx, 0, rx)
+fn flat_sq(d: [f64; 3]) -> f64 { return d[0] * d[0] + d[2] * d[2] }
+
+fn sum(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+// Vanilla's stair climb: lift by the step height, move, come down again; kept only when it gets further.
+fn climb(boxes: *mut Boxes, b: Aabb, want: [f64; 3], plain: [f64; 3], step: f64) -> [f64; 3] {
+    var best: [f64; 3] = slide(boxes, b, [want[0], step, want[2]])
+    var wide: Aabb = b
+    wide.lo = [math.fmin(b.lo[0], b.lo[0] + want[0]), b.lo[1], math.fmin(b.lo[2], b.lo[2] + want[2])]
+    wide.hi = [math.fmax(b.hi[0], b.hi[0] + want[0]), b.hi[1], math.fmax(b.hi[2], b.hi[2] + want[2])]
+    let lift: [f64; 3] = slide(boxes, wide, [0.0, step, 0.0])
+    if lift[1] < step {
+        let low_step: [f64; 3] = sum(slide(boxes, aabb_shift(b, lift), [want[0], 0.0, want[2]]), lift)
+        if flat_sq(low_step) > flat_sq(best) { best = low_step }
     }
-    unsafe { (*out)[0] = rx }
-    unsafe { (*out)[1] = mut_y }
-    unsafe { (*out)[2] = rz }
-    return dy < 0.0 && mut_y != dy
+    if flat_sq(best) <= flat_sq(plain) { return plain }
+    return sum(best, slide(boxes, aabb_shift(b, best), [0.0, want[1] - best[1], 0.0]))
+}
+
+fn move_box(w: *mut MoveWorld, b: Aabb, want: [f64; 3], step: f64, on_ground: bool) -> Motion {
+    var boxes: Boxes = Boxes { n: 0, at: [Aabb { lo: [0.0; 3], hi: [0.0; 3] }; 256] }
+    var start: Aabb = b
+    gather(w, &start, want, step, &boxes)
+    var d: [f64; 3] = slide(&boxes, b, want)
+    let landed: bool = want[1] < 0.0 && d[1] != want[1]
+    let blocked: bool = d[0] != want[0] || d[2] != want[2]
+    if step > 0.0 && blocked && (on_ground || landed) { d = climb(&boxes, b, want, d, step) }
+    return Motion { d: d, landed: want[1] < 0.0 && d[1] != want[1], blocked: d[0] != want[0] || d[2] != want[2] }
+}
+
+// No block collision shape reaches into the box.
+fn box_free(w: *mut MoveWorld, b: Aabb) -> bool {
+    var boxes: Boxes = Boxes { n: 0, at: [Aabb { lo: [0.0; 3], hi: [0.0; 3] }; 256] }
+    var start: Aabb = b
+    gather(w, &start, [0.0; 3], 0.0, &boxes)
+    var i: usize = 0
+    while i < boxes.n {
+        var o: Aabb = boxes.at[i]
+        if overlaps(&start, &o, 0) && overlaps(&start, &o, 1) && overlaps(&start, &o, 2) { return false }
+        i = i + 1
+    }
+    return true
 }

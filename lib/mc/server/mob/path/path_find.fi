@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/path/path_find.fi -- A* over the cells of path_eval towards one target (vanilla 1.20.1 PathFinder).
+
+import std.math
+import mc.server.mob.path.path_eval as pe
+import mc.server.mob.path.path_nodes as pn
+
+export { Path, path_none, find_path, PATH_CAP }
+
+const PATH_CAP: usize = 96
+// The heuristic is weighted, so the search prefers getting closer over staying short.
+const GREED: f32 = 1.5f
+
+struct Path {
+    n: usize,
+    reached: bool,
+    x: [i32; 96],
+    y: [i32; 96],
+    z: [i32; 96],
+    kind: [i32; 96],
+}
+
+struct Target {
+    x: i32,
+    y: i32,
+    z: i32,
+    best: f32,
+    node: i32,
+}
+
+struct Limits {
+    // Furthest walked distance, and the accepted Manhattan distance to the target.
+    range: f32,
+    reach: i32,
+    visits: i32,
+}
+
+fn path_none() -> Path { return Path { n: 0, reached: false, x: [0; 96], y: [0; 96], z: [0; 96], kind: [0; 96] } }
+
+fn dist3(dx: i32, dy: i32, dz: i32) -> f32 {
+    let a: f32 = dx as f32
+    let b: f32 = dy as f32
+    let c: f32 = dz as f32
+    return math.sqrt32(a * a + b * b + c * c)
+}
+
+fn heuristic(ev: *mut pe.Eval, node: i32, t: *mut Target) -> f32 {
+    unsafe {
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, node)
+        let d: f32 = dist3((*t).x - (*n).x, (*t).y - (*n).y, (*t).z - (*n).z)
+        if d < (*t).best {
+            (*t).best = d
+            (*t).node = node
+        }
+        return d
+    }
+}
+
+fn relax(ev: *mut pe.Eval, from: i32, to: i32, t: *mut Target, range: f32) {
+    unsafe {
+        let p: *mut pn.Pool = (*ev).pool
+        let a: *mut pn.Node = pn.pool_at(p, from)
+        let b: *mut pn.Node = pn.pool_at(p, to)
+        let step: f32 = dist3((*b).x - (*a).x, (*b).y - (*a).y, (*b).z - (*a).z)
+        (*b).walked = (*a).walked + step
+        let g: f32 = (*a).g + step + (*b).cost
+        let open: bool = (*b).heap_at >= 0
+        if !((*b).walked < range) || (open && !(g < (*b).g)) { return }
+        (*b).came = from
+        (*b).g = g
+        (*b).h = heuristic(ev, to, t) * GREED
+        if open {
+            pn.heap_change(p, to, (*b).g + (*b).h)
+        } else {
+            (*b).f = (*b).g + (*b).h
+            pn.heap_insert(p, to)
+        }
+    }
+}
+
+fn manhattan(ev: *mut pe.Eval, node: i32, t: *mut Target) -> i32 {
+    unsafe {
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, node)
+        return (math.abs(((*t).x - (*n).x) as i64) + math.abs(((*t).y - (*n).y) as i64) + math.abs(((*t).z - (*n).z) as i64)) as i32
+    }
+}
+
+// The chain of parents, start first. A longer chain than the record keeps its beginning.
+fn rebuild(ev: *mut pe.Eval, last: i32, out: *mut Path) {
+    unsafe {
+        var count: usize = 0
+        var at: i32 = last
+        while at != pn.NONE {
+            count = count + 1
+            at = (*pn.pool_at((*ev).pool, at)).came
+        }
+        at = last
+        while count > PATH_CAP {
+            at = (*pn.pool_at((*ev).pool, at)).came
+            count = count - 1
+        }
+        (*out).n = count
+        while count > 0 {
+            count = count - 1
+            let n: *mut pn.Node = pn.pool_at((*ev).pool, at)
+            (*out).x[count] = (*n).x
+            (*out).y[count] = (*n).y
+            (*out).z[count] = (*n).z
+            (*out).kind[count] = (*n).kind
+            at = (*n).came
+        }
+    }
+}
+
+fn search(ev: *mut pe.Eval, start: i32, t: *mut Target, lim: Limits) -> bool {
+    unsafe {
+        let p: *mut pn.Pool = (*ev).pool
+        var next: [i32; 8] = [0; 8]
+        var visited: i32 = 0
+        while !pn.heap_empty(p) {
+            visited = visited + 1
+            if visited >= lim.visits { break }
+            let at: i32 = pn.heap_pop(p)
+            let a: *mut pn.Node = pn.pool_at(p, at)
+            (*a).closed = true
+            if manhattan(ev, at, t) <= lim.reach {
+                // Vanilla takes the reached target's best node.
+                return true
+            }
+            let s: *mut pn.Node = pn.pool_at(p, start)
+            if dist3((*s).x - (*a).x, (*s).y - (*a).y, (*s).z - (*a).z) >= lim.range { continue }
+            let count: usize = pe.neighbors(ev, at, &next[0])
+            var i: usize = 0
+            while i < count {
+                relax(ev, at, next[i], t, lim.range)
+                i = i + 1
+            }
+        }
+        return false
+    }
+}
+
+// Path from the walker to the target cell; out.reached tells whether it gets within `reach`, else it ends at the closest cell.
+fn find_path(ev: *mut pe.Eval, tx: i32, ty: i32, tz: i32, range: f64, reach: i32, out: *mut Path) {
+    unsafe {
+        pn.pool_reset((*ev).pool)
+        (*out).n = 0
+        let start: i32 = pe.start_node(ev)
+        if start == pn.NONE { return }
+        var t: Target = Target { x: tx, y: ty, z: tz, best: 3.4e38f, node: start }
+        let s: *mut pn.Node = pn.pool_at((*ev).pool, start)
+        (*s).g = 0.0f
+        (*s).h = heuristic(ev, start, &t)
+        (*s).f = (*s).h
+        pn.heap_insert((*ev).pool, start)
+        (*out).reached = search(ev, start, &t, Limits { range: range as f32, reach: reach, visits: math.floor(range * 16.0) as i32 })
+        rebuild(ev, t.node, out)
+    }
+}

@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_blocks.fi -- /setblock and /fill.
+
+import std.rt
+import std.math
+import mc.mc_registry
+import brigadier.text as tx
+import brigadier.exc as ex
+import brigadier.argtype as at
+import mc.cmd.cmd_args as ca
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_blocks
+import mc.server.sv_block_sync
+import mc.server.rs.rs_core
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.server.vitals.gamerules
+
+export { blocks_register }
+
+// How a command treats what is there.
+const MODE_REPLACE: i32 = 0
+const MODE_KEEP: i32 = 1
+const MODE_DESTROY: i32 = 2
+const MODE_OUTLINE: i32 = 3
+const MODE_HOLLOW: i32 = 4
+
+struct Box {
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+}
+
+struct Change {
+    state: i32,
+    mode: i32,
+    // Block the old one must be for a filtered replace, -1 for any.
+    only: i32,
+}
+
+fn pos_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str, x: *mut i32, y: *mut i32, z: *mut i32) -> bool {
+    unsafe {
+        let cs: *mut ca.Coords = (*cu.arg_of(c, ctx, name)).i as u64 as *mut ca.Coords
+        if (*cs).local { return false }
+        let s: *mut sv_state.Session = (*c).cur
+        let w: ca.V3 = ca.coords_world(cs, math.floor((*s).x) as f64, math.floor((*s).y) as f64, math.floor((*s).z) as f64)
+        if !cu.in_bounds(w.x, w.y, w.z) { return false }
+        *x = math.floor(w.x) as i32
+        *y = math.floor(w.y) as i32
+        *z = math.floor(w.z) as i32
+        return true
+    }
+}
+
+fn state_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str) -> i32 {
+    unsafe {
+        let v: *mut at.Value = cu.arg_of(c, ctx, name)
+        let t: str = tx.u16_to_str(&(*c).work, (*v).s)
+        return mc_registry.reg_state_by_text(&(*sv_state.srv_dim((*c).srv, (*c).cur)).ents.reg, t.p as u64, t.n)
+    }
+}
+
+fn place(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, ch: *mut Change) -> bool {
+    unsafe {
+        if !sv_blocks.block_in_height(srv, y) { return false }
+        let old: i32 = sv_blocks.block_get(srv, x, y, z)
+        if old < 0 { return false }
+        if (*ch).mode == MODE_KEEP && old != 0 { return false }
+        if (*ch).only >= 0 && mc_registry.reg_block_of_state(&(*srv).ents.reg, old) != (*ch).only { return false }
+        if (*ch).mode == MODE_DESTROY && old != 0 {
+            rs_core.rs_break(&(*srv).rs, x, y, z, gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.DO_TILE_DROPS))
+        }
+        if sv_blocks.block_get(srv, x, y, z) == (*ch).state { return (*ch).mode == MODE_DESTROY && old != 0 }
+        sv_block_sync.sync_apply(srv, x, y, z, (*ch).state)
+        if (*srv).rs.enabled { rs_core.rs_settle_wires(&(*srv).rs, x, y, z) }
+        return true
+    }
+}
+
+fn h_setblock(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var x: i32 = 0
+        var y: i32 = 0
+        var z: i32 = 0
+        if !pos_arg(c, ctx, "pos", &x, &y, &z) { return cu.fail(c, err, "Invalid position") }
+        var ch: Change = Change { state: state_arg(c, ctx, "block"), mode: mode_of(cu.path_of(c, ctx)), only: 0 - 1 }
+        if ch.state < 0 { return cu.fail(c, err, "Unknown block type") }
+        if !place(sv_state.srv_dim((*c).srv, (*c).cur), x, y, z, &ch) { return cu.fail(c, err, "Could not set the block") }
+        var b: rt.Buf = rt.buf_new()
+        sv_send.push_str(&b, "Changed the block at ")
+        rt.buf_push_dec_i64(&b, x as i64)
+        sv_send.push_str(&b, ", ")
+        rt.buf_push_dec_i64(&b, y as i64)
+        sv_send.push_str(&b, ", ")
+        rt.buf_push_dec_i64(&b, z as i64)
+        cu.reply_buf(c, &b)
+        rt.buf_free(&b)
+        return 1
+    }
+}
+
+fn ends_with(s: str, tail: str) -> bool {
+    if s.n < tail.n { return false }
+    unsafe { return rt.mem_eq(s.p as u64 + (s.n - tail.n) as u64, tail.p as u64, tail.n) }
+}
+
+fn mode_of(path: str) -> i32 {
+    if ends_with(path, " keep") { return MODE_KEEP }
+    if ends_with(path, " destroy") { return MODE_DESTROY }
+    if ends_with(path, " outline") { return MODE_OUTLINE }
+    if ends_with(path, " hollow") { return MODE_HOLLOW }
+    return MODE_REPLACE
+}
+
+fn order(a: *mut i32, b: *mut i32) {
+    unsafe {
+        if *a <= *b { return }
+        let t: i32 = *a
+        *a = *b
+        *b = t
+    }
+}
+
+fn box_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, r: *mut Box) -> bool {
+    unsafe {
+        if !pos_arg(c, ctx, "from", &(*r).x0, &(*r).y0, &(*r).z0) || !pos_arg(c, ctx, "to", &(*r).x1, &(*r).y1, &(*r).z1) { return false }
+        order(&(*r).x0, &(*r).x1)
+        order(&(*r).y0, &(*r).y1)
+        order(&(*r).z0, &(*r).z1)
+        return true
+    }
+}
+
+fn volume(r: *mut Box) -> i64 {
+    unsafe { return (((*r).x1 - (*r).x0 + 1) as i64) * (((*r).y1 - (*r).y0 + 1) as i64) * (((*r).z1 - (*r).z0 + 1) as i64) }
+}
+
+// Outline leaves the inside alone, hollow empties it.
+fn fill_one(srv: *mut sv_state.Server, r: *mut Box, x: i32, y: i32, z: i32, ch: *mut Change) -> bool {
+    unsafe {
+        let shell: bool = x == (*r).x0 || x == (*r).x1 || y == (*r).y0 || y == (*r).y1 || z == (*r).z0 || z == (*r).z1
+        if !shell && (*ch).mode == MODE_OUTLINE { return false }
+        if !shell && (*ch).mode == MODE_HOLLOW {
+            var air: Change = Change { state: 0, mode: MODE_REPLACE, only: (*ch).only }
+            return place(srv, x, y, z, &air)
+        }
+        return place(srv, x, y, z, ch)
+    }
+}
+
+fn fill_box(srv: *mut sv_state.Server, r: *mut Box, ch: *mut Change) -> i32 {
+    var changed: i32 = 0
+    unsafe {
+        var y: i32 = (*r).y0
+        while y <= (*r).y1 {
+            var z: i32 = (*r).z0
+            while z <= (*r).z1 {
+                var x: i32 = (*r).x0
+                while x <= (*r).x1 {
+                    if fill_one(srv, r, x, y, z, ch) { changed = changed + 1 }
+                    x = x + 1
+                }
+                z = z + 1
+            }
+            y = y + 1
+        }
+    }
+    return changed
+}
+
+fn reply_filled(c: *mut sv_cmd_state.Cmds, n: i32) {
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, "Successfully filled ")
+    rt.buf_push_dec_i64(&b, n as i64)
+    sv_send.push_str(&b, " block(s)")
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+}
+
+fn h_fill(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var r: Box = Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }
+        if !box_arg(c, ctx, &r) { return cu.fail(c, err, "Invalid position") }
+        let limit: i32 = gamerules.get(&(*sv_state.srv_root((*c).srv)).rules, gamerules.COMMAND_BLOCK_LIMIT)
+        if volume(&r) > limit as i64 { return cu.fail(c, err, "Too many blocks in the specified area") }
+        let srv: *mut sv_state.Server = sv_state.srv_dim((*c).srv, (*c).cur)
+        var ch: Change = Change { state: state_arg(c, ctx, "block"), mode: mode_of(cu.path_of(c, ctx)), only: 0 - 1 }
+        if ch.state < 0 { return cu.fail(c, err, "Unknown block type") }
+        if cu.arg_of(c, ctx, "filter") as u64 != 0 as u64 {
+            let want: i32 = state_arg(c, ctx, "filter")
+            if want < 0 { return cu.fail(c, err, "Unknown block type") }
+            ch.only = mc_registry.reg_block_of_state(&(*srv).ents.reg, want)
+        }
+        let n: i32 = fill_box(srv, &r, &ch)
+        if n == 0 { return cu.fail(c, err, "No blocks were filled") }
+        reply_filled(c, n)
+        return n
+    }
+}
+
+fn blocks_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "setblock pos block", h_setblock)
+    cu.add(c, "setblock pos block destroy", h_setblock)
+    cu.add(c, "setblock pos block keep", h_setblock)
+    cu.add(c, "setblock pos block replace", h_setblock)
+    cu.add(c, "fill from to block", h_fill)
+    cu.add(c, "fill from to block replace", h_fill)
+    cu.add(c, "fill from to block replace filter", h_fill)
+    cu.add(c, "fill from to block keep", h_fill)
+    cu.add(c, "fill from to block outline", h_fill)
+    cu.add(c, "fill from to block hollow", h_fill)
+    cu.add(c, "fill from to block destroy", h_fill)
+}

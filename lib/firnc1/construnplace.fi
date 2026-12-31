@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MPL-2.0
+// firnc1.construnplace: the arrays and structs of the compile time
+// interpreter -- literals, reading along a path and assigning into one
+// (compiler/src/comptime_place.rs). The statements are in construn.fi.
+import rt
+import vec
+import ast
+import cvalue
+import cops
+import constfloat
+import construn
+
+export { array_literal, array_repeat, struct_literal, read_ref, store_value, update_cell }
+
+const NOTHING: u32 = 4294967295
+const MAX_ARRAY_LEN: i64 = 4194304
+
+// One way into an aggregate: `step` is an index or, where `field` is 1, a
+// field name. Outermost first.
+struct Path {
+    step: Vec[i64],
+    field: Vec[u32],
+}
+
+fn path_new() -> Path { return Path { step: vec_new[i64](), field: vec_new[u32]() } }
+
+fn path_free(p: *mut Path) {
+    unsafe {
+        vec_free[i64](&(*p).step)
+        vec_free[u32](&(*p).field)
+    }
+}
+
+fn path_len(p: *mut Path) -> usize { unsafe { return vec_len[i64](&(*p).step) } }
+
+fn array_literal(z: *mut construn.Run, e: u32, depth: i64) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = construn.tree(z)
+        let off: u32 = ast.e_b(b, e)
+        let n: u32 = ast.e_c(b, e)
+        var items: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&items)
+        var i: u32 = 0
+        while i < n {
+            let item: u32 = construn.value(z, ast.child_at(b, off + i), depth)
+            if item == NOTHING {
+                return NOTHING
+            }
+            vec_push[u32](&items, item)
+            i = i + 1
+        }
+        let out: u32 = cvalue.pool_arr(&(*z).pool, n)
+        i = 0
+        while i < n {
+            cvalue.pool_set_kid(&(*z).pool, out, i, vec_at[u32](&items, i as usize))
+            i = i + 1
+        }
+        return out
+    }
+}
+
+fn array_repeat(z: *mut construn.Run, e: u32, depth: i64) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = construn.tree(z)
+        let count: u32 = ast.e_b(b, e)
+        let n: i64 = construn.expr(z, count, depth)
+        if (*z).err {
+            return NOTHING
+        }
+        if n < 0 || n > MAX_ARRAY_LEN {
+            if construn.fail_begin(z, ast.expr_pos(b, count), construn.expr_width(z, count), true) {
+                construn.put_text(z, "array length ")
+                construn.put_int(z, n)
+                construn.put_text(z, " is not in 0..=4194304")
+            }
+            return NOTHING
+        }
+        let one: u32 = construn.value(z, ast.e_a(b, e), depth)
+        if one == NOTHING {
+            return NOTHING
+        }
+        let out: u32 = cvalue.pool_arr(&(*z).pool, n as u32)
+        var i: u32 = 0
+        while i < n as u32 {
+            var item: u32 = one
+            if i > 0 {
+                item = cvalue.pool_clone(&(*z).pool, one)
+            }
+            cvalue.pool_set_kid(&(*z).pool, out, i, item)
+            i = i + 1
+        }
+        return out
+    }
+}
+
+// The shape of `field` of the struct called `name`; a field of a struct nobody
+// declared here has no fixed shape.
+fn field_shape(z: *mut construn.Run, name: u32, field: u32) -> u32 {
+    let b: *mut ast.Tree = construn.tree(z)
+    var i: usize = 0
+    while i < ast.structure_count(b) && ast.structure_name(b, i) != name {
+        i = i + 1
+    }
+    if i < ast.structure_count(b) {
+        let off: u32 = ast.structure_foff(b, i)
+        var k: u32 = 0
+        while k < ast.structure_flen(b, i) {
+            if ast.field_name(b, off + k) == field {
+                return construn.shape_for(z, ast.field_ty(b, off + k))
+            }
+            k = k + 1
+        }
+    }
+    return construn.shape_for(z, NOTHING)
+}
+
+fn struct_literal(z: *mut construn.Run, e: u32, depth: i64) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = construn.tree(z)
+        let name: u32 = ast.e_a(b, e)
+        let off: u32 = ast.e_b(b, e)
+        let n: u32 = ast.e_c(b, e)
+        let out: u32 = cvalue.pool_struct(&(*z).pool, name, n)
+        var i: u32 = 0
+        while i < n {
+            let field: u32 = ast.child_at(b, off + i * 2)
+            let v: u32 = construn.value(z, ast.child_at(b, off + i * 2 + 1), depth)
+            if v == NOTHING {
+                return NOTHING
+            }
+            cvalue.coerce(&(*z).pool, &(*z).shapes, v, field_shape(z, name, field))
+            cvalue.pool_set_kid(&(*z).pool, out, i, v)
+            cvalue.pool_set_field(&(*z).pool, out, i, field)
+            i = i + 1
+        }
+        return out
+    }
+}
+
+// Fills `path` for the chain of `[i]` and `.name` around `e` and returns the
+// expression at its root. Indices are evaluated outermost first.
+fn path_root(z: *mut construn.Run, e: u32, depth: i64, path: *mut Path) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = construn.tree(z)
+        var links: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&links)
+        var cur: u32 = e
+        while ast.e_kind(b, cur) == ast.E_IDX || ast.e_kind(b, cur) == ast.E_FIELD {
+            vec_push[u32](&links, cur)
+            cur = ast.e_a(b, cur)
+        }
+        var i: usize = vec_len[u32](&links)
+        while i > 0 {
+            i = i - 1
+            let link: u32 = vec_at[u32](&links, i)
+            var v: i64 = ast.e_b(b, link) as i64
+            var is_field: u32 = 1
+            if ast.e_kind(b, link) == ast.E_IDX {
+                v = construn.expr(z, ast.e_b(b, link), depth)
+                if (*z).err {
+                    return NOTHING
+                }
+                is_field = 0
+            }
+            vec_push[i64](&(*path).step, v)
+            vec_push[u32](&(*path).field, is_field)
+        }
+        return cur
+    }
+}
+
+fn fail_at(z: *mut construn.Run, pos: u64, text: str) {
+    if construn.fail_begin(z, pos, 1, true) {
+        construn.put_text(z, text)
+    }
+}
+
+fn field_index(z: *mut construn.Run, node: u32, name: u32, pos: u64) -> i64 {
+    unsafe {
+        if cvalue.pool_kind(&(*z).pool, node) != cvalue.KIND_STRUCT {
+            fail_at(z, pos, "only a struct has fields")
+            return -1
+        }
+        var i: u32 = 0
+        while i < cvalue.pool_len(&(*z).pool, node) {
+            if cvalue.pool_kid_name(&(*z).pool, node, i) == name {
+                return i as i64
+            }
+            i = i + 1
+        }
+        if construn.fail_begin(z, pos, 1, true) {
+            construn.put_text(z, "the struct has no field '")
+            construn.put_name(z, name)
+            construn.put_text(z, "'")
+        }
+        return -1
+    }
+}
+
+// The place of step `i` among the kids of `node`; -1 after an error.
+fn kid_at(z: *mut construn.Run, node: u32, path: *mut Path, i: usize, pos: u64) -> i64 {
+    unsafe {
+        let v: i64 = vec_at[i64](&(*path).step, i)
+        if vec_at[u32](&(*path).field, i) == 1 {
+            return field_index(z, node, v as u32, pos)
+        }
+        if !cvalue.pool_is_arr(&(*z).pool, node) {
+            fail_at(z, pos, "only an array can be indexed")
+            return -1
+        }
+        let n: u32 = cvalue.pool_len(&(*z).pool, node)
+        if v < 0 || v >= n as i64 {
+            if construn.fail_begin(z, pos, 1, true) {
+                construn.put_text(z, "index ")
+                construn.put_int(z, v)
+                construn.put_text(z, " is out of range for an array of ")
+                construn.put_int(z, n as i64)
+                construn.put_text(z, " elements")
+            }
+            return -1
+        }
+        return v
+    }
+}
+
+fn follow(z: *mut construn.Run, root: u32, path: *mut Path, count: usize, pos: u64) -> u32 {
+    unsafe {
+        var cur: u32 = root
+        var i: usize = 0
+        while i < count {
+            let k: i64 = kid_at(z, cur, path, i, pos)
+            if k < 0 {
+                return NOTHING
+            }
+            cur = cvalue.pool_kid(&(*z).pool, cur, k as u32)
+            i = i + 1
+        }
+        return cur
+    }
+}
+
+// The shape of the place a path leads to; `follow` has accepted the path.
+fn path_shape(z: *mut construn.Run, slot: usize, path: *mut Path) -> u32 {
+    unsafe {
+        var node: u32 = vec_at[u32](&(*z).snode, slot)
+        var shape: u32 = vec_at[u32](&(*z).sshape, slot)
+        var i: usize = 0
+        while i < path_len(path) {
+            if vec_at[u32](&(*path).field, i) == 1 {
+                let name: u32 = cvalue.pool_val(&(*z).pool, node) as u32
+                shape = field_shape(z, name, vec_at[i64](&(*path).step, i) as u32)
+            } else if cvalue.shape_kind(&(*z).shapes, shape) == cvalue.SH_ARR {
+                shape = cvalue.shape_inner(&(*z).shapes, shape)
+            } else {
+                shape = construn.shape_for(z, NOTHING)
+            }
+            node = cvalue.pool_kid(&(*z).pool, node, kid_at(z, node, path, i, 0) as u32)
+            i = i + 1
+        }
+        return shape
+    }
+}
+
+fn read_ref(z: *mut construn.Run, e: u32, depth: i64) -> u32 {
+    unsafe {
+        var path: Path = path_new()
+        defer path_free(&path)
+        let root: u32 = path_root(z, e, depth, &path)
+        if (*z).err {
+            return NOTHING
+        }
+        let pos: u64 = ast.expr_pos(construn.tree(z), e)
+        if ast.e_kind(construn.tree(z), root) == ast.E_ID {
+            let slot: i64 = construn.slot_find(z, ast.e_a(construn.tree(z), root))
+            if slot >= 0 {
+                return follow(z, vec_at[u32](&(*z).snode, slot as usize), &path, path_len(&path), pos)
+            }
+        }
+        let base: u32 = construn.value(z, root, depth)
+        if base == NOTHING {
+            return NOTHING
+        }
+        return follow(z, base, &path, path_len(&path), pos)
+    }
+}
+
+// The local variable an assignment writes into, with the path to the place.
+fn locate(z: *mut construn.Run, si: u32, depth: i64, path: *mut Path) -> i64 {
+    unsafe {
+        let b: *mut ast.Tree = construn.tree(z)
+        let root: u32 = path_root(z, ast.s_a(b, si), depth, path)
+        if (*z).err {
+            return -1
+        }
+        if ast.e_kind(b, root) != ast.E_ID {
+            construn.fail_stmt(z, si, "only assignments to a local variable or a part of one (no pointer)")
+            return -1
+        }
+        let slot: i64 = construn.slot_find(z, ast.e_a(b, root))
+        if slot < 0 {
+            if construn.fail_begin(z, ast.stmt_pos(b, si), 1, true) {
+                construn.put_text(z, "'")
+                construn.put_name(z, ast.e_a(b, root))
+                construn.put_text(z, "' is not a local variable")
+            }
+        }
+        return slot
+    }
+}
+
+fn store_value(z: *mut construn.Run, si: u32, depth: i64, v: u32) {
+    unsafe {
+        var path: Path = path_new()
+        defer path_free(&path)
+        let slot: i64 = locate(z, si, depth, &path)
+        if slot < 0 {
+            return
+        }
+        let count: usize = path_len(&path)
+        if count == 0 {
+            cvalue.coerce(&(*z).pool, &(*z).shapes, v, vec_at[u32](&(*z).sshape, slot as usize))
+            vec_set[u32](&(*z).snode, slot as usize, v)
+            return
+        }
+        let pos: u64 = ast.stmt_pos(construn.tree(z), si)
+        let parent: u32 = follow(z, vec_at[u32](&(*z).snode, slot as usize), &path, count - 1, pos)
+        if parent == NOTHING {
+            return
+        }
+        let k: i64 = kid_at(z, parent, &path, count - 1, pos)
+        if k < 0 {
+            return
+        }
+        cvalue.coerce(&(*z).pool, &(*z).shapes, v, path_shape(z, slot as usize, &path))
+        cvalue.pool_set_kid(&(*z).pool, parent, k as u32, v)
+    }
+}
+
+// `x += delta` and `x++`: `delta` is an integer or the bits of a float.
+fn update_cell(z: *mut construn.Run, si: u32, depth: i64, op: u32, delta: i64) {
+    unsafe {
+        var path: Path = path_new()
+        defer path_free(&path)
+        let slot: i64 = locate(z, si, depth, &path)
+        if slot < 0 {
+            return
+        }
+        let pos: u64 = ast.stmt_pos(construn.tree(z), si)
+        let cell: u32 = follow(z, vec_at[u32](&(*z).snode, slot as usize), &path, path_len(&path), pos)
+        if cell == NOTHING {
+            return
+        }
+        let kind: u32 = cvalue.pool_kind(&(*z).pool, cell)
+        if kind != cvalue.KIND_INT && kind != cvalue.KIND_FLOAT {
+            construn.fail_stmt(z, si, "an array or a struct cannot be used as a number here")
+            return
+        }
+        var next: i64 = 0
+        if ast.s_kind(construn.tree(z), si) == ast.S_STEP {
+            next = cvalue.pool_val(&(*z).pool, cell) +% delta
+        } else if kind == cvalue.KIND_FLOAT {
+            var float_kind: u32 = cvalue.pool_len(&(*z).pool, cell)
+            next = constfloat.binary(op, cvalue.pool_val(&(*z).pool, cell) as u64, delta as u64, &float_kind) as i64
+        } else {
+            var code: u32 = cops.ERR_NONE
+            next = cops.compute(op, cvalue.pool_val(&(*z).pool, cell), delta, &code)
+            if code != cops.ERR_NONE {
+                construn.fail_op(z, pos, 1, code)
+                return
+            }
+        }
+        cvalue.pool_set_val(&(*z).pool, cell, next)
+        cvalue.coerce(&(*z).pool, &(*z).shapes, cell, path_shape(z, slot as usize, &path))
+    }
+}

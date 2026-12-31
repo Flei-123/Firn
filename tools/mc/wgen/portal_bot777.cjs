@@ -2,11 +2,15 @@
 const net = require('net')
 const zlib = require('zlib')
 
+const { ServerClock } = require('../botlib/server_clock.cjs')
+const { Arrivals } = require('../botlib/arrivals.cjs')
+const clock = new ServerClock()
+const arrivals = new Arrivals(clock)
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
 const C2S = { teleportConfirm: 0, chatCommand: 7, tickEnd: 13, keepAlive: 28, positionLook: 31, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
-const S2C = { blockChange: 8, mapChunk: 46, login: 50, position: 73, respawn: 84, keepAlive: 45, disconnect: 0x1d }
+const S2C = { blockChange: 8, mapChunk: 46, login: 50, position: 73, respawn: 84, keepAlive: 45, updateTime: 0x73, disconnect: 0x1d }
 
 const out = { events: [], chunks: {}, errors: [], portalBlocks: 0 }
 const OBSIDIAN = 394
@@ -100,6 +104,7 @@ function onRespawn(body) {
   c.varint()
   current = c.string()
   out.events.push('respawn ' + current)
+  arrivals.respawn()
 }
 
 function onPosition(body) {
@@ -109,13 +114,14 @@ function onPosition(body) {
   c.at += 24
   const yaw = body.readFloatBE(c.at), pitch = body.readFloatBE(c.at + 4)
   pos = { x, y, z }
+  arrivals.position()
   out.events.push(`position ${current} ${x.toFixed(2)} ${y.toFixed(2)} ${z.toFixed(2)}`)
   send(C2S.teleportConfirm, Buffer.concat([varint(id), f64(x), f64(y), f64(z), f32(yaw), f32(pitch)]))
   send(C2S.positionLook, Buffer.concat([f64(x), f64(y), f64(z), f32(yaw), f32(pitch), Buffer.from([1])]))
   if (!started) {
     started = true
     tickTimer = setInterval(() => send(C2S.tickEnd, Buffer.alloc(0)), 50)
-    run()
+    run().catch((e) => { out.errors.push(String(e)); finish() })
   }
 }
 
@@ -124,17 +130,14 @@ function packPos(x, y, z) {
 }
 function i16(n) { const b = Buffer.alloc(2); b.writeInt16BE(n); return b }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-async function until(cond, ms) { const t0 = Date.now(); while (!cond() && Date.now() - t0 < ms) await sleep(100) }
-const respawns = () => out.events.filter((e) => /^respawn/.test(e)).length
 const place = (x, y, z) => send(C2S.blockPlace, Buffer.concat([varint(0), packPos(x, y - 1, z), varint(1), f32(0.5), f32(1), f32(0.5), Buffer.from([0, 0]), varint(++seq)]))
 const give = (slot, id, n) => send(C2S.creativeSlot, Buffer.concat([i16(slot), varint(n), varint(id), varint(0), varint(0)]))
 const move = (x, y, z) => send(C2S.positionLook, Buffer.concat([f64(x), f64(y), f64(z), f32(0), f32(0), Buffer.from([1])]))
 
 async function run() {
-  setTimeout(finish, 110000)
-  await sleep(1500)
+  await clock.seconds(1)
   move(FX + 0.5, 150, 3.5)
-  await sleep(1500)
+  await clock.seconds(1)
   give(36, OBSIDIAN, 64)
   give(37, FLINT, 1)
   await sleep(300)
@@ -144,28 +147,25 @@ async function run() {
   for (const x of [FX, FX + 1]) frame.push([x, 149, 0], [x, 153, 0])
   for (const x of [FX - 1, FX + 2]) for (const y of [150, 151, 152]) frame.push([x, y, 0])
   for (const [x, y, z] of frame) { place(x, y, z); await sleep(60) }
-  await sleep(500)
+  await clock.seconds(1)
   send(C2S.heldItem, i16(1))
   await sleep(300)
   place(FX, 150, 0)
-  await sleep(1000)
+  await clock.seconds(1)
   out.afterIgnite = out.portalBlocks
-  move(FX + 0.5, 150, 0.5)
-  await until(() => respawns() >= 1, 30000)
-  await sleep(1000)
+  await arrivals.after(() => move(FX + 0.5, 150, 0.5))
   out.nether = pos
   const there = pos
   move(there.x, there.y, there.z + 3)
-  await sleep(1500)
-  move(there.x, there.y, there.z)
-  await until(() => respawns() >= 2, 30000)
-  await sleep(1000)
+  await clock.seconds(1)
+  await arrivals.after(() => move(there.x, there.y, there.z))
   out.back = pos
   finish()
 }
 
 function onPlay(id, body) {
-  if (id === S2C.keepAlive) send(C2S.keepAlive, body.subarray(0, 8))
+  if (id === S2C.updateTime) clock.beat()
+  else if (id === S2C.keepAlive) send(C2S.keepAlive, body.subarray(0, 8))
   else if (id === S2C.blockChange) {
     const st = new Cur(body.subarray(8)).varint()
     if (st === PORTAL_MIN || st === PORTAL_MIN + 1) out.portalBlocks++
@@ -237,4 +237,4 @@ sock.on('data', (d) => {
 })
 sock.on('error', (e) => { out.errors.push('socket ' + e.message); finish() })
 sock.on('close', finish)
-setTimeout(finish, 120000)
+setTimeout(() => { out.errors.push('bot gave up'); finish() }, 600000)

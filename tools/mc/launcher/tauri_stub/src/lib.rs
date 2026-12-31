@@ -1,6 +1,7 @@
 #[derive(Clone)]
 pub struct Window;
-pub trait Emitter {
+pub struct Wry;
+pub trait Emitter<R = Wry> {
     fn emit<S: serde::Serialize>(&self, _event: &str, _payload: S) -> Result<(), String>;
 }
 impl Emitter for Window {

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themeback.fi -- THE PLACE THEMES ARE KEPT, on systems with files.
+// lib/@web/fui/themeio/themeback.fi is the same interface over browser storage.
+//
+// Keys are relative names: "active", "previous", "themes/<id>.theme". Writes are
+// atomic: a program that reads while another writes sees the old or the new value.
+import std.rt
+import std.fs
+import std.dir
+import fui.hotreload
+import fui.themeio.themeroot
+
+export {
+    back_read, back_write, back_remove, back_exists, back_list,
+    BackWatch, watch_new, watch_set, watch_poll, watch_on, watch_close,
+}
+
+struct BackWatch {
+    files: hotreload.Watch,
+    on: bool,
+}
+
+fn view(b: *mut rt.Buf) -> str {
+    return str { p: rt.buf_data(b), n: rt.buf_len(b) }
+}
+
+fn push_str(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn path_of(key: str, out: *mut rt.Buf) -> bool {
+    if !themeroot.theme_root(out) { return false }
+    rt.buf_push(out, 47 as u8)
+    push_str(out, key)
+    return true
+}
+
+// The value of `key`, at most `max` bytes. false = absent, too large or unreadable.
+fn back_read(key: str, max: usize, out: *mut rt.Buf) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    if path_of(key, &path) {
+        let info: fs.FileInfo = fs.stat(view(&path)) catch fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 - 1 }
+        if info.mtime_ns >= 0 && info.kind == fs.KIND_FILE && info.size <= max as u64 {
+            let got: usize = fs.read_file(view(&path), out) catch 4294967295
+            ok = got != 4294967295 && got <= max
+        }
+    }
+    rt.buf_free(&path)
+    return ok
+}
+
+fn back_write(key: str, p: u64, n: usize) -> bool {
+    var dirp: rt.Buf = rt.buf_new()
+    var path: rt.Buf = rt.buf_new()
+    var ok: bool = path_of("themes", &dirp) && path_of(key, &path)
+    if ok {
+        // mkdir_all answers false for a folder that exists already
+        let made: bool = fs.mkdir_all(view(&dirp)) catch false
+        ok = made || fs.is_dir(view(&dirp))
+    }
+    if ok {
+        ok = fs.write_atomic(view(&path), p, n) catch false
+    }
+    rt.buf_free(&dirp)
+    rt.buf_free(&path)
+    return ok
+}
+
+fn back_remove(key: str) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    if path_of(key, &path) {
+        ok = fs.remove(view(&path)) catch false
+    }
+    rt.buf_free(&path)
+    return ok
+}
+
+fn back_exists(key: str) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    let yes: bool = path_of(key, &path) && fs.is_file(view(&path))
+    rt.buf_free(&path)
+    return yes
+}
+
+// The file names under "themes/", one per line.
+// allow_escape: `d.name` is a view into this frame; push_str copies its bytes.
+#[allow_escape]
+fn back_list(out: *mut rt.Buf) {
+    unsafe {
+        var path: rt.Buf = rt.buf_new()
+        if path_of("themes", &path) {
+            var d: dir.Dir = dir.open(view(&path))
+            if dir.is_open(&d) {
+                while dir.next(&d) {
+                    push_str(out, d.name)
+                    rt.buf_push(out, 10 as u8)
+                }
+                dir.close(&d)
+            }
+        }
+        rt.buf_free(&path)
+    }
+}
+
+fn watch_new() -> BackWatch {
+    return BackWatch { files: hotreload.watch_new(), on: false }
+}
+
+fn watch_key(w: *mut BackWatch, key: str) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    let ok: bool = path_of(key, &path)
+    if ok {
+        unsafe { let added: bool = hotreload.watch_add(&(*w).files, view(&path)) }
+    }
+    rt.buf_free(&path)
+    return ok
+}
+
+// Watches the choice of theme and the file of the chosen one ("" = none). The id
+// changes with every switch, so the list is rebuilt each time.
+fn watch_set(w: *mut BackWatch, theme_key: str) {
+    unsafe {
+        watch_close(w)
+        (*w).files = hotreload.watch_new()
+        (*w).on = watch_key(w, "active")
+        if theme_key.n > 0 { let added: bool = watch_key(w, theme_key) }
+    }
+}
+
+fn watch_poll(w: *mut BackWatch, now_ms: i64) -> bool {
+    unsafe { return (*w).on && hotreload.watch_poll(&(*w).files, now_ms) > 0 }
+}
+
+// false = nothing is watched (no theme folder here).
+fn watch_on(w: *mut BackWatch) -> bool {
+    unsafe { return (*w).on }
+}
+
+fn watch_close(w: *mut BackWatch) {
+    unsafe {
+        hotreload.watch_free(&(*w).files)
+        (*w).on = false
+    }
+}
