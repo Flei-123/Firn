@@ -50,24 +50,34 @@ fn instructions(f: &Func) -> impl Iterator<Item = &crate::fir::Inst> {
 
 /// Functions that can end up in the collector through direct calls.
 fn reaching_collector(m: &Module, idx: &HashMap<String, usize>) -> Vec<bool> {
-    let mut reaches: Vec<bool> =
-        m.funcs.iter().map(|f| instructions(f).any(|i| matches!(i.op, Op::GcAddr { .. }))).collect();
-    loop {
-        let mut grew = false;
-        for (i, f) in m.funcs.iter().enumerate() {
-            if reaches[i] {
-                continue;
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); m.funcs.len()];
+    let mut reaches = vec![false; m.funcs.len()];
+    let mut found: Vec<usize> = Vec::new();
+    for (i, f) in m.funcs.iter().enumerate() {
+        for inst in instructions(f) {
+            match &inst.op {
+                Op::GcAddr { .. } if !reaches[i] => {
+                    reaches[i] = true;
+                    found.push(i);
+                }
+                Op::Call { name, .. } => {
+                    if let Some(&g) = idx.get(name.as_str()) {
+                        callers[g].push(i);
+                    }
+                }
+                _ => {}
             }
-            reaches[i] = instructions(f).any(|inst| match &inst.op {
-                Op::Call { name, .. } => idx.get(name.as_str()).is_some_and(|&g| reaches[g]),
-                _ => false,
-            });
-            grew |= reaches[i];
-        }
-        if !grew {
-            return reaches;
         }
     }
+    // Backwards from the collector: one visit per call, however long the chains are.
+    while let Some(g) = found.pop() {
+        for &i in &callers[g] {
+            if !std::mem::replace(&mut reaches[i], true) {
+                found.push(i);
+            }
+        }
+    }
+    reaches
 }
 
 /// The embedded result travels through a slot. Several returns of one value (the result
@@ -116,8 +126,7 @@ fn pin_roots(m: &Module, idx: &HashMap<String, usize>, pinned: &mut [bool]) {
 
 fn survey(m: &Module, idx: &HashMap<String, usize>) -> Sites {
     let n = m.funcs.len();
-    let labels: HashMap<String, usize> =
-        m.funcs.iter().enumerate().map(|(i, f)| (crate::codegen_x86::label(&f.name), i)).collect();
+    let names = crate::prune::Names::new(&m.funcs);
     let mut sites = Sites { calls: vec![0; n], home: vec![usize::MAX; n], pinned: vec![false; n] };
     pin_roots(m, idx, &mut sites.pinned);
     // calls out of dead code (a wrapper nobody uses) vanish with it and must not count
@@ -137,7 +146,7 @@ fn survey(m: &Module, idx: &HashMap<String, usize>) -> Sites {
                     }
                 }
                 Op::Asm { template, .. } => crate::prune::idents(template, |s| {
-                    if let Some(&g) = labels.get(s) {
+                    if let Some(g) = names.by_label(s) {
                         sites.pinned[g] = true;
                     }
                 }),
@@ -173,6 +182,7 @@ fn try_embed(m: &mut Module, ci: usize, g: usize) -> bool {
 }
 
 pub fn run(m: &mut Module) -> Vec<usize> {
+    let mut stage = crate::timings::StageClock::new();
     if std::env::var_os("FIRN_NO_INLINE_ONCE").is_some() || crate::target::shared() || crate::prof::is_kernel() {
         return Vec::new();
     }
@@ -186,8 +196,16 @@ pub fn run(m: &mut Module) -> Vec<usize> {
     if cands.is_empty() {
         return Vec::new();
     }
+    stage.mark("once: survey");
     cands.sort_by_key(|&g| m.funcs[g].inst_count());
     let cg = CallGraph::new(m, &idx);
+    // The candidates whose only call site lies in a function: they move with its body.
+    let mut homed: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &g in &cands {
+        if home[g] != usize::MAX {
+            homed[home[g]].push(g);
+        }
+    }
     let mut changed: Vec<usize> = Vec::new();
     // Again after every success: a callee whose only caller has just moved into a loop
     // (a chain of single calls, the callee smaller than its caller) qualifies only then.
@@ -198,8 +216,9 @@ pub fn run(m: &mut Module) -> Vec<usize> {
             if ci == usize::MAX || ci == g || cg.calls_back(g, ci) || cg.self_recursive(ci) || !try_embed(m, ci, g) {
                 return true;
             }
-            for h in home.iter_mut().filter(|h| **h == g) {
-                *h = ci;
+            for h in std::mem::take(&mut homed[g]) {
+                home[h] = ci;
+                homed[ci].push(h);
             }
             changed.push(ci);
             false
@@ -208,7 +227,12 @@ pub fn run(m: &mut Module) -> Vec<usize> {
             break;
         }
     }
+    stage.mark("once: embed");
     changed.sort();
     changed.dedup();
     changed
 }
+
+#[cfg(test)]
+#[path = "inline_once_tests.rs"]
+mod tests;
