@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_cooldown.fi -- item cooldowns (ender pearl, chorus fruit, shield knocked down): the item cannot be used
+// and its hot bar slot is covered by a shrinking pale square.
+
+import std.math
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.mc_client
+import mc.mc_sem
+import mc.mc_pkt_field
+import mc.mc_raster
+import mc.mc_hud
+import mc.mc_inv
+
+export { install, Cooldowns, cooldowns_new, cooling }
+
+const SLOTS: usize = 16
+const TICK_MS: u64 = 50 as u64
+const PALE: u32 = 0x7FFFFFFF
+const HOTBAR_SLOTS: i32 = 9
+
+struct Cooldowns {
+    item: [i32; 16],
+    start: [u64; 16],
+    end: [u64; 16],
+}
+
+fn cooldowns_new() -> Cooldowns {
+    return Cooldowns { item: [0 - 1; 16], start: [0 as u64; 16], end: [0 as u64; 16] }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.hud = on_hud
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
+
+// The part of the cooldown of `item` still to run, 0..1.
+fn cooling(c: *mut cl_ctx.Ctx, item: i32) -> f64 {
+    let now: u64 = cl_env.now_ms()
+    var i: usize = 0
+    unsafe {
+        let k: *mut Cooldowns = &(*c).st.cooldowns
+        while i < SLOTS {
+            if (*k).item[i] == item && now < (*k).end[i] { return (((*k).end[i] - now) as f64) / (((*k).end[i] - (*k).start[i]) as f64) }
+            i = i + 1
+        }
+    }
+    return 0.0
+}
+
+// The slot of this item, else a free or the oldest one.
+fn place_for(k: *mut Cooldowns, item: i32) -> usize {
+    var best: usize = 0
+    var i: usize = 0
+    unsafe {
+        while i < SLOTS {
+            if (*k).item[i] == item { return i }
+            if (*k).end[i] < (*k).end[best] { best = i }
+            i = i + 1
+        }
+    }
+    return best
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if !mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_SET_COOLDOWN) { return }
+        var item: i32 = 0 - 1
+        var ticks: i32 = 0
+        if !mc_pkt_field.pkt_varint(&(*c).cl, id, "itemID", &item) || !mc_pkt_field.pkt_varint(&(*c).cl, id, "cooldownTicks", &ticks) { return }
+        let k: *mut Cooldowns = &(*c).st.cooldowns
+        let at: usize = place_for(k, item)
+        let now: u64 = cl_env.now_ms()
+        (*k).item[at] = item
+        (*k).start[at] = now
+        (*k).end[at] = now + (ticks as u64) * TICK_MS
+        cl_env.say(f"mcplay: cooldown item={item} ticks={ticks}\n")
+    }
+}
+
+fn on_hud(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
+        let gw: i32 = (*r).w / s
+        let gh: i32 = (*r).h / s
+        var i: i32 = 0
+        while i < HOTBAR_SLOTS {
+            let part: f64 = cooling(c, mc_inv.inv_held_item(&(*c).inv, i))
+            if part > 0.0 {
+                let high: i32 = math.ceil(16.0 * part) as i32
+                mc_hud.hud_rect(r, (gw / 2 - 88 + 20 * i) * s, (gh - 19 + 16 - high) * s, 16 * s, high * s, PALE)
+            }
+            i = i + 1
+        }
+    }
+}

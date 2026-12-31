@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cl_abilities.fi -- what the server lets the player do: flying (may, is, how fast), the spectator's free
+// flight and the camera of another entity (set_camera).
+
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_window
+import mc.mc_client
+import mc.mc_sem
+import mc.mc_version
+import mc.mc_encode
+import mc.mc_pkt_field
+import mc.mc_entity
+import mc.mc_input
+import mc.mc_camera
+import mc.mc_game_mode
+
+export { install, Abilities, abilities_new, may_fly, spectator, spectate_camera }
+
+const FLAG_FLYING: i32 = 0x02
+const FLAG_MAY_FLY: i32 = 0x04
+const DEFAULT_FLY_SPEED: f32 = 0.05f
+// a second jump press within this many ticks toggles flying
+const DOUBLE_TAP_TICKS: i32 = 7
+const EYE_PLAYER: f64 = 1.62
+const EYE_OTHER: f64 = 1.0
+
+struct Abilities {
+    known: bool, // the server sent them: they replace the creative guess
+    may_fly: bool,
+    fly_speed: f32,
+    flying_sent: bool,
+    jump_down: bool,
+    tap_ticks: i32,
+    camera: i32, // entity the view comes from, -1 = the player
+}
+
+fn abilities_new() -> Abilities {
+    return Abilities { known: false, may_fly: false, fly_speed: DEFAULT_FLY_SPEED, flying_sent: false, jump_down: false, tap_ticks: 0,
+        camera: 0 - 1 }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.tick = on_tick
+    f.reset = on_reset
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
+
+fn may_fly(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        if (*c).st.abilities.known { return (*c).st.abilities.may_fly }
+        return (*c).creative
+    }
+}
+
+fn spectator(c: *mut cl_ctx.Ctx) -> bool { unsafe { return (*c).health.mode == mc_game_mode.MODE_SPECTATOR } }
+
+fn read_abilities(c: *mut cl_ctx.Ctx, id: i32) {
+    var flags: i32 = 0
+    unsafe {
+        let a: *mut Abilities = &(*c).st.abilities
+        if !mc_pkt_field.pkt_i8(&(*c).cl, id, "flags", &flags) { return }
+        var speed: f32 = DEFAULT_FLY_SPEED
+        if mc_pkt_field.pkt_f32(&(*c).cl, id, "flyingSpeed", &speed) { (*a).fly_speed = speed }
+        (*a).known = true
+        (*a).may_fly = (flags & FLAG_MAY_FLY) != 0
+        let flying: bool = (flags & FLAG_FLYING) != 0
+        if flying != (*c).pl.flying { (*c).pl.vy = 0.0 }
+        (*c).pl.flying = flying
+        (*c).pl.fly_base = (*a).fly_speed
+        (*a).flying_sent = flying
+        cl_env.say(f"mcplay: abilities mayfly={(*a).may_fly} flying={flying} speed_x1000={((*a).fly_speed * 1000.0f) as i64}\n")
+    }
+}
+
+fn read_camera(c: *mut cl_ctx.Ctx, id: i32) {
+    var who: i32 = 0 - 1
+    unsafe {
+        if !mc_pkt_field.pkt_varint(&(*c).cl, id, "cameraId", &who) { return }
+        if who == (*c).fx.own { who = 0 - 1 }
+        (*c).st.abilities.camera = who
+        cl_env.say(f"mcplay: camera entity={who}\n")
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_ABILITIES) {
+            read_abilities(c, id)
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_CAMERA) {
+            read_camera(c, id)
+        }
+    }
+}
+
+fn send_flying(c: *mut cl_ctx.Ctx, flying: bool) {
+    var v: rt.Buf = rt.buf_new()
+    var flags: i64 = 0
+    if flying { flags = FLAG_FLYING as i64 }
+    mc_encode.vals_i64(&v, "flags", flags)
+    unsafe {
+        let ok: bool = mc_client.client_send_values(&(*c).cl, mc_version.ST_PLAY, mc_sem.SEM_PLAY_C2S_ABILITIES, &v)
+        cl_env.say(f"mcplay: abilities sent flying={flying} ok={ok}\n")
+    }
+    rt.buf_free(&v)
+}
+
+// The double tap on jump of LocalPlayer.aiStep; the toggle is applied by the next movement tick.
+fn double_tap(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let a: *mut Abilities = &(*c).st.abilities
+        let down: bool = (cl_window.keys_now(c) & mc_input.K_JUMP) != 0 as u32
+        if (*a).tap_ticks > 0 { (*a).tap_ticks = (*a).tap_ticks - 1 }
+        if down && !(*a).jump_down && may_fly(c) {
+            if (*a).tap_ticks > 0 {
+                (*c).want_fly = true
+                (*a).tap_ticks = 0
+            } else {
+                (*a).tap_ticks = DOUBLE_TAP_TICKS
+            }
+        }
+        (*a).jump_down = down
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if spectator(c) {
+            (*c).pl.flying = true
+            (*c).pl.noclip = true
+            return
+        }
+        double_tap(c)
+        // landing ends the flight
+        if (*c).pl.flying && (*c).pl.on_ground && !(*c).pl.noclip { (*c).pl.flying = false }
+        if !may_fly(c) { (*c).pl.flying = false }
+        if (*c).pl.flying != (*c).st.abilities.flying_sent {
+            (*c).st.abilities.flying_sent = (*c).pl.flying
+            send_flying(c, (*c).pl.flying)
+        }
+    }
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe { (*c).st.abilities.camera = 0 - 1 }
+}
+
+// Puts the camera into the eyes of the spectated entity (no-op without one).
+fn spectate_camera(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let who: i32 = (*c).st.abilities.camera
+        if who < 0 { return }
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, who)
+        if e as u64 == 0 { return }
+        var eye: f64 = EYE_OTHER
+        if (*e).kind == mc_entity.KIND_PLAYER { eye = EYE_PLAYER }
+        var x: f64 = (*e).x
+        var y: f64 = (*e).y
+        var z: f64 = (*e).z
+        var yaw: f64 = (*e).yaw
+        var pitch: f64 = (*e).pitch
+        if (*e).rinit {
+            x = (*e).rx
+            y = (*e).ry
+            z = (*e).rz
+            yaw = (*e).ryaw
+            pitch = (*e).rpitch
+        }
+        mc_camera.camera_set_pos(&(*c).cam, x, y + eye, z)
+        mc_camera.camera_set_angles(&(*c).cam, yaw, pitch)
+        mc_camera.camera_update(&(*c).cam)
+    }
+}

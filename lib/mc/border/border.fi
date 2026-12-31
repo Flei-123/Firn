@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/border/border.fi -- WorldBorder of 1.20.1 on the client: a square around a centre whose size may be on the move,
+// the distance to it, the red warning near it and the walls it is for a player inside.
+
+import std.math
+
+export {
+    Border, border_new, border_set_center, border_set_size, border_lerp, border_size, border_min_x, border_max_x, border_min_z,
+    border_max_z, border_distance, border_warning, border_colour, border_clamp,
+}
+
+const MAX_SIZE: f64 = 59999968.0
+const MAX_COORD: f64 = 29999984.0
+// isInsideCloseToBorder: the walls still hold a player this far past the line (the box size, at least 1)
+const WALL_REACH: f64 = 1.0
+const COLOUR_STILL: u32 = 0x20A0FF
+const COLOUR_GROWING: u32 = 0x40FF80
+const COLOUR_SHRINKING: u32 = 0xFF3030
+
+struct Border {
+    cx: f64, cz: f64,
+    from: f64, to: f64, // diameter
+    start_ms: u64, end_ms: u64, // the change from `from` to `to`; equal = at rest
+    warn_blocks: f64,
+    warn_seconds: f64,
+}
+
+fn border_new() -> Border {
+    return Border { cx: 0.0, cz: 0.0, from: MAX_SIZE, to: MAX_SIZE, start_ms: 0 as u64, end_ms: 0 as u64, warn_blocks: 5.0, warn_seconds: 15.0 }
+}
+
+fn border_set_center(b: *mut Border, x: f64, z: f64) {
+    unsafe {
+        (*b).cx = x
+        (*b).cz = z
+    }
+}
+
+fn border_set_size(b: *mut Border, size: f64) {
+    unsafe {
+        (*b).from = size
+        (*b).to = size
+        (*b).start_ms = 0 as u64
+        (*b).end_ms = 0 as u64
+    }
+}
+
+fn border_lerp(b: *mut Border, from: f64, to: f64, duration_ms: i64, now: u64) {
+    if duration_ms <= 0 {
+        border_set_size(b, to)
+        return
+    }
+    unsafe {
+        (*b).from = from
+        (*b).to = to
+        (*b).start_ms = now
+        (*b).end_ms = now + duration_ms as u64
+    }
+}
+
+fn border_size(b: *mut Border, now: u64) -> f64 {
+    unsafe {
+        if now >= (*b).end_ms { return (*b).to }
+        let done: f64 = ((now - (*b).start_ms) as f64) / (((*b).end_ms - (*b).start_ms) as f64)
+        return (*b).from + ((*b).to - (*b).from) * done
+    }
+}
+
+fn edge(v: f64) -> f64 { return math.fmax(math.fmin(v, MAX_COORD), 0.0 - MAX_COORD) }
+
+fn border_min_x(b: *mut Border, now: u64) -> f64 { unsafe { return edge((*b).cx - border_size(b, now) * 0.5) } }
+fn border_max_x(b: *mut Border, now: u64) -> f64 { unsafe { return edge((*b).cx + border_size(b, now) * 0.5) } }
+fn border_min_z(b: *mut Border, now: u64) -> f64 { unsafe { return edge((*b).cz - border_size(b, now) * 0.5) } }
+fn border_max_z(b: *mut Border, now: u64) -> f64 { unsafe { return edge((*b).cz + border_size(b, now) * 0.5) } }
+
+// Distance to the nearest side, negative outside.
+fn border_distance(b: *mut Border, x: f64, z: f64, now: u64) -> f64 {
+    let dx: f64 = math.fmin(x - border_min_x(b, now), border_max_x(b, now) - x)
+    let dz: f64 = math.fmin(z - border_min_z(b, now), border_max_z(b, now) - z)
+    return math.fmin(dx, dz)
+}
+
+// Strength 0..1 of the red edge of the screen (Gui.renderVignette).
+fn border_warning(b: *mut Border, x: f64, z: f64, now: u64) -> f64 {
+    var moving: f64 = 0.0
+    var reach: f64 = 0.0
+    unsafe {
+        if now < (*b).end_ms {
+            let speed: f64 = math.fabs((*b).to - (*b).from) / (((*b).end_ms - (*b).start_ms) as f64)
+            moving = math.fmin(speed * (*b).warn_seconds * 1000.0, math.fabs((*b).to - border_size(b, now)))
+        }
+        reach = math.fmax((*b).warn_blocks, moving)
+    }
+    let d: f64 = border_distance(b, x, z, now)
+    if reach <= 0.0 || d >= reach { return 0.0 }
+    return math.fmin(1.0 - d / reach, 1.0)
+}
+
+fn border_colour(b: *mut Border, now: u64) -> u32 {
+    unsafe {
+        if now >= (*b).end_ms || (*b).to == (*b).from { return COLOUR_STILL }
+        if (*b).to < (*b).from { return COLOUR_SHRINKING }
+        return COLOUR_GROWING
+    }
+}
+
+fn wall(old: f64, at: f64, lo: f64, hi: f64) -> f64 {
+    if at > hi { return math.fmax(old, hi) }
+    if at < lo { return math.fmin(old, lo) }
+    return at
+}
+
+// The walls for a player who moved from (ox, oz) to (*x, *z): only one inside (or barely past the line, because the
+// collision shape starts at whole blocks) is held in; a wall that closed in does not pull him, it only stops further steps out.
+fn border_clamp(b: *mut Border, ox: f64, oz: f64, x: *mut f64, z: *mut f64, half: f64, now: u64) {
+    if border_distance(b, ox, oz, now) <= 0.0 - WALL_REACH { return }
+    let lo_x: f64 = math.floor(border_min_x(b, now)) + half
+    let hi_x: f64 = math.ceil(border_max_x(b, now)) - half
+    let lo_z: f64 = math.floor(border_min_z(b, now)) + half
+    let hi_z: f64 = math.ceil(border_max_z(b, now)) - half
+    unsafe {
+        *x = wall(ox, *x, lo_x, hi_x)
+        *z = wall(oz, *z, lo_z, hi_z)
+    }
+}
