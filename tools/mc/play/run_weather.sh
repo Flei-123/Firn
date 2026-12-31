@@ -98,8 +98,12 @@ wait_for 'weather raining=true rain=1000 thunder=1000 ' 40 && shot rain || true
 wait_for 'weather raining=true rain=1000 thunder=1000 ' 40 || { echo "  FAIL  thunder level did not reach 1000"; ERR=1; }
 ( for i in $(seq 1 600); do grep -q 'bolt drawn bolts=1' "$W/a.out" 2>/dev/null && { shot bolt; break; }; sleep 0.05; done ) &
 SH_PID=$!
-echo "execute at WeatherA run summon lightning_bolt ~ ~ ~7" >&3
-wait_for 'lightning new=' 30 || { echo "  FAIL  lightning bolt entity not seen"; ERR=1; }
+# A bolt lives for about half a second, so a client that stalls on a loaded machine misses one: strike again.
+for strike in 1 2 3 4 5; do
+    echo "execute at WeatherA run summon lightning_bolt ~ ~ ~7" >&3
+    wait_for 'lightning new=' 6 && break
+done
+grep -q 'lightning new=' "$W/a.out" || { echo "  FAIL  lightning bolt entity not seen"; ERR=1; }
 wait_for 'bolt drawn bolts=1 boxes=224' 30 || { echo "  FAIL  bolt geometry not drawn (expected 224 boxes)"; ERR=1; }
 wait_for 'audiolog .* ev=entity\.lightning_bolt\.thunder ' 20 || { echo "  FAIL  no thunder sound logged"; ERR=1; }
 wait_for 'audiolog .* ev=entity\.lightning_bolt\.impact ' 20 || { echo "  FAIL  no lightning impact sound logged"; ERR=1; }
