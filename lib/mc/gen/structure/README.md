@@ -31,6 +31,8 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
 - Beardifier and placement run in the feature pipeline, so a world needs features to show structures.
 - For jigsaw templates the `capped` processor and block entity modifiers are not supported; of the position predicates
   only `axis_aligned_linear_pos` is.
+- A world with structures has the dimension's build height (256) in nether and end, so pieces above the noise height
+  are kept. Without structures the output stays at the noise height (128), where vanilla features may reach higher.
 - A template named by a pool but absent from the jar is empty, as in vanilla. Any other template or table that fails to
   load stops the world from opening and prints the table fill levels.
 - The elytra of a ship sits in an item frame; the server has no item frame entity yet and only names it in its log.
