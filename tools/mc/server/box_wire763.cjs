@@ -67,6 +67,11 @@ function onPacket(bot, d, name) {
     w.effects = [...(w.effects || []), [d.effectId, d.amplifier, d.duration]]
   } else if (name === 'experience') {
     w.level = d.level
+    w.xpTotal = d.totalExperience
+  } else if (name === 'update_health') {
+    w.health = d.health
+  } else if (name === 'world_event') {
+    w.worldEvents = [...(w.worldEvents || []), d.effectId]
   } else if (name === 'craft_progress_bar' && d.windowId === w.id) {
     w.props[d.property] = d.value
   } else if (name === 'block_change') {

@@ -5,7 +5,7 @@ type (vanilla `AbstractContainerMenu`). A menu is rebuilt for every packet, so i
 
 - `menu_state.fi`: the window kinds and what a session remembers. `registry.fi`: kind -> type; a new container adds itself there.
 - `types/`: one file per family of windows (player, storage boxes, crafting table, furnaces, stonecutter, grindstone, smithing
-  table, anvil, enchanting table). `types/combiner.fi` is the shift-click rule of the windows laid out as inputs + result.
+  table, anvil, enchanting table, loom). `types/combiner.fi` is the shift-click rule of the windows laid out as inputs + result.
   A type may set `button` (window button packet) and `data` (window properties).
 - `work_input.fi`: the button and rename packets.
 - `clicks.fi`, `drag.fi`, `move.fi`, `ops.fi`, `rules.fi`: what a mouse action does. `craft.fi`: crafting grids.

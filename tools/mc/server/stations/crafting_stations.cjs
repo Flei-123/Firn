@@ -64,8 +64,10 @@ async function smithing(a, bot, out) {
   out.smith_window = a.window()
   for (const slot of [9, 10, 11]) await a.shift(inv(3, slot))
   await see(a, bot, out, 'smith_upgrade')
+  bot.w.worldEvents = []
   await a.shift(3)
   await see(a, bot, out, 'smith_upgraded')
+  out.smith_sound = (bot.w.worldEvents || []).includes(1044)
   await a.shift(0)
   for (const slot of [12, 13, 14]) await a.shift(inv(3, slot))
   await see(a, bot, out, 'smith_trim')
