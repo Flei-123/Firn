@@ -26,7 +26,8 @@ check() {
 }
 
 # A new login terminal of the stranger: nothing from the caller's environment.
-terminal() { env -i HOME="$H" PATH=/usr/bin:/bin SHELL=/bin/bash bash -lc "cd '$D/work' && $1"; }
+TERMINAL=(env -i HOME="$H" PATH=/usr/bin:/bin SHELL=/bin/bash bash -lc)
+terminal() { "${TERMINAL[@]}" "cd '$D/work' && $1"; }
 
 bootstrap() {
     env -i HOME="$H" PATH="$1" SHELL=/bin/bash /bin/sh -s -- "file://$D/pub" < "$ROOT/tools/release/install.sh"
@@ -35,11 +36,12 @@ bootstrap() {
 serves_greeting() {
     local port
     port=$(python3 -Ic 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-    terminal "cd api && exec ./api $port" > "$D/server.log" 2>&1 &
+    # not through `terminal`: $! must be the server itself, or killing it leaves the server running
+    "${TERMINAL[@]}" "cd '$D/work/api' && exec ./api $port" > "$D/server.log" 2>&1 &
     SERVER_PID=$!
     curl -sf --retry 50 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$port/hello/firn" | grep -x 'hello firn' >/dev/null
     local rc=$?
-    kill $SERVER_PID 2>/dev/null
+    kill $SERVER_PID && wait $SERVER_PID
     SERVER_PID=
     return $rc
 }
