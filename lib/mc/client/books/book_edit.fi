@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/books/book_edit.fi -- typing into a writable book and its title, and sending the result (Edit Book).
+
+import input.raw
+import std.bytes
+import std.rt
+import mc.client.books.book_state
+import mc.client.books.book_text
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.mc_client
+import mc.mc_hud_vfont
+import mc.mc_sem
+import mc.mc_version
+
+export { type_char, edit_keys, send_book, measure, TEXT_W }
+
+const TEXT_W: i32 = 114
+const PAGE_MAX: usize = 1023 // BookEditScreen: a page stays below 1024 characters
+const SC_BACKSPACE: u32 = 14
+const SC_HOME: u32 = 102
+const SC_LEFT: u32 = 105
+const SC_RIGHT: u32 = 106
+const SC_END: u32 = 107
+const SC_DELETE: u32 = 111
+
+// Pixel width of a run of page text in the game font.
+fn measure(p: u64, n: usize) -> i32 {
+    unsafe { return mc_hud_vfont.vtext_width(p, 0 as u64, 0, n) }
+}
+
+// Replaces `cut` bytes at `at` with the byte `add` (0 = only remove).
+fn splice(b: *mut rt.Buf, at: usize, cut: usize, add: u8) {
+    var out: rt.Buf = rt.buf_new()
+    unsafe {
+        rt.buf_push_bytes(&out, (*b).ptr, at)
+        if add != 0 { rt.buf_push(&out, add) }
+        rt.buf_push_bytes(&out, (*b).ptr + (at + cut) as u64, (*b).len - at - cut)
+        rt.buf_clear(b)
+        rt.buf_push_bytes(b, out.ptr, out.len)
+    }
+    rt.buf_free(&out)
+}
+
+// A page takes a character while it stays within 14 lines.
+fn insert(b: *mut book_state.OpenBook, ch: u8) {
+    unsafe {
+        let page: *mut rt.Buf = book_text.page_text(&(*b).pages, (*b).page)
+        if (*page).len >= PAGE_MAX { return }
+        splice(page, (*b).cursor, 0, ch)
+        var lines: [book_text.Line; 14] = [book_text.Line { start: 0, len: 0 }; 14]
+        if book_text.wrap_page((*page).ptr, (*page).len, TEXT_W, measure, &lines) > book_text.LINES_PER_PAGE {
+            splice(page, (*b).cursor, 1, 0)
+            return
+        }
+        (*b).cursor += 1
+    }
+}
+
+fn type_char(b: *mut book_state.OpenBook, code: u32) {
+    if code < 32 || code > 126 { return }
+    unsafe {
+        if (*b).mode == book_state.MODE_EDIT { insert(b, code as u8) }
+        if (*b).mode == book_state.MODE_SIGN && (*b).title.len < book_state.TITLE_MAX { rt.buf_push(&(*b).title, code as u8) }
+    }
+}
+
+fn title_keys(c: *mut cl_ctx.Ctx, b: *mut book_state.OpenBook) {
+    unsafe { if raw.key_pressed(&(*c).rw, SC_BACKSPACE) && (*b).title.len > 0 { (*b).title.len -= 1 } }
+}
+
+fn page_keys(c: *mut cl_ctx.Ctx, b: *mut book_state.OpenBook) {
+    unsafe {
+        let page: *mut rt.Buf = book_text.page_text(&(*b).pages, (*b).page)
+        let n: usize = (*page).len
+        if raw.key_pressed(&(*c).rw, SC_BACKSPACE) && (*b).cursor > 0 {
+            splice(page, (*b).cursor - 1, 1, 0)
+            (*b).cursor -= 1
+        }
+        if raw.key_pressed(&(*c).rw, SC_DELETE) && (*b).cursor < (*page).len { splice(page, (*b).cursor, 1, 0) }
+        if raw.key_pressed(&(*c).rw, SC_LEFT) && (*b).cursor > 0 { (*b).cursor -= 1 }
+        if raw.key_pressed(&(*c).rw, SC_RIGHT) && (*b).cursor < n { (*b).cursor += 1 }
+        if raw.key_pressed(&(*c).rw, SC_HOME) { (*b).cursor = 0 }
+        if raw.key_pressed(&(*c).rw, SC_END) { (*b).cursor = (*page).len }
+        if raw.key_pressed(&(*c).rw, raw.KEY_ENTER) { insert(b, 10) }
+    }
+}
+
+fn edit_keys(c: *mut cl_ctx.Ctx, b: *mut book_state.OpenBook) {
+    unsafe {
+        if (*b).mode == book_state.MODE_SIGN { title_keys(c, b) }
+        if (*b).mode == book_state.MODE_EDIT { page_keys(c, b) }
+    }
+}
+
+// Pages up to the last one with text, as vanilla trims them.
+fn used_pages(b: *mut book_state.OpenBook) -> usize {
+    unsafe {
+        var n: usize = book_text.page_count(&(*b).pages)
+        while n > 0 {
+            let page: *mut rt.Buf = book_text.page_text(&(*b).pages, n - 1)
+            if (*page).len > 0 { break }
+            n -= 1
+        }
+        return n
+    }
+}
+
+// Edit Book: the text; with `sign` the title too, which turns the stack into a written book.
+fn send_book(c: *mut cl_ctx.Ctx, b: *mut book_state.OpenBook, sign: bool) {
+    var out: bytes.Bytes = bytes.bytes_new()
+    let n: usize = used_pages(b)
+    unsafe {
+        bytes.put_varint(&out, (*b).slot)
+        bytes.put_varint(&out, n as i32)
+        var i: usize = 0
+        while i < n {
+            let page: *mut rt.Buf = book_text.page_text(&(*b).pages, i)
+            bytes.put_string(&out, (*page).ptr, (*page).len)
+            i += 1
+        }
+        bytes.put_bool(&out, sign)
+        if sign { bytes.put_string(&out, (*b).title.ptr, (*b).title.len) }
+        let ok: bool = mc_client.client_send(&(*c).cl, mc_version.ST_PLAY, mc_sem.SEM_PLAY_C2S_EDIT_BOOK, &out)
+        cl_env.say(f"mcplay: book sent pages={n as i32} signed={sign} ok={ok}\n")
+    }
+    bytes.bytes_free(&out)
+}

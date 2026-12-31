@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/books/book_screen.fi -- the book screen: page, page turning and the buttons of each mode (BookViewScreen,
+// BookEditScreen and LecternScreen 1.20.1).
+
+import input.raw
+import std.rt
+import mc.client.books.book_edit
+import mc.client.books.book_state
+import mc.client.books.book_text
+import mc.client.cl_button
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_screen
+import mc.mc_cont_net
+import mc.mc_gui_tex
+import mc.mc_hud
+import mc.mc_inv
+import mc.mc_inv_ui
+import mc.mc_item_icon
+import mc.mc_item_src
+import mc.mc_raster
+
+export { frame, LECTERN_PREV, LECTERN_NEXT, LECTERN_TAKE }
+
+const LECTERN_PREV: i32 = 1
+const LECTERN_NEXT: i32 = 2
+const LECTERN_TAKE: i32 = 3
+const BOOK_SIDE: i32 = 192
+const TOP: i32 = 2
+const BUTTON_Y: i32 = 196
+const INK: u32 = 0xFF000000
+const WHITE: u32 = 0xFFFFFFFF
+
+fn left(c: *mut cl_ctx.Ctx, s: i32) -> i32 { unsafe { return ((*c).w / s - BOOK_SIDE) / 2 * s } }
+
+fn blit(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, u: i32, v: i32, w: i32, h: i32) {
+    unsafe { mc_gui_tex.gtex_draw(r, &(*c).st.books.tex, x, y, w * s, h * s, u, v, w, h, WHITE) }
+}
+
+fn load(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).st.books.tex_tried { return }
+        (*c).st.books.tex_tried = true
+        let path: str = "assets/minecraft/textures/gui/book.png"
+        let _ = mc_item_src.isrc_tex_full(mc_item_icon.icons_src(&(*c).icons), path.p as u64, path.n, &(*c).st.books.tex)
+    }
+}
+
+// The wrapped text of one string; returns the cursor position in pixels through cx / cy (only meaningful for `cursor` < n).
+fn draw_text(r: *mut mc_raster.Raster, p: u64, n: usize, x: i32, y: i32, s: i32, cursor: usize, show_cursor: bool) {
+    var lines: [book_text.Line; 14] = [book_text.Line { start: 0, len: 0 }; 14]
+    var count: usize = book_text.wrap_page(p, n, book_edit.TEXT_W, book_edit.measure, &lines)
+    if count > book_text.LINES_PER_PAGE { count = book_text.LINES_PER_PAGE }
+    var i: usize = 0
+    var cx: i32 = 0
+    var cy: i32 = 0
+    while i < count {
+        let line: book_text.Line = lines[i]
+        let ly: i32 = y + (i as i32) * 9 * s
+        unsafe { mc_inv_ui.iui_text(r, x, ly, s, str { p: (p + line.start as u64) as *u8, n: line.len }, INK, false) }
+        if cursor >= line.start {
+            var upto: usize = cursor - line.start
+            if upto > line.len { upto = line.len }
+            cx = book_edit.measure(p + line.start as u64, upto)
+            cy = (i as i32) * 9
+        }
+        i += 1
+    }
+    if show_cursor && (cl_env.now_ms() / 300) % 2 == 0 { mc_inv_ui.iui_text(r, x + cx * s, y + cy * s, s, "_", INK, false) }
+}
+
+fn draw_page_number(r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, page: usize, total: usize) {
+    var b: rt.Buf = rt.buf_new()
+    var head: str = "Page "
+    var of: str = " of "
+    unsafe {
+        rt.buf_push_bytes(&b, head.p as u64, head.n)
+        mc_hud.hud_push_int(&b, (page + 1) as i64)
+        rt.buf_push_bytes(&b, of.p as u64, of.n)
+        mc_hud.hud_push_int(&b, total as i64)
+        mc_inv_ui.iui_text(r, x + 148 * s - book_edit.measure(b.ptr, b.len) * s, y + 18 * s, s, str { p: b.ptr as *u8, n: b.len }, INK, false)
+    }
+    rt.buf_free(&b)
+}
+
+// A page arrow (23 x 13); true when pressed.
+fn arrow(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, v: i32) -> bool {
+    var over: bool = false
+    var pressed: bool = false
+    unsafe {
+        let mx: i32 = raw.mouse_x(&(*c).rw) as i32
+        let my: i32 = raw.mouse_y(&(*c).rw) as i32
+        over = mx >= x && my >= y && mx < x + 23 * s && my < y + 13 * s
+        pressed = over && raw.mouse_pressed(&(*c).rw, raw.MB_LEFT)
+    }
+    var u: i32 = 0
+    if over { u = 23 }
+    blit(c, r, x, y, s, u, v, 23, 13)
+    return pressed
+}
+
+fn lectern_button(c: *mut cl_ctx.Ctx, button: i32) {
+    unsafe { let _ = mc_cont_net.cn_send_button(&(*c).cl, (*c).st.books.window, button) }
+}
+
+// The server owns the lectern's page; the others turn locally. An editor appends a page at the end.
+fn turn(c: *mut cl_ctx.Ctx, forward: bool) {
+    unsafe {
+        let b: *mut book_state.OpenBook = &(*c).st.books
+        if (*b).mode == book_state.MODE_LECTERN {
+            var button: i32 = LECTERN_PREV
+            if forward { button = LECTERN_NEXT }
+            lectern_button(c, button)
+            return
+        }
+        let n: usize = book_text.page_count(&(*b).pages)
+        if forward && (*b).page + 1 >= n && (*b).mode == book_state.MODE_EDIT { let _ = book_text.pages_add(&(*b).pages) }
+        if forward && (*b).page + 1 < book_text.page_count(&(*b).pages) { (*b).page += 1 }
+        if !forward && (*b).page > 0 { (*b).page -= 1 }
+        if (*b).mode == book_state.MODE_EDIT {
+            let page: *mut rt.Buf = book_text.page_text(&(*b).pages, (*b).page)
+            (*b).cursor = (*page).len
+        }
+    }
+}
+
+fn draw_arrows(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    var page: usize = 0
+    var total: usize = 0
+    var mode: i32 = 0
+    unsafe {
+        page = (*c).st.books.page
+        total = book_text.page_count(&(*c).st.books.pages)
+        mode = (*c).st.books.mode
+    }
+    let more: bool = page + 1 < total || (mode == book_state.MODE_EDIT && total < book_text.MAX_PAGES)
+    if more && arrow(c, r, left(c, s) + 116 * s, (TOP + 157) * s, s, 192) { turn(c, true) }
+    if page > 0 && arrow(c, r, left(c, s) + 43 * s, (TOP + 157) * s, s, 205) { turn(c, false) }
+}
+
+fn draw_page(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    let x: i32 = left(c, s)
+    unsafe {
+        let b: *mut book_state.OpenBook = &(*c).st.books
+        let total: usize = book_text.page_count(&(*b).pages)
+        var shown: usize = total
+        if shown == 0 { shown = 1 }
+        draw_page_number(r, x, TOP * s, s, (*b).page, shown)
+        if (*b).page >= total { return }
+        let page: *mut rt.Buf = book_text.page_text(&(*b).pages, (*b).page)
+        draw_text(r, (*page).ptr, (*page).len, x + 36 * s, (TOP + 30) * s, s, (*b).cursor, (*b).mode == book_state.MODE_EDIT)
+    }
+}
+
+fn draw_title_entry(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    let x: i32 = left(c, s)
+    let cx: i32 = x + 93 * s
+    cl_button.centred(r, cx, (TOP + 32) * s, s, "Enter Book Title:", INK, false)
+    unsafe {
+        let b: *mut book_state.OpenBook = &(*c).st.books
+        cl_button.centred(r, cx, (TOP + 48) * s, s, str { p: (*b).title.ptr as *u8, n: (*b).title.len }, INK, false)
+    }
+    cl_button.centred(r, cx, (TOP + 90) * s, s, "Note! When you sign the", INK, false)
+    cl_button.centred(r, cx, (TOP + 99) * s, s, "book, it will no longer", INK, false)
+    cl_button.centred(r, cx, (TOP + 108) * s, s, "be editable.", INK, false)
+}
+
+fn half(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32, right: bool, label: str, enabled: bool) -> bool {
+    unsafe {
+        var x: i32 = (*c).w / 2 - 100 * s
+        if right { x = (*c).w / 2 + 2 * s }
+        return cl_button.button(c, r, x, BUTTON_Y * s, 98, s, label, enabled)
+    }
+}
+
+fn edit_buttons(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    if half(c, r, s, false, "Sign", true) {
+        unsafe { (*c).st.books.mode = book_state.MODE_SIGN }
+        return
+    }
+    if half(c, r, s, true, "Done", true) {
+        unsafe { book_edit.send_book(c, &(*c).st.books, false) }
+        cl_screen.screen_close(c)
+    }
+}
+
+fn sign_buttons(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    var named: bool = false
+    unsafe { named = (*c).st.books.title.len > 0 }
+    if half(c, r, s, false, "Sign and Close", named) {
+        unsafe { book_edit.send_book(c, &(*c).st.books, true) }
+        cl_screen.screen_close(c)
+        return
+    }
+    if half(c, r, s, true, "Cancel", true) { unsafe { (*c).st.books.mode = book_state.MODE_EDIT } }
+}
+
+fn buttons(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    var mode: i32 = 0
+    unsafe { mode = (*c).st.books.mode }
+    if mode == book_state.MODE_EDIT {
+        edit_buttons(c, r, s)
+    } else if mode == book_state.MODE_SIGN {
+        sign_buttons(c, r, s)
+    } else if mode == book_state.MODE_LECTERN {
+        if half(c, r, s, false, "Done", true) { cl_screen.screen_close(c) }
+        if half(c, r, s, true, "Take Book", true) { lectern_button(c, LECTERN_TAKE) }
+    } else {
+        unsafe { if cl_button.button(c, r, (*c).w / 2 - 100 * s, BUTTON_Y * s, 200, s, "Done", true) { cl_screen.screen_close(c) } }
+    }
+}
+
+fn frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    load(c)
+    var s: i32 = 1
+    unsafe {
+        s = mc_hud.hud_scale((*c).w, (*c).h)
+        book_edit.edit_keys(c, &(*c).st.books)
+        mc_hud.hud_rect(r, 0, 0, (*c).w, (*c).h, 0x80101010 as u32)
+    }
+    blit(c, r, left(c, s), TOP * s, s, 0, 0, BOOK_SIDE, BOOK_SIDE)
+    var signing: bool = false
+    unsafe { signing = (*c).st.books.mode == book_state.MODE_SIGN }
+    if signing {
+        draw_title_entry(c, r, s)
+    } else {
+        draw_page(c, r, s)
+        draw_arrows(c, r, s)
+    }
+    buttons(c, r, s)
+}
