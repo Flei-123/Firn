@@ -14,6 +14,7 @@ const falsify = flags.includes('--falsify')
 
 const SPECIES = ['pig', 'cow', 'sheep', 'chicken', 'zombie']
 const LEFT_HANDED_KEY = 15
+const BABY_KEY = 16
 const WOOL_KEY = 17
 // The sun sets a zombie on fire after a random time, so that flag is not part of the spawn comparison.
 const SHARED_FLAGS_KEY = 0
@@ -37,6 +38,8 @@ function firstMeta(run, phase, eid) {
       if (m.key === SHARED_FLAGS_KEY) continue
       // The colour is random and white, the default, is not sent at all.
       if (m.key === WOOL_KEY) continue
+      // One zombie in twenty is born a baby.
+      if (phase === 'spawn_zombie' && m.key === BABY_KEY) continue
       if (!(m.key in out)) out[m.key] = m.value
     }
   }
