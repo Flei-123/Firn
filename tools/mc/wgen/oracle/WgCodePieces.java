@@ -107,7 +107,7 @@ final class WgCodePieces {
             template.setAccessible(true);
             settings.setAccessible(true);
             var found = ((StructureTemplate) template.get(piece)).filterBlocks(piece.templatePosition(),
-                    (StructurePlaceSettings) settings.get(piece), Blocks.STRUCTURE_BLOCK);
+                    ((StructurePlaceSettings) settings.get(piece)).copy().setBoundingBox(null), Blocks.STRUCTURE_BLOCK);
             for (var info : found) {
                 String mark = info.nbt() == null ? "" : info.nbt().getString("metadata");
                 BlockPos pos = info.pos();

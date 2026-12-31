@@ -157,6 +157,7 @@ public class WgStructureBlockOracle {
         WgFeatures.registries = vanilla.access;
         WgSurfaceOracle.Env env = WgSurfaceOracle.env(dim);
         env.carve = true;
+        if (!dim.equals("overworld")) env.buildHeight = vanilla.height.getHeight();
         Totals totals = new Totals();
         World world = null;
         Set<String> seen = new TreeSet<>();

@@ -244,6 +244,18 @@ public class WgFeatures {
             java.lang.reflect.Field sf = net.minecraft.server.level.ServerLevel.class.getDeclaredField("server");
             sf.setAccessible(true);
             sf.set(lv, server);
+            // Entities created through the fake level (end city shulkers) draw their ids from it.
+            java.lang.reflect.Field rf = net.minecraft.world.level.Level.class.getDeclaredField("threadSafeRandom");
+            rf.setAccessible(true);
+            rf.set(lv, RandomSource.createThreadSafe());
+            // Filling an item frame plays a sound to nobody.
+            Object players = alloc.invoke(u, net.minecraft.server.dedicated.DedicatedPlayerList.class);
+            java.lang.reflect.Field pf = net.minecraft.server.players.PlayerList.class.getDeclaredField("players");
+            pf.setAccessible(true);
+            pf.set(players, new java.util.ArrayList<>());
+            java.lang.reflect.Field lf = net.minecraft.server.MinecraftServer.class.getDeclaredField("playerList");
+            lf.setAccessible(true);
+            lf.set(server, players);
             fakeLevelInstance = lv;
             return lv;
         } catch (ReflectiveOperationException ex) {
@@ -276,7 +288,7 @@ public class WgFeatures {
             return;
         }
         int minY = e.ngs.noiseSettings().minY();
-        int height = e.ngs.noiseSettings().height();
+        int height = Math.max(e.buildHeight, e.ngs.noiseSettings().height());
         Region r = new Region();
         last = r;
         if (hook != null) r.blockEntities = new HashMap<>();

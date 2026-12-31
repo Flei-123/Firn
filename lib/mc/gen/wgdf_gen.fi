@@ -6,6 +6,7 @@ import mc.gen.wgdf_graph
 import mc.gen.wgdf_load
 import mc.gen.wgdf_eval
 import mc.gen.wgdf_fill
+import mc.gen.wgdf_fluid
 import mc.gen.wgdf_widen
 import mc.gen.wgdf_pscache
 import mc.gen.wgdf_memo
@@ -45,6 +46,8 @@ struct WgGen {
     cs: u64,
     threads: usize,
     root: i32,
+    // Blocks of one chunk up to the build height, which structures and features may use above the noise.
+    height: i32,
     chunk_bytes: usize,
     cache: u64,
     cache_bytes: usize,
@@ -116,12 +119,15 @@ fn open_world(data_root: str, dim: str, seed: i64, surface: bool, carvers: bool,
         while threads * 2 <= n { threads = threads * 2 }
         if threads < 2 { threads = 2 }
         (*gen).threads = threads
-        (*gen).chunk_bytes = ((*g).height as usize) * 256
+        // Without structures nothing reaches above the noise worth the memory and time of doubling every chunk.
+        (*gen).height = (*g).height
+        if structures { (*gen).height = build_height(dim, (*g).height) }
+        (*gen).chunk_bytes = ((*gen).height as usize) * 256
         (*gen).cache_bytes = (*gen).chunk_bytes * 2
         (*gen).cache = rt.heap_alloc((*gen).cache_bytes * CACHE_SLOTS)
         (*gen).tcache = rt.heap_alloc((*gen).chunk_bytes * TERRAIN_SLOTS)
         (*gen).bio = wgbio_source.bio_open(g, data_root, wgbio_source.bio_preset_of(dim))
-        (*gen).bio_bytes = (((*g).height / 16) as usize) * 64
+        (*gen).bio_bytes = (((*gen).height / 16) as usize) * 64
         (*gen).sdef = 0 as *mut wgsr_def.SrDef
         if surface {
             let sd: *mut wgsr_def.SrDef = wgsr_def.def_new()
@@ -182,7 +188,11 @@ fn open_world(data_root: str, dim: str, seed: i64, surface: bool, carvers: bool,
             if (*gen).st != 0 { nextra = st_ctx.struct_feature_names(gen_structures(gen), &extra) }
             (*gen).ft = wgft_load.ft_load(data_root, dim, (*gen).sdef, (*gen).bio, (*g).min_y, (*g).height, (*(*gen).sdef).zoom_seed, &extra, nextra)
         }
-        if (*gen).ft != (0 as *mut wgft_def.FtDef) { features_alloc(gen) }
+        if (*gen).ft != (0 as *mut wgft_def.FtDef) {
+            // Loaded with the noise height, which height anchors count from; placement is bounded by the build height.
+            (*(*gen).ft).height = (*gen).height
+            features_alloc(gen)
+        }
         (*gen).pool = jobs.create((threads - 1) as u64)
         // A world asked to have structures must not come up without them because one file was unreadable.
         if structures && ((*gen).st == 0 || (features && (*gen).ft == (0 as *mut wgft_def.FtDef))) {
@@ -190,6 +200,29 @@ fn open_world(data_root: str, dim: str, seed: i64, surface: bool, carvers: bool,
             return 0 as *mut WgGen
         }
         return gen
+    }
+}
+
+// The height of the nether and end dimension types; the overworld's noise already spans its whole world.
+const SMALL_DIM_HEIGHT: i32 = 256
+
+fn build_height(dim: str, noise_height: i32) -> i32 {
+    if noise_height < SMALL_DIM_HEIGHT && dim != "overworld" { return SMALL_DIM_HEIGHT }
+    return noise_height
+}
+
+// Air above the noise; biomes there repeat the top noise section, as their climate does not vary with y.
+fn pad_above_noise(gen: *mut WgGen, blocks: u64, bio: u64) {
+    unsafe {
+        let noise_bytes: usize = ((*(*gen).g).height as usize) * 256
+        if noise_bytes == (*gen).chunk_bytes { return }
+        rt.mem_set(blocks + (noise_bytes as u64), wgdf_fluid.STATE_AIR, (*gen).chunk_bytes - noise_bytes)
+        if (*gen).bio == (0 as *mut wgbio_source.BioSource) { return }
+        var at: usize = (((*(*gen).g).height / 16) as usize) * 64
+        while at < (*gen).bio_bytes {
+            rt.mem_copy(bio + (at as u64), bio + ((at - 64) as u64), 64 as usize)
+            at = at + 64
+        }
     }
 }
 
@@ -267,6 +300,7 @@ fn terrain_chunk(gen: *mut WgGen, worker: usize, cx: i32, cz: i32, dst: u64, bio
             wgbio_source.bio_fill_chunk((*gen).bio, (*gen).g, ns, cx, cz, bio_buf as *mut u8)
         }
         surface_pass(gen, worker, cx, cz, dst, bio_buf)
+        pad_above_noise(gen, dst, bio_buf)
     }
 }
 
@@ -417,7 +451,7 @@ fn gen_bio_name(gen: *mut WgGen, idx: usize) -> str {
 
 fn gen_min_y(gen: *mut WgGen) -> i32 { unsafe { return (*(*gen).g).min_y } }
 
-fn gen_height(gen: *mut WgGen) -> i32 { unsafe { return (*(*gen).g).height } }
+fn gen_height(gen: *mut WgGen) -> i32 { unsafe { return (*gen).height } }
 
 fn gen_default_block(gen: *mut WgGen) -> str {
     unsafe { return str { p: &(*(*gen).g).default_block[0], n: (*(*gen).g).default_block_len } }

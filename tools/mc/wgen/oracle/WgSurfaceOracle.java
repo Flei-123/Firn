@@ -67,6 +67,8 @@ public class WgSurfaceOracle {
         Climate.Sampler sampler;
         Climate.ParameterList<ResourceKey<Biome>> chunkList;
         boolean carve;
+        // Above the noise height when structures may build there (nether, end), else 0.
+        int buildHeight;
         net.minecraft.world.level.biome.TheEndBiomeSource endSrc;
         // The density structures add while filling a chunk; null = a world without structures.
         Function<ChunkPos, Object> beardifier;
@@ -95,7 +97,7 @@ public class WgSurfaceOracle {
             HashMap<String, ResourceKey<Biome>> memo = b.memo;
             resetLast(chunkList);
             int fillMinY = ngs.noiseSettings().minY() >> 2;
-            int fillMaxY = fillMinY + (ngs.noiseSettings().height() >> 2);
+            int fillMaxY = fillMinY + (Math.max(buildHeight, ngs.noiseSettings().height()) >> 2);
             for (int fy = fillMinY; fy < fillMaxY; fy++)
                 for (int fz = 0; fz < 4; fz++)
                     for (int fx = 0; fx < 4; fx++) {
@@ -116,7 +118,7 @@ public class WgSurfaceOracle {
             };
             BiomeManager bm = new BiomeManager(src, BiomeManager.obfuscateSeed(seed));
             int minY = ngs.noiseSettings().minY();
-            int height = ngs.noiseSettings().height();
+            int height = Math.max(buildHeight, ngs.noiseSettings().height());
             LevelHeightAccessor lha = LevelHeightAccessor.create(minY, height);
             ProtoChunk chunk = new ProtoChunk(new ChunkPos(cx, cz), UpgradeData.EMPTY, lha, biomeReg, null);
             NoiseBasedChunkGenerator gen = new NoiseBasedChunkGenerator(new FixedBiomeSource(plains), ngsHolder);
