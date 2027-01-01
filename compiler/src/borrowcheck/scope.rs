@@ -122,7 +122,9 @@ impl Flow<'_> {
             let root = root_of(&en.name);
             let param = self.frame.params.iter().position(|p| p == root);
             let lasting = self.statics.contains(root) || param.is_some_and(|i| self.frame.pointer[i]);
-            let seed = en.name == root && en.origin.target == Target::Value;
+            // Only the parameter's own value is not a store; `*t = v` keeps `v` in `t`.
+            let own = param.map(|i| format!("#{i}"));
+            let seed = en.name == root && en.origin.target == Target::Value && own.as_deref() == Some(&en.origin.owner);
             if !lasting || seed {
                 continue;
             }

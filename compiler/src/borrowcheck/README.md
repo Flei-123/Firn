@@ -15,6 +15,8 @@ pointer, returned as an integer or kept in an integer `static`.
 - `views.rs`: what the value of an expression points into. `path.rs`: names of places (`w.buf`, `v`).
 - `invalidate.rs`: which calls free or grow a buffer; everything but four runtime primitives comes from the callee's body.
 - `calls.rs`: what a call gives back and keeps. `assign.rs`: writes and bindings. `scope.rs`: the end of a scope.
+- `raw_storage.rs`: generic containers (`Map`, `Arc`, ...) keep values in raw memory: an instance holds what its type
+  arguments hold, and a pointer its functions make of a number points into its storage.
 - `types.rs`: which types can hold a view. `refaddr.rs`: B3. `report.rs`: the texts.
 
 Twin in firnc1: `lib/firnc1/borrow*.fi` (same texts and positions). Tests: `tools/safety/borrow.sh`, `tests/7060`,

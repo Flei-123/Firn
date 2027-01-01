@@ -16,8 +16,7 @@ python3 -B tools/safety/borrow_fuzz/run.py --firnc compiler/target/release/firnc
 - A finding becomes a negative test in `tools/safety/borrow/`.
 
 Files: `gen.py` (entry), `owners.py`, `views.py`, `blocks.py` (statements),
-`model.py` (which views are stale), `prelude.py` (Firn helpers), `run.py`.
-
-Not generated yet: `Map`, `Set`, `Arc` (their elements are not tracked, see the roadmap).
+`containers.py` (map, set, deque, `Arc`), `model.py` (which views are stale),
+`prelude.py` (Firn helpers), `run.py`.
 
 Gate: `tools/safety/borrow.sh` runs a short fixed-seed round.

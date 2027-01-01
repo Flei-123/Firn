@@ -116,6 +116,7 @@
 //    thing that matters.
 import rt
 import compress.crc32_slice
+import compress.flate.flate_bitwriter
 import compress.flate.flate_input
 import compress.flate.flate_stream
 import compress.flate.flate_symbols
@@ -242,6 +243,8 @@ struct Codes {
     // length -> code index, for the compressor. 259 entries so that
     // `lcode[258]` exists.
     lcode: [u8; 259],
+    // distance -> code index, see `dist_code`
+    dsym: [u8; 512],
 }
 
 fn codes_new() -> Codes {
@@ -256,6 +259,7 @@ fn codes_new() -> Codes {
         dext: [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
             9, 9, 10, 10, 11, 11, 12, 12, 13, 13],
         lcode: [0; 259],
+        dsym: [0; 512],
     }
     // The reverse table: for every length 3..258 the code that carries it.
     var l: usize = 3
@@ -267,23 +271,31 @@ fn codes_new() -> Codes {
         c.lcode[l] = idx as u8
         l = l + 1
     }
+    var code: usize = 0
+    while code < 30 {
+        var at: usize = c.dbase[code] as usize - 1
+        let end: usize = at + (1 << c.dext[code] as usize)
+        while at < end {
+            if at < 256 {
+                c.dsym[at] = code as u8
+                at = at + 1
+            } else {
+                c.dsym[256 + (at >> 7)] = code as u8
+                at = at + 128
+            }
+        }
+        code = code + 1
+    }
     return c
 }
 
-// The distance code of a distance 1..32768. A loop over at most 30 entries,
-// called once per match -- a two-tier table would be faster and would be
-// the third table to keep correct.
+// `d` is 1..32768. Codes above 16 cover multiples of 128 octets, so the upper half of the
+// table is indexed by (d - 1) >> 7.
 fn dist_code(c: *mut Codes, d: usize) -> usize {
-    unsafe {
-        var i: usize = 29
-        while i > 0 {
-            if d as u16 >= (*c).dbase[i] {
-                return i
-            }
-            i = i - 1
-        }
-        return 0
+    if d <= 256 {
+        return (*c).dsym[d - 1] as usize
     }
+    return (*c).dsym[256 + ((d - 1) >> 7)] as usize
 }
 
 // ====================================================================
@@ -477,50 +489,11 @@ struct Deflater {
     ntok: usize,
     lfreq: u64, // u32[288]
     dfreq: u64, // u32[30]
-    out: u64, // *mut rt.Buf
-    bitbuf: u32,
-    bitcnt: usize,
+    bits: flate_bitwriter.BitWriter,
     bad: bool,
     chain: usize, // how far the hash chain is walked
     lazy: bool,
     blk_start: usize, // where the current block's data starts in `src`
-}
-
-fn d_out(d: *mut Deflater) -> *mut rt.Buf {
-    unsafe {
-        return (*d).out as *mut rt.Buf
-    }
-}
-
-// ----------------------------------------------------------- the bit writer
-
-fn put_bits(d: *mut Deflater, value: u32, n: usize) {
-    unsafe {
-        (*d).bitbuf = (*d).bitbuf | (value << ((*d).bitcnt as u32))
-        (*d).bitcnt = (*d).bitcnt + n
-        while (*d).bitcnt >= 8 {
-            let b: *mut rt.Buf = d_out(d)
-            if (*b).len == (*b).cap {
-                rt.buf_reserve(b, (*b).len + 1)
-                if (*b).len == (*b).cap {
-                    (*d).bad = true
-                    return
-                }
-            }
-            rt.st8((*b).ptr, (*b).len, ((*d).bitbuf & 255 as u32) as u8)
-            (*b).len = (*b).len + 1
-            (*d).bitbuf = (*d).bitbuf >> 8
-            (*d).bitcnt = (*d).bitcnt - 8
-        }
-    }
-}
-
-fn flush_bits(d: *mut Deflater) {
-    unsafe {
-        while (*d).bitcnt > 0 {
-            put_bits(d, 0 as u32, 8 - (*d).bitcnt)
-        }
-    }
 }
 
 // A Huffman code goes into the stream most significant bit first, the rest
@@ -868,22 +841,22 @@ fn insert_pos(d: *mut Deflater, pos: usize) {
 fn block_bits(d: *mut Deflater, c: *mut Codes, llen: u64, dlen: u64) -> u64 {
     unsafe {
         var bits: u64 = 0
-        var i: usize = 0
-        while i < (*d).ntok {
-            let dist: usize = rt.ld16((*d).tdist, i) as usize
-            let v: usize = rt.ld16((*d).tlit, i) as usize
-            if dist == 0 {
-                bits = bits + rt.ld8(llen, v) as u64
-            } else {
-                let len: usize = v + MINMATCH
-                let lc: usize = (*c).lcode[len] as usize
-                bits = bits + rt.ld8(llen, 257 + lc) as u64 + (*c).lext[lc] as u64
-                let dc: usize = dist_code(c, dist)
-                bits = bits + rt.ld8(dlen, dc) as u64 + (*c).dext[dc] as u64
+        var sym: usize = 0
+        while sym < 286 {
+            var width: u64 = rt.ld8(llen, sym) as u64
+            if sym > ENDBLOCK {
+                width = width + (*c).lext[sym - 257] as u64
             }
-            i = i + 1
+            bits = bits + rt.ld32((*d).lfreq, sym) as u64 * width
+            sym = sym + 1
         }
-        return bits + rt.ld8(llen, ENDBLOCK) as u64
+        sym = 0
+        while sym < 30 {
+            let width: u64 = rt.ld8(dlen, sym) as u64 + (*c).dext[sym] as u64
+            bits = bits + rt.ld32((*d).dfreq, sym) as u64 * width
+            sym = sym + 1
+        }
+        return bits
     }
 }
 
@@ -895,25 +868,25 @@ fn write_tokens(d: *mut Deflater, c: *mut Codes, llen: u64, lcode: u64,
             let dist: usize = rt.ld16((*d).tdist, i) as usize
             let v: usize = rt.ld16((*d).tlit, i) as usize
             if dist == 0 {
-                put_bits(d, rt.ld32(lcode, v), rt.ld8(llen, v) as usize)
+                flate_bitwriter.put_bits(&(*d).bits, rt.ld32(lcode, v), rt.ld8(llen, v) as usize)
             } else {
                 let len: usize = v + MINMATCH
                 let lc: usize = (*c).lcode[len] as usize
-                put_bits(d, rt.ld32(lcode, 257 + lc), rt.ld8(llen, 257 + lc) as usize)
+                flate_bitwriter.put_bits(&(*d).bits, rt.ld32(lcode, 257 + lc), rt.ld8(llen, 257 + lc) as usize)
                 let ex: usize = (*c).lext[lc] as usize
                 if ex > 0 {
-                    put_bits(d, (len - (*c).lbase[lc] as usize) as u32, ex)
+                    flate_bitwriter.put_bits(&(*d).bits, (len - (*c).lbase[lc] as usize) as u32, ex)
                 }
                 let dc: usize = dist_code(c, dist)
-                put_bits(d, rt.ld32(dcode, dc), rt.ld8(dlen, dc) as usize)
+                flate_bitwriter.put_bits(&(*d).bits, rt.ld32(dcode, dc), rt.ld8(dlen, dc) as usize)
                 let dx: usize = (*c).dext[dc] as usize
                 if dx > 0 {
-                    put_bits(d, (dist - (*c).dbase[dc] as usize) as u32, dx)
+                    flate_bitwriter.put_bits(&(*d).bits, (dist - (*c).dbase[dc] as usize) as u32, dx)
                 }
             }
             i = i + 1
         }
-        put_bits(d, rt.ld32(lcode, ENDBLOCK), rt.ld8(llen, ENDBLOCK) as usize)
+        flate_bitwriter.put_bits(&(*d).bits, rt.ld32(lcode, ENDBLOCK), rt.ld8(llen, ENDBLOCK) as usize)
     }
 }
 
@@ -924,10 +897,10 @@ fn emit_stored(d: *mut Deflater, from: usize, to: usize, last: bool) {
         var at: usize = from
         if at == to {
             // An empty input still needs a block, otherwise the stream has none.
-            put_bits(d, (last as u32), 1)
-            put_bits(d, 0 as u32, 2)
-            flush_bits(d)
-            let b: *mut rt.Buf = d_out(d)
+            flate_bitwriter.put_bits(&(*d).bits, (last as u32), 1)
+            flate_bitwriter.put_bits(&(*d).bits, 0 as u32, 2)
+            flate_bitwriter.flush_bits(&(*d).bits)
+            let b: *mut rt.Buf = (*d).bits.out as *mut rt.Buf
             if !rt.buf_reserve(b, (*b).len + 4) {
                 (*d).bad = true
                 return
@@ -945,10 +918,10 @@ fn emit_stored(d: *mut Deflater, from: usize, to: usize, last: bool) {
                 chunk = 65535
             }
             let is_last: bool = last && (at + chunk == to)
-            put_bits(d, (is_last as u32), 1)
-            put_bits(d, 0 as u32, 2)
-            flush_bits(d)
-            let b: *mut rt.Buf = d_out(d)
+            flate_bitwriter.put_bits(&(*d).bits, (is_last as u32), 1)
+            flate_bitwriter.put_bits(&(*d).bits, 0 as u32, 2)
+            flate_bitwriter.flush_bits(&(*d).bits)
+            let b: *mut rt.Buf = (*d).bits.out as *mut rt.Buf
             rt.buf_reserve(b, (*b).len + chunk + 4)
             if (*b).cap < (*b).len + chunk + 4 {
                 (*d).bad = true
@@ -1130,26 +1103,26 @@ fn emit_block(d: *mut Deflater, c: *mut Codes, from: usize, to: usize,
             return
         }
         if dyn_ok && dyn_bits < fixed_bits {
-            put_bits(d, (last as u32), 1)
-            put_bits(d, 2 as u32, 2)
-            put_bits(d, (hlit - 257) as u32, 5)
-            put_bits(d, (hdist - 1) as u32, 5)
-            put_bits(d, (hclen - 4) as u32, 4)
+            flate_bitwriter.put_bits(&(*d).bits, (last as u32), 1)
+            flate_bitwriter.put_bits(&(*d).bits, 2 as u32, 2)
+            flate_bitwriter.put_bits(&(*d).bits, (hlit - 257) as u32, 5)
+            flate_bitwriter.put_bits(&(*d).bits, (hdist - 1) as u32, 5)
+            flate_bitwriter.put_bits(&(*d).bits, (hclen - 4) as u32, 4)
             i = 0
             while i < hclen {
-                put_bits(d, cllen[order[i] as usize] as u32, 3)
+                flate_bitwriter.put_bits(&(*d).bits, cllen[order[i] as usize] as u32, 3)
                 i = i + 1
             }
             i = 0
             while i < nrle {
                 let s: usize = rle_sym[i] as usize
-                put_bits(d, clcode[s], cllen[s] as usize)
+                flate_bitwriter.put_bits(&(*d).bits, clcode[s], cllen[s] as usize)
                 if s == 16 {
-                    put_bits(d, rle_extra[i] as u32, 2)
+                    flate_bitwriter.put_bits(&(*d).bits, rle_extra[i] as u32, 2)
                 } else if s == 17 {
-                    put_bits(d, rle_extra[i] as u32, 3)
+                    flate_bitwriter.put_bits(&(*d).bits, rle_extra[i] as u32, 3)
                 } else if s == 18 {
-                    put_bits(d, rle_extra[i] as u32, 7)
+                    flate_bitwriter.put_bits(&(*d).bits, rle_extra[i] as u32, 7)
                 }
                 i = i + 1
             }
@@ -1161,8 +1134,8 @@ fn emit_block(d: *mut Deflater, c: *mut Codes, from: usize, to: usize,
                 (&dlen[0]) as u64, (&dcode[0]) as u64)
             return
         }
-        put_bits(d, (last as u32), 1)
-        put_bits(d, 1 as u32, 2)
+        flate_bitwriter.put_bits(&(*d).bits, (last as u32), 1)
+        flate_bitwriter.put_bits(&(*d).bits, 1 as u32, 2)
         var flcode: [u32; 288] = [0; 288]
         var fdcode: [u32; 30] = [0; 30]
         build_codes((&flen[0]) as u64, 288, (&flcode[0]) as u64)
@@ -1219,8 +1192,8 @@ fn deflate(src: u64, n: usize, level: usize, out: *mut rt.Buf) -> DeflateError!u
     unsafe {
         let before: usize = (*out).len
         var d: Deflater = Deflater { src: src, n: n, head: 0, prev: 0, tlit: 0,
-            tdist: 0, ntok: 0, lfreq: 0, dfreq: 0, out: out as u64, bitbuf: 0,
-            bitcnt: 0, bad: false, chain: 32, lazy: true, blk_start: 0 }
+            tdist: 0, ntok: 0, lfreq: 0, dfreq: 0, bits: flate_bitwriter.bit_writer(out),
+            bad: false, chain: 32, lazy: true, blk_start: 0 }
         var c: Codes = codes_new()
 
         if level == 0 {
@@ -1355,7 +1328,7 @@ fn deflate(src: u64, n: usize, level: usize, out: *mut rt.Buf) -> DeflateError!u
             }
         }
         emit_block(&d, &c, d.blk_start, n, true)
-        flush_bits(&d)
+        flate_bitwriter.flush_bits(&d.bits)
         let failed: bool = d.bad
         deflater_free(&d)
         if failed {

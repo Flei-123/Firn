@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/png_rows.fi -- per-row work of the PNG reader: undo the filters (PNG 9.2) and
+// widen the common 8-bit layouts. One loop per filter, so that no octet pays a dispatch.
+
+import std.rt
+
+export { paeth, unfilter_row, rgb8_to_rgba }
+
+const HIGH_BITS: u64 = 0x8080808080808080
+const LOW_BITS: u64 = 0x7F7F7F7F7F7F7F7F
+
+#[no_gc]
+fn magnitude(v: i32) -> i32 {
+    if v < 0 {
+        return 0 - v
+    }
+    return v
+}
+
+#[no_gc]
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let pa: i32 = magnitude(b - c)
+    let pb: i32 = magnitude(a - c)
+    let pc: i32 = magnitude(a + b - c - c)
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    if pb <= pc {
+        return b
+    }
+    return c
+}
+
+// line = src + left
+fn add_left(src: u64, line: u64, n: usize, bpp: usize) {
+    var i: usize = 0
+    while i < bpp && i < n {
+        rt.st8(line, i, rt.ld8(src, i))
+        i = i + 1
+    }
+    while i < n {
+        rt.st8(line, i, rt.ld8(src, i) +% rt.ld8(line, i - bpp))
+        i = i + 1
+    }
+}
+
+// line = src + above, eight octets at a time. WHY the masks: the carry of one octet must
+// not reach the next one.
+fn add_up(src: u64, line: u64, prev: u64, n: usize) {
+    unsafe {
+        var i: usize = 0
+        while i + 8 <= n {
+            let x: u64 = *((src + i as u64) as *mut u64)
+            let b: u64 = *((prev + i as u64) as *mut u64)
+            *((line + i as u64) as *mut u64) = ((x & LOW_BITS) + (b & LOW_BITS)) ^ ((x ^ b) & HIGH_BITS)
+            i = i + 8
+        }
+        while i < n {
+            rt.st8(line, i, rt.ld8(src, i) +% rt.ld8(prev, i))
+            i = i + 1
+        }
+    }
+}
+
+// line = src + (left + above) / 2
+fn add_average(src: u64, line: u64, prev: u64, n: usize, bpp: usize) {
+    var i: usize = 0
+    while i < bpp && i < n {
+        rt.st8(line, i, rt.ld8(src, i) +% (rt.ld8(prev, i) >> 1))
+        i = i + 1
+    }
+    while i < n {
+        let mean: u32 = (rt.ld8(line, i - bpp) as u32 + rt.ld8(prev, i) as u32) >> 1
+        rt.st8(line, i, rt.ld8(src, i) +% (mean as u8))
+        i = i + 1
+    }
+}
+
+fn add_paeth(src: u64, line: u64, prev: u64, n: usize, bpp: usize) {
+    var i: usize = 0
+    while i < bpp && i < n {
+        // without a left neighbour the predictor is the octet above
+        rt.st8(line, i, rt.ld8(src, i) +% rt.ld8(prev, i))
+        i = i + 1
+    }
+    while i < n {
+        let guess: i32 = paeth(rt.ld8(line, i - bpp) as i32, rt.ld8(prev, i) as i32, rt.ld8(prev, i - bpp) as i32)
+        rt.st8(line, i, rt.ld8(src, i) +% (guess as u8))
+        i = i + 1
+    }
+}
+
+// Restores the `n` octets of one row from `src` into `line`; `prev` is the row above
+// (zeros for the first one), `filter` is 0..4, `bpp` the octets per pixel (at least 1).
+fn unfilter_row(filter: u32, src: u64, line: u64, prev: u64, n: usize, bpp: usize) {
+    if filter == 1 {
+        add_left(src, line, n, bpp)
+    } else if filter == 2 {
+        add_up(src, line, prev, n)
+    } else if filter == 3 {
+        add_average(src, line, prev, n, bpp)
+    } else if filter == 4 {
+        add_paeth(src, line, prev, n, bpp)
+    } else {
+        rt.mem_copy(line, src, n)
+    }
+}
+
+// `pixels` pixels of 8-bit RGB to opaque RGBA.
+fn rgb8_to_rgba(line: u64, out: u64, pixels: usize) {
+    var x: usize = 0
+    while x < pixels {
+        let px: u32 = rt.ld8(line, x * 3) as u32 | ((rt.ld8(line, x * 3 + 1) as u32) << 8)
+        | ((rt.ld8(line, x * 3 + 2) as u32) << 16) | 0xFF000000
+        rt.st32(out, x, px)
+        x = x + 1
+    }
+}

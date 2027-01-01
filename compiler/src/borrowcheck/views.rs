@@ -290,7 +290,10 @@ impl Flow<'_> {
     /// The owners the value of `e` looks into.
     pub(super) fn origins(&mut self, e: &Expr, st: &State) -> Vec<Origin> {
         match &e.kind {
-            ExprKind::Cast(inner, _) => self.origins(inner, st),
+            ExprKind::Cast(inner, _) => {
+                let found = self.origins(inner, st);
+                self.cast_origins(e, inner, found)
+            }
             // Joining two strings copies them into a new one.
             ExprKind::Binary(BinOp::Add, ..) if self.ty.is_str(e) => Vec::new(),
             // Offsets and alignment masks keep pointing into the same owner.
@@ -315,12 +318,15 @@ impl Flow<'_> {
             ExprKind::Field(b, f, _) => self.field(e, b, f, st),
             ExprKind::Index(b, _) => self.element(e, b, st),
             ExprKind::IfElse(_, a, b) => unite(self.origins(a, st), self.origins(b, st)),
-            ExprKind::StructLit(_, fields, _) => fields.iter().fold(Vec::new(), |acc, (f, v, _)| {
-                if self.ty.is_handover(e, f, v) {
-                    return acc;
-                }
-                unite(acc, self.origins(v, st))
-            }),
+            ExprKind::StructLit(_, fields, _) => {
+                let kept = self.handle_origins(e, e.span, st);
+                fields.iter().fold(kept, |acc, (f, v, _)| {
+                    if self.ty.is_handover(e, f, v) {
+                        return acc;
+                    }
+                    unite(acc, self.origins(v, st))
+                })
+            }
             ExprKind::ArrayLit(items) => {
                 items.iter().fold(Vec::new(), |acc, v| unite(acc, self.origins(v, st)))
             }

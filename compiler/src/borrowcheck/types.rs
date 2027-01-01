@@ -103,6 +103,7 @@ impl<'a> Types<'a> {
                     || is_buffer_struct(&s.name)
                     || crate::strtype::is_str_like(t)
                     || s.fields.iter().any(|f| self.holds_view_at(&f.ty, depth + 1, objects))
+                    || self.type_args(s).iter().any(|a| self.holds_safe_view_at(a, depth + 1))
             }
             _ => false,
         }
@@ -155,6 +156,7 @@ impl<'a> Types<'a> {
                     return self.ck.seq_elem_quiet(t).is_some_and(|el| self.holds_safe_view_at(&el, depth + 1));
                 }
                 s.fields.iter().any(|f| self.holds_safe_view_at(&f.ty, depth + 1))
+                    || self.type_args(s).iter().any(|a| self.holds_safe_view_at(a, depth + 1))
             }
             _ => false,
         }

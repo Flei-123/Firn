@@ -3,9 +3,11 @@ import os
 import re
 import sys
 
-FENCE = re.compile(r"^```(\S*)\s*$")
+# "```rust firn": GitHub colours by the first word, the check goes by the second.
+FENCE = re.compile(r"^```(\S*?)(?:\s+(firn\S*))?\s*$")
+SOURCE_POSITION = re.compile(r"^\s*-->")
 DIRECTIVE = re.compile(r"^//\s*(error|stdin|exit|build-only|args):?\s*(.*)$")
-MODES = ("firn", "firn-error", "firn-test")
+MODES = ("firn", "firn-build", "firn-error", "firn-test")
 
 
 def read_blocks(path):
@@ -17,7 +19,7 @@ def read_blocks(path):
             match = FENCE.match(line)
             if current is None:
                 if match and match.group(1):
-                    current = {"lang": match.group(1), "line": number, "text": []}
+                    current = {"lang": match.group(2) or match.group(1), "line": number, "text": []}
             elif line.startswith("```"):
                 blocks.append(current)
                 current = None
@@ -45,7 +47,11 @@ def emit_case(work, doc, index, block, expected_output):
     base = os.path.join(work, "case%03d" % index)
     directives = split_directives(block["text"])
     write(base + ".fi", "\n".join(block["text"]) + "\n")
-    if expected_output is not None:
+    if expected_output is not None and block["lang"] == "firn-error":
+        # The position line names the temporary file.
+        directives.setdefault("error", []).extend(
+            line for line in expected_output if not SOURCE_POSITION.match(line))
+    elif expected_output is not None:
         write(base + ".expected", "\n".join(expected_output) + "\n")
     for name, values in directives.items():
         write(base + "." + name, "\n".join(values) + "\n")

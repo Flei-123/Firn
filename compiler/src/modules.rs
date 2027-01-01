@@ -25,6 +25,7 @@
 use std::cell::RefCell;
 use crate::fx::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 use crate::ast::{Block, Expr, ExprKind, Program, Stmt, TypeExpr};
@@ -54,18 +55,40 @@ fn module_path(base: &Path, parts: &[String]) -> PathBuf {
         p.push(part);
     }
     p.set_extension(config::FILE_EXT);
+    // Under `--test`, `x.testing.fi` stands in for `x.fi`
+    // (std/testbuild.fi). Only the test build differs, on every target.
+    if TEST_BUILD.load(Ordering::Relaxed) {
+        if let Some(alt) = twin(&p, TEST_TWIN) {
+            return alt;
+        }
+    }
     // ROUND NET-REMOTE: an OS-specific twin. On the Windows target
     // `import input.backend` takes `input/backend.windows.fi` when that file
     // exists next to `backend.fi`; every other target takes `backend.fi`.
     // One import in the library, the platform choice at build time.
     if crate::target::windows() {
-        let mut alt = p.clone();
-        alt.set_extension(format!("windows.{}", config::FILE_EXT));
-        if crate::disk::is_file(&alt) {
+        if let Some(alt) = twin(&p, WINDOWS_TWIN) {
             return alt;
         }
     }
     p
+}
+
+const WINDOWS_TWIN: &str = "windows";
+const TEST_TWIN: &str = "testing";
+
+static TEST_BUILD: AtomicBool = AtomicBool::new(false);
+
+/// Called once, before the first import is resolved.
+pub(crate) fn select_test_twins(test_build: bool) {
+    TEST_BUILD.store(test_build, Ordering::Relaxed);
+}
+
+/// The variant `x.<kind>.fi` of the file `x.fi`, if it exists.
+fn twin(path: &Path, kind: &str) -> Option<PathBuf> {
+    let mut alt = path.to_path_buf();
+    alt.set_extension(format!("{kind}.{}", config::FILE_EXT));
+    crate::disk::is_file(&alt).then_some(alt)
 }
 
 /// `$FIRNLIB` as search directory: set and not empty, otherwise nothing.
@@ -565,8 +588,15 @@ pub(crate) fn module_name(f: &SourceFile) -> String {
     f.path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .map(|s| s.strip_suffix(".windows").map(str::to_string).unwrap_or(s))
+        .map(|s| without_twin_kind(&s).to_string())
         .unwrap_or_else(|| format!("m{}", f.id))
+}
+
+fn without_twin_kind(stem: &str) -> &str {
+    [WINDOWS_TWIN, TEST_TWIN]
+        .iter()
+        .find_map(|kind| stem.strip_suffix(kind)?.strip_suffix('.'))
+        .unwrap_or(stem)
 }
 
 /// **Version of the symbol naming scheme** (DESIGN_GOALS.md §4, foundation).
@@ -1442,6 +1472,13 @@ impl crate::side_decls::DeclVisitor for Renamer<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn twin_kinds_are_not_part_of_the_module_name() {
+        assert_eq!(super::without_twin_kind("backend.windows"), "backend");
+        assert_eq!(super::without_twin_kind("testbuild.testing"), "testbuild");
+        assert_eq!(super::without_twin_kind("unittesting"), "unittesting");
+    }
+
     use super::*;
 
     #[test]

@@ -72,6 +72,26 @@ P = ec.derive_private_key(7, ec.SECP256R1()).public_key().public_numbers()
 check("0*P = O", run("mult", h32(0), h32(P.x), h32(P.y)) == "inf")
 check("n*P = O", run("mult", h32(N), h32(P.x), h32(P.y)) == "inf")
 
+# 3b. ECDH against OpenSSL, and the inputs it must refuse
+def rejects(*args):
+    return subprocess.run([BIN] + list(args), capture_output=True, timeout=60).returncode == 1
+
+
+def point(pn):
+    return "04" + h32(pn.x) + h32(pn.y)
+
+
+for _ in range(30):
+    mine = ec.generate_private_key(ec.SECP256R1())
+    peer = ec.generate_private_key(ec.SECP256R1())
+    want = mine.exchange(ec.ECDH(), peer.public_key()).hex()
+    d = mine.private_numbers().private_value
+    check("ecdh", run("ecdh", h32(d), point(peer.public_key().public_numbers())) == want)
+check("ecdh off curve", rejects("ecdh", h32(5), "04" + h32(P.x) + h32(P.y ^ 1)))
+check("ecdh compressed form", rejects("ecdh", h32(5), "02" + h32(P.x) + h32(P.y)))
+check("ecdh d = 0", rejects("ecdh", h32(0), point(P)))
+check("ecdh d = n", rejects("ecdh", h32(N), point(P)))
+
 # 4. signatures verified by OpenSSL, counter-checks
 for i in range(60):
     key = ec.generate_private_key(ec.SECP256R1())

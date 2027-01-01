@@ -27,9 +27,10 @@ impl Flow<'_> {
     /// The objects an argument gives the callee access to.
     fn reached_by(&mut self, a: &Expr, st: &State) -> Vec<String> {
         match &a.kind {
-            ExprKind::Cast(inner, _) => self.reached_by(inner, st),
+            // A pointer made of a number reaches the storage, not the number.
+            ExprKind::Cast(inner, _) if !self.points_into_storage(a, inner) => self.reached_by(inner, st),
             ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => match element_path(inner) {
-                Some(p) => vec![self.owner_of(&p, st)],
+                Some(p) => self.behind_pointer(&p, st),
                 None => self.pointees(a, st),
             },
             _ if matches!(self.ty.of(a), Some(Type::Ptr { .. })) => self.pointees(a, st),
@@ -53,9 +54,16 @@ impl Flow<'_> {
             }
             return found;
         }
+        let stored = rest.contains(ELEMENT);
         match o.target {
+            Target::Content if stored => self.stored_in(&reached, take, st),
             Target::Content => self.contents(&reached, take, st),
-            Target::Place => reached.into_iter().map(|p| Origin::new(p, Target::Place, take)).collect(),
+            // A reference into container storage also sees what is stored there.
+            Target::Place => {
+                let kept = if stored { self.stored_in(&reached, take, st) } else { Vec::new() };
+                let places = reached.into_iter().map(|p| Origin::new(p, Target::Place, take));
+                unite(kept, places.collect())
+            }
             _ => reached.iter().fold(Vec::new(), |acc, p| unite(acc, self.buffer_of(p, take, st))),
         }
     }

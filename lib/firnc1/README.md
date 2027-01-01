@@ -26,7 +26,7 @@ Generics: `mono` (instances, literal arguments), `constparam` (`const N: usize`)
 for inferred arguments. Tests: `tests/76[23]*.fi`, `tools/langprobe/generics.probe`.
 The borrow check (twin of `compiler/src/borrowcheck/`) is `borrow.fi` (entry) with `borrow_{walk,expr,loops,assign,
 calls,scope,closures,handles}` for the walk, `borrow_{state,views,types,cx}` for the owner sets, `borrow_summary` for the function
-summaries, `borrow_effects` for freeing calls and `borrow_{report,messages}` for the texts.
+summaries, `borrow_raw` for containers with raw storage, `borrow_effects` for freeing calls and `borrow_{report,messages}` for the texts.
 
 Patterns and `match`: `patparse.fi` -> `pattern.fi` (the one representation) ->
 `patcheck.fi` / `matchcheck.fi` -> `matchcover.fi` (the only exhaustiveness

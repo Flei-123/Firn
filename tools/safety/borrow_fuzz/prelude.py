@@ -2,6 +2,9 @@
 
 PRELUDE = """import std.rt
 import std.vec
+import std.map
+import std.sync
+import std.deque
 
 struct Cell { x: u32 }
 struct SBox { s: str }
@@ -15,6 +18,12 @@ fn pick_s(a: str, b: str, c: bool) -> str { return if c { a } else { b } }
 fn pick_r(a: &Cell, b: &Cell, c: bool) -> &Cell {
     if c { return a }
     return b
+}
+fn head_d(d: *mut Deque[str]) -> str {
+    var out: str = "z"
+    deque_pop_front[str](d, &out)
+    deque_push_front[str](d, out)
+    return out
 }
 fn wrap_s(a: str) -> SBox { return SBox { s: a } }
 fn reader_s(a: str) -> fn() -> u32 { return || a[0] as u32 }

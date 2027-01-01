@@ -134,6 +134,18 @@ impl Program<'_> {
         owners.next().is_none().then_some(first)
     }
 
+    /// Among several declarers, the only one `file` imports. A module that is
+    /// merely part of the program (an implicit std helper) must not make a
+    /// bare name ambiguous.
+    fn imported_owner(&self, file: usize, name: &str) -> Option<usize> {
+        let mut owners = self.aliases[file]
+            .values()
+            .copied()
+            .filter(|t| self.decls[*t].scoped.contains_key(name) && self.decls[*t].exported(name));
+        let first = owners.next()?;
+        owners.all(|other| other == first).then_some(first)
+    }
+
     /// What the names written in `file` stand for.
     fn scope_of(&self, file: usize, clashing: &HashSet<String>) -> FileScope {
         let mut scope = FileScope::default();
@@ -158,7 +170,8 @@ impl Program<'_> {
     }
 
     /// The final name of a bare `name` in `file`, if it is not the name itself:
-    /// the file's own declaration, else the only one of another file.
+    /// the file's own declaration, else the only one of another file, else the
+    /// only imported one.
     fn bare_target(&self, file: usize, name: &str, clashing: &HashSet<String>) -> Option<String> {
         let own = &self.decls[file];
         let owner = if own.scoped.contains_key(name) {
@@ -166,7 +179,7 @@ impl Program<'_> {
         } else if own.plain.contains(name) {
             return None;
         } else {
-            self.only_owner(name)?
+            self.only_owner(name).or_else(|| self.imported_owner(file, name))?
         };
         let unique = self.unique(owner, name, clashing);
         (unique != name).then_some(unique)
