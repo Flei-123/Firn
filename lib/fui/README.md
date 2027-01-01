@@ -13,6 +13,12 @@ on a separate path.
   `tools/fui/lay_ref.py`), `display_main.fi`, `clip_main.fi`,
   `boxshape_main.fi`, `layscroll_main.fi`.
 
+## Clipboard
+
+`clipport.fi` is the one clipboard of every text field; the window host
+(`lib/plat/fuiwin.fi`) and the browser host (`lib/@web/fui/webclipboard.fi`)
+connect the system's. Gate: `tools/fui/clipshare.sh`.
+
 ## Controls
 
 One module per control or tight family under `controls/` (see

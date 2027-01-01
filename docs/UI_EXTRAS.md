@@ -39,8 +39,8 @@ limits apply).
 
 `RichText` (`lib/fui/richtext.fi`) is a label with styled spans (bold, italic, underline, strike,
 code, colour, link) that wraps, paints, and selects: drag, double click = word, third click =
-paragraph, Ctrl+A, Ctrl+C to a clipboard hook (`fn(ptr, n) -> bool`, the one `editor.fi` takes;
-`window_clip_write` of `fuiwin` fits). The Markdown view selects by the same gestures; the copy is
+paragraph, Ctrl+A, Ctrl+C to a clipboard hook (`fn(ptr, n) -> bool`, `clipport.copy` of
+`lib/fui/clipport.fi` fits: the system clipboard the text fields use). The Markdown view selects by the same gestures; the copy is
 text as a person expects it: blocks separated by a blank line, tight list items and code lines
 by a line break, table cells by tabs, words by blanks.
 **Honest:** a new width/scale/text drops the selection (the layout items it names are gone);

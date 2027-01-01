@@ -39,12 +39,8 @@
 //
 // ============================================ WHAT A PLATFORM HAS TO SUPPLY
 //
-// The clipboard. It is the only part this file cannot do itself, and it
-// comes in as two function pointers (`editor_set_clipboard`). Under
-// Android it stands in lib/android/ime.fi, under Windows in
-// lib/fenster/win32.fi, under X11 in lib/fenster/x11.fi. If it is
-// missing, Ctrl+C/X/V work on an INTERNAL clipboard -- the field then
-// works within itself, only not with other programs.
+// The clipboard is lib/fui/clipport.fi: ONE for all fields of a program. The
+// host connects the system's clipboard there; a field never does.
 //
 // ============================================ AND THE INPUT METHOD (IME)
 //
@@ -89,11 +85,12 @@ import std.rt
 import fui.textbuf
 import fui.ime
 import fui.undolog
+import fui.clipport
 
 export {
     Editor, editor_new, editor_init, editor_init_cap, editor_set_multiline,
     editor_is_multiline, editor_click, editor_free,
-    editor_buf, editor_set_clipboard, editor_set_width, editor_scroll,
+    editor_buf, editor_set_width, editor_scroll,
     editor_key, editor_char, editor_mouse_down, editor_mouse_drag, editor_mouse_up,
     editor_caret_on, editor_caret_tick, editor_caret_wake, editor_caret_due_us,
     editor_undo, editor_redo, editor_push_undo,
@@ -190,16 +187,9 @@ struct Editor {
     tf: textbuf.TextBuf,
     // --- undo
     ul: *mut undolog.UndoLog,
-    u_cap: usize, // bytes per undo step budget (and the internal clipboard)
+    u_cap: usize, // bytes per undo step budget
     multi: u32, // 1 = several lines (textarea.fi): Enter is a newline
     coalescing: u32, // 1 = the last change was a character
-    // --- the clipboard of the platform
-    clip_read: fn(u64, usize) -> usize,
-    clip_write: fn(u64, usize) -> bool,
-    ab_da: u32,
-    // --- the INTERNAL clipboard, when the platform has none
-    ab_buf: *mut u8,
-    ab_n: usize,
     // --- the scrolling on long text
     width: f64, // visible width in pixels
     scroll: f64, // how far it is shifted to the left
@@ -221,10 +211,6 @@ struct Editor {
     v_rtl: fn(u64, u64, usize) -> bool,
 }
 
-#[no_gc]
-fn clip_read_none(p: u64, cap: usize) -> usize { return 0 }
-#[no_gc]
-fn clip_write_none(p: u64, n: usize) -> bool { return false }
 // The defaults without a hooked-in measurement. They are never called
 // as long as `v_on` is 0; a function pointer needs a target nevertheless.
 fn vis_x_none(c: u64, p: u64, n: usize, i: usize) -> f64 { return 0.0 }
@@ -238,8 +224,6 @@ fn editor_new() -> Editor {
         return Editor {
             tf: textbuf.tb_new(),
             ul: 0 as *mut undolog.UndoLog, u_cap: UNDO_CAP, multi: 0, coalescing: 0,
-            clip_read: clip_read_none, clip_write: clip_write_none, ab_da: 0,
-            ab_buf: 0 as *mut u8, ab_n: 0,
             width: 0.0, scroll: 0.0,
             blink_us: 0, blink_an: 1,
             click_time: 0, click_n: 0, click_x: 0.0,
@@ -259,8 +243,7 @@ fn editor_init(e: *mut Editor, p: u64, cap: usize) -> bool {
 // The same, with the size of one undo step chosen by the caller: a text
 // area holds more than an address line, and "text over the step size has
 // no undo" would be a trap for exactly the field where undo matters most.
-// 16 steps of `ucap` bytes are allocated, plus `ucap` bytes of internal
-// clipboard.
+// 16 steps of `ucap` bytes are allocated.
 fn editor_init_cap(e: *mut Editor, p: u64, cap: usize, ucap: usize) -> bool {
     unsafe {
         textbuf.tb_init(&(*e).tf, p, cap)
@@ -270,10 +253,6 @@ fn editor_init_cap(e: *mut Editor, p: u64, cap: usize, ucap: usize) -> bool {
             return false
         }
         textbuf.tb_set_journal(&(*e).tf, (*e).ul as u64)
-        (*e).ab_buf = rt.heap_alloc(ucap) as *mut u8
-        if (*e).ab_buf as usize == 0 {
-            return false
-        }
         return true
     }
 }
@@ -297,10 +276,6 @@ fn editor_free(e: *mut Editor) {
         textbuf.tb_set_journal(&(*e).tf, 0)
         undolog.ul_destroy((*e).ul)
         (*e).ul = 0 as *mut undolog.UndoLog
-        if (*e).ab_buf as usize != 0 {
-            rt.heap_free((*e).ab_buf as u64, (*e).u_cap)
-            (*e).ab_buf = 0 as *mut u8
-        }
     }
 }
 
@@ -308,15 +283,6 @@ fn editor_free(e: *mut Editor) {
 fn editor_buf(e: *mut Editor) -> *mut textbuf.TextBuf {
     unsafe {
         return &(*e).tf
-    }
-}
-
-fn editor_set_clipboard(e: *mut Editor, read: fn(u64, usize) -> usize,
-    write: fn(u64, usize) -> bool) {
-    unsafe {
-        (*e).clip_read = read
-        (*e).clip_write = write
-        (*e).ab_da = 1
     }
 }
 
@@ -460,20 +426,7 @@ fn editor_copy(e: *mut Editor) -> bool {
         let b: usize = textbuf.tb_sel_b(&(*e).tf)
         let n: usize = b - a
         let von: u64 = textbuf.tb_ptr(&(*e).tf) + a as u64
-        if (*e).ab_da != 0 {
-            let f: fn(u64, usize) -> bool = (*e).clip_write
-            if f(von, n) {
-                return true
-            }
-        }
-        // The internal clipboard -- better than nothing at all.
-        var k: usize = n
-        if k > (*e).u_cap {
-            k = (*e).u_cap
-        }
-        rt.mem_copy((*e).ab_buf as u64, von, k)
-        (*e).ab_n = k
-        return true
+        return clipport.copy(von, n)
     }
 }
 
@@ -490,19 +443,13 @@ fn editor_cut(e: *mut Editor) -> bool {
     }
 }
 
-// Room a paste may fill: everything the buffer can still take (the
-// selection is replaced, so it counts as free). Before this the paste was
-// cut at the undo budget (4 KB in Jarvis Native) although the field held
-// 16 KB -- long logs lost their tail without any hint.
+// Room a paste may fill: everything the buffer can still take (the selection
+// is replaced, so it counts as free). A longer text is cut there, between
+// characters.
 fn paste_room(e: *mut Editor) -> usize {
     unsafe {
         let t: *mut textbuf.TextBuf = &(*e).tf
-        let sel: usize = textbuf.tb_sel_b(t) - textbuf.tb_sel_a(t)
-        let room: usize = textbuf.tb_cap(t) - textbuf.tb_len(t) + sel
-        if room < (*e).u_cap {
-            return (*e).u_cap
-        }
-        return room
+        return textbuf.tb_cap(t) - textbuf.tb_len(t) + textbuf.tb_sel_b(t) - textbuf.tb_sel_a(t)
     }
 }
 
@@ -533,38 +480,20 @@ fn utf8_whole(p: u64, n: usize) -> usize {
 
 fn editor_paste(e: *mut Editor) -> bool {
     unsafe {
-        var small: [u8; 512] = [0; 512]
-        var pp: u64 = (&small[0]) as u64
-        var cap: usize = 512
-        var big: u64 = 0
-        var big_n: usize = 0
-        if (*e).multi != 0 && (*e).u_cap > 512 {
-            big_n = paste_room(e)
-            big = rt.heap_alloc(big_n)
-            if big != 0 {
-                pp = big
-                cap = big_n
-            }
+        let cap: usize = paste_room(e)
+        if cap == 0 {
+            return false
         }
-        var n: usize = 0
-        if (*e).ab_da != 0 {
-            let f: fn(u64, usize) -> usize = (*e).clip_read
-            n = f(pp, cap)
-            if n >= cap {
-                n = utf8_whole(pp, cap)
-            }
+        let pp: u64 = rt.heap_alloc(cap)
+        if pp == 0 {
+            return false
         }
-        if n == 0 && (*e).ab_n > 0 {
-            n = (*e).ab_n
-            if n > cap {
-                n = cap
-            }
-            rt.mem_copy(pp, (*e).ab_buf as u64, n)
+        var n: usize = clipport.paste(e as u64, pp, cap)
+        if n >= cap {
+            n = utf8_whole(pp, cap)
         }
         if n == 0 {
-            if big != 0 {
-                rt.heap_free(big, big_n)
-            }
+            rt.heap_free(pp, cap)
             return false
         }
         // ONE LINE: LINE BREAKS BECOME SPACES. A one-line field with a line
@@ -594,9 +523,7 @@ fn editor_paste(e: *mut Editor) -> bool {
         }
         editor_push_undo(e, false)
         let ok: bool = textbuf.tb_insert(&(*e).tf, pp, o)
-        if big != 0 {
-            rt.heap_free(big, big_n)
-        }
+        rt.heap_free(pp, cap)
         return ok
     }
 }
@@ -1126,8 +1053,7 @@ fn editor_ime(e: *mut Editor) -> *mut ime.Ime {
     }
 }
 
-// The platform registers -- the same pattern as
-// `editor_set_clipboard`.
+// The platform registers its input method here.
 fn editor_set_ime(e: *mut Editor, filtern: fn(u32, u32, bool) -> bool,
     site: fn(f64, f64, f64), vergessen: fn(u32)) {
     unsafe {
