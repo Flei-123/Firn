@@ -1,22 +1,132 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/@android/audio/dev.fi -- audio.dev for Android. STUB: AAudio (API 26+) or OpenSL ES through the NDK is not something a Firn program does on Android through this module.
-//
-// Every function answers "not available" (false / 0 / nothing) and has the signature of the Linux
-// reference lib/audio/dev.fi; `tools/desktop/platforms.py` compares export lists and signatures and
-// type-checks this file. A real back end replaces the bodies, not the interface.
+// lib/@android/audio/dev.fi -- audio.dev on Android: an AAudio output stream (S16 interleaved), with the interface of
+// lib/audio/dev.fi. libaaudio is loaded at run time, so a program needs no extra link flag; without it the device is
+// "not open". `tools/desktop/platforms.py` compares export lists and signatures with the Linux reference.
+import std.rt
+import std.dynlib
 
 export { Dev, dev_open, dev_is_open, dev_writable, dev_write, dev_drain, dev_flush, dev_pause, dev_close, dev_null }
 
+// aaudio.h values
+const DIRECTION_OUTPUT: u64 = 0 as u64
+const FORMAT_PCM_I16: u64 = 1 as u64
+const PERFORMANCE_MODE_LOW_LATENCY: u64 = 12 as u64
+// a write that cannot finish within this is a dead stream (the device was unplugged)
+const WRITE_TIMEOUT_NS: u64 = 200000000 as u64
+// how much may wait in the stream: enough for a stutter of the feeding thread, short enough to stay in sync
+const BUFFER_MS: u32 = 60 as u32
+
 struct Dev {
     open: bool,
+    lib: u64,
+    stream: u64,
+    limit: u64, // frames allowed to be in flight
 }
 
-fn dev_null() -> Dev { return Dev { open: false } }
-fn dev_open(app: str, rate: u32, channels: u32) -> Dev { return Dev { open: false } }
-fn dev_is_open(d: *mut Dev) -> bool { return false }
-fn dev_writable(d: *mut Dev) -> usize { return 0 }
-fn dev_write(d: *mut Dev, p: u64, frames: usize) -> bool { return false }
-fn dev_drain(d: *mut Dev) -> bool { return false }
-fn dev_flush(d: *mut Dev) -> bool { return false }
-fn dev_pause(d: *mut Dev, on: bool) -> bool { return false }
-fn dev_close(d: *mut Dev) {}
+fn dev_null() -> Dev { return Dev { open: false, lib: 0, stream: 0, limit: 0 } }
+
+fn call(lib: u64, name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    unsafe {
+        let f: u64 = dynlib.sym(lib, name)
+        if f == 0 { return 0 }
+        var a: [u64; 8] = [0; 8]
+        a[0] = a0
+        a[1] = a1
+        a[2] = a2
+        a[3] = a3
+        return dynlib.callx(f, sig, (&a[0]) as u64, false)
+    }
+}
+
+// aaudio_result_t is an i32 in the low half of the register; 0 = AAUDIO_OK.
+fn failed(result: u64) -> bool { return (result & 0xFFFFFFFF as u64) != 0 as u64 }
+
+fn build_stream(d: *mut Dev, rate: u32, channels: u32) -> bool {
+    unsafe {
+        var out: [u64; 1] = [0]
+        if failed(call((*d).lib, "AAudio_createStreamBuilder", "i", (&out[0]) as u64, 0, 0, 0)) || out[0] == 0 { return false }
+        let b: u64 = out[0]
+        call((*d).lib, "AAudioStreamBuilder_setDirection", "ii", b, DIRECTION_OUTPUT, 0, 0)
+        call((*d).lib, "AAudioStreamBuilder_setSampleRate", "ii", b, rate as u64, 0, 0)
+        call((*d).lib, "AAudioStreamBuilder_setChannelCount", "ii", b, channels as u64, 0, 0)
+        call((*d).lib, "AAudioStreamBuilder_setFormat", "ii", b, FORMAT_PCM_I16, 0, 0)
+        call((*d).lib, "AAudioStreamBuilder_setPerformanceMode", "ii", b, PERFORMANCE_MODE_LOW_LATENCY, 0, 0)
+        var s: [u64; 1] = [0]
+        let r: u64 = call((*d).lib, "AAudioStreamBuilder_openStream", "ii", b, (&s[0]) as u64, 0, 0)
+        call((*d).lib, "AAudioStreamBuilder_delete", "i", b, 0, 0, 0)
+        if failed(r) { return false }
+        (*d).stream = s[0]
+        return s[0] != 0
+    }
+}
+
+fn dev_open(app: str, rate: u32, channels: u32) -> Dev {
+    var d: Dev = dev_null()
+    d.lib = dynlib.open("libaaudio.so")
+    if d.lib == 0 || !build_stream(&d, rate, channels) { return d }
+    d.limit = (rate as u64) * (BUFFER_MS as u64) / 1000 as u64
+    if failed(call(d.lib, "AAudioStream_requestStart", "i", d.stream, 0, 0, 0)) {
+        call(d.lib, "AAudioStream_close", "i", d.stream, 0, 0, 0)
+        return d
+    }
+    d.open = true
+    return d
+}
+
+fn dev_is_open(d: *mut Dev) -> bool { unsafe { return (*d).open } }
+
+fn dev_writable(d: *mut Dev) -> usize {
+    unsafe {
+        if !(*d).open { return 0 }
+        let written: u64 = call((*d).lib, "AAudioStream_getFramesWritten", "i", (*d).stream, 0, 0, 0)
+        let read: u64 = call((*d).lib, "AAudioStream_getFramesRead", "i", (*d).stream, 0, 0, 0)
+        var queued: u64 = 0
+        if written > read { queued = written - read }
+        if queued >= (*d).limit { return 0 }
+        return ((*d).limit - queued) as usize
+    }
+}
+
+fn dev_write(d: *mut Dev, p: u64, frames: usize) -> bool {
+    unsafe {
+        if !(*d).open { return false }
+        let r: u64 = call((*d).lib, "AAudioStream_write", "iiii", (*d).stream, p, frames as u64, WRITE_TIMEOUT_NS)
+        // a negative result (bit 31) is an error such as AAUDIO_ERROR_DISCONNECTED
+        if (r & 0x80000000 as u64) != 0 as u64 {
+            (*d).open = false
+            return false
+        }
+        return true
+    }
+}
+
+fn dev_drain(d: *mut Dev) -> bool { unsafe { return (*d).open } }
+
+// AAudio only flushes a paused stream.
+fn dev_flush(d: *mut Dev) -> bool {
+    unsafe {
+        if !dev_pause(d, true) { return false }
+        let r: u64 = call((*d).lib, "AAudioStream_requestFlush", "i", (*d).stream, 0, 0, 0)
+        return dev_pause(d, false) && !failed(r)
+    }
+}
+
+fn dev_pause(d: *mut Dev, on: bool) -> bool {
+    unsafe {
+        if !(*d).open { return false }
+        var name: str = "AAudioStream_requestStart"
+        if on { name = "AAudioStream_requestPause" }
+        return !failed(call((*d).lib, name, "i", (*d).stream, 0, 0, 0))
+    }
+}
+
+fn dev_close(d: *mut Dev) {
+    unsafe {
+        if (*d).stream != 0 {
+            call((*d).lib, "AAudioStream_requestStop", "i", (*d).stream, 0, 0, 0)
+            call((*d).lib, "AAudioStream_close", "i", (*d).stream, 0, 0, 0)
+            (*d).stream = 0
+        }
+        (*d).open = false
+    }
+}

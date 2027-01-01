@@ -21,3 +21,5 @@ Rule: a picture that did not change costs no list building and no upload. Caller
 Gates: `tools/gpu/run.sh` (GL against the CPU rasterizer), `tools/gpu/list_gate.sh` (calls and bytes per frame),
 `tools/gpu/vk/run.sh` and `vkmodel_run.sh` (Vulkan), `tests/2770_gpu_pool.fi`, `tests/3992_mc_gl_models.fi`,
 `tests/7980_mc_quad_sort.fi`.
+
+`gl_dialect` holds what differs between desktop GL and GLES; the Android side is `lib/@android/gpu/gl_dialect.fi`.

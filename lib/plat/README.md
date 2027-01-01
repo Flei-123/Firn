@@ -12,3 +12,5 @@ live in `lib/@android`, `lib/@web` and `lib/@windows` under the same name.
 - `assetio.fi` — bundled assets.
 
 Tests: the programs in `tools/fui` (`tools/fui/run.sh`).
+
+`envblob` (environment block; Android adds launch parameters) and `touchdev` (is the screen the input device) have Android twins in `lib/@android/plat/`.

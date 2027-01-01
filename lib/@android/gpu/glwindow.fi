@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/@android/gpu/glwindow.fi -- the Android side of gpu.glwindow: a GLES window on the activity's surface, on top of
+// window.gpu_open / gpu_swap (lib/window/android.fi handles EGL, surface loss and rotation).
+import std.rt
+import std.time
+import paint.gl
+import window.window
+import gpu.glctx
+
+export {
+    GlWin, Opts, opts_default, glwindow_new, open, close, swap, swap_interval, swap_interval_get, pump, resize_done,
+    take_ctx, api_name,
+}
+
+// A GlApi table is filled by window.gpu_open; this client only needs the context it creates.
+const API_BYTES: usize = 8192
+// While there is no surface (app in the background) a frame must not spin the CPU.
+const NO_SURFACE_NAP_MS: u64 = 30 as u64
+
+struct Opts {
+    api: i32,
+    vsync: i32,
+    display: usize,
+    full_input: bool,
+}
+
+struct GlWin {
+    ok: bool,
+    step: i32,
+    win: window.Window,
+    ctx: glctx.GlCtx,
+    w: i32,
+    h: i32,
+    closed: bool,
+    resized: bool,
+    interval: i32,
+    api_table: u64,
+}
+
+fn opts_default() -> Opts { return Opts { api: 0, vsync: 1, display: 0, full_input: false } }
+
+fn glwindow_new() -> GlWin {
+    return GlWin { ok: false, step: 0, win: window.window_new(), ctx: glctx.ctx_blank(), w: 0, h: 0, closed: false,
+        resized: false, interval: 1, api_table: 0 }
+}
+
+fn api_name(g: *mut GlWin) -> str { return "egl-gles" }
+
+fn open(g: *mut GlWin, w: i32, h: i32, title: str, o: Opts) -> bool {
+    unsafe {
+        (*g).ok = false
+        if !window.open_window(&(*g).win, o.display) {
+            (*g).step = 1
+            return false
+        }
+        window.full_input(&(*g).win, o.full_input)
+        if !window.make(&(*g).win, w as usize, h as usize) {
+            (*g).step = 2
+            return false
+        }
+        if (*g).api_table == 0 { (*g).api_table = rt.heap_alloc(API_BYTES) }
+        if (*g).api_table == 0 || !window.gpu_open(&(*g).win, (*g).api_table) {
+            (*g).step = 3
+            return false
+        }
+        (*g).ctx = glctx.ctx_blank()
+        (*g).ctx.ok = true
+        (*g).ctx.step = 0
+        // the screen gives the size, not the request
+        (*g).w = window.width(&(*g).win) as i32
+        (*g).h = window.height(&(*g).win) as i32
+        (*g).resized = (*g).w != w || (*g).h != h
+        swap_interval(g, o.vsync)
+        (*g).ok = true
+        return true
+    }
+}
+
+fn take_ctx(g: *mut GlWin) -> glctx.GlCtx { unsafe { return (*g).ctx } }
+
+fn swap(g: *mut GlWin) -> bool {
+    unsafe {
+        if window.gpu_swap(&(*g).win) { return true }
+        time.sleep_ms(NO_SURFACE_NAP_MS)
+        return false
+    }
+}
+
+fn swap_interval(g: *mut GlWin, n: i32) -> i32 {
+    unsafe {
+        if window.gpu_vsync(&(*g).win, n != 0) { (*g).interval = n }
+        return (*g).interval
+    }
+}
+
+fn swap_interval_get(g: *mut GlWin) -> i32 { unsafe { return (*g).interval } }
+
+fn pump(g: *mut GlWin, ms: i64) -> i32 {
+    unsafe {
+        var n: i32 = 0
+        window.wait_event(&(*g).win, ms)
+        while window.next_event(&(*g).win) != window.EV_NONE && n < 10000 { n += 1 }
+        return n
+    }
+}
+
+fn resize_done(g: *mut GlWin) { unsafe { (*g).resized = false } }
+
+fn close(g: *mut GlWin) {
+    unsafe {
+        window.gpu_close(&(*g).win)
+        window.close_window(&(*g).win)
+        (*g).ok = false
+    }
+}

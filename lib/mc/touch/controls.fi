@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/touch/controls.fi -- fingers to actions. Pure state machine (tests/8160): no window, no client.
+//
+// GAME: stick = walk keys, buttons = keys / mouse buttons, any other finger turns the view.
+// PANEL: one finger is the mouse (tap = left click, long press = right click, drag = drag), one button closes.
+
+import mc.touch.layout
+import mc.touch.actions
+
+export {
+    Touch, touch_new, touch_set_layout, touch_set_mode, touch_down, touch_move, touch_up, touch_tick, touch_take_look,
+    MODE_GAME, MODE_PANEL,
+}
+
+const MODE_GAME: u32 = 0
+const MODE_PANEL: u32 = 1
+
+const ROLE_FREE: u32 = 0
+const ROLE_STICK: u32 = 1
+const ROLE_LOOK: u32 = 2
+const ROLE_BUTTON: u32 = 3
+const ROLE_POINTER: u32 = 4
+
+const FINGERS: usize = 10
+const LONG_PRESS_MS: u64 = 450 as u64
+// A finger that moved less than a quarter unit is a tap, not a drag.
+const SLOP_DIVISOR: i32 = 4
+
+const SC_ESC: u32 = 1
+const SC_1: u32 = 2
+const SC_Q: u32 = 16
+const SC_W: u32 = 17
+const SC_E: u32 = 18
+const SC_T: u32 = 20
+const SC_CTRL: u32 = 29
+const SC_A: u32 = 30
+const SC_S: u32 = 31
+const SC_D: u32 = 32
+const SC_SHIFT: u32 = 42
+const SC_SPACE: u32 = 57
+const MOUSE_LEFT: u32 = 1
+const MOUSE_RIGHT: u32 = 3
+
+const W_FWD: u32 = 1
+const W_BACK: u32 = 2
+const W_LEFT: u32 = 4
+const W_RIGHT: u32 = 8
+const W_SPRINT: u32 = 16
+
+struct Finger {
+    role: u32,
+    id: u32,
+    button: i32,
+    x0: i32,
+    y0: i32,
+    x: i32,
+    y: i32,
+    since: u64,
+    dragging: bool,
+    spent: bool, // the long press already acted
+}
+
+struct Touch {
+    l: layout.Layout,
+    mode: u32,
+    fingers: [Finger; 10],
+    walk: u32, // W_* keys held by the stick
+    sneak: bool, // toggle
+    look_x: i32,
+    look_y: i32,
+    q: actions.Queue,
+}
+
+fn finger_free() -> Finger {
+    return Finger { role: ROLE_FREE, id: 0 as u32, button: layout.B_NONE, x0: 0, y0: 0, x: 0, y: 0, since: 0 as u64, dragging: false, spent: false }
+}
+
+fn touch_new(l: layout.Layout) -> Touch {
+    return Touch { l: l, mode: MODE_GAME, fingers: [finger_free(); 10], walk: 0 as u32, sneak: false, look_x: 0, look_y: 0, q: actions.queue_new() }
+}
+
+fn touch_set_layout(t: *mut Touch, l: layout.Layout) { unsafe { (*t).l = l } }
+
+fn key(t: *mut Touch, sc: u32, down: bool) {
+    unsafe {
+        var kind: u32 = actions.A_KEY_UP
+        if down { kind = actions.A_KEY_DOWN }
+        actions.queue_push(&(*t).q, kind, sc, 0, 0)
+    }
+}
+
+fn pulse(t: *mut Touch, sc: u32) {
+    key(t, sc, true)
+    key(t, sc, false)
+}
+
+fn mouse(t: *mut Touch, kind: u32, button: u32, x: i32, y: i32) {
+    unsafe { actions.queue_push(&(*t).q, kind, button, x, y) }
+}
+
+fn walk_keys(t: *mut Touch, want: u32) {
+    unsafe {
+        let bits: [u32; 5] = [W_FWD, W_BACK, W_LEFT, W_RIGHT, W_SPRINT]
+        let codes: [u32; 5] = [SC_W, SC_S, SC_A, SC_D, SC_CTRL]
+        var i: usize = 0
+        while i < 5 {
+            let now: bool = (want & bits[i]) != 0 as u32
+            if now != (((*t).walk & bits[i]) != 0 as u32) { key(t, codes[i], now) }
+            i += 1
+        }
+        (*t).walk = want
+    }
+}
+
+// Which walk keys a thumb at (dx, dy) from the stick centre means; pushed past the rim means sprint.
+fn walk_of(dx: i32, dy: i32, r: i32) -> u32 {
+    let dead: i32 = r * 35 / 100
+    var m: u32 = 0 as u32
+    if dy < 0 - dead { m = m | W_FWD }
+    if dy > dead { m = m | W_BACK }
+    if dx < 0 - dead { m = m | W_LEFT }
+    if dx > dead { m = m | W_RIGHT }
+    if dy < 0 - r * 13 / 10 { m = m | W_SPRINT }
+    return m
+}
+
+fn button_key(b: i32) -> u32 {
+    if b == layout.B_INVENTORY { return SC_E }
+    if b == layout.B_CHAT { return SC_T }
+    if b == layout.B_PAUSE { return SC_ESC }
+    return SC_Q
+}
+
+fn button_press(t: *mut Touch, b: i32) {
+    unsafe {
+        if b == layout.B_JUMP { key(t, SC_SPACE, true) }
+        else if b == layout.B_ATTACK { mouse(t, actions.A_BUTTON_DOWN, MOUSE_LEFT, (*t).l.w / 2, (*t).l.h / 2) }
+        else if b == layout.B_USE { mouse(t, actions.A_BUTTON_DOWN, MOUSE_RIGHT, (*t).l.w / 2, (*t).l.h / 2) }
+        else if b == layout.B_SNEAK {
+            (*t).sneak = !(*t).sneak
+            key(t, SC_SHIFT, (*t).sneak)
+        } else { pulse(t, button_key(b)) }
+    }
+}
+
+fn button_release(t: *mut Touch, b: i32) {
+    unsafe {
+        if b == layout.B_JUMP { key(t, SC_SPACE, false) }
+        if b == layout.B_ATTACK { mouse(t, actions.A_BUTTON_UP, MOUSE_LEFT, (*t).l.w / 2, (*t).l.h / 2) }
+        if b == layout.B_USE { mouse(t, actions.A_BUTTON_UP, MOUSE_RIGHT, (*t).l.w / 2, (*t).l.h / 2) }
+    }
+}
+
+fn find(t: *mut Touch, id: u32) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < FINGERS {
+            if (*t).fingers[i].role != ROLE_FREE && (*t).fingers[i].id == id { return i as i32 }
+            i += 1
+        }
+        return -1
+    }
+}
+
+fn role_taken(t: *mut Touch, role: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < FINGERS {
+            if (*t).fingers[i].role == role { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn down_game(t: *mut Touch, f: *mut Finger) {
+    unsafe {
+        let b: i32 = layout.button_at(&(*t).l, (*f).x, (*f).y)
+        let slot: i32 = layout.hotbar_slot_at(&(*t).l, (*f).x, (*f).y)
+        if b != layout.B_NONE {
+            (*f).role = ROLE_BUTTON
+            (*f).button = b
+            button_press(t, b)
+        } else if slot >= 0 {
+            (*f).role = ROLE_BUTTON
+            pulse(t, SC_1 + slot as u32)
+        } else if layout.in_stick_zone(&(*t).l, (*f).x, (*f).y) && !role_taken(t, ROLE_STICK) {
+            (*f).role = ROLE_STICK
+        } else {
+            (*f).role = ROLE_LOOK
+        }
+    }
+}
+
+fn down_panel(t: *mut Touch, f: *mut Finger) {
+    unsafe {
+        if layout.button_at(&(*t).l, (*f).x, (*f).y) == layout.B_PAUSE {
+            (*f).role = ROLE_BUTTON
+            pulse(t, SC_ESC)
+        } else if !role_taken(t, ROLE_POINTER) {
+            (*f).role = ROLE_POINTER
+            mouse(t, actions.A_MOVE, 0 as u32, (*f).x, (*f).y)
+        }
+    }
+}
+
+fn touch_down(t: *mut Touch, id: u32, x: i32, y: i32, now: u64) {
+    unsafe {
+        if find(t, id) >= 0 { touch_up(t, id, x, y) }
+        var i: usize = 0
+        while i < FINGERS && (*t).fingers[i].role != ROLE_FREE { i += 1 }
+        if i == FINGERS { return }
+        var f: Finger = finger_free()
+        f.id = id
+        f.x0 = x
+        f.y0 = y
+        f.x = x
+        f.y = y
+        f.since = now
+        if (*t).mode == MODE_GAME { down_game(t, &f) } else { down_panel(t, &f) }
+        (*t).fingers[i] = f
+    }
+}
+
+fn far(t: *mut Touch, f: *mut Finger) -> bool {
+    unsafe {
+        let slop: i32 = (*t).l.unit / SLOP_DIVISOR
+        let dx: i32 = (*f).x - (*f).x0
+        let dy: i32 = (*f).y - (*f).y0
+        return dx * dx + dy * dy > slop * slop
+    }
+}
+
+fn move_pointer(t: *mut Touch, f: *mut Finger) {
+    unsafe {
+        if (*f).spent { return }
+        if !(*f).dragging && far(t, f) {
+            (*f).dragging = true
+            mouse(t, actions.A_MOVE, 0 as u32, (*f).x0, (*f).y0)
+            mouse(t, actions.A_BUTTON_DOWN, MOUSE_LEFT, (*f).x0, (*f).y0)
+        }
+        mouse(t, actions.A_MOVE, 0 as u32, (*f).x, (*f).y)
+    }
+}
+
+fn touch_move(t: *mut Touch, id: u32, x: i32, y: i32) {
+    unsafe {
+        let i: i32 = find(t, id)
+        if i < 0 { return }
+        let f: *mut Finger = &(*t).fingers[i as usize]
+        let dx: i32 = x - (*f).x
+        let dy: i32 = y - (*f).y
+        (*f).x = x
+        (*f).y = y
+        if (*f).role == ROLE_STICK { walk_keys(t, walk_of(x - (*f).x0, y - (*f).y0, (*t).l.stick_r)) }
+        // dragging on attack / use also turns the view, so one thumb can mine while looking
+        let turns: bool = (*f).role == ROLE_LOOK || ((*f).role == ROLE_BUTTON && ((*f).button == layout.B_ATTACK || (*f).button == layout.B_USE))
+        if turns {
+            (*t).look_x += dx
+            (*t).look_y += dy
+        }
+        if (*f).role == ROLE_POINTER && (dx != 0 || dy != 0) { move_pointer(t, f) }
+    }
+}
+
+fn release(t: *mut Touch, f: *mut Finger) {
+    unsafe {
+        if (*f).role == ROLE_STICK { walk_keys(t, 0 as u32) }
+        if (*f).role == ROLE_BUTTON { button_release(t, (*f).button) }
+        if (*f).role == ROLE_POINTER && !(*f).spent {
+            if !(*f).dragging { mouse(t, actions.A_BUTTON_DOWN, MOUSE_LEFT, (*f).x, (*f).y) }
+            mouse(t, actions.A_BUTTON_UP, MOUSE_LEFT, (*f).x, (*f).y)
+        }
+        (*f).role = ROLE_FREE
+    }
+}
+
+fn touch_up(t: *mut Touch, id: u32, x: i32, y: i32) {
+    unsafe {
+        let i: i32 = find(t, id)
+        if i < 0 { return }
+        touch_move(t, id, x, y)
+        release(t, &(*t).fingers[i as usize])
+    }
+}
+
+// Long press in a panel is the right click.
+fn touch_tick(t: *mut Touch, now: u64) {
+    unsafe {
+        var i: usize = 0
+        while i < FINGERS {
+            let f: *mut Finger = &(*t).fingers[i]
+            if (*f).role == ROLE_POINTER && !(*f).spent && !(*f).dragging && now - (*f).since >= LONG_PRESS_MS {
+                (*f).spent = true
+                mouse(t, actions.A_BUTTON_DOWN, MOUSE_RIGHT, (*f).x, (*f).y)
+                mouse(t, actions.A_BUTTON_UP, MOUSE_RIGHT, (*f).x, (*f).y)
+            }
+            i += 1
+        }
+    }
+}
+
+// Everything held is let go when the mode changes, or a key would stick under a window.
+fn touch_set_mode(t: *mut Touch, mode: u32) {
+    unsafe {
+        if (*t).mode == mode { return }
+        var i: usize = 0
+        while i < FINGERS {
+            let f: *mut Finger = &(*t).fingers[i]
+            if (*f).role == ROLE_POINTER { (*f).spent = !(*f).dragging }
+            if (*f).role != ROLE_FREE { release(t, f) }
+            i += 1
+        }
+        if (*t).sneak {
+            (*t).sneak = false
+            key(t, SC_SHIFT, false)
+        }
+        (*t).mode = mode
+    }
+}
+
+fn touch_take_look(t: *mut Touch, dx: *mut i32, dy: *mut i32) {
+    unsafe {
+        *dx = (*t).look_x
+        *dy = (*t).look_y
+        (*t).look_x = 0
+        (*t).look_y = 0
+    }
+}

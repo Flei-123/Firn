@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/touch/feature.fi -- touch controls in the running client: pointers in, key / mouse events into input.raw.
+//
+// `cl_window.pump` asks `takes` for every window event and calls `pump` before raw_end, so the synthetic events count in
+// the same frame as real ones.
+
+import input.raw
+import plat.touchdev
+import window.pointers
+import window.window
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_screen
+import mc.client.touch.draw
+import mc.touch.actions
+import mc.touch.controls
+import mc.touch.layout
+import mc.mc_hud
+import mc.mc_pause
+import mc.mc_raster
+
+export { State, state_new, install, active, takes, pump }
+
+// One swipe across the whole width turns about once around (2400 mouse counts = 360 degrees at default sensitivity).
+const COUNTS_PER_WIDTH: f64 = 2400.0
+
+const SC_BACKSPACE: u32 = 14
+const SC_ENTER: u32 = 28
+
+struct State {
+    on: bool,
+    t: controls.Touch,
+}
+
+fn state_new() -> State {
+    return State { on: false, t: controls.touch_new(layout.layout_make(1, 1, 96, 1)) }
+}
+
+fn active(c: *mut cl_ctx.Ctx) -> bool { unsafe { return (*c).st.touch.on } }
+
+fn install(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).st.touch.on = cl_env.env_flag("MCPLAY_TOUCH", touchdev.present()) && window.real_pointers((*c).wp, true)
+        if !(*c).st.touch.on { return }
+        var f: cl_feature.Feature = cl_feature.feature_new()
+        f.hud = draw_hud
+        cl_feature.features_add(&(*c).feats, f)
+        cl_env.say(f"mcplay: touch controls on\n")
+    }
+}
+
+// The window's own mouse events (the first finger) would click a second time; Android keys (Back, IME keys) are translated.
+fn takes(c: *mut cl_ctx.Ctx, k: u32) -> bool {
+    unsafe {
+        if !(*c).st.touch.on { return false }
+        if k == window.EV_KEY {
+            let sym: u32 = window.ev_a((*c).wp)
+            if sym == window.K_RETURN { tap_key(c, SC_ENTER) }
+            if sym == window.K_BACK { tap_key(c, SC_BACKSPACE) }
+            if sym == window.K_ESCAPE { tap_key(c, raw.KEY_ESC) }
+            return true
+        }
+        return k == window.EV_MOTION || k == window.EV_BUTTON || k == window.EV_RELEASE || k == window.EV_LEAVE
+    }
+}
+
+fn tap_key(c: *mut cl_ctx.Ctx, sc: u32) {
+    unsafe {
+        raw.raw_feed(&(*c).rw, window.EV_RAWKEY, sc, 0 as u32, 0 as u32, 0 as u32)
+        raw.raw_feed(&(*c).rw, window.EV_RAWKEY_UP, sc, 0 as u32, 1 as u32, 0 as u32)
+    }
+}
+
+fn panel_mode(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe { return (*c).chat.open || (*c).health.dead || mc_pause.pause_active() || cl_screen.panel_open(c) }
+}
+
+fn refresh_layout(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let l: layout.Layout = layout.layout_make((*c).w, (*c).h, window.dpi((*c).wp) as i32, mc_hud.hud_scale((*c).w, (*c).h))
+        controls.touch_set_layout(&(*c).st.touch.t, l)
+    }
+}
+
+fn read_pointers(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        var p: pointers.Pointer = pointers.ptr_blank()
+        while window.next_pointer((*c).wp, (&p) as u64) {
+            let x: i32 = p.x as i32
+            let y: i32 = p.y as i32
+            if p.kind == pointers.PK_DOWN { controls.touch_down(&(*c).st.touch.t, p.id, x, y, cl_env.now_ms()) }
+            else if p.kind == pointers.PK_MOVE { controls.touch_move(&(*c).st.touch.t, p.id, x, y) }
+            else { controls.touch_up(&(*c).st.touch.t, p.id, x, y) }
+        }
+    }
+}
+
+fn apply(c: *mut cl_ctx.Ctx, a: actions.Action) {
+    unsafe {
+        let r: *mut raw.Raw = &(*c).rw
+        if a.kind == actions.A_KEY_DOWN { raw.raw_feed(r, window.EV_RAWKEY, a.code, 0 as u32, 0 as u32, 0 as u32) }
+        // the y word is a time stamp: any non zero value keeps this release from looking like an auto-repeat
+        else if a.kind == actions.A_KEY_UP { raw.raw_feed(r, window.EV_RAWKEY_UP, a.code, 0 as u32, 1 as u32, 0 as u32) }
+        else {
+            raw.raw_feed(r, window.EV_MOTION, 0 as u32, a.x as u32, a.y as u32, 0 as u32)
+            if a.kind == actions.A_BUTTON_DOWN { raw.raw_feed(r, window.EV_BUTTON, a.code, a.x as u32, a.y as u32, 0 as u32) }
+            if a.kind == actions.A_BUTTON_UP { raw.raw_feed(r, window.EV_RELEASE, a.code, a.x as u32, a.y as u32, 0 as u32) }
+        }
+    }
+}
+
+fn turn_view(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        var dx: i32 = 0
+        var dy: i32 = 0
+        controls.touch_take_look(&(*c).st.touch.t, &dx, &dy)
+        let scale: f64 = COUNTS_PER_WIDTH / ((*c).w as f64)
+        (*c).acc_dx = (*c).acc_dx + (dx as f64) * scale
+        (*c).acc_dy = (*c).acc_dy + (dy as f64) * scale
+    }
+}
+
+// Once per frame, between raw_begin and raw_end.
+fn pump(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).st.touch.on { return }
+        refresh_layout(c)
+        var mode: u32 = controls.MODE_GAME
+        if panel_mode(c) { mode = controls.MODE_PANEL }
+        controls.touch_set_mode(&(*c).st.touch.t, mode)
+        read_pointers(c)
+        controls.touch_tick(&(*c).st.touch.t, cl_env.now_ms())
+        var a: actions.Action = actions.Action { kind: 0 as u32, code: 0 as u32, x: 0, y: 0 }
+        while actions.queue_next(&(*c).st.touch.t.q, &a) { apply(c, a) }
+        turn_view(c)
+    }
+}
+
+fn draw_hud(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe { draw.controls_draw(r, &(*c).st.touch.t, panel_mode(c)) }
+}
