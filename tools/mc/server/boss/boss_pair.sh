@@ -59,10 +59,23 @@ boss_start() {
     exec 3<>"$W/vanilla/in" 4<>"$W/firn/in"
     ( cd "$W/vanilla" && exec java -Xmx1G -jar "$JARS/server-1.20.1.jar" --nogui < in > server.out 2>&1 ) &
     VPID=$!
-    ( cd "$W/firn" && exec "$W/firnmc-server" nogui < in > out.log 2>&1 ) &
-    FPID=$!
+    boss_run_firn
     for i in $(seq 1 180); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && grep -q 'Done (' "$W/firn/out.log" 2>/dev/null && return; sleep 1; done
     echo "  FAIL  a server did not start"; tail -n 5 "$W/firn/out.log"; exit 1
+}
+
+boss_run_firn() {
+    ( cd "$W/firn" && exec "$W/firnmc-server" nogui < in > out.log 2>&1 ) &
+    FPID=$!
+}
+
+# Firn alone, for gates that watch our own client: console on fd 4.
+boss_start_firn() {
+    mkfifo "$W/firn/in"
+    exec 4<>"$W/firn/in"
+    boss_run_firn
+    for i in $(seq 1 180); do grep -q 'Done (' "$W/firn/out.log" 2>/dev/null && return; sleep 1; done
+    echo "  FAIL  firnmc-server did not start"; tail -n 5 "$W/firn/out.log"; exit 1
 }
 
 boss_stop() {

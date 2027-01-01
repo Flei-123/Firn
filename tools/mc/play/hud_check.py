@@ -272,12 +272,16 @@ def check_inv_player(left, right, up, jar, errors):
     expect("armor + offhand slot frames", good, total, errors, 0.95)
 
 
+# Row of the full bar in gui/bars.png per boss bar colour ("boss" is the red /bossbar of run_hud.sh).
+BOSS_BAR_ROWS = {"boss": 25, "boss_pink": 5, "boss_purple": 65}
+
+
 def main():
     mode, ppm, jar = sys.argv[1], sys.argv[2], sys.argv[3]
     img = read(ppm)
     errors = []
     plain = not os.path.isfile(jar)
-    if plain and mode in ("bars", "hidden", "boss", "png"):
+    if plain and mode in ("bars", "hidden", "png", *BOSS_BAR_ROWS):
         w, h = img.size
         s = lc.scale_for(w, h)
         if mode == "png":
@@ -327,11 +331,11 @@ def main():
         print(f"  {'ok  ' if ok else 'FAIL'}  hud debug text pixels={bright}")
         if not ok:
             errors.append("debug")
-    elif mode == "boss":
+    elif mode in BOSS_BAR_ROWS:
         bars = load(jar, "assets/minecraft/textures/gui/bars.png")
         s = lc.scale_for(*img.size)
         gw = (img.size[0] + s - 1) // s
-        g, t = match(img, bars, s, gw // 2 - 91, 12, 0, 25, 182, 5, 255)
+        g, t = match(img, bars, s, gw // 2 - 91, 12, 0, BOSS_BAR_ROWS[mode], 182, 5, 255)
         expect("bossbar", g, t, errors, 0.9)
     elif mode == "title":
         s = lc.scale_for(*img.size)
