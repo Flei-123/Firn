@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/gsubsets.fi -- the GSUB lookups a `Font` answers by itself, for
+// callers that place glyphs one by one and know no script: ligatures
+// (`liga`/`rlig`), glyph sequences (`ccmp`, where emoji fonts keep theirs) and
+// what a variable instance substitutes. Lists are the union over all scripts.
+// Shaping a run of a known script is font.gsub and fui.runshape.
+//
+// Filled when the font is loaded (the variation list when its instance is
+// chosen) and only read afterwards: raster threads share a font.
+
+import font.gsublookup
+import font.otlayout
+import font.sfnt.sfntface
+
+export {
+    GsubSets, gsubsets_none, gsubsets_open, gsubsets_vary, gsubsets_present,
+    gsubsets_ligature, gsubsets_sequence, gsubsets_varied,
+}
+
+// The lists share one pool: real fonts need a few dozen entries over all three,
+// and a `Font` is kept in fixed slots, so full size lists would not fit.
+const POOL: usize = 96
+const LIGA: usize = 0
+const CCMP: usize = 1
+const VARIED: usize = 2 // last: it is rewritten per instance
+const LISTS: usize = 3
+
+struct GsubSets {
+    base: u64,   // the font octets
+    len: usize,
+    off: usize,  // the GSUB table, 0 = the font has none
+    idx: [u16; 96], // lookup numbers, list after list
+    end: [u16; 3],  // behind the last entry of each list
+}
+
+#[no_gc]
+fn gsubsets_none() -> GsubSets {
+    return GsubSets { base: 0, len: 0, off: 0, idx: [0; 96], end: [0; 3] }
+}
+
+#[no_gc]
+fn first_of(sets: *mut GsubSets, list: usize) -> usize {
+    unsafe {
+        if list == 0 {
+            return 0
+        }
+        return (*sets).end[list - 1] as usize
+    }
+}
+
+// Replaces list `list`; the lists behind it become empty.
+#[no_gc]
+fn store(sets: *mut GsubSets, list: usize, from: *mut otlayout.OtLookups) {
+    var at: usize = first_of(sets, list)
+    unsafe {
+        var k: usize = 0
+        while k < (*from).n && at < POOL {
+            (*sets).idx[at] = (*from).idx[k]
+            at = at + 1
+            k = k + 1
+        }
+        var i: usize = list
+        while i < LISTS {
+            (*sets).end[i] = at as u16
+            i = i + 1
+        }
+    }
+}
+
+#[no_gc]
+fn table_of(sets: *mut GsubSets) -> otlayout.OtTable {
+    unsafe {
+        return otlayout.ot_table((*sets).base, (*sets).len, (*sets).off)
+    }
+}
+
+// Is there a GSUB table?
+#[no_gc]
+fn gsubsets_present(sets: *mut GsubSets) -> bool {
+    unsafe {
+        return (*sets).off != 0
+    }
+}
+
+#[no_gc]
+fn gsubsets_open(face: *mut sfntface.SfntFace, sets: *mut GsubSets) {
+    var o: usize = 0
+    var l: usize = 0
+    unsafe {
+        *sets = gsubsets_none()
+        if !sfntface.face_table(face, 71, 83, 85, 66, &o, &l) { // GSUB
+            return
+        }
+        (*sets).base = (*face).data as u64
+        (*sets).len = (*face).len
+        (*sets).off = o
+    }
+    var t: otlayout.OtTable = table_of(sets)
+    var liga: [u32; 2] = [otlayout.ot_tag(108, 105, 103, 97), otlayout.ot_tag(114, 108, 105, 103)] // liga rlig
+    var ccmp: [u32; 1] = [otlayout.ot_tag(99, 99, 109, 112)]
+    var found: otlayout.OtLookups = otlayout.ot_lookups_none()
+    otlayout.ot_collect_all_scripts(&t, 0, &liga[0], 2, 0, &found)
+    store(sets, LIGA, &found)
+    found = otlayout.ot_lookups_none()
+    otlayout.ot_collect_all_scripts(&t, 0, &ccmp[0], 1, 0, &found)
+    store(sets, CCMP, &found)
+}
+
+// The substitutions of the FeatureVariations record that holds at `coords`.
+#[no_gc]
+fn gsubsets_vary(sets: *mut GsubSets, coords: *mut i64, ncoords: usize) {
+    if !gsubsets_present(sets) {
+        return
+    }
+    var t: otlayout.OtTable = table_of(sets)
+    var tags: [u32; 5] = [
+        otlayout.ot_tag(114, 118, 114, 110), // rvrn
+        otlayout.ot_tag(114, 108, 105, 103), // rlig
+        otlayout.ot_tag(99, 97, 108, 116), // calt
+        otlayout.ot_tag(99, 99, 109, 112), // ccmp
+        otlayout.ot_tag(108, 111, 99, 108), // locl
+    ]
+    var found: otlayout.OtLookups = otlayout.ot_lookups_none()
+    let subst: usize = otlayout.ot_variations(&t, coords, ncoords)
+    otlayout.ot_collect_substituted(&t, subst, &tags[0], 5, &found)
+    store(sets, VARIED, &found)
+}
+
+#[no_gc]
+fn first_ligature(sets: *mut GsubSets, list: usize, gids: *mut u32, n: usize, out: *mut u32) -> usize {
+    if n < 2 || !gsubsets_present(sets) {
+        return 0
+    }
+    var t: otlayout.OtTable = table_of(sets)
+    var k: usize = first_of(sets, list)
+    unsafe {
+        while k < (*sets).end[list] as usize {
+            let lk: usize = otlayout.ot_lookup(&t, (*sets).idx[k] as u32)
+            if lk != 0 && gsublookup.gsub_lk_type(&t, lk) == gsublookup.GSUB_LIGATURE {
+                let used: usize = gsublookup.gsub_lk_ligature(&t, lk, gids, n, out)
+                if used != 0 {
+                    return used
+                }
+            }
+            k = k + 1
+        }
+    }
+    return 0
+}
+
+// The `liga`/`rlig` ligature at the start of a run: glyphs swallowed, 0 = none.
+#[no_gc]
+fn gsubsets_ligature(sets: *mut GsubSets, gids: *mut u32, n: usize, out: *mut u32) -> usize {
+    return first_ligature(sets, LIGA, gids, n, out)
+}
+
+// The same over `ccmp`.
+#[no_gc]
+fn gsubsets_sequence(sets: *mut GsubSets, gids: *mut u32, n: usize, out: *mut u32) -> usize {
+    return first_ligature(sets, CCMP, gids, n, out)
+}
+
+// The single substitutions of the variation list, one after the other.
+#[no_gc]
+fn gsubsets_varied(sets: *mut GsubSets, gid_in: u32) -> u32 {
+    var gid: u32 = gid_in
+    var k: usize = first_of(sets, VARIED)
+    unsafe {
+        if k == (*sets).end[VARIED] as usize || gid == 0 as u32 {
+            return gid
+        }
+        var t: otlayout.OtTable = table_of(sets)
+        while k < (*sets).end[VARIED] as usize {
+            let lk: usize = otlayout.ot_lookup(&t, (*sets).idx[k] as u32)
+            if lk != 0 && gsublookup.gsub_lk_type(&t, lk) == gsublookup.GSUB_SINGLE {
+                gid = gsublookup.gsub_lk_single(&t, lk, gid)
+            }
+            k = k + 1
+        }
+    }
+    return gid
+}

@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/ttfpos.fi -- what a font says about the distance between glyphs:
+// the legacy `kern` table and the `kern`/`dist` lookups of GPOS (read by
+// font.gpos), with the deltas of a variable instance. A leaf below font.ttf.
+//
+// As HarfBuzz does: a `kern` feature in GPOS replaces the legacy `kern` table;
+// without one the table is used, and GPOS `dist` still applies.
+
+import font.gpos
+import font.otlayout
+import font.sfnt.sfntface
+import font.sfnt.sfntkern
+import font.varfont.instance
+
+export {
+    Positions, positions_none, positions_open, positions_select, positions_select_script,
+    positions_any, positions_pair, positions_single,
+}
+
+struct Positions {
+    kern_off: usize,
+    kern_len: usize,
+    gpos_off: usize,
+    gpos_len: usize,
+    gpos: gpos.GposKerning, // chosen at load and again per variable instance
+}
+
+#[no_gc]
+fn positions_none() -> Positions {
+    return Positions { kern_off: 0, kern_len: 0, gpos_off: 0, gpos_len: 0, gpos: gpos.gpos_none() }
+}
+
+#[no_gc]
+fn positions_open(face: *mut sfntface.SfntFace, p: *mut Positions) {
+    var o: usize = 0
+    var l: usize = 0
+    unsafe {
+        *p = positions_none()
+        if sfntface.face_table(face, 107, 101, 114, 110, &o, &l) { // kern
+            (*p).kern_off = o
+            (*p).kern_len = l
+        }
+        if sfntface.face_table(face, 71, 80, 79, 83, &o, &l) { // GPOS
+            (*p).gpos_off = o
+            (*p).gpos_len = l
+        }
+    }
+}
+
+#[no_gc]
+fn gpos_table(face: *mut sfntface.SfntFace, p: *mut Positions) -> otlayout.OtTable {
+    unsafe {
+        return otlayout.ot_table((*face).data as u64, (*face).len, (*p).gpos_off)
+    }
+}
+
+// The lookups of the current instance over all scripts.
+#[no_gc]
+fn positions_select(face: *mut sfntface.SfntFace, p: *mut Positions, inst: *mut instance.Instance) {
+    unsafe {
+        (*p).gpos = gpos.gpos_none()
+        if (*p).gpos_len != 0 {
+            var t: otlayout.OtTable = gpos_table(face, p)
+            gpos.gpos_select_any(&t, &(*inst).coords[0], (*inst).axes as usize, &(*p).gpos)
+        }
+    }
+}
+
+// The same for one script and language (OpenType tags, 0 = default).
+#[no_gc]
+fn positions_select_script(face: *mut sfntface.SfntFace, p: *mut Positions, inst: *mut instance.Instance,
+    script: u32, lang: u32) -> bool {
+    unsafe {
+        if (*p).gpos_len == 0 {
+            return false
+        }
+        var t: otlayout.OtTable = gpos_table(face, p)
+        gpos.gpos_select(&t, script, lang, &(*inst).coords[0], (*inst).axes as usize, &(*p).gpos)
+        return true
+    }
+}
+
+// There is a `kern` table or a GPOS lookup to ask.
+#[no_gc]
+fn positions_any(p: *mut Positions) -> bool {
+    unsafe {
+        return (*p).kern_len != 0 || (*p).gpos.lookups.n != 0
+    }
+}
+
+#[no_gc]
+fn device_deltas(face: *mut sfntface.SfntFace, inst: *mut instance.Instance, devices: *mut [i32; 4],
+    n: u32) -> i32 {
+    var sum: i32 = 0
+    var i: u32 = 0
+    while i < n {
+        unsafe { sum = sum + instance.instance_gdef_delta(face, inst, (*devices)[i as usize]) }
+        i = i + 1 as u32
+    }
+    return sum
+}
+
+// Pair kerning in font units, zero when there is no pair.
+#[no_gc]
+fn positions_pair(face: *mut sfntface.SfntFace, p: *mut Positions, inst: *mut instance.Instance, left: u32,
+    right: u32) -> i32 {
+    unsafe {
+        var pair: gpos.GposPair = gpos.GposPair { adv: 0, ndev: 0, dev: [0; 4] }
+        if (*p).gpos.lookups.n != 0 {
+            var t: otlayout.OtTable = gpos_table(face, p)
+            gpos.gpos_pair(&t, &(*p).gpos, left, right, &pair)
+        }
+        let moved: i32 = pair.adv + device_deltas(face, inst, &pair.dev, pair.ndev)
+        if (*p).gpos.has_kerning != 0 as u32 || (*p).kern_len == 0 {
+            return moved
+        }
+        return sfntkern.pair_adjustment((*face).data, (*face).len, (*p).kern_off, left, right) + moved
+    }
+}
+
+// The `kern` single adjustment of a glyph: extra advance and x placement.
+#[no_gc]
+fn positions_single(face: *mut sfntface.SfntFace, p: *mut Positions, inst: *mut instance.Instance, gid: u32,
+    adv: *mut i32, place: *mut i32) {
+    unsafe {
+        *adv = 0
+        *place = 0
+        if (*p).gpos.has_single == 0 as u32 {
+            return
+        }
+        var t: otlayout.OtTable = gpos_table(face, p)
+        var r: gpos.GposSingle = gpos.GposSingle { adv: 0, place: 0, nadv: 0, nplace: 0, adv_dev: [0; 4],
+            place_dev: [0; 4] }
+        gpos.gpos_single(&t, &(*p).gpos, gid, &r)
+        *adv = r.adv + device_deltas(face, inst, &r.adv_dev, r.nadv)
+        *place = r.place + device_deltas(face, inst, &r.place_dev, r.nplace)
+    }
+}

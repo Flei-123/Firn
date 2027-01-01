@@ -172,6 +172,10 @@ def compare(binary, work, name, data):
         if got[0] != ["V", "1"] or want[0] != ["V", "0"]:
             raise SystemExit(f"  FAIL variability of {name}: {got[0]} {want[0]}")
         want[1] = ["M"] + metrics
+        # the designspace rule: E becomes E.alt from weight 800 on
+        heavy = wght != "x" and wght >= 800
+        substituted = ORDER.index("E.alt" if heavy else "E")
+        want = [["C", "69", str(substituted)] if line[:2] == ["C", "69"] else line for line in want]
         differing = [(g, w) for g, w in zip(got[1:], want[1:]) if g != w]
         if differing or len(got) != len(want):
             failures += 1
