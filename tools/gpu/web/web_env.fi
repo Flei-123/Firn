@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/gpu/web/web_env.fi -- the dimension lightmaps (overworld, Nether, End) in WebGL2 against mc_raster: the chunk
+// scene under the packed vanilla light of lib/mc/mc_lightmap.fi. The lines are not "scene ..." lines on purpose: no
+// canvas snapshot and no native reference frame belong to them.
+
+import std.io
+import mc.mc_backend
+import mc.mc_camera
+import mc.mc_lightmap
+import mc.mc_raster
+import gpu.glweb
+import webscene
+
+export { env_compare }
+
+const CHUNK_SCENE: usize = 4
+const SKY_DARKEN: i32 = 51
+// Only triangle edges may differ by more than 16 levels (the chunk scene has about 200 of 57600 such pixels); the
+// bright vanilla light raises their contrast, so PSNR says less here than their number.
+const MAX_BIG_PX: u64 = 240 as u64
+
+fn env_name(env: i32) -> str {
+    if env == mc_lightmap.LM_ENV_NETHER { return "nether" }
+    if env == mc_lightmap.LM_ENV_END { return "end" }
+    return "overworld"
+}
+
+// Number of lightmaps whose pictures differ too much. The chunk atlas must be uploaded to both back ends.
+fn env_compare(bc: *mut mc_backend.Backend, bg: *mut mc_backend.Backend, gw: *mut glweb.GlWeb, wd: *mut webscene.World,
+    cam: *mut mc_camera.Camera, sc: *mut webscene.Sc) -> i32 {
+    var fails: i32 = 0
+    unsafe {
+        webscene.scene_setup(wd, CHUNK_SCENE, cam, sc)
+        (*bc).upload_atlas((*bc).obj, (&(*wd).ta) as u64)
+        (*bg).upload_atlas((*bg).obj, (&(*wd).ta) as u64)
+        var env: i32 = mc_lightmap.LM_ENV_NORMAL
+        while env <= mc_lightmap.LM_ENV_END {
+            mc_lightmap.lm_set_env(env)
+            (*bc).set_light((*bc).obj, 0 - 1 - SKY_DARKEN, mc_lightmap.lm_gamma(), env, 0)
+            (*bg).set_light((*bg).obj, 0 - 1 - SKY_DARKEN, mc_lightmap.lm_gamma(), env, 0)
+            let hc: usize = (*bc).mesh_upload((*bc).obj, 1, (*sc).verts, (*sc).nv, (*sc).idx, (*sc).ni)
+            let hg: usize = (*bg).mesh_upload((*bg).obj, 1, (*sc).verts, (*sc).nv, (*sc).idx, (*sc).ni)
+            let tc: u64 = webscene.frame_f(bc, cam, webscene.CLEAR, hc, (*sc).nx, (*sc).nz, (*sc).ox, (*sc).oy, (*sc).oz, (*sc).fade_a, (*sc).fade_inv)
+            let tg: u64 = webscene.frame_f(bg, cam, webscene.CLEAR, hg, (*sc).nx, (*sc).nz, (*sc).ox, (*sc).oy, (*sc).oz, (*sc).fade_a, (*sc).fade_inv)
+            var c: webscene.Cmp = webscene.Cmp { npx: 0 as u64, diff_px: 0 as u64, big_px: 0 as u64, max_diff: 0 as u32,
+                cov_cpu: 0 as u64, cov_gpu: 0 as u64, cov_mm: 0 as u64, psnr_x100: 0 as u64 }
+            webscene.compare((*bc).present((*bc).obj), (*bg).present((*bg).obj), (webscene.W as usize) * (webscene.H as usize), webscene.CLEAR, &c)
+            (*bc).mesh_free((*bc).obj, hc)
+            (*bg).mesh_free((*bg).obj, hg)
+            let ok: bool = tc == tg && c.cov_cpu > 0 as u64 && c.big_px <= MAX_BIG_PX && glweb.glweb_error(gw) == 0
+            io.print("env ")
+            io.print(env_name(env))
+            io.fmt_print(f" psnr_x100={c.psnr_x100} max_diff={c.max_diff} diff_px={c.diff_px} big_px={c.big_px} ok={ok}\n")
+            if !ok { fails = fails + 1 }
+            env = env + 1
+        }
+        mc_lightmap.lm_set_env(mc_lightmap.LM_ENV_NORMAL)
+    }
+    return fails
+}
