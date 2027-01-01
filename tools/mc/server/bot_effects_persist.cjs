@@ -82,13 +82,14 @@ async function read(bot) {
   const got = {}
   // Entities that were already there at the join were sent before this script listened: leave and come back.
   await standAt(bot, 500.5, 500.5)
-  await bot.ticks(40)
+  await bot.ticks(20)
   await standAt(bot, 2.5, -2.5)
+  // The cloud first: it only lives half a minute.
+  got.cloud = (await bot.until(() => present(bot, 'area_effect_cloud').length, 100)) || 0
   const cow = await bot.until(() => present(bot, 'cow')[0], 200)
   await bot.ticks(40)
   got.cowBack = !!cow
   got.cow = color(cow)
-  got.cloud = present(bot, 'area_effect_cloud').length
   const arrow = present(bot, 'arrow')[0]
   got.arrowColor = color(arrow)
   if (arrow) {
