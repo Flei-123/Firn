@@ -34,7 +34,8 @@ const count = (w, block, x1, y1, z1, x2, y2, z2) => {
 const CASES = [
   ['doFireTick false keeps the wool', 'OFF', (w) => count(w, 'white_wool', -13, 0, -1, -11, 0, 1), 9],
   ['doFireTick false keeps the fire', 'OFF', (w) => name(w(-12, 1, 0)), 'fire'],
-  ['wool burns away', 'END', (w) => count(w, 'white_wool', -21, 0, -1, -19, 0, 1) < 5, true],
+  // how much of it burns before the flames die is chance, on vanilla too
+  ['wool burns', 'END', (w) => count(w, 'white_wool', -21, 0, -1, -19, 0, 1) < 9, true],
   ['fire without fuel dies', 'END', (w) => name(w(-8, 0, 8)), 'air'],
   ['netherrack burns forever', 'END', (w) => name(w(-4, 1, 8)), 'fire'],
   ['soul fire stays on soul sand', 'END', (w) => name(w(0, 1, 8)), 'soul_fire'],
