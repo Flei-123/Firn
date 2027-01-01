@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/subtitles/feature.fi -- the "Show Subtitles" overlay in the lower right corner.
+
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.forms.widgets
+import mc.client.subtitles.keys
+import mc.client.subtitles.list
+import mc.mc_audio
+import mc.mc_heard
+import mc.mc_hud
+import mc.mc_hud_vfont
+import mc.mc_inv_ui
+import mc.mc_opts
+import mc.mc_pause
+import mc.mc_raster
+import mc.options.opt_defs
+
+export { Subtitles, subtitles_new, install }
+
+const ROW: i32 = 10
+const BOTTOM: i32 = 35
+const HALF_H: i32 = 4
+const BACKGROUND: u32 = 0xCC000000 // black at 0.8
+
+struct Subtitles {
+    keys: keys.Keys,
+    lines: list.Lines,
+    seen: u64, // sounds of the ring already taken
+    reported: usize,
+}
+
+fn subtitles_new() -> Subtitles {
+    return Subtitles { keys: keys.keys_new(), lines: list.lines_new(), seen: 0 as u64, reported: 0 }
+}
+
+fn take(c: *mut cl_ctx.Ctx, h: mc_heard.Heard, now: u64) {
+    unsafe {
+        let st: *mut Subtitles = &(*c).st.subtitles
+        let key: str = keys.keys_find(&(*st).keys, mc_audio.mca_event_text((*c).ma, h.ev))
+        if key.n == 0 { return }
+        var x: f64 = h.x
+        var y: f64 = h.y
+        var z: f64 = h.z
+        if !h.spatial { x = (*c).cam.x; y = (*c).cam.y; z = (*c).cam.z }
+        list.lines_heard(&(*st).lines, list.Line { key: key.p as u64, text: widgets.tr(c, key, key), x: x, y: y, z: z, time: now })
+    }
+}
+
+fn collect(c: *mut cl_ctx.Ctx, now: u64) {
+    unsafe {
+        let st: *mut Subtitles = &(*c).st.subtitles
+        let ring: *mut mc_heard.HeardRing = &(*(*c).ma).heard
+        if (*ring).total - (*st).seen > mc_heard.HEARD_SLOTS { (*st).seen = (*ring).total - mc_heard.HEARD_SLOTS }
+        while (*st).seen < (*ring).total {
+            take(c, (*ring).items[((*st).seen % mc_heard.HEARD_SLOTS) as usize], now)
+            (*st).seen = (*st).seen + 1 as u64
+        }
+        list.lines_expire(&(*st).lines, now)
+        if (*st).lines.n != (*st).reported {
+            (*st).reported = (*st).lines.n
+            if (*st).lines.n > 0 {
+                let newest: str = (*st).lines.items[(*st).lines.n - 1].text
+                cl_env.say(f"mcplay: subtitles lines={(*st).lines.n} newest={newest}\n")
+            }
+        }
+    }
+}
+
+fn width_of(text: str) -> i32 {
+    unsafe { return mc_hud_vfont.vtext_width(text.p as u64, 0 as u64, 0, text.length()) }
+}
+
+// `half` is half the width of the widest line plus its arrows, in GUI pixels.
+fn draw_line(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, line: list.Line, row: i32, half: i32, now: u64) {
+    unsafe {
+        let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
+        let cx: i32 = (*c).w - (half + 2) * s
+        let cy: i32 = (*c).h - (BOTTOM + row * ROW) * s
+        mc_hud.hud_rect(r, cx - (half + 1) * s, cy - (HALF_H + 1) * s, (2 * half + 2) * s, (2 * HALF_H + 2) * s, BACKGROUND)
+        let g: u32 = list.line_grey(now - line.time) as u32
+        let colour: u32 = 0xFF000000 as u32 | (g << 16 as u32) | (g << 8 as u32) | g
+        let top: i32 = cy - HALF_H * s
+        let side: i32 = list.line_side(line.x - (*c).cam.x, line.y - (*c).cam.y, line.z - (*c).cam.z, (*c).pl.yaw as f64, (*c).pl.pitch as f64)
+        if side == list.SIDE_RIGHT { mc_inv_ui.iui_text(r, cx + (half - width_of(">")) * s, top, s, ">", colour, true) }
+        if side == list.SIDE_LEFT { mc_inv_ui.iui_text(r, cx - half * s, top, s, "<", colour, true) }
+        mc_inv_ui.iui_text(r, cx - (width_of(line.text) / 2) * s, top, s, line.text, colour, true)
+    }
+}
+
+fn hud(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    unsafe {
+        let st: *mut Subtitles = &(*c).st.subtitles
+        if !(*c).aud || mc_opts.opts_get(mc_pause.pause_opts(), opt_defs.O_SUBTITLES) == 0 {
+            (*st).lines.n = 0
+            (*st).seen = if (*c).aud { (*(*c).ma).heard.total } else { 0 as u64 }
+            return
+        }
+        if !(*st).keys.loaded { keys.keys_load(&(*st).keys, &(*c).g.res.stack) }
+        let now: u64 = cl_env.now_ms()
+        collect(c, now)
+        var widest: i32 = 0
+        var i: usize = 0
+        while i < (*st).lines.n {
+            let w: i32 = width_of((*st).lines.items[i].text)
+            if w > widest { widest = w }
+            i = i + 1
+        }
+        let half: i32 = (widest + width_of("<") + width_of(" ") + width_of(">") + width_of(" ")) / 2
+        i = 0
+        while i < (*st).lines.n {
+            draw_line(c, r, (*st).lines.items[i], i as i32, half, now)
+            i = i + 1
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.hud = hud
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
