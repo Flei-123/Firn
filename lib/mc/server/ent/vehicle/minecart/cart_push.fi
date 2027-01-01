@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/minecart/cart_push.fi -- carts shoving each other and being shoved, mobs boarding a rolling cart
+// (vanilla AbstractMinecart.push).
+
+import std.math
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride
+import mc.server.ent.vehicle.minecart.cart_types
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+
+export { cart_meet_neighbours }
+
+const DEG: f64 = 0.017453292519943295
+const TOUCH_MARGIN: f64 = 0.2
+const LEAST_APART_SQ: f64 = 0.0001
+// Vanilla scales the shove by 0.1 and then by half.
+const SHOVE: f64 = 0.05
+// Carts only exchange speed along their own axis.
+const ALIGNED: f64 = 0.8
+const BOARD_SPEED_SQ: f64 = 0.01
+
+fn touches(e: *mut ent_table.Entity, o: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let reach: f64 = ((*e).width + (*o).width) / 2.0 + TOUCH_MARGIN
+        return math.fabs((*o).x - (*e).x) < reach && math.fabs((*o).z - (*e).z) < reach && (*o).y < (*e).y + (*e).height
+        && (*o).y + (*o).height > (*e).y
+    }
+}
+
+fn add_flat(e: *mut ent_table.Entity, x: f64, z: f64) {
+    unsafe {
+        (*e).vx = (*e).vx + x
+        (*e).vz = (*e).vz + z
+    }
+}
+
+fn keep_flat(e: *mut ent_table.Entity, f: f64) {
+    unsafe {
+        (*e).vx = (*e).vx * f
+        (*e).vz = (*e).vz * f
+    }
+}
+
+// The unit direction from a to b scaled like vanilla's shove; false when they sit on the same spot.
+fn shove_of(a: *mut ent_table.Entity, b: *mut ent_table.Entity, out: *mut [f64; 2]) -> bool {
+    unsafe {
+        let dx: f64 = (*b).x - (*a).x
+        let dz: f64 = (*b).z - (*a).z
+        var d: f64 = dx * dx + dz * dz
+        if d < LEAST_APART_SQ { return false }
+        d = math.sqrt(d)
+        let scale: f64 = math.fmin(1.0 / d, 1.0) * SHOVE / d
+        *out = [dx * scale, dz * scale]
+        return true
+    }
+}
+
+// A furnace cart keeps its way and drags the other one along.
+fn tow(puller: *mut ent_table.Entity, towed: *mut ent_table.Entity, x: f64, z: f64) {
+    unsafe {
+        let vx: f64 = (*puller).vx
+        let vz: f64 = (*puller).vz
+        keep_flat(towed, 0.2)
+        add_flat(towed, vx + x, vz + z)
+        keep_flat(puller, 0.95)
+    }
+}
+
+// Vanilla a.push(b) for two carts.
+fn collide(a: *mut ent_table.Entity, b: *mut ent_table.Entity) {
+    var s: [f64; 2] = [0.0; 2]
+    if !shove_of(a, b, &s) { return }
+    unsafe {
+        let dx: f64 = (*b).x - (*a).x
+        let dz: f64 = (*b).z - (*a).z
+        let yaw: f64 = (*a).yaw as f64 * DEG
+        if math.fabs((dx * math.cos(yaw) + dz * math.sin(yaw)) / math.sqrt(dx * dx + dz * dz)) < ALIGNED { return }
+        let a_furnace: bool = (*a).kind == cart_types.KIND_FURNACE_CART
+        let b_furnace: bool = (*b).kind == cart_types.KIND_FURNACE_CART
+        if b_furnace && !a_furnace {
+            tow(b, a, 0.0 - s[0], 0.0 - s[1])
+        } else if a_furnace && !b_furnace {
+            tow(a, b, s[0], s[1])
+        } else {
+            let mx: f64 = ((*a).vx + (*b).vx) / 2.0
+            let mz: f64 = ((*a).vz + (*b).vz) / 2.0
+            keep_flat(a, 0.2)
+            add_flat(a, mx - s[0], mz - s[1])
+            keep_flat(b, 0.2)
+            add_flat(b, mx + s[0], mz + s[1])
+        }
+    }
+}
+
+fn meet(srv: *mut sv_state.Server, e: *mut ent_table.Entity, o: *mut ent_table.Entity) {
+    unsafe {
+        if o as u64 == e as u64 || !(*o).used || (*o).dead || ride.riding(srv, (*o).eid) || !touches(e, o) { return }
+        if cart_types.is_cart((*o).kind) {
+            collide(o, e)
+            return
+        }
+        let mob: bool = mob_rec.is_mob(o)
+        if !mob && (*o).kind != ent_table.KIND_PLAYER { return }
+        let rolling: bool = (*e).vx * (*e).vx + (*e).vz * (*e).vz > BOARD_SPEED_SQ
+        if mob && rolling && (*e).kind == cart_types.KIND_CART && ride.passenger_count(srv, e) == 0 && ride.mount(srv, o, e) { return }
+        var s: [f64; 2] = [0.0; 2]
+        if !shove_of(e, o, &s) { return }
+        add_flat(e, 0.0 - s[0], 0.0 - s[1])
+        if mob { add_flat(o, s[0] / 4.0, s[1] / 4.0) }
+    }
+}
+
+fn cart_meet_neighbours(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*e).x - 1.0, (*e).z - 1.0, (*e).x + 1.0, (*e).z + 1.0)
+        var o: *mut ent_table.Entity = ent_index.query_next(&q)
+        while o as u64 != 0 as u64 {
+            meet(srv, e, o)
+            o = ent_index.query_next(&q)
+        }
+    }
+}

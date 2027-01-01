@@ -5,6 +5,8 @@ import std.rt
 import mc.server.ent.ent_codec as codec
 import mc.server.ent.ent_table
 import mc.server.ent.vehicle.boat.boat
+import mc.server.ent.vehicle.minecart.cart
+import mc.server.ent.vehicle.minecart.cart_types
 import mc.server.ent.vehicle.vehicle_rec
 import mc.server.item.stack
 import mc.server.sv_state
@@ -18,9 +20,11 @@ const NAME_WORDS: usize = 4
 const POS_SCALE: f64 = 4096.0
 const FINE_SCALE: f64 = 256.0
 const CARGO_AT: usize = 16
+const ENABLED: i32 = 1
+const FLIPPED: i32 = 2
 
 fn vehicle_saved(e: *mut ent_table.Entity) -> bool {
-    unsafe { return (*e).used && !(*e).dead && ((*e).kind == boat.KIND_BOAT || (*e).kind == boat.KIND_CHEST_BOAT) }
+    unsafe { return (*e).used && !(*e).dead && ((*e).kind == boat.KIND_BOAT || (*e).kind == boat.KIND_CHEST_BOAT || cart_types.is_cart((*e).kind)) }
 }
 
 fn is_vehicle_record(p: u64, at: usize) -> bool {
@@ -42,6 +46,13 @@ fn vehicle_write(out: u64, at: usize, e: *mut ent_table.Entity) {
         rt.st64(out, a + 4, codec.pack((*v).wood, ((*v).damage as f64 * FINE_SCALE) as i32))
         rt.st64(out, a + 5, (*e).uuid_hi)
         rt.st64(out, a + 6, (*e).uuid_lo)
+        rt.st64(out, a + 7, codec.pack((*v).fuel, (*v).fuse))
+        rt.st64(out, a + 8, codec.enc_fixed((*v).push_x, POS_SCALE))
+        rt.st64(out, a + 9, codec.enc_fixed((*v).push_z, POS_SCALE))
+        var flags: i32 = 0
+        if (*v).enabled { flags = ENABLED }
+        if (*v).flipped { flags = flags | FLIPPED }
+        rt.st64(out, a + 10, codec.pack(flags, 0))
         var i: usize = 0
         while i < vehicle_rec.CARGO_MAX {
             let it: stack.Stack = (*v).cargo[i]
@@ -65,12 +76,32 @@ fn read_cargo(p: u64, at: usize, v: *mut vehicle_rec.Vehicle) {
     }
 }
 
+fn read_cart(p: u64, a: usize, v: *mut vehicle_rec.Vehicle) {
+    unsafe {
+        (*v).fuel = codec.unpack_low(rt.ld64(p, a + 7))
+        (*v).fuse = codec.unpack_high(rt.ld64(p, a + 7))
+        (*v).push_x = codec.dec_fixed(rt.ld64(p, a + 8), POS_SCALE)
+        (*v).push_z = codec.dec_fixed(rt.ld64(p, a + 9), POS_SCALE)
+        let flags: i32 = codec.unpack_low(rt.ld64(p, a + 10))
+        (*v).enabled = (flags & ENABLED) != 0
+        (*v).flipped = (flags & FLIPPED) != 0
+    }
+}
+
 // False when there is no room for the entity now.
 fn vehicle_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
     let a: usize = at + NAME_WORDS
     let yaw: f32 = (codec.unpack_high(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
-    let e: *mut ent_table.Entity = boat.boat_spawn(srv, codec.unpack_low(rt.ld64(p, a + 3)), codec.dec_fixed(rt.ld64(p, a), POS_SCALE),
-        codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), yaw, codec.unpack_high(rt.ld64(p, a + 4)))
+    let kind: i32 = codec.unpack_low(rt.ld64(p, a + 3))
+    let x: f64 = codec.dec_fixed(rt.ld64(p, a), POS_SCALE)
+    let y: f64 = codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE)
+    let z: f64 = codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE)
+    var e: *mut ent_table.Entity = 0 as *mut ent_table.Entity
+    if cart_types.is_cart(kind) {
+        e = cart.cart_spawn(srv, kind, x, y, z)
+    } else {
+        e = boat.boat_spawn(srv, kind, x, y, z, yaw, codec.unpack_high(rt.ld64(p, a + 4)))
+    }
     if e as u64 == 0 as u64 { return false }
     unsafe {
         let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
@@ -78,6 +109,8 @@ fn vehicle_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
         (*e).uuid_hi = rt.ld64(p, a + 5)
         (*e).uuid_lo = rt.ld64(p, a + 6)
         read_cargo(p, at, v)
+        (*e).yaw = yaw
+        if cart_types.is_cart(kind) { read_cart(p, a, v) }
     }
     return true
 }

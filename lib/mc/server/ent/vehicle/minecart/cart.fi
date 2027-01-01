@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/minecart/cart.fi -- the minecart entity kinds: spawning, the tick, clicks and hits.
+
+import std.math
+import mc.server.block.bk_query
+import mc.server.block.bk_rail_detector
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride
+import mc.server.ent.vehicle.minecart.cart_furnace
+import mc.server.ent.vehicle.minecart.cart_hopper
+import mc.server.ent.vehicle.minecart.cart_push
+import mc.server.ent.vehicle.minecart.cart_rail
+import mc.server.ent.vehicle.minecart.cart_tnt
+import mc.server.ent.vehicle.minecart.cart_track
+import mc.server.ent.vehicle.minecart.cart_types
+import mc.server.ent.vehicle.vehicle
+import mc.server.ent.vehicle.vehicle_rec
+import mc.server.fluid.fl_state
+import mc.server.menu.types.entity_box
+import mc.server.sv_state
+
+export { cart_spawn, cart_kind }
+
+const WIDTH: f64 = 0.98
+const HEIGHT: f64 = 0.7
+const RANGE_CHUNKS: i32 = 8
+const META_HAS_FUEL: i32 = 14
+const GRAVITY: f64 = 0.04
+const GRAVITY_WATER: f64 = 0.005
+const RAD: f64 = 57.29577951308232
+// The seat sits below the floor of the cart.
+const SEAT_Y: f64 = 0.0
+const MOVED_SQ: f64 = 0.001
+// The shake a powered activator rail gives an empty ride.
+const JOLT_TICKS: i32 = 10
+const JOLT_DAMAGE: f32 = 50.0f
+
+// Null when the entity table is full.
+fn cart_spawn(srv: *mut sv_state.Server, kind: i32, x: f64, y: f64, z: f64) -> *mut ent_table.Entity {
+    let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, kind, x, y, z, 0.0f)
+    if e as u64 == 0 as u64 { return e }
+    vehicle_rec.vehicle_new(e)
+    unsafe { (*srv).ent_dirty = true }
+    return e
+}
+
+fn cart_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    vehicle.shake_meta(e, m)
+    unsafe {
+        if (*e).kind == cart_types.KIND_FURNACE_CART { ent_meta.meta_bool(m, META_HAS_FUEL, (*vehicle_rec.vehicle_of(e)).fuel > 0) }
+    }
+}
+
+fn wet(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let cell: i32 = fl_state.fl_kind(fl_state.fl_at(&(*srv).rs, math.floor((*e).x) as i32, math.floor((*e).y) as i32,
+                math.floor((*e).z) as i32))
+        var depth: f64 = 0.0
+        if cell == fl_state.WATER { depth = 1.0 }
+        (*e).water_depth = depth
+    }
+}
+
+fn off_rail(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    let limit: f64 = cart_rail.cart_max_speed(e)
+    unsafe {
+        (*e).vx = math.fmax(0.0 - limit, math.fmin((*e).vx, limit))
+        (*e).vz = math.fmax(0.0 - limit, math.fmin((*e).vz, limit))
+        if (*e).on_ground {
+            (*e).vx = (*e).vx * 0.5
+            (*e).vy = (*e).vy * 0.5
+            (*e).vz = (*e).vz * 0.5
+        }
+        let blocked: bool = cart_rail.cart_move(srv, e, [(*e).vx, (*e).vy, (*e).vz])
+        if !(*e).on_ground {
+            (*e).vx = (*e).vx * 0.95
+            (*e).vy = (*e).vy * 0.95
+            (*e).vz = (*e).vz * 0.95
+        }
+        return blocked
+    }
+}
+
+fn jolt(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    ride.eject(srv, e)
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        if (*v).hurt_time != 0 { return }
+        (*v).hurt_dir = 0 - (*v).hurt_dir
+        (*v).hurt_time = JOLT_TICKS
+        (*v).damage = JOLT_DAMAGE
+        (*e).meta_dirty = true
+    }
+}
+
+// What an activator rail does to each sort.
+fn activate(srv: *mut sv_state.Server, e: *mut ent_table.Entity, on: bool) {
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        if (*e).kind == cart_types.KIND_HOPPER_CART { (*v).enabled = !on }
+        if !on { return }
+        if (*e).kind == cart_types.KIND_TNT_CART && (*v).fuse < 0 { cart_tnt.tnt_light(srv, e, 80) }
+        if (*e).kind == cart_types.KIND_CART { jolt(srv, e) }
+    }
+}
+
+fn press_detector(srv: *mut sv_state.Server, t: cart_track.Track) {
+    unsafe {
+        if !bk_query.is_named(&(*srv).rs, t.state, "detector_rail") || bk_query.flag_of(&(*srv).rs, t.state, "powered") { return }
+        bk_rail_detector.detector_check(&(*srv).rs, t.x, t.y, t.z, t.state)
+    }
+}
+
+// Gravity and the way the cart takes; true when a wall stopped it.
+fn travel(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        var g: f64 = GRAVITY
+        if (*e).water_depth > 0.0 { g = GRAVITY_WATER }
+        (*e).vy = (*e).vy - g
+        let t: cart_track.Track = cart_track.track_under(srv, (*e).x, (*e).y, (*e).z)
+        if !t.found { return off_rail(srv, e) }
+        let blocked: bool = cart_rail.cart_on_rail(srv, e, t)
+        if cart_track.is_activator_rail(srv, t.state) { activate(srv, e, bk_query.flag_of(&(*srv).rs, t.state, "powered")) }
+        let now: cart_track.Track = cart_track.track_under(srv, (*e).x, (*e).y, (*e).z)
+        if now.found { press_detector(srv, now) }
+        return blocked
+    }
+}
+
+// The model faces along the way it came, turning around rather than spinning.
+fn turn(e: *mut ent_table.Entity, from_x: f64, from_z: f64) {
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        let old: f32 = (*e).yaw
+        let dx: f64 = from_x - (*e).x
+        let dz: f64 = from_z - (*e).z
+        (*e).pitch = 0.0f
+        if dx * dx + dz * dz > MOVED_SQ {
+            (*e).yaw = (math.atan2(dz, dx) * RAD) as f32
+            if (*v).flipped { (*e).yaw = (*e).yaw + 180.0f }
+        }
+        var diff: f32 = (*e).yaw - old
+        while diff >= 180.0f { diff = diff - 360.0f }
+        while diff < 0.0f - 180.0f { diff = diff + 360.0f }
+        if diff < 0.0f - 170.0f || diff >= 170.0f {
+            (*e).yaw = (*e).yaw + 180.0f
+            (*v).flipped = !(*v).flipped
+        }
+    }
+}
+
+fn cart_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        (*e).age = (*e).age + 1
+        vehicle.shake_decay(e)
+        let x: f64 = (*e).x
+        let z: f64 = (*e).z
+        wet(srv, e)
+        let blocked: bool = travel(srv, e)
+        turn(e, x, z)
+        cart_push.cart_meet_neighbours(srv, e)
+        if (*e).kind == cart_types.KIND_FURNACE_CART { cart_furnace.furnace_tick(e) }
+        if (*e).kind == cart_types.KIND_HOPPER_CART { cart_hopper.hopper_cart_tick(srv, e) }
+        if (*e).kind == cart_types.KIND_TNT_CART { cart_tnt.tnt_tick(srv, e, blocked, (*e).vx * (*e).vx + (*e).vz * (*e).vz) }
+    }
+}
+
+fn cart_use(ctx: u64, session: u64, e: *mut ent_table.Entity, hand: i32) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let s: *mut sv_state.Session = session as *mut sv_state.Session
+    unsafe {
+        if (*e).kind == cart_types.KIND_FURNACE_CART {
+            cart_furnace.furnace_use(srv, s, e)
+        } else if (*e).kind == cart_types.KIND_CHEST_CART {
+            entity_box.open_entity(srv, s, e, "entity.minecraft.chest_minecart")
+        } else if (*e).kind == cart_types.KIND_HOPPER_CART {
+            entity_box.open_entity(srv, s, e, "entity.minecraft.hopper_minecart")
+        } else if (*e).kind == cart_types.KIND_CART && !(*s).sneaking {
+            let me: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*s).eid)
+            if me as u64 != 0 as u64 { ride.mount(srv, me, e) }
+        }
+    }
+}
+
+fn cart_hurt(ctx: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        if (*e).kind == cart_types.KIND_TNT_CART && !(*e).dead {
+            let breaks: bool = (*vehicle_rec.vehicle_of(e)).damage + amount * 10.0f > 40.0f
+            if cart_tnt.tnt_hurt_lights(srv, e, kind, breaks) { return true }
+        }
+        return vehicle.vehicle_hurt_by(srv, e, amount, by, cart_types.cart_item_of(srv, (*e).kind))
+    }
+}
+
+fn cart_seat(v: *mut ent_table.Entity, index: i32, count: i32, at: *mut ent_kind.Seat) {
+    unsafe { *at = ent_kind.Seat { x: 0.0, y: SEAT_Y, z: 0.0 } }
+}
+
+fn cart_keys(v: *mut ent_table.Entity, sideways: f32, forward: f32) {
+    unsafe { (*vehicle_rec.vehicle_of(v)).forward = forward }
+}
+
+fn cart_kind(type_id: i32, kind: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, WIDTH, HEIGHT)
+    k.range_chunks = RANGE_CHUNKS
+    k.attackable = true
+    k.tick = cart_tick
+    k.meta = cart_meta
+    k.released = vehicle_rec.vehicle_released
+    k.use_by = cart_use
+    k.hurt = cart_hurt
+    k.seat = cart_seat
+    k.keys = cart_keys
+    if kind == cart_types.KIND_CART { k.seats = 1 }
+    if kind == cart_types.KIND_CHEST_CART { k.cargo = 27 }
+    if kind == cart_types.KIND_HOPPER_CART { k.cargo = 5 }
+    return k
+}
