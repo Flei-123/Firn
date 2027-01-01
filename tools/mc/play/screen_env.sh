@@ -11,6 +11,8 @@ NAME=Screener
 WIN_W=854; WIN_H=480; GUI_S=2
 ERR=0
 W=$(mktemp -d); SRV_PID=""; XV_PID=""; CL_PID=""
+# settings a gate saves (F3+P, options screens) must never reach the real user's configuration
+export MCPLAY_CONFIG="$W/mcplay.cfg"
 cleanup() {
     if [ -n "${MCPLAY_KEEP_DIR:-}" ]; then mkdir -p "$MCPLAY_KEEP_DIR"; cp "$W"/*.out "$W"/*.png "$W"/server.log "$MCPLAY_KEEP_DIR"/ 2>/dev/null; fi
     exec 3>&- 2>/dev/null
