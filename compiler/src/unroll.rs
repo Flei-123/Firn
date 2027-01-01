@@ -518,7 +518,20 @@ fn compare(op: CmpOp, ty: FTy, a: i128, b: i128) -> bool {
     }
 }
 
-fn term_uses(t: &Term, out: &mut Vec<Val>) {
+/// `map_all` for the operand of a terminator.
+pub(crate) fn map_term(t: &mut Term, m: &HashMap<Val, Val>) {
+    let v = match t {
+        Term::BrCond { cond, .. } => cond,
+        Term::Switch { val, .. } => val,
+        Term::Ret(Some(v)) => v,
+        _ => return,
+    };
+    if let Some(&n) = m.get(v) {
+        *v = n;
+    }
+}
+
+pub(crate) fn term_uses(t: &Term, out: &mut Vec<Val>) {
     match t {
         Term::BrCond { cond, .. } => out.push(*cond),
         Term::Switch { val, .. } => out.push(*val),
@@ -532,7 +545,7 @@ fn term_uses(t: &Term, out: &mut Vec<Val>) {
 /// secure_zero, MMIO): a copy has to read the copied values, not the
 /// original ones -- that is not a rewrite of the instruction, it is a new
 /// instance of it.
-fn map_all(op: &mut Op, m: &HashMap<Val, Val>) {
+pub(crate) fn map_all(op: &mut Op, m: &HashMap<Val, Val>) {
     let r = |v: &mut Val| {
         if let Some(&n) = m.get(v) {
             *v = n;
@@ -738,24 +751,7 @@ fn apply(f: &mut Func, pl: &Plan) {
                 map_all(&mut i.op, &outm);
             }
         }
-        match &mut blk.term {
-            Term::BrCond { cond, .. } => {
-                if let Some(&n) = outm.get(cond) {
-                    *cond = n;
-                }
-            }
-            Term::Switch { val, .. } => {
-                if let Some(&n) = outm.get(val) {
-                    *val = n;
-                }
-            }
-            Term::Ret(Some(v)) => {
-                if let Some(&n) = outm.get(v) {
-                    *v = n;
-                }
-            }
-            _ => {}
-        }
+        map_term(&mut blk.term, &outm);
     }
     // The old loop is unreachable now. Empty it right away, so that the phi
     // invariants hold at once (its header still has an entry for the
@@ -880,7 +876,7 @@ fn apply_partial(f: &mut Func, pl: &Plan) {
     }
 }
 
-fn retarget(t: &mut Term, from: BlockId, to: BlockId) {
+pub(crate) fn retarget(t: &mut Term, from: BlockId, to: BlockId) {
     match t {
         Term::Br(s) => {
             if *s == from {
@@ -1101,24 +1097,7 @@ fn fix_side_exits(f: &mut Func, pl: &Plan, bmap: &[HashMap<usize, BlockId>], vms
                 map_all(&mut i.op, &e.rename);
             }
         }
-        match &mut blk.term {
-            Term::BrCond { cond, .. } => {
-                if let Some(&n) = e.rename.get(cond) {
-                    *cond = n;
-                }
-            }
-            Term::Switch { val, .. } => {
-                if let Some(&n) = e.rename.get(val) {
-                    *val = n;
-                }
-            }
-            Term::Ret(Some(v)) => {
-                if let Some(&n) = e.rename.get(v) {
-                    *v = n;
-                }
-            }
-            _ => {}
-        }
+        map_term(&mut blk.term, &e.rename);
     }
     for (u, dst, inc) in new_phis {
         let ty = f.val_ty(dst);

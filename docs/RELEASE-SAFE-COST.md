@@ -368,3 +368,27 @@ What is left above 1.2x:
 - `matmul`: two `jo` per element in a loop of five instructions.
 - `vecsub`: its scalar loop is not unrolled, because the trip count is only known at run time.
 - `fannkuch`: the swap loop runs 8 instructions per swap; LLVM unrolls it completely.
+
+## 01.01.2027: loops with a run-time limit are unrolled
+
+`compiler/src/unroll_runtime/`: a small loop `while i < n` (step one, no calls) runs four copies of
+its body per branch in front of the scalar loop. Every check stays in every copy.
+
+| release-safe vs `rustc -O`, 37 pairs | before | after |
+|---|---:|---:|
+| average | 1.017x | 1.011x |
+| `vecsub` | 1.387x | 1.200x (1.2003) |
+| `strbuild` | 1.017x | 0.979x |
+
+No pair got worse at release-safe; `fannkuch` release-fast went from 1.197x to 1.217x (a shift loop
+of at most ten passes pays the entry test, and without checks nothing shows how short it is).
+`bin/firnc1.fi`: text +0.2 %, build time unchanged.
+
+Still above 1.2x, and why:
+
+| pair | ratio | cause |
+|---|---:|---|
+| `vecforeign` | 1.84 | `dst[i] + src[i]` is checked: the SSE2 overflow test costs several instructions per vector; release-fast alone is 1.205x |
+| `fannkuch` | 1.38 | the swap loop runs at most five times; LLVM unrolls it completely, Firn keeps test and branch |
+| `matmul` | 1.37 | two real overflow checks (`imul`, `add`) per element of an 8x unrolled loop; release-fast is 0.89x |
+| `vecsum` | 1.27 | the vector loop carries the overflow test that `rustc -O` does not have; release-fast is 0.86x |
