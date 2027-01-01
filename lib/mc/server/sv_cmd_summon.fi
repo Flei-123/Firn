@@ -2,6 +2,8 @@
 // lib/mc/server/sv_cmd_summon.fi -- /summon. Each summonable entity is a row in `summon`; others are refused.
 
 import std.text
+import mc.mc_nbt
+import mc.server.ent.ride.ride
 import brigadier.text as tx
 import brigadier.exc as ex
 import brigadier.argtype as at
@@ -29,6 +31,38 @@ const MSG_UNSUPPORTED: str = "Unable to summon entity"
 const MSG_BAD_POSITION: str = "Invalid position for summon"
 const MSG_DONE: str = "Summoned new entity"
 
+// Spawns what "Passengers" lists and seats it, riders of riders included.
+fn seat_listed(srv: *mut sv_state.Server, d: *mut mc_nbt.Doc, node: u32, vehicle: *mut ent_table.Entity, at_: ca.V3) {
+    let list: u32 = mc_nbt.nbt_get(d, node, "Passengers".p as u64, 10)
+    if list == 0 as u32 { return }
+    var i: u32 = 0 as u32
+    while i < mc_nbt.nbt_count(d, list) {
+        let one: u32 = mc_nbt.nbt_at(d, list, i)
+        let id: u32 = mc_nbt.nbt_get(d, one, "id".p as u64, 2)
+        var rider: *mut ent_table.Entity = 0 as *mut ent_table.Entity
+        if id != 0 as u32 {
+            var n: usize = 0
+            let p: u64 = mc_nbt.nbt_str(d, id, &n)
+            var name: str = ""
+            unsafe { name = str { p: p as *mut u8, n: n } }
+            rider = spawn_named(srv, text.field(name, ":", 1), at_, tx.u16_empty())
+        }
+        if rider as u64 != 0 as u64 {
+            sv_summon_nbt.nbt_apply_node(d, one, rider)
+            ride.mount_forced(srv, rider, vehicle)
+            seat_listed(srv, d, one, rider, at_)
+        }
+        i = i + 1 as u32
+    }
+}
+
+fn summon_passengers(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity, at_: ca.V3, nbt: tx.U16) {
+    if nbt.n == 0 { return }
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if sv_summon_nbt.read_doc(nbt, &d) { seat_listed(srv, &d, mc_nbt.doc_root(&d), vehicle, at_) }
+    mc_nbt.doc_free(&d)
+}
+
 // Applies the command's NBT to the new entity; false when none was made.
 fn dressed(e: *mut ent_table.Entity, nbt: tx.U16) -> bool {
     if e as u64 == 0 as u64 { return false }
@@ -42,26 +76,32 @@ fn summon_boat(srv: *mut sv_state.Server, chest: bool, at_: ca.V3, nbt: tx.U16) 
     return boat.boat_spawn(srv, kind, at_.x, at_.y, at_.z, 0.0f, sv_summon_nbt.nbt_boat_wood(nbt))
 }
 
+// A new entity of the type `name`; null when there is no such type or no room.
+fn spawn_named(srv: *mut sv_state.Server, name: str, at_: ca.V3, nbt: tx.U16) -> *mut ent_table.Entity {
+    if name == "tnt" { return prime.spawn_at(srv, at_.x, at_.y, at_.z, 0, 0) }
+    if name == "end_crystal" { return ent_spawn.spawn_entity(srv, ent_table.KIND_CRYSTAL, at_.x, at_.y, at_.z, 0.0f) }
+    if name == "item_frame" || name == "glow_item_frame" || name == "painting" { return hanging_nbt.hanging_summon(srv, name, at_.x, at_.y, at_.z, nbt) }
+    if name == "armor_stand" { return stand_nbt.stand_summon(srv, at_.x, at_.y, at_.z, nbt) }
+    if name == "boat" || name == "chest_boat" { return summon_boat(srv, name == "chest_boat", at_, nbt) }
+    var cart_sort: i32 = cart_types.KIND_CART
+    while cart_sort < cart_types.KIND_CART + cart_types.CART_SORTS {
+        if name == cart_types.cart_name(cart_sort) { return cart.cart_spawn(srv, cart_sort, at_.x, at_.y, at_.z) }
+        cart_sort += 1
+    }
+    mob_registry.mobs_ensure(srv)
+    return mob_spawn.mob_named(srv, name, at_.x, at_.y, at_.z, 0.0f)
+}
+
 fn summon(srv: *mut sv_state.Server, name: str, at_: ca.V3, nbt: tx.U16) -> bool {
     if name == "lightning_bolt" { return lightning.strike_at(srv, at_.x, at_.y, at_.z) }
-    if name == "tnt" { return dressed(prime.spawn_at(srv, at_.x, at_.y, at_.z, 0, 0), nbt) }
-    if name == "end_crystal" { return dressed(ent_spawn.spawn_entity(srv, ent_table.KIND_CRYSTAL, at_.x, at_.y, at_.z, 0.0f), nbt) }
     if name == "experience_orb" {
         orb.award(srv, at_.x, at_.y, at_.z, 1)
         return true
     }
-    if name == "item_frame" || name == "glow_item_frame" || name == "painting" {
-        return dressed(hanging_nbt.hanging_summon(srv, name, at_.x, at_.y, at_.z, nbt), nbt)
-    }
-    if name == "armor_stand" { return dressed(stand_nbt.stand_summon(srv, at_.x, at_.y, at_.z, nbt), nbt) }
-    if name == "boat" || name == "chest_boat" { return dressed(summon_boat(srv, name == "chest_boat", at_, nbt), nbt) }
-    var cart_sort: i32 = cart_types.KIND_CART
-    while cart_sort < cart_types.KIND_CART + cart_types.CART_SORTS {
-        if name == cart_types.cart_name(cart_sort) { return dressed(cart.cart_spawn(srv, cart_sort, at_.x, at_.y, at_.z), nbt) }
-        cart_sort += 1
-    }
-    mob_registry.mobs_ensure(srv)
-    return dressed(mob_spawn.mob_named(srv, name, at_.x, at_.y, at_.z, 0.0f), nbt)
+    let e: *mut ent_table.Entity = spawn_named(srv, name, at_, nbt)
+    if !dressed(e, nbt) { return false }
+    summon_passengers(srv, e, at_, nbt)
+    return true
 }
 
 // The given position, else where the caller stands.
