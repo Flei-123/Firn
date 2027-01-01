@@ -19,6 +19,9 @@ on a separate path.
 (`lib/plat/fuiwin.fi`) and the browser host (`lib/@web/fui/webclipboard.fi`)
 connect the system's. Gate: `tools/fui/clipshare.sh`.
 
+`appshell.fi` is the one door to notification, tray icon and start at login (`appshell/`). `docfile.fi` is the
+open/save/unsaved-changes flow of document programs.
+
 ## Controls
 
 One module per control or tight family under `controls/` (see

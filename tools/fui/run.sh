@@ -221,6 +221,7 @@ FUI_THEME_DIR="$W/themepick-home" "$W/themepick"
 # The saved theme on Windows and Android.
 gate_or_skip tools/fui/themewine.sh
 gate_or_skip tools/fui/winbackend_gate.sh
+gate_or_skip tools/fui/appshell_gate.sh
 gate_or_skip tools/fui/sysprefs_live.sh
 gate_or_skip tools/fui/themeandroid.sh
 gate_or_skip tools/android/sysprefs_check.sh
