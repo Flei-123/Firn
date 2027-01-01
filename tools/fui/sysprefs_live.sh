@@ -19,7 +19,7 @@ FAILED=0
 SEEN=0
 expect() { # label pattern
     for _ in $(seq 100); do
-        if tail -n +$((SEEN + 1)) "$W/out.log" | tr -d '\r' | grep -Eq "$2"; then
+        if tail -n +$((SEEN + 1)) "$W/out.log" | tr -d '\r' | grep >/dev/null -cE "$2"; then
             SEEN=$(wc -l < "$W/out.log")
             echo "  OK    $1"
             return 0

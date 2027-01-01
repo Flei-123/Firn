@@ -24,7 +24,7 @@ echo "   API $SDK_LEVEL"
 
 last_line() { $ADB shell cat /sdcard/Android/data/$PKG/files/stdout.txt 2>/dev/null | tr -d '\r' | grep SYSPREFS | tail -1; }
 expect() { # label pattern
-    if until_state "last_line | grep -Eq '$2'"; then
+    if until_state "last_line | grep >/dev/null -cE '$2'"; then
         echo "  ok    $1: $(last_line)"
     else
         echo "  FAIL  $1: want /$2/, last: $(last_line)"
