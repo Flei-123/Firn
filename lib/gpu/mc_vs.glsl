@@ -14,9 +14,12 @@ layout(location = 0) in uvec2 a_w;
 uniform mat4 u_rv;
 uniform vec3 u_origin;
 uniform vec4 u_fade;     // x = fade a, y = inverted, z = frame height, w = frame width (vertex snap, r261)
+// GLES 3.0 / 3.1 has no buffer textures; those contexts draw section by section (MODE_LEGACY).
+#ifndef NO_BUFFER_TEXTURES
 uniform int u_pool;
 uniform usamplerBuffer u_gran;
 uniform samplerBuffer u_org;
+#endif
 out vec2 v_light;      // vertex light: sky 0..15, block 0..15 (smooth lighting, interpolated)
 out vec3 v_uvao;       // tile repeat u, v (0..w, 0..h of the greedy quad) and ambient occlusion 0..3
 flat out int v_tile;
@@ -27,10 +30,12 @@ void main() {
     uint w0 = a_w.x;
     uint w1 = a_w.y;
     vec3 org = u_origin;
+#ifndef NO_BUFFER_TEXTURES
     if (u_pool != 0) {
         int slot = int(texelFetch(u_gran, gl_VertexID >> 6).r);
         org = texelFetch(u_org, slot).xyz + u_origin;
     }
+#endif
     vec3 p = vec3(float(w0 & 255u), float((w0 >> 8) & 255u), float((w0 >> 16) & 255u)) + org;
     gl_Position = u_rv * vec4(p, 1.0);
     v_depth = gl_Position.w;

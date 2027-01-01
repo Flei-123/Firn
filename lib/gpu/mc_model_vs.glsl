@@ -8,9 +8,12 @@ layout(location = 1) in vec4 a_uvt;   // u, v in tile units, tile id, face brigh
 layout(location = 2) in vec4 a_lt;    // sky, block light 0..15, tint (R | G << 8 | B << 16, -1 none), ao 0..3
 uniform mat4 u_rv;
 uniform vec3 u_origin;
+// GLES 3.0 / 3.1 has no buffer textures; those contexts draw section by section (MODE_LEGACY).
+#ifndef NO_BUFFER_TEXTURES
 uniform int u_pool;
 uniform usamplerBuffer u_gran;
 uniform samplerBuffer u_org;
+#endif
 uniform vec4 u_fade;     // x = fade a, y = inverted, z = frame height, w = frame width (vertex snap, r261)
 out vec2 v_light;
 out vec3 v_uvao;
@@ -20,10 +23,12 @@ flat out int v_tint;
 out float v_depth;
 void main() {
     vec3 org = u_origin;
+#ifndef NO_BUFFER_TEXTURES
     if (u_pool != 0) {
         int slot = int(texelFetch(u_gran, gl_VertexID >> 6).r);
         org = texelFetch(u_org, slot).xyz + u_origin;
     }
+#endif
     gl_Position = u_rv * vec4(a_pos + org, 1.0);
     v_depth = gl_Position.w;
     // r261: snap the vertex to the 1/16 pixel grid of lib/mc/mc_raster.fi (snap()), so llvmpipe / lavapipe / a GPU (1/256 or 1/4096 px) see the
