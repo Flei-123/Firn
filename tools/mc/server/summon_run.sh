@@ -26,7 +26,7 @@ FPID=$!
 VPORT=$(free_port)
 mkdir -p "$W/vanilla"
 printf 'eula=true\n' >"$W/vanilla/eula.txt"
-printf '%s\n' online-mode=false "server-port=$VPORT" level-type=flat view-distance=4 gamemode=creative spawn-monsters=false \
+printf '%s\n' online-mode=false "server-port=$VPORT" level-type=flat generate-structures=false view-distance=4 gamemode=creative spawn-monsters=false \
     spawn-animals=true spawn-protection=0 difficulty=easy >"$W/vanilla/server.properties"
 printf '[{"uuid":"%s","name":"Summoner","level":4,"bypassesPlayerLimit":false}]\n' \
     "$(python3 -I -c 'import hashlib,uuid;print(uuid.UUID(bytes=hashlib.md5(b"OfflinePlayer:Summoner").digest(),version=3))')" >"$W/vanilla/ops.json"

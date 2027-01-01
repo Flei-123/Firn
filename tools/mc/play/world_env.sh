@@ -42,7 +42,7 @@ world_up() {
     bash tools/mcclient/fetch_server.sh "$W/srv" 1.20.1 >/dev/null || die "server download"
     echo "eula=true" > "$W/srv/eula.txt"
     PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-    printf '%s\n' server-ip=127.0.0.1 "server-port=$PORT" online-mode=false gamemode=creative force-gamemode=true level-seed=4242 'level-type=minecraft\:flat' \
+    printf '%s\n' server-ip=127.0.0.1 "server-port=$PORT" online-mode=false gamemode=creative force-gamemode=true level-seed=4242 'level-type=minecraft\:flat' generate-structures=false \
         "view-distance=${MC_VIEW:-3}" "simulation-distance=${MC_VIEW:-3}" spawn-protection=0 difficulty=peaceful spawn-monsters=false spawn-animals=false spawn-npcs=false > "$W/srv/server.properties"
     # later keys win: a gate that summons animals or villagers must allow them
     [ -n "${WORLD_PROPS:-}" ] && printf '%s\n' $WORLD_PROPS >> "$W/srv/server.properties"

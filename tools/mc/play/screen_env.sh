@@ -31,7 +31,7 @@ start_server() {
     MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} bash tools/mcclient/fetch_server.sh "$W/srv" 1.20.1 >/dev/null || fail "server download"
     echo "eula=true" > "$W/srv/eula.txt"
     PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-    printf '%s\n' server-ip=127.0.0.1 server-port=$PORT online-mode=false gamemode=survival force-gamemode=true level-type=minecraft:flat \
+    printf '%s\n' server-ip=127.0.0.1 server-port=$PORT online-mode=false gamemode=survival force-gamemode=true level-type=minecraft:flat generate-structures=false \
         view-distance=3 simulation-distance=3 spawn-protection=0 difficulty=peaceful spawn-monsters=false spawn-animals=false \
         spawn-npcs=false sync-chunk-writes=false enable-command-block=true > "$W/srv/server.properties"
     mkfifo "$W/in"; exec 3<>"$W/in"

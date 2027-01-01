@@ -27,6 +27,7 @@ server-port=$PORT
 online-mode=false
 gamemode=creative
 level-type=minecraft\:flat
+generate-structures=false
 view-distance=16
 simulation-distance=3
 spawn-protection=0

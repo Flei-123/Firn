@@ -28,7 +28,7 @@ start_server() {
     echo "eula=true" > "$W/srv/eula.txt"
     PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
     printf '%s\n' server-ip=127.0.0.1 "server-port=$PORT" online-mode=false "gamemode=$1" force-gamemode=true level-seed=4242 \
-        level-type=minecraft:flat view-distance=5 simulation-distance=4 spawn-protection=0 difficulty=peaceful spawn-monsters=false \
+        level-type=minecraft:flat generate-structures=false view-distance=5 simulation-distance=4 spawn-protection=0 difficulty=peaceful spawn-monsters=false \
         spawn-animals=false spawn-npcs=false enable-rcon=false enable-query=false > "$W/srv/server.properties"
     shift
     local line

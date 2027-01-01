@@ -27,7 +27,7 @@ fi
 mkdir -p "$W/van" "$W/fir"
 cp "$JAR" "$W/van/server.jar"; echo "eula=true" > "$W/van/eula.txt"; echo "$OPS" > "$W/van/ops.json"; echo "$OPS" > "$W/fir/ops.json"
 VPORT=$(free_port); FPORT=$(free_port)
-printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\ndifficulty=easy\nlevel-type=minecraft\\:flat\nview-distance=4\nspawn-protection=0\nwhite-list=false\nenforce-whitelist=false\nspawn-monsters=false\n' "$VPORT" > "$W/van/server.properties"
+printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\ndifficulty=easy\nlevel-type=minecraft\\:flat\ngenerate-structures=false\nview-distance=4\nspawn-protection=0\nwhite-list=false\nenforce-whitelist=false\nspawn-monsters=false\n' "$VPORT" > "$W/van/server.properties"
 echo 'gamemode=creative' > "$W/fir/server.properties"
 mkfifo "$W/vin" "$W/fin"; exec 3<>"$W/vin"; exec 4<>"$W/fin"
 ( cd "$W/van" && exec "$JAVA" -Xmx1G -jar server.jar nogui < "$W/vin" > "$W/van.log" 2>&1 ) & PIDS="$PIDS $!"

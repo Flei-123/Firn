@@ -14,6 +14,8 @@
 #   6. No `grep -q` behind a pipe in a script with `pipefail`: it leaves at the first
 #      match, the producer dies of SIGPIPE and the check is red now and then.
 #   7. No test that prints FAIL and still exits 0 (silent_fail.py).
+#   8. Minecraft gates on a flat world switch structures off: with a random seed a
+#      village stands on the test field now and then.
 # Exit 0 = clean, 1 = a guard struck. Usage: bash tools/hygiene/check.sh
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -50,6 +52,11 @@ if [ -n "$NEW" ]; then
     rc=1
 fi
 python3 -I tools/hygiene/silent_fail.py || rc=1
+for f in $(grep -rlE 'level-type=(minecraft\\*:)?flat' tools/mc tools/mcclient tools/mcgen --include='*.sh'); do
+    grep -q generate-structures "$f" && continue
+    echo "HYGIENE: $f: flat test world without generate-structures=false"
+    rc=1
+done
 # Grandfathered entries that are no longer duplicates should be dropped.
 GONE=$(comm -13 "$T/dups" "$T/known")
 [ -n "$GONE" ] && echo "HYGIENE: note: resolved, remove from known_dup_testnums.txt: $(echo $GONE)"

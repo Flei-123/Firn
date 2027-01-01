@@ -78,7 +78,7 @@ if [ "${CROWD_VANILLA:-0}" = 1 ]; then
     PORT=$(free_port)
     mkdir -p "$W/vanilla"
     printf 'eula=true\n' >"$W/vanilla/eula.txt"
-    printf '%s\n' online-mode=false "server-port=$PORT" level-type=flat "max-players=$((N + 5))" "view-distance=$VIEW" \
+    printf '%s\n' online-mode=false "server-port=$PORT" level-type=flat generate-structures=false "max-players=$((N + 5))" "view-distance=$VIEW" \
         "simulation-distance=$VIEW" gamemode=creative spawn-monsters=false spawn-animals=false spawn-protection=0 max-tick-time=-1 >"$W/vanilla/server.properties"
     mkfifo "$W/console"
     (cd "$W/vanilla" && exec "$JAVA" -Xmx4G -jar "$JARS/server-1.20.1.jar" nogui <"$W/console" >"$W/vanilla.out" 2>&1) &

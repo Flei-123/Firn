@@ -25,6 +25,7 @@ online-mode=false
 gamemode=survival
 force-gamemode=true
 level-type=minecraft\:flat
+generate-structures=false
 view-distance=$VIEW
 simulation-distance=$VIEW
 spawn-protection=0
@@ -48,14 +49,14 @@ bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 PN=FluidA
 ERR=0
-MCPLAY_AUDIO=0 FIRN_AUDIO=null MCPLAY_CREATIVE=0 MCPLAY_POS_LOG=1 MCPLAY_RUN_S=${FLUID_RUN_S:-260} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
+MCPLAY_AUDIO=0 FIRN_AUDIO=null MCPLAY_CREATIVE=0 MCPLAY_POS_LOG=1 MCPLAY_POS_LOG_STEP=1 MCPLAY_RUN_S=${FLUID_RUN_S:-260} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
     "$W/mcplay" 127.0.0.1 "$PORT" "$PN" > "$W/a.out" 2>&1 &
 PP=$!
 wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 1; done; return 1; }
 srv_cmd() { local nl; nl=$(wc -l < "$W/server.log"); echo "$1" >&3; wait_log "$2" "${3:-40}" "$nl"; }
 cur_x() { grep -o 'poslog tick=[0-9]* tp=[0-9]* x=-\?[0-9]*' "$W/a.out" | tail -1 | sed 's/.*x=//'; }
 cur_tick() { grep -o 'poslog tick=[0-9]*' "$W/a.out" | tail -1 | cut -d= -f2; }
-wait_ticks() { local t0 t i; t0=$(cur_tick); t0=${t0:-0}; for i in $(seq 1 120); do t=$(cur_tick); [ "${t:-0}" -ge $((t0 + $1)) ] && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 1; done; return 1; }
+wait_ticks() { local t0 t i; t0=$(cur_tick); t0=${t0:-0}; for i in $(seq 1 1200); do t=$(cur_tick); [ "${t:-0}" -ge $((t0 + $1)) ] && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 0.1; done; return 1; }
 wait_log "$PN joined the game" 90 || fail "no join"
 sleep 4
 xdotool mousemove 320 180 2>/dev/null
@@ -119,9 +120,10 @@ srv_cmd "data get entity $PN Pos" "$PN has the following entity data" && grep "$
 srv_cmd "tp $PN 67.5 -60 20.5 -90 0" "Teleported $PN to" || { echo "  FAIL  scaffold walk tp not confirmed"; ERR=1; }
 wait_ticks 4
 xdotool keydown w
-SW0=$(cur_tick); wait_ticks 40; SW1=$(cur_tick)
+SW0=$(cur_tick); wait_ticks 40
 xdotool keyup w
-wait_ticks 10
+# the span ends at rest: the server position is read then, too
+wait_ticks 10; SW1=$(cur_tick)
 srv_cmd "data get entity $PN Pos" "$PN has the following entity data" && grep "$PN has the following entity data" "$W/server.log" | tail -1 > "$W/scwalk.pos"
 srv_cmd "tp $PN 70.5 -60 20.5 0 0" "Teleported $PN to" || { echo "  FAIL  scaffold climb tp not confirmed"; ERR=1; }
 wait_ticks 4
@@ -143,7 +145,7 @@ xdotool keyup w
 IC0=$(cur_tick); wait_ticks 40; IC1=$(cur_tick)
 srv_cmd "data get entity $PN Pos" "$PN has the following entity data" && grep "$PN has the following entity data" "$W/server.log" | tail -1 > "$W/icecoast.pos"
 srv_cmd "tp $PN 90.5 -59 30.5 0 0" "Teleported $PN to" || { echo "  FAIL  bubble tp not confirmed"; ERR=1; }
-BC0=$(cur_tick); wait_ticks 30; BC1=$(cur_tick)
+BC0=$(cur_tick); wait_ticks 40; BC1=$(cur_tick)
 srv_cmd "data get entity $PN Pos" "$PN has the following entity data" && grep "$PN has the following entity data" "$W/server.log" | tail -1 > "$W/bubble.pos"
 echo "marks lsink=$LS0-$LS1 lhold=$LH0-$LH1 lexit=$LX0-$LX1 flow=$FL0-$FL1 fall=$FF0-$FF1 vine=$VC0-$VC1 vhold=$VH0-$VH1 vdown=$VD0-$VD1 scland=$SL0-$SL1 scwalk=$SW0-$SW1 scclimb=$SC0-$SC1 scdown=$SD0-$SD1 icehold=$IH0-$IH1 icecoast=$IC0-$IC1 bubble=$BC0-$BC1"
 python3 -I tools/mc/play/check_fluid.py "$W/a.out" "$W" "$LS0:$LS1" "$LH0:$LH1" "$LX0:$LX1" "$FL0:$FL1" "$FF0:$FF1" "$VC0:$VC1" "$VH0:$VH1" "$VD0:$VD1" "$SL0:$SL1" "$SW0:$SW1" "$SC0:$SC1" "$SD0:$SD1" "$IH0:$IH1" "$IC0:$IC1" "$BC0:$BC1" || ERR=1

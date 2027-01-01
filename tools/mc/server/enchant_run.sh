@@ -24,7 +24,7 @@ echo "eula=true" > "$W/eula.txt"
 life() {
   local server=$1 phase=$2 out=$3 port
   port=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-  printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\nview-distance=4\nlevel-type=flat\nlevel-name=world\nspawn-protection=0\nenforce-secure-profile=false\ndifficulty=peaceful\n' "$port" > "$W/server.properties"
+  printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\nview-distance=4\nlevel-type=flat\ngenerate-structures=false\nlevel-name=world\nspawn-protection=0\nenforce-secure-profile=false\ndifficulty=peaceful\n' "$port" > "$W/server.properties"
   if [ "$server" = vanilla ]; then ( cd "$W" && exec "${JAVA:-java}" -Xmx1G -jar "$JAR" --nogui < in > "$out.log" 2>&1 ) &
   else ( cd "$W" && exec ./fmc nogui --protocol 763 --port "$port" < in > "$out.log" 2>&1 ) &
   fi

@@ -28,7 +28,7 @@ start_server() {
     MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} bash tools/mcclient/fetch_server.sh "$dir" 1.20.1 >/dev/null || fail "server download"
     echo "eula=true" > "$dir/eula.txt"
     PORT=$(free_port)
-    printf '%s\n' server-ip=127.0.0.1 server-port="$PORT" online-mode=false level-type=minecraft:flat view-distance=3 \
+    printf '%s\n' server-ip=127.0.0.1 server-port="$PORT" online-mode=false level-type=minecraft:flat generate-structures=false view-distance=3 \
         simulation-distance=3 gamemode=creative spawn-protection=0 difficulty=peaceful spawn-monsters=false "$@" > "$dir/server.properties"
     rm -f "$W/in"; mkfifo "$W/in"; exec 3<>"$W/in"
     ( cd "$dir" && exec "${JAVA:-/usr/bin/java}" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) &

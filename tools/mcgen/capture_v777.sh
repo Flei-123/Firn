@@ -27,6 +27,7 @@ online-mode=false
 gamemode=creative
 level-seed=4242
 level-type=minecraft\:flat
+generate-structures=false
 view-distance=4
 simulation-distance=4
 white-list=false

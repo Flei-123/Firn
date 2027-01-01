@@ -25,6 +25,7 @@ online-mode=false
 gamemode=survival
 force-gamemode=true
 level-type=minecraft\:flat
+generate-structures=false
 view-distance=$VIEW
 simulation-distance=$VIEW
 spawn-protection=0
@@ -54,7 +55,7 @@ PP=$!
 wait_log() { local i; for i in $(seq 1 "$2"); do tail -n +"$(( ${3:-0} + 1 ))" "$W/server.log" | grep >/dev/null -cE "$1" && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 1; done; return 1; }
 srv_cmd() { local nl; nl=$(wc -l < "$W/server.log"); echo "$1" >&3; wait_log "$2" "${3:-15}" "$nl"; }
 cur_tick() { grep -o 'poslog tick=[0-9]*' "$W/a.out" | tail -1 | cut -d= -f2; }
-wait_ticks() { local t0 t i; t0=$(cur_tick); t0=${t0:-0}; for i in $(seq 1 120); do t=$(cur_tick); [ "${t:-0}" -ge $((t0 + $1)) ] && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 1; done; return 1; }
+wait_ticks() { local t0 t i; t0=$(cur_tick); t0=${t0:-0}; for i in $(seq 1 1200); do t=$(cur_tick); [ "${t:-0}" -ge $((t0 + $1)) ] && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 0.1; done; return 1; }
 wait_log "$PN joined the game" 90 || fail "no join"
 sleep 4
 xdotool mousemove 320 180 2>/dev/null

@@ -35,6 +35,7 @@ gamemode=survival
 force-gamemode=true
 level-seed=4242
 level-type=minecraft\:flat
+generate-structures=false
 view-distance=$VIEW
 simulation-distance=$VIEW
 spawn-protection=0

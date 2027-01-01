@@ -13,7 +13,7 @@ mkdir -p "$W/srv"
 MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} bash tools/mcclient/fetch_server.sh "$W/srv" 1.20.1 || fail "server download"
 echo "eula=true" > "$W/srv/eula.txt"
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("",0));print(s.getsockname()[1])')
-printf 'server-port=%s\nonline-mode=false\nlevel-type=minecraft\\:flat\nview-distance=3\n' "$PORT" > "$W/srv/server.properties"
+printf 'server-port=%s\nonline-mode=false\nlevel-type=minecraft\\:flat\ngenerate-structures=false\nview-distance=3\n' "$PORT" > "$W/srv/server.properties"
 ( cd "$W/srv" && exec "${JAVA:-/usr/bin/java}" -Xmx1G -Xms256M -jar server.jar nogui < /dev/null > "$W/server.log" 2>&1 ) &
 SRV_PID=$!
 for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break; kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done

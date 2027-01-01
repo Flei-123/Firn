@@ -10,6 +10,7 @@ const WEAR_USES = 100
 const GRIND_MIN = 11
 const GRIND_MAX = 21
 const ORB_TICKS = 140
+const ORB_LIMIT_TICKS = 840
 const DRINK_TICKS = 50
 
 const eventsOf = (bot, ids) => ids.filter((id) => (bot.w.worldEvents || []).includes(id))
@@ -73,14 +74,19 @@ async function grindstoneXp(a, bot, out) {
   await setUp(a, 'grindstone', [[9, 'iron_pickaxe', 1, { enchantments: [['efficiency', 3]] }]])
   await a.command('gamemode survival')
   await open(a, 'grindstone')
+  // orbs of the earlier grindstone cases may still lie here
+  await a.command('kill @e[type=experience_orb]')
   bot.w.worldEvents = []
   await a.shift(inv(2, 9))
   const before = bot.w.xpTotal || 0
   await a.shift(2)
   await a.close()
-  await a.ticks(ORB_TICKS)
+  // the orbs roll about before the player picks them up, so wait for the amount and not for a time
+  const gainedNow = () => (bot.w.xpTotal || 0) - before
+  for (let waited = 0; waited < ORB_LIMIT_TICKS && gainedNow() < GRIND_MIN; waited += ORB_TICKS) await a.ticks(ORB_TICKS)
   await a.sync()
-  const gained = (bot.w.xpTotal || 0) - before
+  const gained = gainedNow()
+  if (gained < GRIND_MIN || gained > GRIND_MAX) console.error(`grindstone experience: ${gained}`)
   out.grind_experience = { inRange: gained >= GRIND_MIN && gained <= GRIND_MAX, events: eventsOf(bot, [1042]) }
 }
 

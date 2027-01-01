@@ -27,6 +27,7 @@ online-mode=false
 gamemode=creative
 force-gamemode=true
 level-type=flat
+generate-structures=false
 view-distance=4
 simulation-distance=4
 spawn-protection=0

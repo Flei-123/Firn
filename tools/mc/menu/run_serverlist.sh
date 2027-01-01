@@ -17,7 +17,7 @@ MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} bash tools/mcclient/fet
 echo "eula=true" > "$W/srv/eula.txt"
 python3 -I -c 'import sys; from PIL import Image; Image.new("RGB", (64, 64), (255, 0, 255)).save(sys.argv[1])' "$W/srv/server-icon.png"
 PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-printf '%s\n' server-ip=127.0.0.1 server-port="$PORT" online-mode=false level-type=minecraft:flat view-distance=3 \
+printf '%s\n' server-ip=127.0.0.1 server-port="$PORT" online-mode=false level-type=minecraft:flat generate-structures=false view-distance=3 \
     'motd=\u00a79BLUEBLUEBLUE \u00a7aGREENGREEN' > "$W/srv/server.properties"
 ( cd "$W/srv" && exec "${JAVA:-/usr/bin/java}" -Xmx1G -Xms256M -jar server.jar nogui < /dev/null > "$W/server.log" 2>&1 ) &
 SRV_PID=$!
