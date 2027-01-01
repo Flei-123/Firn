@@ -49,6 +49,8 @@ function tracker(client, data, state) {
       if (!e) return
       for (const m of d.metadata) meta(e, m)
     },
+    // like a real client: a new level starts without the old one's entities
+    respawn: () => { for (const e of entities.values()) e.gone = true },
     entity_status: (d) => push('status', d.entityId, d.entityStatus),
     explosion: (d) => push('explosion', 0, { blocks: d.affectedBlockOffsets.length }),
     collect: (d) => push('collect', d.collectedEntityId, d.collectorEntityId),

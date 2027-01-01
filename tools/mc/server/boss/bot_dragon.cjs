@@ -111,6 +111,10 @@ const STAGES = {
     facts.respawn.wounded = await firstDrop(bot, bars)
   },
   async restart(bot, facts, bars) {
+    // bars sent while joining are past before the scenario listens: leave and come back
+    await bot.cmd(`execute in minecraft:overworld run tp ${bot.client.username} 0 100 0`, 500)
+    // the server looks for viewers every 20 ticks: server ticks, as a loaded server falls behind the clock
+    await bot.ticks(60)
     await enterEnd(bot)
     await bot.until(() => bars.first() && alive(bot, 'ender_dragon').length, 600)
     await bot.ticks(200)
