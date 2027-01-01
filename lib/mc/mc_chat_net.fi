@@ -5,10 +5,12 @@
 //   chat_on_packet(&net, &ch, cl, id, now)   System Chat / Player Chat / Disguised Chat / Action Bar / pre-1.19 Chat -> lines; false = not a chat packet
 //   chat_send_input(&ch, cl)                 sends the input line (a leading '/' = command) and clears it; false = empty or refused
 //
-// Components are JSON strings up to 1.20.2 and network NBT from 1.20.3 (protocol 765). Player chat shows `<name> message` (the chat type
-// translation of the registry is not read), disguised chat (`/say`, plugins) shows `[name] message`.
+// Components are JSON strings up to 1.20.2 and network NBT from 1.20.3 (protocol 765). Player and disguised chat are decorated
+// by the chat type the server declares in its registry codec (mc_chat_types); translations are the jar's language file when
+// chat_net_set_language got one, else the small table of mc_chat_lang.
 
 import std.rt
+import std.io
 import std.bytes
 import mc.mc_client
 import mc.mc_schema
@@ -18,19 +20,24 @@ import mc.mc_text
 import mc.mc_text_nbt
 import mc.mc_chat
 import mc.mc_chat_lang
+import mc.mc_chat_types
 import mc.mc_play
+import mc.mc_pkt_field
 
-export { ChatNet, chat_net_new, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, field_of, component_plain, NBT_PROTOCOL }
+export { ChatNet, chat_net_new, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, field_of, component_plain, NBT_PROTOCOL }
 
 const NBT_PROTOCOL: i32 = 765
 const COLOR_ACTION: u32 = 0xFFFFFFFF
 
 struct ChatNet {
     tr: mc_text.Translations,
+    // The parsed translation table points into these bytes.
+    lang: rt.Buf,
+    types: mc_chat_types.ChatTypes,
 }
 
 fn chat_net_new() -> ChatNet {
-    var n: ChatNet = ChatNet { tr: mc_text.tr_new() }
+    var n: ChatNet = ChatNet { tr: mc_text.tr_new(), lang: rt.buf_new(), types: mc_chat_types.chat_types_new() }
     var j: rt.Buf = rt.buf_new()
     mc_chat_lang.lang_basic(&j)
     mc_text.tr_load(&n.tr, rt.buf_ptr(&j), rt.buf_len(&j))
@@ -39,7 +46,26 @@ fn chat_net_new() -> ChatNet {
 }
 
 fn chat_net_free(n: *mut ChatNet) {
-    unsafe { mc_text.tr_free(&(*n).tr) }
+    unsafe {
+        mc_text.tr_free(&(*n).tr)
+        rt.buf_free(&(*n).lang)
+    }
+}
+
+// `p`/`n` = the bytes of a language file; the table is copied.
+fn chat_net_set_language(net: *mut ChatNet, p: u64, n: usize) -> bool {
+    unsafe {
+        var next: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&next, p, n)
+        let ok: bool = mc_text.tr_load(&(*net).tr, rt.buf_ptr(&next), rt.buf_len(&next))
+        rt.buf_free(&(*net).lang)
+        (*net).lang = next
+        return ok
+    }
+}
+
+fn chat_net_load_types(net: *mut ChatNet, codec: *mut bytes.Bytes) -> bool {
+    unsafe { return mc_chat_types.chat_types_load(&(*net).types, codec) }
 }
 
 fn field_of(cl: *mut mc_client.Client, id: i32, name: str, p: *mut u64, n: *mut usize) -> bool {
@@ -100,34 +126,98 @@ fn add_component(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Cl
     return ok
 }
 
-fn add_named(net: *mut ChatNet, ch: *mut mc_chat.Chat, name: *mut rt.Buf, msg: *mut rt.Buf, open: u8, close: u8, now: u64) {
+// An optional string arrives as presence octet (0 / 1), then length and text; JSON never starts with either octet.
+fn unwrap_option(p: *mut u64, n: *mut usize) {
+    unsafe {
+        if *n == 0 || rt.ld8(*p, 0) > 1 as u8 { return }
+        if rt.ld8(*p, 0) == 0 as u8 {
+            *n = 0
+            return
+        }
+        var skip: usize = 1
+        while skip < *n && rt.ld8(*p, skip) >= 128 as u8 { skip += 1 }
+        skip += 1
+        if skip > *n { skip = *n }
+        *p = *p + skip as u64
+        *n = *n - skip
+    }
+}
+
+// A component field as JSON text, whatever the protocol sends it as. Empty when the packet has no such field.
+fn json_field(net: *mut ChatNet, cl: *mut mc_client.Client, id: i32, name: str, out: *mut rt.Buf) {
+    var p: u64 = 0
+    var n: usize = 0
+    if !field_of(cl, id, name, &p, &n) { return }
+    unwrap_option(&p, &n)
+    if n == 0 { return }
+    unsafe {
+        if (*cl).ver.protocol >= NBT_PROTOCOL {
+            mc_text_nbt.nbt_field_to_json(p, n, out)
+        } else {
+            rt.buf_push_bytes(out, p, n)
+        }
+    }
+}
+
+// Appends the decorated line; without a declared chat type the vanilla default "<name> message" is used.
+fn add_decorated(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Client, id: i32, sender: *mut rt.Buf, target: *mut rt.Buf, content: *mut rt.Buf, now: u64) {
+    var kind: i32 = 0
     var line: rt.Buf = rt.buf_new()
-    rt.buf_push(&line, open)
-    rt.buf_push_bytes(&line, rt.buf_ptr(name), rt.buf_len(name))
-    rt.buf_push(&line, close)
-    rt.buf_push(&line, 32)
-    rt.buf_push_bytes(&line, rt.buf_ptr(msg), rt.buf_len(msg))
-    mc_chat.chat_add_plain(ch, rt.buf_ptr(&line), rt.buf_len(&line), mc_chat.WHITE, now)
+    mc_pkt_field.pkt_varint(cl, id, "type", &kind)
+    unsafe {
+        if !mc_chat_types.chat_types_json(&(*net).types, kind, sender, target, content, &line) {
+            fallback_json(sender, content, &line)
+        }
+        var t: mc_text.TextDoc = mc_text.text_new()
+        if mc_text.text_from_json(&t, rt.buf_ptr(&line), rt.buf_len(&line), &(*net).tr) {
+            mc_chat.chat_add_doc(ch, &t, now)
+        } else {
+            io.print_line("mcplay: unreadable chat message")
+        }
+        mc_text.text_free(&t)
+    }
     rt.buf_free(&line)
+}
+
+fn fallback_json(sender: *mut rt.Buf, content: *mut rt.Buf, out: *mut rt.Buf) {
+    let head: str = "{\"translate\":\"chat.type.text\",\"with\":["
+    rt.buf_push_bytes(out, head.p as u64, head.n)
+    rt.buf_push_bytes(out, rt.buf_ptr(sender), rt.buf_len(sender))
+    rt.buf_push(out, ',' as u8)
+    rt.buf_push_bytes(out, rt.buf_ptr(content), rt.buf_len(content))
+    let tail: str = "]}"
+    rt.buf_push_bytes(out, tail.p as u64, tail.n)
 }
 
 fn on_player_chat(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Client, id: i32, now: u64) {
     var name: rt.Buf = rt.buf_new()
+    var target: rt.Buf = rt.buf_new()
     var msg: rt.Buf = rt.buf_new()
-    component_plain(net, cl, id, "networkName", &name)
-    plain_field(cl, id, "plainMessage", &msg)
-    add_named(net, ch, &name, &msg, 60, 62, now)
+    json_field(net, cl, id, "networkName", &name)
+    json_field(net, cl, id, "networkTargetName", &target)
+    json_field(net, cl, id, "unsignedChatContent", &msg)
+    if rt.buf_len(&msg) == 0 {
+        var plain: rt.Buf = rt.buf_new()
+        plain_field(cl, id, "plainMessage", &plain)
+        mc_text_nbt.json_string(&msg, rt.buf_ptr(&plain), rt.buf_len(&plain))
+        rt.buf_free(&plain)
+    }
+    add_decorated(net, ch, cl, id, &name, &target, &msg, now)
     rt.buf_free(&name)
+    rt.buf_free(&target)
     rt.buf_free(&msg)
 }
 
 fn on_disguised_chat(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Client, id: i32, now: u64) {
     var name: rt.Buf = rt.buf_new()
+    var target: rt.Buf = rt.buf_new()
     var msg: rt.Buf = rt.buf_new()
-    component_plain(net, cl, id, "name", &name)
-    component_plain(net, cl, id, "message", &msg)
-    add_named(net, ch, &name, &msg, 91, 93, now)
+    json_field(net, cl, id, "name", &name)
+    json_field(net, cl, id, "target", &target)
+    json_field(net, cl, id, "message", &msg)
+    add_decorated(net, ch, cl, id, &name, &target, &msg, now)
     rt.buf_free(&name)
+    rt.buf_free(&target)
     rt.buf_free(&msg)
 }
 
