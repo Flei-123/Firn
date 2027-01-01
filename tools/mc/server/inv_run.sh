@@ -49,7 +49,7 @@ VPID=$!
 $FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
 for i in $(seq 1 120); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
-"$W/mcsrv" --port "$FPORT" --mode 1 --ticks 1000000 > "$W/f.out" 2>&1 &
+"$W/mcsrv" --port "$FPORT" --mode 1 --ticks 1000000 --jar "$JARS/server-1.20.1.jar" > "$W/f.out" 2>&1 &
 FPID=$!
 sleep 2
 node "$TOOLS/bot_inv.cjs" 127.0.0.1 "$VPORT" InvVan "$W/vanilla.json" 2>"$W/vbot.err" &

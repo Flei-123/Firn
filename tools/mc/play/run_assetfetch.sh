@@ -30,7 +30,8 @@ cmp "$D/mirror/client.jar" "$D/home/versions/1.20.1/1.20.1.jar" || fail "client 
 run "$D/home" >"$D/out" || fail "second fetch"
 if grep -q 'GET /client.jar\|GET /objects/' "$D/http.log"; then fail "files that are already right were fetched again"; fi
 
-victim=$(find "$D/mirror/objects" -type f | head -1)
+# one of the files the client fetches: the mirror also holds music it leaves alone
+victim=$D/mirror/objects/$(cd "$D/home/assets/objects" && find . -type f | head -1)
 echo tampered >"$victim"
 if run "$D/bad" >"$D/out"; then fail "a changed object was accepted"; fi
 grep -q '^FAIL fetch' "$D/out" || fail "negative control ended without the FAIL line"
