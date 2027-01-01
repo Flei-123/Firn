@@ -32,15 +32,17 @@ from water and rain (`mob_environment`). Fireballs: `../proj/proj_fireball.fi`. 
 
 `piglin/`: barter and gold (own README); `zombify.fi`: piglins and hoglins outside the nether; `SP_WALKS_ON_LAVA`: the strider.
 
-Water: `SP_AQUATIC` swims (`mob_travel`), drowns in air (`mob_environment`) and is steered by `ai/goal/swim.fi`;
-`species/water_animal.fi` is the base of fish and squids. Gate: `tools/mc/server/mob_group_run.sh bot_mobwater.cjs`.
+Water: `SP_AQUATIC` (or the `swims` hook) swims (`mob_travel`), `SP_GILLS` suffocates in air (`mob_environment`, `air_max` and
+`dry_damage` per species); `ai/goal/swim.fi` roams, `ai/goal/aquatic.fi` chases, surfaces and rises, `ai/goal/beam.fi` is the
+guardian's ranged beam. `species/water_animal.fi` is the base of fish, squids and the dolphin. Gates:
+`tools/mc/server/mob_group_run.sh bot_mobwater.cjs` and `bot_mobsea.cjs`.
 
 ## Which vanilla 1.20.1 mobs exist
 
 | group | simulated | missing |
 |---|---|---|
-| farm and tame animals | pig, cow, mooshroom, sheep, chicken, cat, wolf, ocelot, rabbit, fox | horse, donkey, mule, skeleton/zombie horse, camel, llama, trader llama, bee, parrot, panda, polar bear, goat, turtle, axolotl, frog, tadpole, sniffer |
-| water and air | squid, glow squid, cod, salmon, pufferfish, tropical fish | dolphin, guardian, elder guardian, bat, allay, phantom |
+| farm and tame animals | pig, cow, mooshroom, sheep, chicken, cat, wolf, ocelot, rabbit, fox, turtle, axolotl | horse, donkey, mule, skeleton/zombie horse, camel, llama, trader llama, bee, parrot, panda, polar bear, goat, frog, tadpole, sniffer |
+| water and air | squid, glow squid, cod, salmon, pufferfish, tropical fish, dolphin, guardian, elder guardian | bat, allay, phantom |
 | overworld monsters | zombie, husk, drowned, zombie villager, skeleton, stray, creeper, spider, cave spider, slime, silverfish, enderman, witch | warden, vex |
 | nether and end | magma cube, wither skeleton, zombified piglin, endermite, blaze, ghast, piglin, piglin brute, hoglin, zoglin, strider | shulker, wither, ender dragon |
 | villagers and raids | villager (professions and trading, see villager/), wandering trader, iron golem, snow golem | pillager, vindicator, evoker, illusioner, ravager, zombie horse riders |
