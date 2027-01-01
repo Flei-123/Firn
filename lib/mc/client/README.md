@@ -12,7 +12,7 @@ Everything `demos/mcplay/main.fi` needs between "connected" and "session ended".
 | Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `cl_shot` |
 | Windows and input | `cl_window` (events, keys), `cl_chat`, `cl_inv_view`, `cl_cont_view`, `cl_trade`, `cl_creative`, `cl_ui_input`, `cl_screen` |
 | Sound | `cl_audio_setup`, `cl_audio` |
-| Screens | `cl_beacon` (beacon window buttons), `cl_sign` + `cl_sign_store` (sign editor) |
+| Screens | `cl_beacon` (beacon window buttons), `cl_sign` (sign editor) |
 | Movement features | `cl_dimension` (world change, Nether/End sky), `cl_riding` (vehicles, `lib/mc/ride`), `cl_elytra` (gliding, `lib/mc/motion`), `cl_push` (knockback, explosions) |
 | Game rules on screen | `cl_border` (world border, `lib/mc/border`), `cl_abilities` (flying, spectator, camera), `cl_cooldown` (item cooldown), `cl_view_fx` (bobbing, hurt tilt, field of view, `lib/mc/view`), `cl_overlays` (pumpkin, spyglass, portal) |
 | First person hand | `hand/` (geometry in `lib/mc/hand`) |

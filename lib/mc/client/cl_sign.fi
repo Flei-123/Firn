@@ -11,7 +11,7 @@ import mc.client.cl_env
 import mc.client.cl_feature
 import mc.client.cl_screen
 import mc.client.signs.board
-import mc.client.cl_sign_store
+import mc.client.signs.sign_text
 import mc.mc_chat
 import mc.mc_client
 import mc.mc_hud
@@ -26,7 +26,6 @@ export { Sign, sign_new, sign_free, install }
 
 const WHITE: u32 = 0xFFFFFFFF
 const BLACK_TEXT: u32 = 0xFF000000
-const ANON_NBT_PROTOCOL: i32 = 764
 const SC_BACKSPACE: u32 = 14
 const SC_HOME: u32 = 102
 const SC_UP: u32 = 103
@@ -45,24 +44,24 @@ struct Sign {
     // Unknown signs that were not typed into are not sent: that would wipe a text the client never saw.
     known: bool,
     typed: bool,
-    store: cl_sign_store.SignStore,
+    text: sign_text.Side, // scratch for reading the store
     board: board.Board,
 }
 
 fn sign_new() -> Sign {
     return Sign { pos: 0 as u64, front: true, line: 0, lines: [rt.buf_new(); 4], field: mc_chat.chat_new(), known: false, typed: false,
-        store: cl_sign_store.sstore_new(), board: board.board_new() }
+        text: sign_text.side_new(), board: board.board_new() }
 }
 
 fn sign_free(s: *mut Sign) {
     var i: usize = 0
-    while i < cl_sign_store.SIGN_LINES {
+    while i < sign_text.SIGN_LINES {
         unsafe { rt.buf_free(&(*s).lines[i]) }
         i += 1
     }
     unsafe {
         mc_chat.chat_free(&(*s).field)
-        cl_sign_store.sstore_free(&(*s).store)
+        sign_text.side_free(&(*s).text)
         board.board_free(&(*s).board)
     }
 }
@@ -86,7 +85,25 @@ fn edit_line(c: *mut cl_ctx.Ctx, line: usize) {
 
 fn move_line(c: *mut cl_ctx.Ctx, by: usize) {
     keep_line(c)
-    unsafe { edit_line(c, ((*c).sign.line + by) % cl_sign_store.SIGN_LINES) }
+    unsafe { edit_line(c, ((*c).sign.line + by) % sign_text.SIGN_LINES) }
+}
+
+// Prefills the editor from the block entity data the client has.
+fn load_lines(c: *mut cl_ctx.Ctx, pos: u64, front: bool) {
+    unsafe {
+        let s: *mut Sign = &(*c).sign
+        let v: i64 = pos as i64
+        let x: i32 = (v >> 38) as i32
+        let y: i32 = ((v << 52) >> 52) as i32
+        let z: i32 = ((v << 26) >> 38) as i32
+        (*s).known = sign_text.side_read(&(*c).st.be_store, x, y, z, front, &(*s).text)
+        var i: usize = 0
+        while i < sign_text.SIGN_LINES {
+            rt.buf_clear(&(*s).lines[i])
+            rt.buf_push_bytes(&(*s).lines[i], rt.buf_ptr(&(*s).text.lines[i]), rt.buf_len(&(*s).text.lines[i]))
+            i += 1
+        }
+    }
 }
 
 fn open_editor(c: *mut cl_ctx.Ctx, pos: u64, front: bool) {
@@ -96,13 +113,7 @@ fn open_editor(c: *mut cl_ctx.Ctx, pos: u64, front: bool) {
         (*s).front = front
         board.board_load(c, &(*s).board, pos)
         (*s).typed = false
-        (*s).known = cl_sign_store.sstore_known(&(*s).store, pos)
-        var i: usize = 0
-        while i < cl_sign_store.SIGN_LINES {
-            rt.buf_clear(&(*s).lines[i])
-            cl_sign_store.sstore_line(&(*s).store, pos, front, i, &(*s).lines[i])
-            i += 1
-        }
+        load_lines(c, pos, front)
         edit_line(c, 0)
         cl_screen.screen_open(c, cl_screen.SCR_SIGN)
         cl_env.say(f"mcplay: sign editor open known={(*s).known}\n")
@@ -120,12 +131,6 @@ fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
     unsafe {
         let cl: *mut mc_client.Client = &(*c).cl
         var pos: u64 = 0 as u64
-        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_TILE_ENTITY_DATA) {
-            var nbt: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
-            if !read_pos(c, id, &pos) || !mc_pkt_field.pkt_view(cl, id, "nbtData", &nbt) { return }
-            cl_sign_store.sstore_put(&(*c).sign.store, pos, &nbt, (*cl).ver.protocol >= ANON_NBT_PROTOCOL)
-            return
-        }
         if !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_OPEN_SIGN_ENTITY) { return }
         var front: i32 = 1
         if !read_pos(c, id, &pos) { return }
@@ -143,7 +148,7 @@ fn send_update(c: *mut cl_ctx.Ctx) {
         bytes.put_i64(&b, (*s).pos as i64)
         bytes.put_bool(&b, (*s).front)
         var i: usize = 0
-        while i < cl_sign_store.SIGN_LINES {
+        while i < sign_text.SIGN_LINES {
             bytes.put_string(&b, rt.buf_ptr(&(*s).lines[i]), rt.buf_len(&(*s).lines[i]))
             i += 1
         }
@@ -174,7 +179,7 @@ fn edit_keys(c: *mut cl_ctx.Ctx) {
         if raw.key_pressed(&(*c).rw, SC_RIGHT) { mc_chat.chat_input_right(f) }
         if raw.key_pressed(&(*c).rw, SC_HOME) { mc_chat.chat_input_home(f) }
         if raw.key_pressed(&(*c).rw, SC_END) { mc_chat.chat_input_end(f) }
-        if raw.key_pressed(&(*c).rw, SC_UP) { move_line(c, cl_sign_store.SIGN_LINES - 1) }
+        if raw.key_pressed(&(*c).rw, SC_UP) { move_line(c, sign_text.SIGN_LINES - 1) }
         if raw.key_pressed(&(*c).rw, SC_DOWN) || raw.key_pressed(&(*c).rw, raw.KEY_ENTER) { move_line(c, 1) }
     }
 }
@@ -189,7 +194,7 @@ fn draw_lines(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, cx: i32, s: i32) {
     var i: usize = 0
     unsafe {
         let g: *mut Sign = &(*c).sign
-        while i < cl_sign_store.SIGN_LINES {
+        while i < sign_text.SIGN_LINES {
             var p: u64 = rt.buf_ptr(&(*g).lines[i])
             var n: usize = rt.buf_len(&(*g).lines[i])
             if i == (*g).line {

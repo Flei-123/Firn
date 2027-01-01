@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/store.fi -- the block entity data of the loaded world, keyed by block position. Filled from chunk
+// packets and Block Entity Data, dropped with the column. Everything that needs such data reads it here.
+
+import std.rt
+import std.map
+import std.bytes
+import mc.mc_nbt
+import mc.mc_chunk
+
+export {
+    Store, Entry, store_new, store_free, store_clear, store_drop_column, store_load_chunk, store_put, store_has, store_doc,
+    store_rev, store_len,
+}
+
+struct Entry {
+    kind: i32, // block entity type of the registry, -1 = not told
+    tag: u64, // heap copy of the NBT as sent, type octet first (0 = no data)
+    len: usize,
+}
+
+struct Store {
+    map: map.Map[u64, Entry],
+    anon: bool, // 1.20.2+ sends nameless root tags
+    rev: u64, // grows with every change, so that drawers can keep what they built
+}
+
+fn store_new() -> Store { return Store { map: map.map_new[u64, Entry](), anon: false, rev: 0 as u64 } }
+
+// Same layout as the protocol's packed position: x 26 bits, z 26 bits, y 12 bits.
+fn key_of(x: i32, y: i32, z: i32) -> u64 {
+    return (((x as i64) as u64) & 0x3FFFFFF) << 38 | (((z as i64) as u64) & 0x3FFFFFF) << 12 | (((y as i64) as u64) & 0xFFF)
+}
+
+fn column_of(x: i32, z: i32) -> u64 {
+    return (((x as i64) as u64) & 0x3FFFFFF) << 38 | (((z as i64) as u64) & 0x3FFFFFF) << 12
+}
+
+// Key bits above y with the low 4 bits of x and z cut off.
+const COLUMN_MASK: u64 = 0xFFFFFC3FFFFF0000
+
+fn release(e: Entry) {
+    if e.tag != 0 { rt.heap_free(e.tag, e.len) }
+}
+
+fn drop_key(s: *mut Store, k: u64) {
+    unsafe {
+        release(map.map_get[u64, Entry](&(*s).map, k))
+        let _ = map.map_delete[u64, Entry](&(*s).map, k)
+    }
+}
+
+fn store_clear(s: *mut Store) {
+    unsafe {
+        var i: usize = 0
+        while i < map.map_cap[u64, Entry](&(*s).map) {
+            if map.map_slot_used[u64, Entry](&(*s).map, i) {
+                release(map.map_slot_value[u64, Entry](&(*s).map, i))
+            }
+            i += 1
+        }
+        map.map_clear[u64, Entry](&(*s).map)
+        (*s).rev = (*s).rev + 1 as u64
+    }
+}
+
+fn store_free(s: *mut Store) {
+    store_clear(s)
+    unsafe { map.map_free[u64, Entry](&(*s).map) }
+}
+
+// Forgets the column (chunk coordinates).
+fn store_drop_column(s: *mut Store, cx: i32, cz: i32) {
+    let want: u64 = column_of(cx * 16, cz * 16) & COLUMN_MASK
+    unsafe {
+        var i: usize = 0
+        while i < map.map_cap[u64, Entry](&(*s).map) {
+            if map.map_slot_used[u64, Entry](&(*s).map, i) {
+                let k: u64 = map.map_slot_key[u64, Entry](&(*s).map, i)
+                if (k & COLUMN_MASK) == want {
+                    // deleting leaves a tombstone, the other slots do not move
+                    drop_key(s, k)
+                    (*s).rev = (*s).rev + 1 as u64
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn store_put(s: *mut Store, x: i32, y: i32, z: i32, kind: i32, tag: u64, n: usize) {
+    let k: u64 = key_of(x, y, z)
+    unsafe {
+        if map.map_has[u64, Entry](&(*s).map, k) { drop_key(s, k) }
+        var e: Entry = Entry { kind: kind, tag: 0, len: 0 }
+        if n > 0 {
+            e.tag = rt.heap_alloc(n)
+            if e.tag != 0 {
+                rt.mem_copy(e.tag, tag, n)
+                e.len = n
+            }
+        }
+        map.map_set[u64, Entry](&(*s).map, k, e)
+        (*s).rev = (*s).rev + 1 as u64
+    }
+}
+
+// The block entities of a 1.18+ chunk packet: `body` is the packet body the chunk was decoded from.
+fn store_load_chunk(s: *mut Store, body: *mut bytes.Bytes, ch: *mut mc_chunk.Chunk) {
+    unsafe {
+        store_drop_column(s, (*ch).x, (*ch).z)
+        if (*ch).be_at == 0 { return }
+        let base: u64 = bytes.bytes_ptr(body)
+        var b: bytes.Bytes = bytes.Bytes { data: base, cap: bytes.bytes_len(body), len: bytes.bytes_len(body), pos: (*ch).be_at, bad: false }
+        var i: i32 = 0
+        while i < (*ch).nbe {
+            var r: mc_chunk.BlockEntityRef = mc_chunk.BlockEntityRef { x: 0, y: 0, z: 0, kind: 0, nbt_at: 0, nbt_len: 0 }
+            let ok: bool = mc_chunk.next_block_entity(&b, (*s).anon, &r) catch false
+            if !ok { return }
+            store_put(s, (*ch).x * 16 + r.x, r.y, (*ch).z * 16 + r.z, r.kind, base + r.nbt_at as u64, r.nbt_len)
+            i = i + 1
+        }
+    }
+}
+
+fn store_has(s: *mut Store, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return map.map_has[u64, Entry](&(*s).map, key_of(x, y, z)) }
+}
+
+// Parses the data of the block entity at x y z into `d`; false when there is none.
+fn store_doc(s: *mut Store, x: i32, y: i32, z: i32, d: *mut mc_nbt.Doc) -> bool {
+    let k: u64 = key_of(x, y, z)
+    unsafe {
+        if !map.map_has[u64, Entry](&(*s).map, k) { return false }
+        let e: Entry = map.map_get[u64, Entry](&(*s).map, k)
+        if e.len < 2 { return false }
+        var b: bytes.Bytes = bytes.Bytes { data: e.tag, cap: e.len, len: e.len, pos: 0, bad: false }
+        return mc_nbt.doc_parse(d, &b, (*s).anon, false) catch false
+    }
+}
+
+fn store_rev(s: *mut Store) -> u64 { unsafe { return (*s).rev } }
+
+fn store_len(s: *mut Store) -> usize { unsafe { return map.map_len[u64, Entry](&(*s).map) } }
