@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/sysprefs_live/main.fi -- r319: a real window that follows the system's settings while it runs.
+// It prints one line at the start and one whenever what the toolkit painted with changed:
+//     SYSPREFS accent=<hex> base=<hex> motion=<ms> still=<0|1> text=<permille> flat=<0|1>
+// Driven by tools/fui/sysprefs_live.sh (gsettings on X11, the registry under Wine).
+import std.rt
+import font.metrics
+import fui.theme
+import fui.painter
+import fui.render
+import fui.scene
+import fui.flex
+import fui.anim
+import fui.glasspane
+import window.window
+import plat.fuiwirt
+import plat.fuiwin
+import plat.sysfont
+
+const RUN_STEPS: usize = 1200
+const STEP_MS: i64 = 100
+
+fn say(s: str) {
+    unsafe { rt.write_everything(1, s.p as u64, s.n) }
+}
+
+fn put_number(b: *mut rt.Buf, v: u64, radix: u64) {
+    var digits: [u8; 24] = [0; 24]
+    var n: usize = 0
+    var rest: u64 = v
+    while n == 0 || rest > 0 {
+        let d: u8 = (rest % radix) as u8
+        if d < 10 as u8 {
+            digits[n] = 48 as u8 + d
+        } else {
+            digits[n] = 87 as u8 + d
+        }
+        rest = rest / radix
+        n = n + 1
+    }
+    while n > 0 {
+        n = n - 1
+        rt.buf_push(b, digits[n])
+    }
+}
+
+fn field(b: *mut rt.Buf, name: str, v: u64, radix: u64) {
+    unsafe { rt.buf_push_bytes(b, name.p as u64, name.n) }
+    put_number(b, v, radix)
+}
+
+fn describe(b: *mut rt.Buf, m: *mut theme.Theme, tr: *mut anim.TransReg) {
+    rt.buf_clear(b)
+    unsafe {
+        field(b, "SYSPREFS accent=", ((*theme.theme_colors(m)).accent & 16777215 as u32) as u64, 16)
+        field(b, " base=", ((*theme.theme_colors(m)).base & 16777215 as u32) as u64, 16)
+        field(b, " motion=", (*theme.theme_shape(m)).motion as u64, 10)
+    }
+    field(b, " still=", if anim.transreg_reduced(tr) { 1 } else { 0 }, 10)
+    field(b, " text=", theme.theme_text_scale(m) as u64, 10)
+    field(b, " flat=", if glasspane.reduced() { 1 } else { 0 }, 10)
+    rt.buf_push(b, 10 as u8)
+}
+
+fn paint_nothing(ud: u64, fx: *mut fuiwin.Window) {}
+
+fn act_nothing(ud: u64, fx: *mut fuiwin.Window, node: usize) {}
+
+fn same_text(a: *mut rt.Buf, b: *mut rt.Buf) -> bool {
+    if rt.buf_len(a) != rt.buf_len(b) {
+        return false
+    }
+    var i: usize = 0
+    while i < rt.buf_len(a) {
+        if rt.ld8(rt.buf_ptr(a), i) != rt.ld8(rt.buf_ptr(b), i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn main() -> i32 {
+    unsafe {
+        let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+        if !sysfont.sysfont_load(fs) {
+            say("sysprefs: no font\n")
+            return 9
+        }
+        var fx: fuiwin.Window = fuiwin.window_new()
+        fuiwin.window_set_font(&fx, fs as u64)
+        fuiwin.window_set_gpu(&fx, false)
+        fuiwin.window_follow_text_scale(&fx, true)
+        var m: theme.Theme = theme.theme_new(false)
+        var sc: scene.Scene = scene.scene_new()
+        var c: render.Ctx = render.ctx_new(&m, fuiwin.window_painter(&fx))
+        var w: fuiwirt.Host = fuiwirt.host_new(&sc, &c)
+        var tr: anim.TransReg = anim.transreg_new()
+        anim.transreg_set_fluent(&tr)
+        fuiwirt.host_set_transitions(&w, &tr)
+        let root: usize = scene.scene_box(&sc, scene.SCENE_NONE, 0 as u32, flex.FLEX_COLUMN, flex.JUSTIFY_CENTER, flex.AL_CENTER)
+        fuiwirt.host_bind(&w)
+        let t: str = "sysprefs"
+        if !fuiwin.window_open(&fx, &w, &m, 0, 240, 160, t.p as u64, t.n) {
+            say("sysprefs: no window\n")
+            return 1
+        }
+        fuiwin.window_system_look(&fx, &w, &m)
+        let f: *mut window.Window = fuiwin.window_window(&fx)
+        var now: rt.Buf = rt.buf_new()
+        var said: rt.Buf = rt.buf_new()
+        var step: usize = 0
+        while step < RUN_STEPS && fuiwin.window_step(&fx, &w, &m, paint_nothing, act_nothing, 0) {
+            describe(&now, &m, &tr)
+            if !same_text(&now, &said) {
+                rt.write_everything(1, rt.buf_ptr(&now), rt.buf_len(&now))
+                rt.buf_clear(&said)
+                rt.buf_push_bytes(&said, rt.buf_ptr(&now), rt.buf_len(&now))
+            }
+            let woke: bool = window.wait_event(f, STEP_MS)
+            step = step + 1
+        }
+        fuiwin.window_close(&fx)
+        return 0
+    }
+}

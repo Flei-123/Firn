@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/android/prefsinfo.fi -- the Android settings behind sysprefs.SysPref that only Java can tell:
+// dark mode, animations off, high contrast text,
+// the system accent. Read over JNI like hostinfo.fi.
+import std.rt
+import android.jnicall
+import android.hostinfo
+
+export { read_prefs }
+
+const S_RESOLVER: str = "getContentResolver\0"
+const S_RESOLVER_SIG: str = "()Landroid/content/ContentResolver;\0"
+const S_GLOBAL: str = "android/provider/Settings$Global\0"
+const S_SECURE: str = "android/provider/Settings$Secure\0"
+const S_GET_STRING: str = "getString\0"
+const S_GET_STRING_SIG: str = "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;\0"
+const S_ANIMATOR: str = "animator_duration_scale\0"
+const S_HIGH_CONTRAST: str = "high_text_contrast_enabled\0"
+const S_GET_RES: str = "getResources\0"
+const S_GET_RES_SIG: str = "()Landroid/content/res/Resources;\0"
+const S_IDENTIFIER: str = "getIdentifier\0"
+const S_IDENTIFIER_SIG: str = "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I\0"
+const S_GET_CFG: str = "getConfiguration\0"
+const S_GET_CFG_SIG: str = "()Landroid/content/res/Configuration;\0"
+const S_UI_MODE: str = "uiMode\0"
+const S_INT: str = "I\0"
+// Configuration.UI_MODE_NIGHT_MASK / _NO / _YES
+const NIGHT_MASK: i32 = 48
+const NIGHT_NO: i32 = 16
+const NIGHT_YES: i32 = 32
+const S_GET_COLOR: str = "getColor\0"
+const S_GET_COLOR_SIG: str = "(ILandroid/content/res/Resources$Theme;)I\0"
+// Material You, API 31+; older systems have no such resource
+const S_ACCENT: str = "system_accent1_600\0"
+const S_COLOR_TYPE: str = "color\0"
+const S_ANDROID: str = "android\0"
+const SDK_MATERIAL_YOU: i32 = 31
+const VALUE_CAP: usize = 16
+
+struct Setting {
+    n: usize, // 0 = the key is not there or may not be read
+    text: [u8; 16],
+}
+
+// Writes what the system answers; the fields of anything unanswered stay as they are.
+fn read_prefs(dark: *mut bool, dark_known: *mut bool, reduce_motion: *mut bool, motion_known: *mut bool, contrast: *mut bool, contrast_known: *mut bool,
+    accent: *mut u32, accent_known: *mut bool) {
+    unsafe {
+        var env: u64 = 0
+        var act: u64 = 0
+        if !hostinfo.hostinfo_session(&env, &act) {
+            return
+        }
+        read_night(env, act, dark, dark_known)
+        let resolver: u64 = hostinfo.hostinfo_call_obj(env, act, S_RESOLVER, S_RESOLVER_SIG, 0)
+        if resolver != 0 {
+            var scale: Setting = setting(env, resolver, S_GLOBAL, S_ANIMATOR)
+            // absent = never changed = animations on
+            *motion_known = true
+            *reduce_motion = is_zero(&scale)
+            var hc: Setting = setting(env, resolver, S_SECURE, S_HIGH_CONTRAST)
+            if hc.n > 0 {
+                *contrast_known = true
+                *contrast = hc.text[0] == 49 as u8
+            }
+            jnicall.j_del(env, resolver)
+        }
+        if hostinfo.hostinfo_sdk() >= SDK_MATERIAL_YOU {
+            read_accent(env, act, accent, accent_known)
+        }
+    }
+}
+
+// Java's Configuration, not AConfiguration: the NDK copy did not follow a night mode change of a running app.
+fn read_night(env: u64, act: u64, dark: *mut bool, dark_known: *mut bool) {
+    let res: u64 = hostinfo.hostinfo_call_obj(env, act, S_GET_RES, S_GET_RES_SIG, 0)
+    let cfg: u64 = hostinfo.hostinfo_call_obj(env, res, S_GET_CFG, S_GET_CFG_SIG, 0)
+    if cfg != 0 {
+        let cls: u64 = jnicall.j_obj_class(env, cfg)
+        let field: u64 = jnicall.j_field(env, cls, S_UI_MODE.p as u64, S_INT.p as u64)
+        if field != 0 {
+            let night: i32 = jnicall.j_get_int_field(env, cfg, field) & NIGHT_MASK
+            unsafe {
+                if night == NIGHT_NO || night == NIGHT_YES {
+                    *dark = night == NIGHT_YES
+                    *dark_known = true
+                }
+            }
+        }
+        jnicall.j_del(env, cls)
+    }
+    jnicall.j_del(env, cfg)
+    jnicall.j_del(env, res)
+}
+
+fn is_zero(s: *mut Setting) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*s).n {
+            if (*s).text[i] != 48 as u8 && (*s).text[i] != 46 as u8 {
+                return false
+            }
+            i = i + 1
+        }
+        return (*s).n > 0
+    }
+}
+
+// Settings.Global / Settings.Secure getString(resolver, key).
+fn setting(env: u64, resolver: u64, table: str, key: str) -> Setting {
+    var out: Setting = Setting { n: 0, text: [0; 16] }
+    let cls: u64 = jnicall.j_class(env, table.p as u64)
+    if cls == 0 {
+        return out
+    }
+    let m: u64 = jnicall.j_smethod(env, cls, S_GET_STRING.p as u64, S_GET_STRING_SIG.p as u64)
+    let name: u64 = jnicall.j_str(env, key.p as u64)
+    if m != 0 && name != 0 {
+        var args: [u64; 2] = [resolver, name]
+        let value: u64 = jnicall.j_sobj(env, cls, m, (&args[0]) as u64)
+        copy_text(env, value, &out)
+        jnicall.j_del(env, value)
+    }
+    jnicall.j_del(env, name)
+    jnicall.j_del(env, cls)
+    return out
+}
+
+fn copy_text(env: u64, value: u64, out: *mut Setting) {
+    let chars: u64 = jnicall.j_utf_chars(env, value)
+    if chars == 0 {
+        return
+    }
+    unsafe {
+        var i: usize = 0
+        while i < VALUE_CAP && rt.ld8(chars, i) != 0 as u8 {
+            (*out).text[i] = rt.ld8(chars, i)
+            i = i + 1
+        }
+        (*out).n = i
+    }
+    jnicall.j_utf_release(env, value, chars)
+}
+
+fn read_accent(env: u64, act: u64, accent: *mut u32, accent_known: *mut bool) {
+    let res: u64 = hostinfo.hostinfo_call_obj(env, act, S_GET_RES, S_GET_RES_SIG, 0)
+    if res == 0 {
+        return
+    }
+    let cls: u64 = jnicall.j_obj_class(env, res)
+    let find: u64 = jnicall.j_method(env, cls, S_IDENTIFIER.p as u64, S_IDENTIFIER_SIG.p as u64)
+    let color: u64 = jnicall.j_method(env, cls, S_GET_COLOR.p as u64, S_GET_COLOR_SIG.p as u64)
+    let name: u64 = jnicall.j_str(env, S_ACCENT.p as u64)
+    let kind: u64 = jnicall.j_str(env, S_COLOR_TYPE.p as u64)
+    let pack: u64 = jnicall.j_str(env, S_ANDROID.p as u64)
+    unsafe {
+        var args: [u64; 3] = [name, kind, pack]
+        let id: i32 = jnicall.j_int(env, res, find, (&args[0]) as u64)
+        if id != 0 {
+            var get: [u64; 2] = [(id as u32) as u64, 0]
+            let argb: i32 = jnicall.j_int(env, res, color, (&get[0]) as u64)
+            if jnicall.j_ok(env) {
+                // ARGB with alpha 255 is a negative jint: widen before masking, a direct cast panics
+                *accent = ((argb as i64) & 16777215) as u32
+                *accent_known = true
+            }
+        }
+    }
+    jnicall.j_del(env, pack)
+    jnicall.j_del(env, kind)
+    jnicall.j_del(env, name)
+    jnicall.j_del(env, cls)
+    jnicall.j_del(env, res)
+}

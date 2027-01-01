@@ -55,10 +55,9 @@
 //    The capture comes during acceptance with `xwd` FROM THE SERVER --
 //    the stronger measurement: a program that claims to have painted
 //    is caught there and not here.
-// U5 EV_THEME arrives when a change is noticed as a wait expires
-//    (looked at most once per second). Whoever
-//    waits forever never gets it; for that there is `window.theme_reload`.
-//    Immediately would only work through the XDG portal on D-Bus.
+// U5 EV_THEME arrives at most a second after a change: every wait is cut into
+//    one second slices (r319). Immediately would only work through the XDG
+//    portal on D-Bus.
 // ======================================= WHAT FIRN ADDED (23.09.2026)
 //
 // F1 THE KEYBOARD FROM THE SERVER. GetKeyboardMapping and
@@ -111,6 +110,8 @@ import window.window
 import window.pointers
 import window.hostmetrics
 import window.x11_proc
+import window.sysprefs
+import window.x11_prefs
 import desktop.notify
 // THE MESSAGE "AN INPUT HAS ARRIVED" -- to whom, the host says.
 //
@@ -142,7 +143,7 @@ export {
     r_width, r_height, r_dpi, r_maximise,
     r_image, r_rgba_native, r_image_rgba, r_fill, r_font, r_text, r_present, r_present_rect, r_dirty_hint, r_ppm,
     r_wait, r_pending, r_next, r_dark, r_dark_known, r_poison,
-    r_transp_reduced, r_transp_known, r_transp_spi, r_contrast, r_contrast_known, r_insets, r_text_scale,
+    r_prefs, r_insets,
     r_input_pending,
     r_titlebar_dark, r_titlebar_colour,
     // ROUND C-049 -- the window frame of its own. Under X11 it does
@@ -209,11 +210,9 @@ struct Platte {
     dpi: usize,
     // hell/dark (L5)
     dark: bool,
-    tr_reduced: bool,
-    tr_known: bool,
-    // W40-a: GNOME high contrast (FUI_CONTRAST=0|1 first, then gsettings a11y.interface high-contrast)
-    ct_on: bool,
-    ct_known: bool,
+    // the desktop's settings and the change time of their store (x11_prefs)
+    prefs: sysprefs.SysPref,
+    prefs_stamp: i64,
     dark_known: bool,
     dark_us: u64,
     // an injected event (EV_THEME); 0 = none
@@ -372,7 +371,7 @@ fn surface_new() -> Platte {
         drop: rt.buf_new(), drop_n: 0,
         shm_state: 0 as u32, shm_op: 0 as u32, shm_seg: 0 as u32, shm_id: 0, shm_ptr: 0 as u64, shm_cap: 0,
         shm_fence: 0 as u32, popup: false,
-        a_protocols: 0, a_delete: 0, dpi: 96, dark: false, tr_reduced: false, tr_known: false, ct_on: false, ct_known: false,
+        a_protocols: 0, a_delete: 0, dpi: 96, dark: false, prefs: sysprefs.syspref_new(), prefs_stamp: 0,
         dark_known: false, dark_us: 0, inj: 0, gift: 0, fail: 0,
         spos: 0, ein_n: 0, ein_hook: in_nothing, ein_ud: 0,
         km: keymap_new(), full: false, xi_op: 0 as u32, rr_op: 0 as u32, rr_hz: 0, xi_sel: false,
@@ -1954,10 +1953,8 @@ fn r_open(x: *mut Platte, disp: usize) -> bool {
         (*x).dpi = dpi_bestimmen(x, s_px, s_mm)
         // L5: light or dark.
         read_theme(x)
-        // r264: reduced transparency (asked once: it spawns gsettings)
-        read_transparency(x)
-        // W40-a: high contrast (the same: asked once, spawns gsettings)
-        read_contrast(x)
+        // r319: asked once here (it spawns gsettings), again only when the settings store changed
+        prefs_reload(x)
         return true
     }
 }
@@ -2276,86 +2273,6 @@ fn hat_dark(p: u64, n: usize) -> bool {
     return false
 }
 
-// r264 -- does the desktop ask for no transparency? FUI_TRANSPARENCY=0|1 first (manual switch, tests), then
-// `gsettings get org.gnome.desktop.interface enable-transparency` (true/false). No answer = not known.
-fn read_transparency(x: *mut Platte) {
-    unsafe {
-        (*x).tr_known = false
-        (*x).tr_reduced = false
-        var b: rt.Buf = rt.buf_new()
-        var e1: [u8; 16] = "FUI_TRANSPARENCY"
-        if env_get((&e1[0]) as u64, 16, &b) && rt.buf_len(&b) > 0 {
-            let c: u8 = rt.ld8(rt.buf_ptr(&b), 0)
-            if c == 48 as u8 || c == 49 as u8 {
-                (*x).tr_reduced = c == 48 as u8
-                (*x).tr_known = true
-            }
-            rt.buf_free(&b)
-            return
-        }
-        rt.buf_free(&b)
-        var cmd: process.Command = process.command("gsettings")
-        process.add_arg(&cmd, "get")
-        process.add_arg(&cmd, "org.gnome.desktop.interface")
-        process.add_arg(&cmd, "enable-transparency")
-        var out: rt.Buf = rt.buf_new()
-        var err: rt.Buf = rt.buf_new()
-        let code: i32 = process.run_capture(&cmd, &out, &err, 400) catch |e| -1
-        process.command_free(&cmd)
-        if code == 0 && rt.buf_len(&out) >= 4 {
-            let c0: u8 = rt.ld8(rt.buf_ptr(&out), 0)
-            if c0 == 102 as u8 {
-                (*x).tr_reduced = true
-                (*x).tr_known = true
-            } else if c0 == 116 as u8 {
-                (*x).tr_known = true
-            }
-        }
-        rt.buf_free(&out)
-        rt.buf_free(&err)
-    }
-}
-
-// W40-a -- does the desktop ask for HIGH CONTRAST? FUI_CONTRAST=0|1 first (manual switch, tests), then
-// `gsettings get org.gnome.desktop.a11y.interface high-contrast` (true/false). No answer = not known.
-fn read_contrast(x: *mut Platte) {
-    unsafe {
-        (*x).ct_known = false
-        (*x).ct_on = false
-        var b: rt.Buf = rt.buf_new()
-        var e1: [u8; 12] = "FUI_CONTRAST"
-        if env_get((&e1[0]) as u64, 12, &b) && rt.buf_len(&b) > 0 {
-            let c: u8 = rt.ld8(rt.buf_ptr(&b), 0)
-            if c == 48 as u8 || c == 49 as u8 {
-                (*x).ct_on = c == 49 as u8
-                (*x).ct_known = true
-            }
-            rt.buf_free(&b)
-            return
-        }
-        rt.buf_free(&b)
-        var cmd: process.Command = process.command("gsettings")
-        process.add_arg(&cmd, "get")
-        process.add_arg(&cmd, "org.gnome.desktop.a11y.interface")
-        process.add_arg(&cmd, "high-contrast")
-        var out: rt.Buf = rt.buf_new()
-        var err: rt.Buf = rt.buf_new()
-        let code: i32 = process.run_capture(&cmd, &out, &err, 400) catch |e| -1
-        process.command_free(&cmd)
-        if code == 0 && rt.buf_len(&out) >= 4 {
-            let c0: u8 = rt.ld8(rt.buf_ptr(&out), 0)
-            if c0 == 116 as u8 {
-                (*x).ct_on = true
-                (*x).ct_known = true
-            } else if c0 == 102 as u8 {
-                (*x).ct_known = true
-            }
-        }
-        rt.buf_free(&out)
-        rt.buf_free(&err)
-    }
-}
-
 // W44-c / W45-d -- the bars over the window: the outer window rectangle against _NET_WORKAREA (r_work_area), clipped to the MONITOR
 // the window is on (RandR 1.5 GetMonitors: no new library, the protocol is spoken here). A server without RandR 1.5 (or no monitors)
 // = the whole work area as before. No window manager = the work area is the screen = zero insets, known.
@@ -2485,43 +2402,34 @@ fn r_monitors(x: *mut Platte, out: *mut [i64; 32]) -> usize {
     }
 }
 
-// W44-c -- GNOME's text size: `gsettings get org.gnome.desktop.interface text-scaling-factor` ("1.25"), per mille; 0 = no answer.
-fn r_text_scale(x: *mut Platte) -> usize {
-    var cmd: process.Command = process.command("gsettings")
-    process.add_arg(&cmd, "get")
-    process.add_arg(&cmd, "org.gnome.desktop.interface")
-    process.add_arg(&cmd, "text-scaling-factor")
-    var out: rt.Buf = rt.buf_new()
-    var err: rt.Buf = rt.buf_new()
-    let code: i32 = process.run_capture(&cmd, &out, &err, 400) catch |e| -1
-    process.command_free(&cmd)
-    var v: usize = 0
-    if code == 0 && rt.buf_len(&out) > 0 {
-        v = hostmetrics.parse_scale_permille(rt.buf_ptr(&out), rt.buf_len(&out))
+fn prefs_reload(x: *mut Platte) {
+    unsafe {
+        (*x).prefs_stamp = x11_prefs.settings_stamp()
+        var p: sysprefs.SysPref = sysprefs.syspref_new()
+        x11_prefs.read_prefs(&p)
+        (*x).prefs = p
     }
-    rt.buf_free(&out)
-    rt.buf_free(&err)
-    return v
 }
 
-fn r_contrast(x: *mut Platte) -> bool {
-    unsafe { return (*x).ct_on }
+// true = light/dark or a setting changed since the last look.
+fn prefs_changed(x: *mut Platte) -> bool {
+    unsafe {
+        let dark_before: bool = (*x).dark
+        var before: sysprefs.SysPref = (*x).prefs
+        read_theme(x)
+        if x11_prefs.settings_stamp() != (*x).prefs_stamp {
+            prefs_reload(x)
+        }
+        return (*x).dark != dark_before || !sysprefs.syspref_same(&before, &(*x).prefs)
+    }
 }
 
-fn r_contrast_known(x: *mut Platte) -> bool {
-    unsafe { return (*x).ct_known }
-}
-
-fn r_transp_reduced(x: *mut Platte) -> bool {
-    unsafe { return (*x).tr_reduced }
-}
-
-fn r_transp_known(x: *mut Platte) -> bool {
-    unsafe { return (*x).tr_known }
-}
-
-fn r_transp_spi(x: *mut Platte) -> bool {
-    return false
+fn r_prefs(x: *mut Platte, out: *mut sysprefs.SysPref) {
+    unsafe {
+        *out = (*x).prefs
+        (*out).dark = (*x).dark
+        (*out).dark_known = (*x).dark_known
+    }
 }
 
 fn r_dark(x: *mut Platte) -> bool {
@@ -3371,6 +3279,8 @@ fn now_us() -> u64 {
     return (ts[0] as u64) * 1000000 + (ts[1] as u64) / 1000
 }
 
+const SETTINGS_LOOK_MS: i64 = 1000
+
 // WAITING. `ms` < 0 = forever, 0 = only look.
 fn r_wait(x: *mut Platte, ms: i64) -> bool {
     unsafe {
@@ -3397,8 +3307,13 @@ fn r_wait(x: *mut Platte, ms: i64) -> bool {
         while runs {
             pfd[1] = 1
             pfd[3] = 1
+            // never sleep past the next look at the settings, also when waiting forever
+            var slice: i64 = rest
+            if slice < 0 || slice > SETTINGS_LOOK_MS {
+                slice = SETTINGS_LOOK_MS
+            }
             thread_blocking_an()
-            let r: i64 = syscall(7, (&pfd[0]) as i64, nfds, rest, 0, 0, 0)
+            let r: i64 = syscall(7, (&pfd[0]) as i64, nfds, slice, 0, 0, 0)
             thread_blocking_out()
             if r > 0 {
                 var woke: bool = false
@@ -3429,20 +3344,25 @@ fn r_wait(x: *mut Platte, ms: i64) -> bool {
                     rest = ms - hin
                 }
             } else {
-                // U5: die Frist ist abgelaufen. Hoechstens einmal je
-                // second, look at the system whether light/dark was switched
-                // over.
+                // U5: look at most once a second whether light/dark or a desktop setting changed.
                 let n: u64 = now_us()
-                if n > (*x).dark_us + 1000000 as u64 {
+                if n >= (*x).dark_us + (SETTINGS_LOOK_MS as u64) * 1000 as u64 {
                     (*x).dark_us = n
-                    let before: bool = (*x).dark
-                    read_theme(x)
-                    if (*x).dark != before {
+                    if prefs_changed(x) {
                         (*x).inj = window.EV_THEME
                         return true
                     }
                 }
-                return false
+                if r < 0 {
+                    return false
+                }
+                if ms >= 0 {
+                    let gone: i64 = ((now_us() - start) / 1000 as u64) as i64
+                    if gone >= ms {
+                        return false
+                    }
+                    rest = ms - gone
+                }
             }
         }
         return false
