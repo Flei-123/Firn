@@ -1075,6 +1075,31 @@ impl Span {
 // strtod and the shortest output need.
 //
 // Include:  //#include lib/num/bignum.fi   (needs lib/str/alloc.fi)
+// lib/math/core_intbits.fi -- leading zeros, bit length and the upper half of a 64x64 product.
+//
+// The one place for these in the library: a thin, safe face of `__clz64` and `__mulhi64`, without
+// branches or tables, so crypto code may use them on secrets. Included by `std.math`, `std.core`
+// and `std.num`.
+//
+// Include:  //#include lib/math/core_intbits.fi
+
+// Zero bits above the highest set bit; 64 for zero.
+#[no_gc]
+fn leading_zeros(v: u64) -> usize {
+    return __clz64(v) as usize
+}
+
+// Bits needed to write `v`: 0 for zero, 64 when the top bit is set.
+#[no_gc]
+fn bit_length(v: u64) -> usize {
+    return 64 - __clz64(v) as usize
+}
+
+// The upper 64 bits of the unsigned 128 bit product `a * b`; the lower ones are `a *% b`.
+#[no_gc]
+fn mul_hi(a: u64, b: u64) -> u64 {
+    return __mulhi64(a, b)
+}
 
 const BN_LIMBS: usize = 512 // 512 * 32 bit = 16384 bit, enough for
 // 10^400 * 10^780 including the shifts
@@ -1278,13 +1303,7 @@ fn bn_bitlen(a: *mut Bn) -> usize {
         if (*a).n == 0 {
             return 0
         }
-        var v: u32 = ld32((*a).d, (*a).n - 1)
-        var bits: usize = 0
-        while v != 0 as u32 {
-            v = v >> 1
-            bits = bits + 1
-        }
-        return ((*a).n - 1) * 32 + bits
+        return ((*a).n - 1) * 32 + bit_length(ld32((*a).d, (*a).n - 1) as u64)
     }
 }
 
@@ -1774,36 +1793,6 @@ fn strtod_digit(c: u8) -> bool {
     return c >= 48 as u8 && c <= 57 as u8
 }
 
-fn u64_bitlen(v: u64) -> usize {
-    var x: u64 = v
-    var n: usize = 0
-    if x >= 4294967296 {
-        x = x >> 32
-        n = 32
-    }
-    if x >= 65536 {
-        x = x >> 16
-        n = n + 16
-    }
-    if x >= 256 {
-        x = x >> 8
-        n = n + 8
-    }
-    if x >= 16 {
-        x = x >> 4
-        n = n + 4
-    }
-    if x >= 4 {
-        x = x >> 2
-        n = n + 2
-    }
-    if x >= 2 {
-        x = x >> 1
-        n = n + 1
-    }
-    return n + x as usize
-}
-
 // The quotient of 2^s * num0 / den0; the remainder stays in `numw`, the
 // scaled denominator in `denw` (the rounding afterwards needs both).
 fn strtod_quot(num0: *mut Bn, den0: *mut Bn, numw: *mut Bn, denw: *mut Bn, tmp: *mut Bn, s: i64) -> u64 {
@@ -1859,30 +1848,11 @@ fn strtod_quot(num0: *mut Bn, den0: *mut Bn, numw: *mut Bn, denw: *mut Bn, tmp: 
 
 const D_TWO63: u64 = 9223372036854775808
 
-// 64 x 64 -> 128. `hi` receives the upper half, the lower one is returned.
-// Four 32 bit products; the language has no 128 bit type and needs none.
-fn mul64(a: u64, b: u64, hi: *mut u64) -> u64 {
-    unsafe {
-        let mask: u64 = 4294967295
-        let al: u64 = a & mask
-        let ah: u64 = a >> 32
-        let bl: u64 = b & mask
-        let bh: u64 = b >> 32
-        let ll: u64 = al * bl
-        let lh: u64 = al * bh
-        let hl: u64 = ah * bl
-        let hh: u64 = ah * bh
-        let mid: u64 = (ll >> 32) + (lh & mask) + (hl & mask)
-        *hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
-        return (ll & mask) | (mid << 32)
-    }
-}
-
 fn bitlen128(hi: u64, lo: u64) -> usize {
     if hi != 0 {
-        return 64 + u64_bitlen(hi)
+        return 64 + bit_length(hi)
     }
-    return u64_bitlen(lo)
+    return bit_length(lo)
 }
 
 // The lower 64 bits of (hi,lo) >> s. Used only where the result is known to
@@ -2080,14 +2050,14 @@ fn strtod_lemire(w0: u64, q10: i64, ok: *mut bool) -> u64 {
         if w0 == 0 || q10 < EL_Q_MIN || q10 > EL_Q_MAX {
             return 0
         }
-        let lz: usize = 64 - u64_bitlen(w0)
+        let lz: usize = leading_zeros(w0)
         let w: u64 = w0 << lz
         let at: usize = ((q10 - EL_Q_MIN) * 2) as usize
-        var hi: u64 = 0
-        var lo: u64 = mul64(w, EL_T[at], &hi)
+        var hi: u64 = mul_hi(w, EL_T[at])
+        var lo: u64 = w *% EL_T[at]
         if (hi & EL_AMBIGUOUS_MASK) == EL_AMBIGUOUS_MASK {
-            var shi: u64 = 0
-            let slo: u64 = mul64(w, EL_T[at + 1], &shi)
+            let shi: u64 = mul_hi(w, EL_T[at + 1])
+            let slo: u64 = w *% EL_T[at + 1]
             lo = lo +% shi
             if shi > lo {
                 hi = hi + 1
@@ -2140,14 +2110,12 @@ fn strtod_fast(w: u64, q10: i64, odd: bool, ok: *mut bool) -> u64 {
         }
         if q10 >= 0 {
             let d5: u64 = pow5_u64(q10 as usize)
-            var hi: u64 = 0
-            let lo: u64 = mul64(w, d5, &hi)
-            return strtod_pack(hi, lo, q10, false, odd, ok)
+            return strtod_pack(mul_hi(w, d5), w *% d5, q10, false, odd, ok)
         }
         let m: usize = (0 - q10) as usize
         let d5: u64 = pow5_u64(m)
-        let bl: usize = u64_bitlen(w)
-        let bd: usize = u64_bitlen(d5)
+        let bl: usize = bit_length(w)
+        let bd: usize = bit_length(d5)
         // w << s, with s chosen so that the quotient has just under 64 bits and
         // is guaranteed to fit into one: w * 2^s < 2^(bd+63) < d5 * 2^64.
         let s: usize = 63 + bd - bl
@@ -2533,7 +2501,7 @@ fn strtod_mode(p: *mut u8, len: usize, ws: *mut u8, consumed: *mut usize, odd: b
         var iter: usize = 0
         while !done && iter < 6 {
             q = strtod_quot(&num0, &den0, &numw, &denw, &tmp, s)
-            let qb: i64 = u64_bitlen(q) as i64
+            let qb: i64 = bit_length(q) as i64
             if qb == 53 {
                 done = true
             } else {
@@ -3445,16 +3413,15 @@ fn lcm(a: u64, b: u64) -> u64 {
 // The rounded down binary logarithm; ilog2(0) is 0 (there is no right
 // answer, and a crash would be worse).
 fn ilog2(v: u64) -> usize {
-    if v == 0 {
+    return bit_length(v | 1) - 1
+}
+
+// The rounded up binary logarithm: the bits needed to tell `v` values apart; 0 for v <= 1.
+fn ceil_log2(v: u64) -> usize {
+    if v <= 1 {
         return 0
     }
-    var x: u64 = v
-    var n: usize = 0
-    while x > 1 {
-        x = x >> 1
-        n = n + 1
-    }
-    return n
+    return bit_length(v - 1)
 }
 
 fn ilog10(v: u64) -> usize {

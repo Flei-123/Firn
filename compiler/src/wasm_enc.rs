@@ -212,6 +212,7 @@ pub const I32_XOR: Num = Num(0x73, "i32.xor");
 pub const I32_SHL: Num = Num(0x74, "i32.shl");
 pub const I32_SHR_S: Num = Num(0x75, "i32.shr_s");
 pub const I32_SHR_U: Num = Num(0x76, "i32.shr_u");
+pub const I64_CLZ: Num = Num(0x79, "i64.clz");
 pub const I64_CTZ: Num = Num(0x7A, "i64.ctz");
 pub const I64_ADD: Num = Num(0x7C, "i64.add");
 pub const I64_SUB: Num = Num(0x7D, "i64.sub");
