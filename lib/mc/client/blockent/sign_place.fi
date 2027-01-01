@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/sign_place.fi -- a found sign block: its frame from the state, the wood, then the text of both sides
+// with dye colour and glow ink.
+
+import std.rt
+import mc.mc_registry
+import mc.client.cl_ctx
+import mc.client.block_props
+import mc.client.dye
+import mc.client.signs.sign_kind
+import mc.client.signs.sign_text
+import mc.client.blockent.draw_sign
+import mc.client.blockent.pictures
+import mc.client.blockent.scan
+import mc.client.blockent.yaw
+import mc.quad.box_model
+import mc.quad.quad_list
+import mc.quad.sheet
+import mc.quad.world_text
+import mc.quad.xform
+
+export { sign_place, glow_near }
+
+const SIGN_LINE_H: f64 = 10.0
+const HANGING_LINE_H: f64 = 9.0
+const TEXT_SCALE: f64 = 0.015625
+const GLOWING_BLACK_OUTLINE: u32 = 0xF0EBCC
+const OUTLINE_RANGE_SQ: f64 = 256.0 // the outline of glowing text is drawn within 16 blocks
+const TEXT_LIFT: f64 = 0.05 // in text pixels: keeps the letters in front of their own outline
+
+struct Mount {
+    wall: bool,
+    hanging: bool,
+    yaw: f64,
+}
+
+fn mount_of(c: *mut cl_ctx.Ctx, state: i32, name: u64, n: usize, kind: sign_kind.Kind) -> Mount {
+    let wall_tail: usize = n - kind.wood_n
+    var wall: bool = false
+    var tail: str = "_wall_sign"
+    if kind.hanging { tail = "_wall_hanging_sign" }
+    wall = wall_tail == tail.length() && rt.mem_eq(name + kind.wood_n as u64, tail.p as u64, wall_tail)
+    var m: Mount = Mount { wall: wall, hanging: kind.hanging, yaw: 0.0 }
+    unsafe {
+        if wall { m.yaw = yaw.yaw_of(&(*c).reg, state) } else { m.yaw = block_props.prop_int(&(*c).reg, state, "rotation") as f64 * 22.5 }
+    }
+    return m
+}
+
+fn block_frame(m: Mount, x: f64, y: f64, z: f64) -> xform.Xf {
+    var f: xform.Xf = xform.xf_identity()
+    if m.hanging { xform.xf_translate(&f, x + 0.5, y + 0.9375, z + 0.5) } else { xform.xf_translate(&f, x + 0.5, y + 0.5, z + 0.5) }
+    xform.xf_rot_y(&f, 0.0 - m.yaw)
+    if m.hanging { xform.xf_translate(&f, 0.0, 0.0 - 0.3125, 0.0) }
+    else if m.wall { xform.xf_translate(&f, 0.0, 0.0 - 0.3125, 0.0 - 0.4375) }
+    return f
+}
+
+fn hanging_parts(c: *mut cl_ctx.Ctx, state: i32, wall: bool) -> i32 {
+    if wall { return draw_sign.PLANK | draw_sign.CHAINS_CROSSED }
+    unsafe { if block_props.prop_is(&(*c).reg, state, "attached", "true") { return draw_sign.CHAINS_STRAIGHT } }
+    return draw_sign.CHAINS_CROSSED
+}
+
+fn wood(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, f: xform.Xf, m: Mount, state: i32, name: u64, wood_n: usize, light: f64) {
+    unsafe {
+        var sk: box_model.Skin = box_model.skin_none()
+        if !pictures.sign_skin(&(*c).st.quads.sheet, &(*c).st.quads.pk, name, wood_n, m.hanging, &sk) { return }
+        sk.light = light
+        if m.hanging { draw_sign.hanging_emit(out, &sk, f, hanging_parts(c, state, m.wall)) }
+        else { draw_sign.sign_emit(out, &sk, f, !m.wall) }
+    }
+}
+
+fn dark_colour(rgb: u32, glow: bool) -> u32 {
+    if rgb == 0 as u32 && glow { return GLOWING_BLACK_OUTLINE }
+    let r: u32 = ((rgb >> 16) & 255 as u32) * 2 as u32 / 5 as u32
+    let g: u32 = ((rgb >> 8) & 255 as u32) * 2 as u32 / 5 as u32
+    let b: u32 = (rgb & 255 as u32) * 2 as u32 / 5 as u32
+    return (r << 16) | (g << 8) | b
+}
+
+fn outline(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, x: f64, y: f64, p: u64, n: usize) {
+    var dy: i32 = 0 - 1
+    while dy <= 1 {
+        var dx: i32 = 0 - 1
+        while dx <= 1 {
+            if dx != 0 || dy != 0 { world_text.text_emit(out, pen, x + dx as f64, y + dy as f64, 0.0, p, n) }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
+// The four lines of one side, centred; `near` = close enough for the outline of glowing text.
+fn lines(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, side: *mut sign_text.Side, line_h: f64, near: bool) {
+    var rgb: u32 = 0 as u32
+    var glow: bool = false
+    unsafe {
+        rgb = dye.dye_text((*side).colour)
+        glow = (*side).glow
+    }
+    let light: f64 = unsafe_light(pen)
+    var i: usize = 0
+    while i < sign_text.SIGN_LINES {
+        var p: u64 = 0
+        var n: usize = 0
+        unsafe {
+            p = rt.buf_ptr(&(*side).lines[i])
+            n = rt.buf_len(&(*side).lines[i])
+        }
+        let x: f64 = 0.0 - (world_text.text_width(p, n) / 2) as f64
+        let y: f64 = i as f64 * line_h - 2.0 * line_h
+        unsafe {
+            if glow {
+                (*pen).light = 1.0
+                if near || rgb == 0 as u32 {
+                    (*pen).colour = dark_colour(rgb, true)
+                    outline(out, pen, x, y, p, n)
+                }
+                (*pen).colour = rgb
+            } else {
+                (*pen).light = light
+                (*pen).colour = dark_colour(rgb, false)
+            }
+        }
+        world_text.text_emit(out, pen, x, y, TEXT_LIFT, p, n)
+        i += 1
+    }
+    unsafe { (*pen).light = light }
+}
+
+fn unsafe_light(pen: *mut world_text.Pen) -> f64 { unsafe { return (*pen).light } }
+
+// Frame of the text plane of one side: pixels, y down, z out of that side.
+fn text_frame(f: xform.Xf, hanging: bool, front: bool) -> xform.Xf {
+    var t: xform.Xf = f
+    if !front { xform.xf_rot_y(&t, 180.0) }
+    var s: f64 = TEXT_SCALE * 0.6666667
+    if hanging {
+        xform.xf_translate(&t, 0.0, 0.0 - 0.32, 0.073)
+        s = TEXT_SCALE * 0.9
+    } else {
+        xform.xf_translate(&t, 0.0, 0.33333334, 0.046666667)
+    }
+    xform.xf_scale(&t, s, 0.0 - s, s)
+    return t
+}
+
+fn both_sides(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, f: xform.Xf, hanging: bool, at: *mut scan.Found, light: f64, near: bool) {
+    var atlas: sheet.Sprite = sheet.Sprite { x: 0, y: 0, w: 0, h: 0 }
+    unsafe { if !world_text.atlas_of(&(*c).st.quads.sheet, &atlas) { return } }
+    var line_h: f64 = SIGN_LINE_H
+    if hanging { line_h = HANGING_LINE_H }
+    var side: sign_text.Side = sign_text.side_new()
+    var n: i32 = 0
+    while n < 2 {
+        let front: bool = n == 0
+        var found: bool = false
+        unsafe { found = sign_text.side_read(&(*c).st.be_store, (*at).x, (*at).y, (*at).z, front, &side) }
+        if found {
+            var pen: world_text.Pen = world_text.Pen { atlas: atlas, xf: text_frame(f, hanging, front), colour: 0 as u32, light: light }
+            lines(out, &pen, &side, line_h, near)
+        }
+        n = n + 1
+    }
+    sign_text.side_free(&side)
+}
+
+// Is the player close enough for glow outlines? Part of the cache signature, as the text changes with it.
+fn glow_near(c: *mut cl_ctx.Ctx, at: *mut scan.Found) -> bool {
+    unsafe {
+        let dx: f64 = (*at).x as f64 + 0.5 - (*c).pl.x
+        let dy: f64 = (*at).y as f64 + 0.5 - (*c).pl.y
+        let dz: f64 = (*at).z as f64 + 0.5 - (*c).pl.z
+        return dx * dx + dy * dy + dz * dz < OUTLINE_RANGE_SQ
+    }
+}
+
+fn sign_place(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, at: *mut scan.Found, light: f64) {
+    var n: usize = 0
+    var name: u64 = 0
+    var state: i32 = 0
+    unsafe {
+        state = (*at).state
+        let block: i32 = mc_registry.reg_block_of_state(&(*c).reg, state)
+        if block < 0 { return }
+        name = mc_registry.reg_block_name(&(*c).reg, block, &n)
+    }
+    let kind: sign_kind.Kind = sign_kind.kind_of(name, n)
+    if kind.wood_n == 0 { return }
+    let m: Mount = mount_of(c, state, name, n, kind)
+    var f: xform.Xf = xform.xf_identity()
+    unsafe { f = block_frame(m, (*at).x as f64, (*at).y as f64, (*at).z as f64) }
+    wood(c, out, f, m, state, name, kind.wood_n, light)
+    both_sides(c, out, f, m.hanging, at, light, glow_near(c, at))
+}

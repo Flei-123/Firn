@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/cache.fi -- the quads of all models that do not move, kept between frames and rebuilt only when the
+// signature of what is visible (blocks, block entity data, light, glow outlines) changed or a lid starts or stops moving.
+
+import mc.client.cl_ctx
+import mc.client.world_env
+import mc.client.blockent.state
+import mc.client.blockent.kinds
+import mc.client.blockent.lids
+import mc.client.blockent.place
+import mc.client.blockent.sign_place
+import mc.client.blockent.store
+import mc.quad.quad_list
+
+export { check, draw }
+
+const FNV_PRIME: u64 = 1099511628211
+const LIGHT_STEPS: f64 = 64.0
+
+fn mix(h: u64, v: u64) -> u64 { return (h ^ v) *% FNV_PRIME }
+
+fn signature(c: *mut cl_ctx.Ctx) -> u64 {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        var e: world_env.Env = world_env.env_new(c, 0 - 1)
+        var h: u64 = mix(14695981039346656037, store.store_rev(&(*c).st.be_store))
+        var i: usize = 0
+        while i < (*st).found.n {
+            let x: i32 = (*st).found.list[i].x
+            let y: i32 = (*st).found.list[i].y
+            let z: i32 = (*st).found.list[i].z
+            h = mix(h, (x as i64) as u64)
+            h = mix(h, (y as i64) as u64)
+            h = mix(h, (z as i64) as u64)
+            h = mix(h, (*st).found.list[i].state as u64)
+            h = mix(h, (world_env.env_brightness(&e, x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5) * LIGHT_STEPS) as u64)
+            if kinds.kind_of(&(*st).kinds, (*st).found.list[i].state) == kinds.K_SIGN && sign_place.glow_near(c, &(*st).found.list[i]) { h = mix(h, 1 as u64) }
+            i = i + 1
+        }
+        return h
+    }
+}
+
+// Called after a rescan: marks the cache stale when something a model depends on changed.
+fn check(c: *mut cl_ctx.Ctx) {
+    let h: u64 = signature(c)
+    unsafe {
+        if h != (*c).st.blockent.sig {
+            (*c).st.blockent.sig = h
+            (*c).st.blockent.dirty = true
+        }
+    }
+}
+
+fn moving(c: *mut cl_ctx.Ctx, i: usize) -> bool {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        return lids.lids_active(&(*st).lids, (*st).found.list[i].x, (*st).found.list[i].y, (*st).found.list[i].z)
+    }
+}
+
+// Emits the found models: those with an open lid if `lidded`, else all the others.
+fn emit(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, partial: f64, lidded: bool) {
+    unsafe {
+        var e: world_env.Env = world_env.env_new(c, 0 - 1)
+        var i: usize = 0
+        while i < (*c).st.blockent.found.n {
+            if moving(c, i) == lidded { place.place_one(c, out, &e, &(*c).st.blockent.found.list[i], partial) }
+            i = i + 1
+        }
+    }
+}
+
+// One frame: the kept quads, then what is moving.
+fn draw(c: *mut cl_ctx.Ctx, partial: f64) {
+    unsafe {
+        let st: *mut state.BlockEntState = &(*c).st.blockent
+        if (*st).dirty {
+            quad_list.list_clear(&(*st).still)
+            emit(c, &(*st).still, 0.0, false)
+            (*st).dirty = false
+        }
+        quad_list.list_append(&(*c).st.quads.cut, &(*st).still)
+        if lids.lids_count(&(*st).lids) > 0 { emit(c, &(*c).st.quads.cut, partial, true) }
+    }
+}
