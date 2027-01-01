@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/maps/map_store.fi -- the maps the server has sent (ClientboundMapItemDataPacket of 1.20.1): 128 x 128 palette
+// bytes, updated patch by patch, and the decorations, replaced as a whole whenever the packet carries them.
+// #[allow_escape]: rt.Buf takes raw pointers to the buffers of a borrowed Map; none of them is kept.
+
+import std.rt
+import std.bytes
+
+export { Store, Map, Mark, MAX_MAPS, SIDE, store_new, store_clear, store_free, store_apply, store_find, mark_count, mark_at, mark_name }
+
+// A map wall of 8 x 8 fits; further maps stay blank paper.
+const MAX_MAPS: usize = 64
+const SIDE: i32 = 128
+const PIXELS: usize = 16384
+const MAX_MARKS: i32 = 1024
+const MARK_BYTES: usize = 8
+
+struct Map {
+    id: i32,
+    used: bool,
+    dirty: bool, // pixels changed since the picture was built
+    scale: i32,
+    locked: bool,
+    colors: rt.Buf,
+    marks: rt.Buf, // MARK_BYTES per mark: type, x, y, rotation, u16 name offset, u16 name length
+    names: rt.Buf, // chat JSON of the named marks
+}
+
+// One decoration; x and y are half map pixels from the centre.
+struct Mark {
+    kind: i32,
+    x: i32,
+    y: i32,
+    rot: i32,
+    name_off: usize,
+    name_len: usize,
+}
+
+struct Store {
+    maps: [Map; 64],
+}
+
+fn map_new() -> Map {
+    return Map { id: 0 - 1, used: false, dirty: false, scale: 0, locked: false, colors: rt.buf_new(), marks: rt.buf_new(), names: rt.buf_new() }
+}
+
+fn store_new() -> Store { return Store { maps: [map_new(); 64] } }
+
+// Forgets every map (new world); the slots keep their buffers.
+#[allow_escape]
+fn store_clear(s: inout Store) {
+    var i: usize = 0
+    while i < MAX_MAPS {
+        s.maps[i].used = false
+        i = i + 1
+    }
+}
+
+#[allow_escape]
+fn store_free(s: inout Store) {
+    var i: usize = 0
+    while i < MAX_MAPS {
+        rt.buf_free(&s.maps[i].colors)
+        rt.buf_free(&s.maps[i].marks)
+        rt.buf_free(&s.maps[i].names)
+        s.maps[i].used = false
+        i = i + 1
+    }
+}
+
+// Slot of map `id`, -1 when the server never sent it.
+#[allow_escape]
+fn store_find(s: &Store, id: i32) -> i32 {
+    var i: usize = 0
+    while i < MAX_MAPS {
+        if s.maps[i].used && s.maps[i].id == id { return i as i32 }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+#[allow_escape]
+fn reset_map(m: inout Map, id: i32) -> bool {
+    rt.buf_clear(&m.colors)
+    rt.buf_clear(&m.marks)
+    rt.buf_clear(&m.names)
+    var i: usize = 0
+    while i < PIXELS {
+        rt.buf_push(&m.colors, 0 as u8)
+        i = i + 1
+    }
+    m.id = id
+    m.used = rt.buf_len(&m.colors) == PIXELS
+    m.dirty = true
+    return m.used
+}
+
+#[allow_escape]
+fn slot_for(s: inout Store, id: i32) -> i32 {
+    let have: i32 = store_find(s, id)
+    if have >= 0 { return have }
+    var i: usize = 0
+    while i < MAX_MAPS {
+        if !s.maps[i].used {
+            if !reset_map(inout s.maps[i], id) { return 0 - 1 }
+            return i as i32
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn push_u16(b: *mut rt.Buf, v: usize) {
+    rt.buf_push(b, (v & 255) as u8)
+    rt.buf_push(b, ((v >> 8) & 255) as u8)
+}
+
+#[allow_escape]
+fn read_mark(m: inout Map, b: *mut bytes.Bytes) -> bool {
+    let kind: i32 = bytes.get_varint(b) catch (0 - 1)
+    let x: i8 = bytes.get_i8(b) catch (0 as i8)
+    let y: i8 = bytes.get_i8(b) catch (0 as i8)
+    let rot: i8 = bytes.get_i8(b) catch (0 as i8)
+    let named: bool = bytes.get_bool(b) catch false
+    if kind < 0 { return false }
+    var off: usize = 0
+    var n: usize = 0
+    if named {
+        let len: i32 = bytes.get_varint(b) catch (0 - 1)
+        if len < 0 || len as usize > bytes.bytes_remaining(b) { return false }
+        let at: usize = rt.buf_len(&m.names)
+        // offsets are 16 bit: a name past that is dropped, the mark stays
+        if at + len as usize <= 65535 {
+            off = at
+            n = len as usize
+            rt.buf_push_bytes(&m.names, bytes.bytes_ptr(b) + bytes.bytes_pos(b) as u64, n)
+        }
+        bytes.bytes_set_pos(b, bytes.bytes_pos(b) + len as usize)
+    }
+    rt.buf_push(&m.marks, (kind & 255) as u8)
+    rt.buf_push(&m.marks, ((x as i32) & 255) as u8)
+    rt.buf_push(&m.marks, ((y as i32) & 255) as u8)
+    rt.buf_push(&m.marks, ((rot as i32) & 15) as u8)
+    push_u16(&m.marks, off)
+    push_u16(&m.marks, n)
+    return true
+}
+
+#[allow_escape]
+fn read_marks(m: inout Map, b: *mut bytes.Bytes) -> bool {
+    let n: i32 = bytes.get_varint(b) catch (0 - 1)
+    if n < 0 || n > MAX_MARKS { return false }
+    rt.buf_clear(&m.marks)
+    rt.buf_clear(&m.names)
+    var i: i32 = 0
+    while i < n {
+        if !read_mark(inout m, b) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+#[allow_escape]
+fn read_patch(m: inout Map, b: *mut bytes.Bytes) -> bool {
+    let w: i32 = (bytes.get_u8(b) catch (0 as u8)) as i32
+    if w == 0 { return true }
+    let h: i32 = (bytes.get_u8(b) catch (0 as u8)) as i32
+    let x0: i32 = (bytes.get_u8(b) catch (0 as u8)) as i32
+    let y0: i32 = (bytes.get_u8(b) catch (0 as u8)) as i32
+    let len: i32 = bytes.get_varint(b) catch (0 - 1)
+    if len != w * h || x0 + w > SIDE || y0 + h > SIDE || len as usize > bytes.bytes_remaining(b) { return false }
+    let src: u64 = bytes.bytes_ptr(b) + bytes.bytes_pos(b) as u64
+    var y: i32 = 0
+    while y < h {
+        rt.mem_copy(rt.buf_ptr(&m.colors) + ((y0 + y) * SIDE + x0) as u64, src + (y * w) as u64, w as usize)
+        y = y + 1
+    }
+    m.dirty = true
+    return true
+}
+
+// Applies one packet body. false = malformed or no room for another map.
+#[allow_escape]
+fn store_apply(s: inout Store, b: *mut bytes.Bytes) -> bool {
+    let id: i32 = bytes.get_varint(b) catch (0 - 1)
+    let scale: i8 = bytes.get_i8(b) catch (0 as i8)
+    let locked: bool = bytes.get_bool(b) catch false
+    let has_marks: bool = bytes.get_bool(b) catch false
+    if id < 0 { return false }
+    let i: i32 = slot_for(inout s, id)
+    if i < 0 { return false }
+    let k: usize = i as usize
+    s.maps[k].scale = scale as i32
+    s.maps[k].locked = locked
+    if has_marks && !read_marks(inout s.maps[k], b) { return false }
+    return read_patch(inout s.maps[k], b)
+}
+
+#[allow_escape]
+fn mark_count(m: &Map) -> usize { return rt.buf_len(&m.marks) / MARK_BYTES }
+
+fn signed_byte(v: u8) -> i32 {
+    let u: i32 = v as i32
+    if u > 127 { return u - 256 }
+    return u
+}
+
+#[allow_escape]
+fn mark_at(m: &Map, i: usize) -> Mark {
+    let at: usize = i * MARK_BYTES
+    let off: usize = rt.buf_at(&m.marks, at + 4) as usize + rt.buf_at(&m.marks, at + 5) as usize * 256
+    let n: usize = rt.buf_at(&m.marks, at + 6) as usize + rt.buf_at(&m.marks, at + 7) as usize * 256
+    return Mark { kind: rt.buf_at(&m.marks, at) as i32, x: signed_byte(rt.buf_at(&m.marks, at + 1)), y: signed_byte(rt.buf_at(&m.marks, at + 2)),
+        rot: rt.buf_at(&m.marks, at + 3) as i32, name_off: off, name_len: n }
+}
+
+#[allow_escape]
+fn mark_name(m: &Map, k: &Mark) -> u64 { return rt.buf_ptr(&m.names) + k.name_off as u64 }
