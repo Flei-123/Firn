@@ -16,6 +16,7 @@ Everything `demos/mcplay/main.fi` needs between "connected" and "session ended".
 | Movement features | `cl_dimension` (world change, Nether/End sky), `cl_riding` (vehicles, `lib/mc/ride`), `cl_elytra` (gliding, `lib/mc/motion`), `cl_push` (knockback, explosions) |
 | Game rules on screen | `cl_border` (world border, `lib/mc/border`), `cl_abilities` (flying, spectator, camera), `cl_cooldown` (item cooldown), `cl_view_fx` (bobbing, hurt tilt, field of view, `lib/mc/view`), `cl_overlays` (pumpkin, spyglass, portal) |
 | First person hand | `hand/` (geometry in `lib/mc/hand`) |
+| Entities | `entity_data/` (metadata, equipment), `objects/` (models), `entity_decor/` (armour, items, flames, name tags, leash) |
 | Scripted runs of the gates | `cl_scripts`, `cl_script_clicks`, `cl_script_cont` |
 
 ## Adding a feature
