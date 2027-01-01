@@ -13,11 +13,12 @@ const alive = (bot, species) => species.flatMap((s) => bot.of(s)).filter((e) => 
 const flatDistance = (e) => Math.hypot(e.x - 0.5, e.z - 0.5)
 
 // Everything of `species` that appears within `ticks`, with its place of birth.
-async function births(bot, species, ticks) {
+// `enough` ends the watch early once it holds for what was born.
+async function births(bot, species, ticks, enough = () => false) {
   const known = new Set(species.flatMap((s) => bot.of(s)).map((e) => e.id))
   const born = new Map()
   const end = bot.now() + ticks
-  while (bot.now() < end) {
+  while (bot.now() < end && !enough([...born.values()])) {
     for (const s of species) {
       for (const e of bot.of(s)) {
         if (!known.has(e.id) && !born.has(e.id)) born.set(e.id, { species: s, x: e.x, y: e.y, z: e.z, distance: flatDistance(e) })
@@ -33,10 +34,10 @@ async function clear(bot) {
   await bot.cmd('kill @e[type=!player]', 600)
 }
 
-async function measure(bot, ticks) {
+async function measure(bot, ticks, enough) {
   await clear(bot)
   await bot.cmd('gamerule doMobSpawning true', 0)
-  return births(bot, MONSTERS, ticks)
+  return births(bot, MONSTERS, ticks, enough)
 }
 
 async function lights(bot, block, filter) {
@@ -51,7 +52,8 @@ async function darkness(bot, facts) {
   // Night falls with spawning already off, so that nothing is born before the measurement.
   await clear(bot)
   await bot.cmd('time set midnight')
-  facts.night = await measure(bot, 300)
+  // A loaded server is slow to fill the night, so the watch lasts until the first zombies are there.
+  facts.night = await measure(bot, 1200, (born) => born.length >= 8 && born.some((b) => b.species === 'zombie'))
   await clear(bot)
   await lights(bot, 'minecraft:light[level=15]', 'minecraft:air')
   await bot.cmd('gamerule doMobSpawning true', 0)

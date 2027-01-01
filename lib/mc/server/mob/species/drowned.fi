@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/drowned.fi -- the drowned (vanilla 1.20.1 Drowned): seeks the water by day and only goes for players in
+// the dark or in the water. A drowned with a trident fights with it hand to hand; throwing it needs a trident projectile.
+
+import std.math
+import mc.server.block.bk_query
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.foes
+import mc.server.mob.ai.goal.hunt
+import mc.server.mob.ai.goal.idle
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_travel
+import mc.server.mob.spawn.spawn_rules
+import mc.server.mob.species.zombie
+import mc.server.sv_blocks
+import mc.server.sv_state
+import mc.server.vitals.world.daylight
+
+export { drowned }
+
+// Vanilla Drowned.populateDefaultEquipmentSlots: one in ten holds something, ten of sixteen of those a trident.
+const ARMED_ABOVE: f64 = 0.9
+const TRIDENT_ROLLS: i32 = 16
+const TRIDENTS: i32 = 10
+const SHELL_CHANCE: f64 = 0.03
+const PREY_RANGE: f64 = 16.0
+const WATER_TRIES: i32 = 10
+const WATER_REACH: i32 = 10
+const WATER_RISE: i32 = 3
+const SPAWN_ONE_IN: i32 = 15
+
+fn init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    zombie.body_init(srv, e)
+    if sense.unit(srv) > ARMED_ABOVE {
+        var name: str = "fishing_rod"
+        if sense.roll(srv, TRIDENT_ROLLS) < TRIDENTS { name = "trident" }
+        gear.wear_named(srv, e, gear.SLOT_MAINHAND, name)
+    }
+    if sense.unit(srv) < SHELL_CHANCE { gear.wear_named(srv, e, gear.SLOT_OFFHAND, "nautilus_shell") }
+}
+
+fn can_hunt_now(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    if !hunt.can_hunt(srv, e, g) { return false }
+    unsafe {
+        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*g).eid)
+        return t as u64 != 0 as u64 && (!daylight.is_day(srv) || mob_travel.in_water(t))
+    }
+}
+
+fn player_goal() -> st.Goal {
+    var g: st.Goal = hunt.target_player_goal()
+    g.can_use = can_hunt_now
+    return g
+}
+
+fn water_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    let state: i32 = sv_blocks.block_get(srv, x, y, z)
+    unsafe { return state > 0 && bk_query.water_at(&(*srv).rs, x, y, z) }
+}
+
+fn find_water(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        if !daylight.is_day(srv) || mob_travel.in_water(e) || (*mob_rec.mob_of(e)).target_eid != 0 { return false }
+        for i in 0..WATER_TRIES {
+            let x: i32 = math.floor((*e).x) as i32 + sense.roll(srv, 2 * WATER_REACH) - WATER_REACH
+            let y: i32 = math.floor((*e).y) as i32 + sense.roll(srv, 2 * WATER_RISE) - WATER_RISE
+            let z: i32 = math.floor((*e).z) as i32 + sense.roll(srv, 2 * WATER_REACH) - WATER_REACH
+            if water_at(srv, x, y, z) {
+                (*g).x = x as f64 + 0.5
+                (*g).y = y as f64
+                (*g).z = z as f64 + 0.5
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn walking(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return !nav.nav_done(st.ai_of(e)) }
+
+fn wade(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { nav.nav_to(srv, e, (*g).x, (*g).y, (*g).z, 0, (*g).speed) }
+}
+
+fn water_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, find_water)
+    g.can_continue = walking
+    g.start = wade
+    return g
+}
+
+fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let a: *mut st.Ai = st.ai_of(e)
+    selector.add_goal(a, 1, water_goal())
+    selector.add_goal(a, 2, hunt.melee_goal(1.0))
+    selector.add_goal(a, 7, idle.wander_goal(1.0))
+    selector.add_goal(a, 8, idle.watch_player_goal())
+    selector.add_goal(a, 8, idle.look_around_goal())
+    selector.add_target(a, 1, hunt.retaliate_goal())
+    selector.add_target(a, 2, player_goal())
+    selector.add_target(a, 3, hunt.foe_goal(foes.zombie_prey, PREY_RANGE))
+}
+
+fn wet_rule(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    return water_at(srv, x, y, z) && water_at(srv, x, y - 1, z) && sense.chance(srv, SPAWN_ONE_IN) && spawn_rules.dark_enough(srv, x, y, z)
+}
+
+fn drowned() -> mob_species.Species {
+    var sp: mob_species.Species = zombie.zombie()
+    sp.name = "drowned"
+    sp.drowns_into = ""
+    sp.init = init
+    sp.goals = goals
+    sp.spawn_rule = wet_rule
+    sp.spawner_rule = wet_rule
+    return sp
+}

@@ -62,7 +62,9 @@ function loot() {
     both(`loot ${species}: no other items`, (f) => [...new Set(f.loot[species].flatMap((k) => Object.keys(k.drops)))]
       .filter((n) => !Object.keys(items).some((i) => n === i || n.endsWith('_' + i)) && !(species === 'zombie' && RARE.includes(n))), (v) => v.length === 0)
     both(`loot ${species}: experience`, (f) => [...new Set(f.loot[species].filter((k) => !k.baby).map((k) => k.xp))].sort(),
-      (v) => v.every((xp) => within(xp, [0, XP[species] + (species === 'zombie' ? EQUIPPED_XP : 0)])) && v.includes(XP[species]))
+      // Animals pay 1 to 3 by chance; only the zombie's 5 is fixed, so only there must the top value show up.
+      (v) => v.every((xp) => within(xp, [0, XP[species] + (species === 'zombie' ? EQUIPPED_XP : 0)])) &&
+        (species === 'zombie' ? v.includes(XP[species]) : v.some((xp) => xp > 0)))
   }
 }
 

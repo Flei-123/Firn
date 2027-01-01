@@ -22,7 +22,8 @@ const show = (v) => JSON.stringify(v)
 const CHECKS = [
   // Full draw: 6 plus up to 4 for the critical hit.
   ['full draw takes 6 to 10', 'full', (f) => all(f.full, 6, 10)],
-  ['short draw takes 2 to 4', 'half', (f) => all(f.half, 2, 4)],
+  // How long the server saw the bow drawn depends on packet timing, so only the order against a full draw is fixed.
+  ['short draw hurts, less than a full one', 'half', (f) => all(f.half, 1, 5) && Math.max(...f.half) < Math.min(...f.full)],
   ['arrow stays in the ground', 'stuck', (f) => f.stuck === true],
   ['arrow can be picked up', 'collected', (f) => f.collected === true],
   ['snowball shoves the pig', 'shoved', (f) => f.shoved === true],

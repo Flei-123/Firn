@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/ranged.fi -- attacking from a distance (vanilla 1.20.1 RangedAttackGoal): close in until the victim is
+// in range and seen for a moment, then let `fire` loose at intervals that grow with the distance.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+
+export { ranged_goal, Volley }
+
+// Seen this many ticks in a row, the mob stands still to attack.
+const SETTLE_TICKS: i32 = 5
+
+// `interval` is the pause at the edge of the range, `range` the distance it attacks from.
+struct Volley {
+    speed: f64,
+    interval: i32,
+    range: f64,
+    fire: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut ent_table.Entity),
+}
+
+fn target_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) }
+}
+
+fn has_target(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    return target_of(srv, e) as u64 != 0 as u64
+}
+
+// `eid` counts the ticks the victim was in sight, `timer` the ticks to the next attack.
+fn start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = 0 - 1
+        (*g).eid = 0
+    }
+}
+
+fn stop(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { nav.nav_stop(st.ai_of(e)) }
+
+fn approach(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, t: *mut ent_table.Entity, near: bool) {
+    unsafe {
+        if near && (*g).eid >= SETTLE_TICKS {
+            nav.nav_stop(st.ai_of(e))
+        } else {
+            nav.nav_to(srv, e, (*t).x, (*t).y, (*t).z, 1, (*g).speed)
+        }
+    }
+}
+
+fn pause_for(g: *mut st.Goal, distance: f64) -> i32 {
+    unsafe {
+        let interval: i32 = (*g).z as i32
+        let pause: i32 = math.floor(distance / (*g).range * interval as f64) as i32
+        if pause < 1 { return 1 }
+        return pause
+    }
+}
+
+fn aim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let t: *mut ent_table.Entity = target_of(srv, e)
+        if t as u64 == 0 as u64 { return }
+        let dx: f64 = (*t).x - (*e).x
+        let dy: f64 = (*t).y - (*e).y
+        let dz: f64 = (*t).z - (*e).z
+        let distance: f64 = math.sqrt(dx * dx + dy * dy + dz * dz)
+        let seen: bool = sense.sees(srv, e, t)
+        if seen { (*g).eid = (*g).eid + 1 } else { (*g).eid = 0 }
+        approach(srv, e, g, t, distance <= (*g).range)
+        controls.look_at(st.ai_of(e), (*t).x, sense.eye_of(srv, t), (*t).z)
+        (*g).timer = (*g).timer - 1
+        if (*g).timer == 0 {
+            if !seen { return }
+            let fire: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut ent_table.Entity) = (*g).fire
+            fire(srv, e, t)
+            (*g).timer = pause_for(g, distance)
+        } else if (*g).timer < 0 {
+            (*g).timer = pause_for(g, distance)
+        }
+    }
+}
+
+fn ranged_goal(v: Volley) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, has_target)
+    g.start = start
+    g.stop = stop
+    g.tick = aim
+    g.speed = v.speed
+    g.range = v.range
+    g.fire = v.fire
+    // The goal record has no slot of its own for the interval.
+    g.z = v.interval as f64
+    g.every_tick = true
+    return g
+}
