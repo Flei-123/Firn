@@ -19,8 +19,8 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
     their index), `cmpclone.rs` (one compare per branch). Test: `tests/7807_branch_and_address_forms.fi`.
   - Zero cost chains: `closure_spec.rs` (known closures are called directly, before and after inlining), `inline_once.rs`, `threading.rs` + `jumpthread.rs` (known branches). Gate: `tools/chainperf/run.sh`.
   - Inlining: `inline.rs` (embedding, leaves), `inline_local.rs` (size rule, decided per caller: never add a module-wide budget, a build must not depend on module order), `inline_once.rs`.
-  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`, `tripbound.rs`; loop and function versions:
-    `loopver.rs`, `signver.rs` on top of `region.rs`.
+  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`, `tripbound.rs`, `blockfacts.rs` (index checks, same block); loop and function versions:
+    `loopver.rs` (with `loopver_offset.rs`), `signver.rs` on top of `region.rs`.
   - Vectoriser: `vectorize.rs` (which loops), `vectorize/ops.rs` (which operations), `vectorize/alias.rs` (memory
     guards), `vectorize/guard.rs` (overflow checks), `vectorize/emit.rs` (the loop), `vectorize/build.rs` (FIR writer). Tests: `tests/773*`.
 - Code generators:
