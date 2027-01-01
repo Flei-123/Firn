@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/trade/result_stack.fi -- trade results that carry an item tag: enchanted gear and books, stew, dyed armour,
+// tipped arrows.
+
+import std.bytes
+import std.nbt
+import std.text
+import mc.mc_noise
+import mc.server.sv_state
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.enchant.data
+import mc.server.enchant.list
+import mc.server.enchant.registry
+import mc.server.enchant.table_offers
+import mc.server.recipes.brewing
+
+export { enchanted_gear, enchanted_book, stew, dyed, tipped, BookRoll }
+
+const COMPOUND: u8 = 10
+const EFFECT_NAMES: str = "night_vision jump_boost weakness blindness poison saturation"
+const EFFECT_IDS: str = "16 8 18 15 19 23"
+// Vanilla DyeColor diffuse colours in id order.
+const DYES: str = "16383998 16351261 13061821 3847130 16701501 8439583 15961002 4673362 10329495 1481884 8991416 3949738 8606770 6192150 11546150 1908001"
+// Potions with effects that a brewing stand can make, the pool of the fletcher's tipped arrows.
+const ARROW_POTIONS: str = "night_vision long_night_vision invisibility long_invisibility leaping long_leaping strong_leaping fire_resistance long_fire_resistance swiftness long_swiftness strong_swiftness slowness long_slowness strong_slowness turtle_master long_turtle_master strong_turtle_master water_breathing long_water_breathing healing strong_healing harming strong_harming poison long_poison strong_poison regeneration long_regeneration strong_regeneration strength long_strength strong_strength weakness long_weakness slow_falling long_slow_falling"
+const ARROW_POTION_COUNT: i32 = 37
+const ENCHANT_BASE: i32 = 5
+const ENCHANT_SPREAD: i32 = 15
+const BOOK_BASE: i32 = 2
+const PRICE_CAP: i32 = 64
+
+struct BookRoll {
+    book: stack.Stack,
+    emeralds: i32,
+}
+
+// Vanilla EnchantedItemForEmeralds; `levels` receives the rolled level, which is also added to the price.
+fn enchanted_gear(srv: *mut sv_state.Server, g: *mut mc_noise.JavaRandom, item: i32, levels: *mut i32) -> stack.Stack {
+    let level: i32 = ENCHANT_BASE + mc_noise.jrandom_next_int_bound(g, ENCHANT_SPREAD)
+    unsafe { *levels = level }
+    var table_rng: mc_noise.JavaRandom = mc_noise.jrandom_new(0 as i64)
+    let picked: list.List = table_offers.pick_list(&table_rng, data.facts_of(srv, item), false, mc_noise.jrandom_next_int(g), 0, level)
+    return list.write(srv, stack.of(item, 1), &picked)
+}
+
+// Vanilla EnchantBookForEmeralds: one tradeable enchantment at a random level; treasure costs double.
+fn enchanted_book(srv: *mut sv_state.Server, g: *mut mc_noise.JavaRandom) -> BookRoll {
+    let id: i32 = registry.loot_nth(mc_noise.jrandom_next_int_bound(g, registry.loot_count()))
+    let level: i32 = 1 + mc_noise.jrandom_next_int_bound(g, registry.max_level(id))
+    var price: i32 = BOOK_BASE + mc_noise.jrandom_next_int_bound(g, ENCHANT_SPREAD / 3 + level * 10) + 3 * level
+    if data.is_treasure(id) { price = price * 2 }
+    if price > PRICE_CAP { price = PRICE_CAP }
+    var picked: list.List = list.empty()
+    list.add(inout picked, id, level)
+    let book: stack.Stack = list.write(srv, stack.of(equip.item_named(srv, "enchanted_book"), 1), &picked)
+    return BookRoll { book: book, emeralds: price }
+}
+
+fn stew(srv: *mut sv_state.Server, item: i32, effect: str, duration: i32) -> stack.Stack {
+    var id: i32 = 0
+    var k: usize = 0
+    while text.field(EFFECT_NAMES, " ", k).n > 0 {
+        if text.field(EFFECT_NAMES, " ", k) == effect { id = text.int32(text.field(EFFECT_IDS, " ", k)) }
+        k = k + 1
+    }
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_list_open(&extra, "Effects".p as u64, 7, COMPOUND, 1)
+    nbt.nbt_int(&extra, "EffectId".p as u64, 8, id)
+    nbt.nbt_int(&extra, "EffectDuration".p as u64, 14, duration)
+    nbt.nbt_end(&extra)
+    let out: stack.Stack = tag_edit.rewrite(srv, stack.of(item, 1), "Effects", &extra)
+    bytes.bytes_free(&extra)
+    return out
+}
+
+// Vanilla DyeableLeatherItem.dyeArmor: average the dyes, then restore the average brightness.
+fn blend(dyes: [i32; 3], n: i32) -> i32 {
+    var sum: [i32; 3] = [0; 3]
+    var peak: i32 = 0
+    for i in 0..n as usize {
+        let rgb: i32 = dyes[i]
+        let r: i32 = (rgb >> 16) & 255
+        let gr: i32 = (rgb >> 8) & 255
+        let b: i32 = rgb & 255
+        sum[0] += r
+        sum[1] += gr
+        sum[2] += b
+        var top: i32 = r
+        if gr > top { top = gr }
+        if b > top { top = b }
+        peak += top
+    }
+    var avg: [i32; 3] = [sum[0] / n, sum[1] / n, sum[2] / n]
+    var top: i32 = avg[0]
+    if avg[1] > top { top = avg[1] }
+    if avg[2] > top { top = avg[2] }
+    if top == 0 { return 0 }
+    var out: i32 = 0
+    for i in 0..3 {
+        out = (out << 8) + avg[i] * (peak / n) / top
+    }
+    return out
+}
+
+fn dyed(srv: *mut sv_state.Server, g: *mut mc_noise.JavaRandom, item: i32) -> stack.Stack {
+    var dyes: [i32; 3] = [0; 3]
+    var n: i32 = 1
+    dyes[0] = text.int32(text.field(DYES, " ", mc_noise.jrandom_next_int_bound(g, 16) as usize))
+    if mc_noise.jrandom_next_int_bound(g, 10) >= 7 {
+        dyes[n as usize] = text.int32(text.field(DYES, " ", mc_noise.jrandom_next_int_bound(g, 16) as usize))
+        n = n + 1
+    }
+    if mc_noise.jrandom_next_int_bound(g, 10) >= 8 {
+        dyes[n as usize] = text.int32(text.field(DYES, " ", mc_noise.jrandom_next_int_bound(g, 16) as usize))
+        n = n + 1
+    }
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_compound_begin(&extra, "display".p as u64, 7)
+    nbt.nbt_int(&extra, "color".p as u64, 5, blend(dyes, n))
+    nbt.nbt_end(&extra)
+    let out: stack.Stack = tag_edit.rewrite(srv, stack.of(item, 1), "display", &extra)
+    bytes.bytes_free(&extra)
+    return out
+}
+
+fn tipped(srv: *mut sv_state.Server, g: *mut mc_noise.JavaRandom, item: i32, count: i32) -> stack.Stack {
+    let name: str = text.field(ARROW_POTIONS, " ", mc_noise.jrandom_next_int_bound(g, ARROW_POTION_COUNT) as usize)
+    return brewing.with_potion(srv, stack.of(item, count), name)
+}
