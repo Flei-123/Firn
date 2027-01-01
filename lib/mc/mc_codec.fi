@@ -33,13 +33,14 @@
 import std.net
 import std.bytes
 import std.rt
+import std.time
 import std.deflate
 import std.crypto.aes
 
 export {
     WireError, Wire,
     wire_open, wire_close, wire_set_threshold, wire_read_packet,
-    wire_send_packet, wire_cork, wire_flush, wire_timeout, wire_poll_gate, wire_stat_in, wire_stat_inflated,
+    wire_send_packet, wire_cork, wire_flush, wire_backlog, wire_timeout, wire_poll_gate, wire_stat_in, wire_stat_inflated,
     wire_stat_packets, wire_stat_compressed, wire_enable_encryption,
     wire_encrypted, wire_view_rest,
     MAX_PACKET, MAX_INFLATED,
@@ -53,6 +54,10 @@ const MAX_INFLATED: usize = 8388608
 const RBUF_START: usize = 262144
 // A corked wire writes early once this much is waiting, so that a burst of chunks does not pile up.
 const CORK_LIMIT: usize = 65536
+// A corked wire never waits for its peer. It gives up on one that holds this much unsent, or takes nothing for this long
+// (vanilla drops a connection after 30 s of silence).
+const BACKLOG_LIMIT: usize = 33554432
+const STALL_LIMIT_NS: u64 = 30000000000
 
 // EAGAIN as stored in Conn.err (negated errno)
 const ERR_AGAIN: i32 = 0 - 11
@@ -89,6 +94,7 @@ struct Wire {
     gate: bool, // r277: fill() asks poll(0) before every read (never blocks, never waits for a timer tick)
     cork: bool, // packets wait in `pending` until wire_flush: one system call for many packets
     pending: bytes.Bytes,
+    stalled_ns: u64, // when a corked write last stopped making progress, 0 = not stuck
 }
 
 fn wire_open(c: net.Conn) -> Wire {
@@ -98,7 +104,7 @@ fn wire_open(c: net.Conn) -> Wire {
             threshold: 0 - 1, zin: rt.buf_new(), zout: rt.buf_new(),
             frame: bytes.bytes_new(), cork: false, pending: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
             n_compressed: 0, crypt: false, aes: aes.aes128_new((&zero16[0]) as u64),
-            iv_rx: [0; 16], iv_tx: [0; 16], gate: false }
+            iv_rx: [0; 16], iv_tx: [0; 16], gate: false, stalled_ns: 0 }
     }
 }
 
@@ -410,14 +416,36 @@ fn wire_cork(w: *mut Wire, on: bool) {
     unsafe { (*w).cork = on }
 }
 
-// Writes what wire_send_packet collected; 0 when nothing waits.
+// Octets collected or refused by the socket that still wait to be written.
+fn wire_backlog(w: *mut Wire) -> usize {
+    unsafe { return bytes.bytes_len(&(*w).pending) }
+}
+
+// Writes as much of the collected packets as the socket takes right now and keeps the rest; returns the octets written.
 fn wire_flush(w: *mut Wire) -> WireError!usize {
     unsafe {
         let n: usize = bytes.bytes_len(&(*w).pending)
         if n == 0 { return 0 as usize }
-        let written: usize = write_out(w, bytes.bytes_ptr(&(*w).pending), n) catch 0
-        bytes.bytes_clear(&(*w).pending)
-        if written != n { return WireError::Broken }
-        return written
+        let sent: usize = net.write_nb(&(*w).conn, bytes.bytes_ptr(&(*w).pending), n) catch 0 as usize
+        if sent == 0 && (*w).conn.err != ERR_AGAIN { return WireError::Broken }
+        if sent > 0 && sent < n { rt.mem_copy(bytes.bytes_ptr(&(*w).pending), bytes.bytes_ptr(&(*w).pending) + sent as u64, n - sent) }
+        bytes.bytes_set_len(&(*w).pending, n - sent)
+        if !still_moving(w, sent) { return WireError::Broken }
+        return sent
+    }
+}
+
+fn still_moving(w: *mut Wire, sent: usize) -> bool {
+    unsafe {
+        let left: usize = bytes.bytes_len(&(*w).pending)
+        if left > BACKLOG_LIMIT { return false }
+        if left == 0 || sent > 0 {
+            (*w).stalled_ns = 0
+        } else if (*w).stalled_ns == 0 {
+            (*w).stalled_ns = time.monotonic_ns()
+        } else {
+            return time.monotonic_ns() - (*w).stalled_ns <= STALL_LIMIT_NS
+        }
+        return true
     }
 }

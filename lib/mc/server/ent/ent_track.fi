@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/server/ent/ent_track.fi -- which player sees which entity, and the packets that keep them in step.
 
+import mc.server.session.slot_set
 import std.math
 import std.rt
 import mc.mc_version
@@ -41,7 +42,6 @@ fn in_range(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_tab
     }
 }
 
-fn bit_of(slot: usize) -> u32 { return (1 as u32) << (slot as u32) }
 
 fn send_destroy(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
     unsafe {
@@ -89,9 +89,9 @@ fn send_spawn(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_t
 fn to_viewers(srv: *mut sv_state.Server, e: *mut ent_table.Entity, send: fn(u64, u64, *mut ent_table.Entity)) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send(srv as u64, s as u64, e) }
+            if sv_state.session_in(srv, s) && slot_set.set_has(&(*e).track, i) { send(srv as u64, s as u64, e) }
             i = i + 1
         }
     }
@@ -131,9 +131,9 @@ fn send_change(srv: *mut sv_state.Server, e: *mut ent_table.Entity, c: *mut Chan
         var send: fn(u64, u64, *mut ent_table.Entity, i32, i32, i32) = (*ops).rel_move
         if (*c).turned { send = (*ops).rel_move_look }
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send(srv as u64, s as u64, e, (*c).dx as i32, (*c).dy as i32, (*c).dz as i32) }
+            if sv_state.session_in(srv, s) && slot_set.set_has(&(*e).track, i) { send(srv as u64, s as u64, e, (*c).dx as i32, (*c).dy as i32, (*c).dz as i32) }
             i = i + 1
         }
     }
@@ -187,9 +187,9 @@ fn sync_meta(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     unsafe {
         (*e).meta_dirty = false
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send_meta(srv, s, e) }
+            if sv_state.session_in(srv, s) && slot_set.set_has(&(*e).track, i) { send_meta(srv, s, e) }
             i = i + 1
         }
     }
@@ -216,7 +216,7 @@ fn track_viewer_clear(srv: *mut sv_state.Server, slot: usize) {
         var i: usize = ent_table.table_next(t, 0)
         while i < ent_table.TABLE_CAP {
             let e: *mut ent_table.Entity = ent_table.table_at(t, i)
-            if (*e).used { (*e).track = (*e).track & (bit_of(slot) ^ 4294967295 as u32) }
+            if (*e).used { slot_set.set_remove(&(*e).track, slot) }
             i = ent_table.table_next(t, i + 1)
         }
     }
@@ -230,20 +230,20 @@ fn track_update(srv: *mut sv_state.Server) {
             let e: *mut ent_table.Entity = ent_table.table_at(t, i)
             if (*e).used && (*e).kind != ent_table.KIND_NONE {
                 var j: usize = 0
-                while j < sv_state.MAX_SESSIONS {
+                while j < sv_state.session_slots(srv) {
                     let s: *mut sv_state.Session = sv_state.session_at(srv, j)
-                    let has: bool = ((*e).track & bit_of(j)) != 0 as u32
+                    let has: bool = slot_set.set_has(&(*e).track, j)
                     if sv_state.session_in(srv, s) && (*e).owner != j as i32 {
                         let near: bool = in_range(srv, s, e) && !(*e).dead
                         if near && !has {
                             send_spawn(srv, s, e)
-                            (*e).track = (*e).track | bit_of(j)
+                            slot_set.set_add(&(*e).track, j)
                         } else if !near && has {
                             send_destroy(srv, s, e)
-                            (*e).track = (*e).track & (bit_of(j) ^ 4294967295 as u32)
+                            slot_set.set_remove(&(*e).track, j)
                         }
                     } else if has && !sv_state.session_in(srv, s) {
-                        (*e).track = (*e).track & (bit_of(j) ^ 4294967295 as u32)
+                        slot_set.set_remove(&(*e).track, j)
                     }
                     j = j + 1
                 }
@@ -256,9 +256,9 @@ fn track_update(srv: *mut sv_state.Server) {
 
 fn track_release(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     var i: usize = 0
-    while i < sv_state.MAX_SESSIONS {
+    while i < sv_state.session_slots(srv) {
         let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-        unsafe { if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send_destroy(srv, s, e) } }
+        unsafe { if sv_state.session_in(srv, s) && slot_set.set_has(&(*e).track, i) { send_destroy(srv, s, e) } }
         i = i + 1
     }
     unsafe {
@@ -273,9 +273,9 @@ fn track_collect(srv: *mut sv_state.Server, e: *mut ent_table.Entity, collector:
         let t: *mut ent_table.Table = &(*srv).ents
         let f: fn(u64, u64, i32, i32, i32) = (*t).ops.collect
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if sv_state.session_in(srv, s) && (((*e).track & bit_of(i)) != 0 as u32 || s as u64 == collector as u64) {
+            if sv_state.session_in(srv, s) && (slot_set.set_has(&(*e).track, i) || s as u64 == collector as u64) {
                 f(srv as u64, s as u64, (*e).eid, (*collector).eid, n)
             }
             i = i + 1
@@ -287,9 +287,9 @@ fn track_collect(srv: *mut sv_state.Server, e: *mut ent_table.Entity, collector:
 fn track_send(srv: *mut sv_state.Server, e: *mut ent_table.Entity, sem: usize, vals: *mut rt.Buf) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { sv_send.send_vals(srv, s, mc_version.ST_PLAY, sem, vals) }
+            if sv_state.session_in(srv, s) && slot_set.set_has(&(*e).track, i) { sv_send.send_vals(srv, s, mc_version.ST_PLAY, sem, vals) }
             i = i + 1
         }
     }

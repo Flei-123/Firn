@@ -28,13 +28,14 @@ fn read_code(e: WireError) -> i32 {
     return READ_FAILED
 }
 
-fn free_slot(srv: *mut sv_state.Server) -> i32 {
+fn free_slot(srv: *mut sv_state.Server) -> usize {
     var i: usize = 0
-    while i < sv_state.MAX_SESSIONS {
-        unsafe { if !(*sv_state.session_at(srv, i)).used { return i as i32 } }
+    while i < sv_state.session_slots(srv) {
+        unsafe { if !(*sv_state.session_at(srv, i)).used { return i } }
         i = i + 1
     }
-    return 0 - 1
+    sv_state.sessions_grow(srv)
+    return i
 }
 
 fn net_accept_all(srv: *mut sv_state.Server, now_ms: i64) {
@@ -44,19 +45,14 @@ fn net_accept_all(srv: *mut sv_state.Server, now_ms: i64) {
             n = n + 1
             var c: net.Conn = net.accept_nb(&(*srv).listener) catch net.conn_from_fd(0 - 1)
             if !net.conn_is_open(&c) { return }
-            let slot: i32 = free_slot(srv)
-            if slot < 0 {
-                net.close(&c)
-            } else {
-                let s: *mut sv_state.Session = sv_state.session_at(srv, slot as usize)
-                *s = sv_state.session_empty()
-                (*s).wire = mc_codec.wire_open(c)
-                mc_codec.wire_poll_gate(&(*s).wire, true)
-                mc_codec.wire_cork(&(*s).wire, true)
-                net.set_no_delay(&(*s).wire.conn, true) catch false
-                (*s).used = true
-                (*s).born_ms = now_ms
-            }
+            let s: *mut sv_state.Session = sv_state.session_at(srv, free_slot(srv))
+            sv_state.session_reset(s)
+            (*s).wire = mc_codec.wire_open(c)
+            mc_codec.wire_poll_gate(&(*s).wire, true)
+            mc_codec.wire_cork(&(*s).wire, true)
+            net.set_no_delay(&(*s).wire.conn, true) catch false
+            (*s).used = true
+            (*s).born_ms = now_ms
         }
     }
 }
@@ -101,7 +97,7 @@ fn pump(srv: *mut sv_state.Server, s: *mut sv_state.Session, limit: i32, play: b
 fn net_pump_pre(srv: *mut sv_state.Server, now_ms: i64) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
             if (*s).used && !(*s).closing && (*s).state != mc_version.ST_PLAY {
                 pump(srv, s, PUMP_PRE_LIMIT, false, now_ms)
@@ -117,7 +113,7 @@ fn net_pump_pre(srv: *mut sv_state.Server, now_ms: i64) {
 fn net_pump_play(srv: *mut sv_state.Server, now_ms: i64) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
             if (*s).used && !(*s).closing && (*s).state == mc_version.ST_PLAY {
                 pump(srv, s, PUMP_PLAY_LIMIT, true, now_ms)
@@ -130,7 +126,7 @@ fn net_pump_play(srv: *mut sv_state.Server, now_ms: i64) {
 fn net_reap(srv: *mut sv_state.Server) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
             if (*s).used && (*s).closing {
                 if (*s).joined {
@@ -150,7 +146,7 @@ fn net_reap(srv: *mut sv_state.Server) {
 fn net_flush(srv: *mut sv_state.Server) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
             if (*s).used && !(*s).closing {
                 let sent: usize = mc_codec.wire_flush(&(*s).wire) catch FLUSH_FAILED
@@ -164,7 +160,7 @@ fn net_flush(srv: *mut sv_state.Server) {
 fn net_drop_all(srv: *mut sv_state.Server, text: str) {
     unsafe {
         var i: usize = 0
-        while i < sv_state.MAX_SESSIONS {
+        while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
             if (*s).used && !(*s).closing && (*s).state >= mc_version.ST_LOGIN {
                 sv_send.send_kick(srv, s, text)

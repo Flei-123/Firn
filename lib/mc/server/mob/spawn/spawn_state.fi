@@ -2,6 +2,8 @@
 // lib/mc/server/mob/spawn/spawn_state.fi -- the mob caps of one tick (vanilla NaturalSpawner.SpawnState and LocalMobCapCalculator):
 // how many mobs of each category may exist around the players.
 
+import std.map
+import std.rt
 import mc.mc_mobdata as md
 import mc.server.ent.ent_table
 import mc.server.mob.mob_rec
@@ -9,7 +11,7 @@ import mc.server.mob.mob_world
 import mc.server.mob.spawn.spawn_players
 import mc.server.sv_state
 
-export { State, state_count, state_add, state_room, spawn_radius, covered_before, chunk_near }
+export { State, state_new, state_free, state_count, state_add, state_room, spawn_radius, covered_before, chunk_near }
 
 const CATEGORIES: usize = 8
 const RADIUS: i32 = 8
@@ -20,8 +22,31 @@ const NEAR_SQ: f64 = 16384.0
 struct State {
     chunks: i32,
     total: [i32; 8],
-    // The same counts around each player: CATEGORIES entries per session slot.
-    near: [i32; 256],
+    // The same counts around each player: CATEGORIES entries (i32) per session slot.
+    near: u64,
+    slots: usize,
+    // Chunk -> lowest player slot whose square holds it; a set, because comparing all squares is quadratic in players.
+    owner: map.Map[u64, u64],
+}
+
+fn state_new() -> State {
+    return State { chunks: 0, total: [0; 8], near: 0 as u64, slots: 0, owner: map.map_new[u64, u64]() }
+}
+
+fn state_free(st: *mut State) {
+    unsafe {
+        if (*st).near != 0 as u64 { rt.heap_free((*st).near, (*st).slots * CATEGORIES * 4) }
+        (*st).near = 0 as u64
+        map.map_free[u64, u64](&(*st).owner)
+    }
+}
+
+fn chunk_key(cx: i32, cz: i32) -> u64 {
+    return (((cx as i64) << 32 as u64) as u64) | ((cz as i64) as u64 & 4294967295 as u64)
+}
+
+fn near_at(st: *mut State, slot: usize, category: i64) -> *mut i32 {
+    unsafe { return ((*st).near + ((slot * CATEGORIES + category as usize) * 4) as u64) as *mut i32 }
 }
 
 // Vanilla MobCategory.getMaxInstancesPerChunk.
@@ -41,21 +66,8 @@ fn spawn_radius(s: *mut sv_state.Session) -> i32 {
 }
 
 // Whether an earlier player's square already holds the chunk, so that it is visited once.
-fn covered_before(srv: *mut sv_state.Server, slot: usize, cx: i32, cz: i32) -> bool {
-    var j: usize = 0
-    while j < slot {
-        let s: *mut sv_state.Session = spawn_players.player_at(srv, j)
-        if s as u64 != 0 as u64 {
-            let r: i32 = spawn_radius(s)
-            unsafe {
-                let dx: i32 = cx - (*s).cx
-                let dz: i32 = cz - (*s).cz
-                if dx <= r && dx >= 0 - r && dz <= r && dz >= 0 - r { return true }
-            }
-        }
-        j = j + 1
-    }
-    return false
+fn covered_before(st: *mut State, slot: usize, cx: i32, cz: i32) -> bool {
+    unsafe { return map.map_get_or[u64, u64](&(*st).owner, chunk_key(cx, cz), slot as u64) < slot as u64 }
 }
 
 // Whether the middle of the chunk is within 128 blocks of the player, horizontally.
@@ -67,10 +79,14 @@ fn chunk_near(s: *mut sv_state.Session, cx: i32, cz: i32) -> bool {
     }
 }
 
-fn square_count(srv: *mut sv_state.Server) -> i32 {
-    var n: i32 = 0
+fn claim(st: *mut State, key: u64, slot: usize) {
+    unsafe { if !map.map_has[u64, u64](&(*st).owner, key) { map.map_set[u64, u64](&(*st).owner, key, slot as u64) } }
+}
+
+// Fills `owner` and returns the number of distinct chunks in all squares.
+fn square_count(srv: *mut sv_state.Server, st: *mut State) -> i32 {
     var j: usize = 0
-    while j < sv_state.MAX_SESSIONS {
+    while j < sv_state.session_slots(srv) {
         let s: *mut sv_state.Session = spawn_players.player_at(srv, j)
         if s as u64 != 0 as u64 {
             let r: i32 = spawn_radius(s)
@@ -78,7 +94,7 @@ fn square_count(srv: *mut sv_state.Server) -> i32 {
             while dx <= r {
                 var dz: i32 = 0 - r
                 while dz <= r {
-                    unsafe { if !covered_before(srv, j, (*s).cx + dx, (*s).cz + dz) { n = n + 1 } }
+                    claim(st, chunk_key((*s).cx + dx, (*s).cz + dz), j)
                     dz = dz + 1
                 }
                 dx = dx + 1
@@ -86,7 +102,7 @@ fn square_count(srv: *mut sv_state.Server) -> i32 {
         }
         j = j + 1
     }
-    return n
+    unsafe { return map.map_len[u64, u64](&(*st).owner) as i32 }
 }
 
 // One more mob of the category standing in chunk (cx, cz).
@@ -94,11 +110,11 @@ fn state_add(srv: *mut sv_state.Server, st: *mut State, category: i64, cx: i32, 
     unsafe {
         (*st).total[category as usize] = (*st).total[category as usize] + 1
         var j: usize = 0
-        while j < sv_state.MAX_SESSIONS {
+        while j < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = spawn_players.player_at(srv, j)
             if s as u64 != 0 as u64 && chunk_near(s, cx, cz) {
-                let k: usize = j * CATEGORIES + category as usize
-                (*st).near[k] = (*st).near[k] + 1
+                let k: *mut i32 = near_at(st, j, category)
+                *k = *k + 1
             }
             j = j + 1
         }
@@ -122,9 +138,12 @@ fn add_mobs(srv: *mut sv_state.Server, st: *mut State) {
 
 fn state_count(srv: *mut sv_state.Server, st: *mut State) {
     unsafe {
-        (*st).chunks = square_count(srv)
-        (*st).total = [0; 8]
-        (*st).near = [0; 256]
+        (*st).slots = sv_state.session_slots(srv)
+        if (*st).slots > 0 {
+            (*st).near = rt.heap_alloc((*st).slots * CATEGORIES * 4)
+            rt.mem_set((*st).near, 0 as u8, (*st).slots * CATEGORIES * 4)
+        }
+        (*st).chunks = square_count(srv, st)
     }
     add_mobs(srv, st)
 }
@@ -134,10 +153,10 @@ fn state_room(srv: *mut sv_state.Server, st: *mut State, category: i64, cx: i32,
     let cap: i32 = cap_of(category)
     unsafe { if (*st).total[category as usize] >= cap * (*st).chunks / SQUARE_CHUNKS { return false } }
     var j: usize = 0
-    while j < sv_state.MAX_SESSIONS {
+    while j < sv_state.session_slots(srv) {
         let s: *mut sv_state.Session = spawn_players.player_at(srv, j)
         if s as u64 != 0 as u64 && chunk_near(s, cx, cz) {
-            unsafe { if (*st).near[j * CATEGORIES + category as usize] < cap { return true } }
+            unsafe { if *near_at(st, j, category) < cap { return true } }
         }
         j = j + 1
     }
