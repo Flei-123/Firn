@@ -3,7 +3,7 @@
 # negative test (a file with `// expect_error:`). Compared is the first error line (code
 # and text) and its location.
 #
-# The number of deviations is a ratchet (tools/neg_compare.max): it may only go down.
+# Any deviation fails: the two compilers report the same thing at the same place.
 # NEG_VERBOSE=1 lists every deviation with both messages; FIRNC1=<binary> skips the build.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -11,7 +11,6 @@ cd "$(dirname "$0")/.."
 export FIRNLIB="$PWD/lib"
 
 FIRNC=${FIRNC:-compiler/target/release/firnc}
-LIMIT_FILE=tools/neg_compare.max
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 
@@ -58,13 +57,10 @@ compare_one() {
 }
 par_compare compare_one < <(grep -rlI --include='*.fi' '^// *expect_error:' lib tests tools | sort)
 
-limit=$(cat "$LIMIT_FILE")
 echo "SAME:      $same"
 echo "DIFFERENT: $different  (of them accepted by firnc1: $accepted)"
 echo "SKIPPED:   $skipped  (firnc0 accepts the file with these flags)"
-echo "LIMIT:     $limit"
-if [ "$different" -gt "$limit" ]; then
-    echo "more deviations than allowed; NEG_VERBOSE=1 lists them"
+if [ "$different" -ne 0 ]; then
+    echo "the compilers disagree; NEG_VERBOSE=1 lists the deviations"
     exit 1
 fi
-[ "$different" -eq "$limit" ] || echo "lower $LIMIT_FILE to $different"
