@@ -130,6 +130,9 @@ public class WgFeatures {
                 case "hashCode": return System.identityHashCode(proxy);
                 case "equals": return proxy == args[0];
                 case "getMinBuildHeight": return r.minY;
+                case "getSeaLevel": return 63;
+                // Mobs of code pieces ask for it in finalizeSpawn; the value changes no block.
+                case "getCurrentDifficultyAt": return new net.minecraft.world.DifficultyInstance(net.minecraft.world.Difficulty.NORMAL, 0L, 0L, 0f);
                 case "getHeight":
                     if (argc == 0) return r.height;
                     if (argc == 3) {

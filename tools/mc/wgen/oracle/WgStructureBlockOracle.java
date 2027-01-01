@@ -38,7 +38,7 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
 public class WgStructureBlockOracle {
     static final Set<String> SUPPORTED = Set.of(
             "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga",
-            "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
+            "buried_treasure", "monument", "mansion", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
             "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold",
             "mineshaft", "mineshaft_mesa", "end_city", "bastion_remnant", "fortress", "trail_ruins", "nether_fossil", "ruined_portal_nether");
@@ -134,7 +134,8 @@ public class WgStructureBlockOracle {
                     for (var piece : start.getPieces()) settle(piece, region, index, step);
                     String piece = start.getPieces().get(0).getClass().getName();
                     // These add entities themselves while they are placed (chest carts, shulkers, item frames).
-                    region.codeEntities = piece.contains("MineshaftPieces") || piece.contains("EndCityPieces");
+                    region.codeEntities = piece.contains("MineshaftPieces") || piece.contains("EndCityPieces")
+                            || piece.contains("OceanMonumentPieces") || piece.contains("WoodlandMansionPieces");
                     region.placingStructure = true;
                     // The capped processor of trail ruins draws from the level's seed.
                     var key = vanilla.access.registryOrThrow(Registries.STRUCTURE).getKey(structure);
@@ -317,6 +318,11 @@ public class WgStructureBlockOracle {
         System.out.println("WRONG loot " + dump.cx + " " + dump.cz + " vanilla=" + want + " firn=" + got);
     }
 
+    private static void onePerCage(List<String> entities) {
+        var cages = new java.util.HashSet<String>();
+        entities.removeIf(line -> line.endsWith(" allay") && !cages.add(line));
+    }
+
     /** What StructureTemplate.placeEntities would create in the chunk, without creating the entities. */
     static void compareEntities(Dump dump, World world, Totals totals) throws Exception {
         ChunkPos at = new ChunkPos(dump.cx, dump.cz);
@@ -334,6 +340,9 @@ public class WgStructureBlockOracle {
             }
         }
         var got = new ArrayList<>(dump.entities);
+        // A cage holds one to three allays, drawn from a random the generators do not share.
+        onePerCage(want);
+        onePerCage(got);
         want.sort(null);
         got.sort(null);
         totals.entities += want.size();

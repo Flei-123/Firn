@@ -4,6 +4,7 @@
 import mc.gen.mg_mth
 import mc.gen.mg_random
 import mc.gen.wgft_region
+import mc.gen.structure.st_mirror
 import mc.gen.structure.st_names
 import mc.gen.structure.st_piece
 import mc.gen.structure.st_pool
@@ -14,7 +15,7 @@ import mc.gen.structure.st_state
 import mc.gen.structure.st_text
 import mc.gen.structure.st_tpl
 
-export { Placement, template_named, words, word_at, origin_x, origin_z, template_box, cell_x, cell_z, turned_x, turned_z, may_write, choose_palette, kept, put_block, place_all, place_entities }
+export { Placement, template_named, words, word_at, origin_x, origin_z, template_box, cell_x, cell_z, local_x, local_z, may_write, choose_palette, kept, put_block, template_state, place_all, place_entities }
 
 struct Placement {
     lib: *mut st_pool.Lib,
@@ -32,8 +33,8 @@ struct Placement {
     palette: usize,
     // False when vanilla draws the height anew for every chunk (beached wrecks).
     level_across_chunks: bool,
-    // Template x is flipped before turning (vanilla Mirror.FRONT_BACK).
-    mirrored: bool,
+    // st_mirror: FRONT_BACK flips template x, LEFT_RIGHT flips z, both before turning.
+    mirror: i32,
     // The piece is placed as a whole by one chunk and may reach into its neighbours.
     whole: bool,
     // Containers are recorded for this chunk: the one whose contents `out` collects.
@@ -88,25 +89,48 @@ fn template_box(t: *st_tpl.Tpl, x: i32, y: i32, z: i32, rot: i32, pivot_x: i32, 
     }
 }
 
-fn flip(p: *Placement, bx: i32) -> i32 {
+fn flip_x(p: *Placement, bx: i32) -> i32 {
     unsafe {
-        if (*p).mirrored { return 0 - bx }
+        if (*p).mirror == st_mirror.MIRROR_FRONT_BACK { return 0 - bx }
         return bx
+    }
+}
+
+fn flip_z(p: *Placement, bz: i32) -> i32 {
+    unsafe {
+        if (*p).mirror == st_mirror.MIRROR_LEFT_RIGHT { return 0 - bz }
+        return bz
     }
 }
 
 // World column of template column (bx, bz).
 fn cell_x(p: *Placement, bx: i32, bz: i32) -> i32 {
-    unsafe { return origin_x((*p).x, (*p).rot, (*p).pivot_x, (*p).pivot_z) + st_rot.rot_x((*p).rot, flip(p, bx), bz) }
+    unsafe { return origin_x((*p).x, (*p).rot, (*p).pivot_x, (*p).pivot_z) + st_rot.rot_x((*p).rot, flip_x(p, bx), flip_z(p, bz)) }
 }
 
 fn cell_z(p: *Placement, bx: i32, bz: i32) -> i32 {
-    unsafe { return origin_z((*p).z, (*p).rot, (*p).pivot_x, (*p).pivot_z) + st_rot.rot_z((*p).rot, flip(p, bx), bz) }
+    unsafe { return origin_z((*p).z, (*p).rot, (*p).pivot_x, (*p).pivot_z) + st_rot.rot_z((*p).rot, flip_x(p, bx), flip_z(p, bz)) }
 }
 
 // Column (bx, bz) turned around the origin.
 fn turned_x(rot: i32, bx: i32, bz: i32) -> i32 { return st_rot.rot_x(rot, bx, bz) }
 fn turned_z(rot: i32, bx: i32, bz: i32) -> i32 { return st_rot.rot_z(rot, bx, bz) }
+
+// The template column that lands on world column (x, z): the turn is undone first, then the mirror, which is its own inverse.
+fn local_x(p: *Placement, x: i32, z: i32) -> i32 {
+    let back: i32 = back_turn(p)
+    return flip_x(p, turned_x(back, x - cell_x(p, 0, 0), z - cell_z(p, 0, 0)))
+}
+
+fn local_z(p: *Placement, x: i32, z: i32) -> i32 {
+    let back: i32 = back_turn(p)
+    return flip_z(p, turned_z(back, x - cell_x(p, 0, 0), z - cell_z(p, 0, 0)))
+}
+
+// Turning back is turning the rest of the circle.
+fn back_turn(p: *Placement) -> i32 {
+    unsafe { return (4 - (*p).rot) & 3 }
+}
 
 fn may_write(p: *Placement, x: i32, y: i32, z: i32) -> bool {
     unsafe {
@@ -143,9 +167,16 @@ fn kept(p: *Placement, b: *st_tpl.TBlock, skip_air: bool) -> bool {
 fn record_container(p: *Placement, b: *st_tpl.TBlock, x: i32, y: i32, z: i32) {
     unsafe {
         let seed: i64 = mg_random.rng_next_long((*p).rng)
+        // A container without a loot table takes the draw but holds nothing to report.
+        if (*b).loot == st_names.NO_NAME { return }
         if (x >> 4) != (*p).loot_cx || (z >> 4) != (*p).loot_cz { return }
         st_contents.add_loot((*p).out, st_contents.Loot { x: x, y: y, z: z, table: (*b).loot, seed: seed })
     }
+}
+
+// The template's state of a block, mirrored like the placement; not yet rotated.
+fn template_state(p: *Placement, b: *st_tpl.TBlock) -> i32 {
+    unsafe { return st_state.state_mirrored((*(*p).lib).states, st_tpl.tpl_state((*p).tpl, b, (*p).palette), (*p).mirror) }
 }
 
 // Places `state` (unrotated) where block `b` of the template lands.

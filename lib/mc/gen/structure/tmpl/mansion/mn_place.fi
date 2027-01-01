@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/tmpl/mansion/mn_place.fi -- where a mansion starts and how its pieces go into a chunk.
+import std.rt
+import mc.gen.mg_random
+import mc.gen.wgdf_graph
+import mc.gen.wgft_region
+import mc.gen.structure.st_contents
+import mc.gen.structure.st_mirror
+import mc.gen.structure.st_names
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_site
+import mc.gen.structure.st_state
+import mc.gen.structure.st_text
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_world
+import mc.gen.structure.tmpl.tp_place
+import mc.gen.structure.tmpl.tp_shapes
+import mc.gen.structure.tmpl.mansion.mn_emit
+import mc.gen.structure.tmpl.mansion.mn_layout
+
+export { Mansion, mansion_load, mansion_bytes, mansion_start, mansion_build, mansion_foundation }
+
+const NAMES: str = "1x1_a1 1x1_a2 1x1_a3 1x1_a4 1x1_a5 1x1_as1 1x1_as2 1x1_as3 1x1_as4 1x1_b1 1x1_b2 1x1_b3 1x1_b4 1x1_b5 1x2_a1 1x2_a2 1x2_a3 1x2_a4 1x2_a5 1x2_a6 1x2_a7 1x2_a8 1x2_a9 1x2_b1 1x2_b2 1x2_b3 1x2_b4 1x2_b5 1x2_c1 1x2_c2 1x2_c3 1x2_c4 1x2_c_stairs 1x2_d1 1x2_d2 1x2_d3 1x2_d4 1x2_d5 1x2_d_stairs 1x2_s1 1x2_s2 1x2_se1 2x2_a1 2x2_a2 2x2_a3 2x2_a4 2x2_b1 2x2_b2 2x2_b3 2x2_b4 2x2_b5 2x2_s1 carpet_east carpet_north carpet_south_1 carpet_south_2 carpet_west_1 carpet_west_2 corridor_floor entrance indoors_door_1 indoors_door_2 indoors_wall_1 indoors_wall_2 roof roof_corner roof_front roof_inner_corner small_wall small_wall_corner wall_corner wall_flat wall_window"
+const FACINGS: str = "north east south west"
+const AIR: u16 = 65
+// Below this the ground is too low for the house.
+const MIN_START_Y: i32 = 60
+
+struct Mansion {
+    chests: [i32; 4],
+    cobblestone: i32,
+    loot: i32,
+    evoker: i32,
+    vindicator: i32,
+    allay: i32,
+}
+
+fn mansion_bytes() -> usize {
+    return wgdf_graph.wg_size_of[Mansion]()
+}
+
+#[allow_escape]
+fn register_mirror(states: *mut st_state.States, id: i32, mirror: i32) -> bool {
+    unsafe {
+        var flipped: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+        st_mirror.mirror_text(st_names.name_of((*states).names, st_state.state_at(states, id).text), mirror, &flipped)
+        let made: i32 = st_state.state_intern(states, st_text.text_str(&flipped))
+        if made == st_state.NO_STATE { return false }
+        st_state.state_set_mirrored(states, id, mirror, made)
+        return true
+    }
+}
+
+// Registers the mirrored forms of one template's states while the block tables are still open.
+fn register_mirrors(lib: *mut st_pool.Lib, tpl: i32) -> bool {
+    unsafe {
+        let t: *st_tpl.Tpl = st_tpl.tpl_at((*lib).tpls, tpl)
+        var i: usize = 0
+        while i < (*t).nblocks {
+            let id: i32 = st_tpl.tpl_state(t, st_tpl.tpl_block(t, i), 0)
+            if !register_mirror((*lib).states, id, st_mirror.MIRROR_LEFT_RIGHT) || !register_mirror((*lib).states, id, st_mirror.MIRROR_FRONT_BACK) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn load_chests(states: *mut st_state.States, out: *mut Mansion) -> bool {
+    unsafe {
+        let north: i32 = st_state.state_intern(states, "chest[facing=north,type=single,waterlogged=false]")
+        if north == st_state.NO_STATE { return false }
+        var turns: usize = 0
+        while turns < 4 {
+            (*out).chests[turns] = st_state.state_at(states, north).rot[turns]
+            turns = turns + 1
+        }
+        return true
+    }
+}
+
+fn mansion_load(lib: *mut st_pool.Lib, out: *mut Mansion) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < tp_place.words(NAMES) {
+            let tpl: i32 = tp_place.template_named(lib, "woodland_mansion/", tp_place.word_at(NAMES, i))
+            if tpl < 0 || !register_mirrors(lib, tpl) { return false }
+            i = i + 1
+        }
+        (*out).cobblestone = st_state.state_intern((*lib).states, "cobblestone")
+        (*out).loot = st_names.intern((*lib).names, "chests/woodland_mansion")
+        (*out).evoker = st_names.intern((*lib).names, "evoker")
+        (*out).vindicator = st_names.intern((*lib).names, "vindicator")
+        (*out).allay = st_names.intern((*lib).names, "allay")
+        return (*out).cobblestone != st_state.NO_STATE && load_chests((*lib).states, out)
+    }
+}
+
+// The lowest of the four corners of a 5x5 square whose side the rotation picks.
+fn lowest_corner(s: *st_site.Site, x: i32, z: i32, rot: i32) -> i32 {
+    var dx: i32 = 5
+    var dz: i32 = 5
+    if rot == 1 || rot == 2 { dx = 0 - 5 }
+    if rot == 2 || rot == 3 { dz = 0 - 5 }
+    var low: i32 = st_site.occupied(s, x, z, st_world.HEIGHT_SURFACE)
+    var i: i32 = 1
+    while i < 4 {
+        let h: i32 = st_site.occupied(s, x + (i / 2) * dx, z + (i % 2) * dz, st_world.HEIGHT_SURFACE)
+        if h < low { low = h }
+        i = i + 1
+    }
+    return low
+}
+
+fn mansion_start(s: *st_site.Site, rng: *mut mg_random.Rng, pieces: *mut st_piece.Pieces) -> bool {
+    unsafe {
+        let rot: i32 = mg_random.rng_next_int_bound(rng, 4)
+        let x: i32 = (*s).cx * 16 + 7
+        let z: i32 = (*s).cz * 16 + 7
+        let y: i32 = lowest_corner(s, x, z, rot)
+        if y < MIN_START_Y || !st_site.biome_at_allows(s, x, y, z) { return false }
+        mn_layout.layout(s, pieces, rng, mn_emit.Pos { x: x, y: y, z: z }, rot)
+        return true
+    }
+}
+
+fn place_blocks(p: *mut tp_place.Placement) {
+    unsafe {
+        var i: usize = 0
+        while i < (*(*p).tpl).nblocks {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+            i = i + 1
+            if !tp_place.kept(p, b, false) { continue }
+            tp_place.put_block(p, b, tp_place.template_state(p, b))
+        }
+    }
+}
+
+// The quarter turns from north that a "Chest<Side>" marker asks for, before the piece's rotation.
+fn marker_facing(name: str) -> i32 {
+    if name == "ChestNorth" { return 0 }
+    if name == "ChestEast" { return 1 }
+    if name == "ChestSouth" { return 2 }
+    if name == "ChestWest" { return 3 }
+    return 0 - 1
+}
+
+fn marker_chest(k: *Mansion, p: *mut tp_place.Placement, facing: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        if st_state.block_of_code(states, wgft_region.block_at((*p).region, x, y, z)) == "chest" { return }
+        wgft_region.set_block((*p).region, x, y, z, st_state.state_code(states, (*k).chests[((facing + (*p).rot) % 4) as usize]))
+        let seed: i64 = mg_random.rng_next_long((*p).rng)
+        st_contents.add_loot((*p).out, st_contents.Loot { x: x, y: y, z: z, table: (*k).loot, seed: seed })
+    }
+}
+
+#[allow_fp]
+fn marker_mobs(p: *mut tp_place.Placement, kind: i32, count: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        var i: i32 = 0
+        while i < count {
+            st_contents.add_resident((*p).out, st_contents.Resident { id: kind, x: (x as f64) + 0.5, y: y as f64, z: (z as f64) + 0.5, yaw: 0.0f })
+            i = i + 1
+        }
+        wgft_region.set_block((*p).region, x, y, z, AIR)
+    }
+}
+
+// Vanilla draws the group size from the chunk's shared random, whose state depends on every mob spawned before;
+// a draw from the cage's own position gives the same range.
+fn allay_count(x: i32, y: i32, z: i32) -> i32 {
+    var rng: mg_random.Rng = mg_random.rng_xoro(((x as i64) *% 3129871) ^ ((z as i64) *% 116129781) ^ (y as i64))
+    return mg_random.rng_next_int_bound(&rng, 3) + 1
+}
+
+fn marker(k: *Mansion, p: *mut tp_place.Placement, name: str, x: i32, y: i32, z: i32) {
+    unsafe {
+        let facing: i32 = marker_facing(name)
+        if facing >= 0 {
+            marker_chest(k, p, facing, x, y, z)
+        } else if name == "Mage" {
+            marker_mobs(p, (*k).evoker, 1, x, y, z)
+        } else if name == "Warrior" {
+            marker_mobs(p, (*k).vindicator, 1, x, y, z)
+        } else if name == "Group of Allays" {
+            marker_mobs(p, (*k).allay, allay_count(x, y, z), x, y, z)
+        }
+    }
+}
+
+fn markers(k: *Mansion, p: *mut tp_place.Placement) {
+    unsafe {
+        var i: usize = 0
+        while i < (*(*p).tpl).nblocks {
+            let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, i)
+            i = i + 1
+            if (*b).mark == st_names.NO_NAME { continue }
+            let x: i32 = tp_place.cell_x(p, (*b).x, (*b).z)
+            let y: i32 = (*p).y + (*b).y
+            let z: i32 = tp_place.cell_z(p, (*b).x, (*b).z)
+            if !tp_place.may_write(p, x, y, z) { continue }
+            marker(k, p, st_names.name_of((*(*p).lib).names, (*b).mark), x, y, z)
+        }
+    }
+}
+
+// `p` already points at the piece's template and position.
+fn mansion_build(k: *Mansion, shapes: *tp_shapes.Shapes, p: *mut tp_place.Placement, mirror: i32) {
+    unsafe {
+        (*p).mirror = mirror
+        // A neighbour across the chunk border counts as it stands in the world: shaping a wall there from the
+        // template would see arms that the block above has not grown yet.
+        (*p).level_across_chunks = false
+        place_blocks(p)
+        tp_shapes.update_neighbours(shapes, p, false)
+        markers(k, p)
+    }
+}
+
+fn under_piece(pieces: *st_piece.Pieces, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*pieces).n {
+            let b: st_rot.Box = (*st_piece.piece_at(pieces, i)).box
+            if x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 && z >= b.z0 && z <= b.z1 { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// WoodlandMansionStructure.afterPlace: cobblestone down to the ground under the ground floor.
+fn mansion_foundation(k: *Mansion, states: *st_state.States, r: *mut wgft_region.Region, pieces: *st_piece.Pieces) {
+    unsafe {
+        var floor_y: i32 = (*st_piece.piece_at(pieces, 0)).box.y0
+        var i: usize = 1
+        while i < (*pieces).n {
+            let y: i32 = (*st_piece.piece_at(pieces, i)).box.y0
+            if y < floor_y { floor_y = y }
+            i = i + 1
+        }
+        let code: u16 = st_state.state_code(states, (*k).cobblestone)
+        var cell: i32 = 0
+        while cell < 256 {
+            let x: i32 = (*r).nx * 16 + cell / 16
+            let z: i32 = (*r).nz * 16 + cell % 16
+            cell = cell + 1
+            if (*(*r).ft).air[wgft_region.block_at(r, x, floor_y, z) as usize] || !under_piece(pieces, x, floor_y, z) { continue }
+            var y: i32 = floor_y - 1
+            while y > (*r).min_y && open_below(states, r, wgft_region.block_at(r, x, y, z)) {
+                wgft_region.set_block(r, x, y, z, code)
+                y = y - 1
+            }
+        }
+    }
+}
+
+fn open_below(states: *st_state.States, r: *wgft_region.Region, code: u16) -> bool {
+    unsafe {
+        if (*(*r).ft).air[code as usize] { return true }
+        let name: str = st_state.block_of_code(states, code)
+        return name == "water" || name == "lava"
+    }
+}
