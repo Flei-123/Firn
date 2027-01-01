@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_mesh.fi -- mesh upload and release.
+
+import mc.draw.draw_bucket
+import std.rt
+import mc.mc_quad_sort
+import mc.vk_mc_order
+import mc.vk_draw.vk_words
+import mc.vk_draw.vk_pool
+import mc.vk_draw.vk_tables
+import mc.vk_draw.vk_list
+import gpu.vk_mem
+import gpu.vk_frame
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_release
+
+export { be_upload, mesh_drop_order, be_mesh_class, be_free }
+
+// ---- meshes ------------------------------------------------------------------------------------------------------------------
+fn ensure_tcmd(b: *mut vkb_state.VkBackend) -> u64 {
+    unsafe {
+        let c: u64 = vk_frame.frame_tcmd(&(*b).fr, (*b).next)
+        if (*b).trec {
+            return c
+        }
+        // the slot's previous use must be finished before its command buffer is reset
+        vk_frame.frame_wait(&(*b).x, &(*b).fr, (*b).next)
+        vkb_release.reap(b)
+        if !vk_frame.cmd_begin(&(*b).x, c) {
+            return 0
+        }
+        (*b).trec = true
+        return c
+    }
+}
+
+fn copy_whole(b: *mut vkb_state.VkBackend, cmd: u64, src: u64, dst: u64, size: u64) {
+    unsafe {
+        (*b).x.top = 0
+        let rg: u64 = vk_mem.xsa(&(*b).x, 24)
+        vk_mem.w64(rg, 16, size)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_COPY_BUF, cmd, src, dst, 1, rg, 0, 0, 0, 0, 0)
+    }
+}
+
+// Opaque voxel indices go to the GPU in face order so that lists can skip directions; others keep their order.
+fn copy_indices(b: *mut vkb_state.VkBackend, dst: u64, verts: u64, nverts: usize, idx: u64, nidx: usize, ends: inout [u32; 7]) {
+    unsafe {
+        var sorted: u64 = 0 as u64
+        if (*b).mcls == 0 && (*b).lists.facecull && nidx % 3 == 0 { sorted = draw_bucket.sort_by_face(verts, nverts, idx, nidx, inout ends) }
+        rt.mem_copy(dst, if_sorted(sorted, idx), nidx * 4)
+        if sorted != 0 as u64 { rt.heap_free(sorted, nidx * 4) }
+    }
+}
+
+fn if_sorted(sorted: u64, idx: u64) -> u64 {
+    if sorted != 0 as u64 { return sorted }
+    return idx
+}
+
+fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize) -> usize {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).ok || nverts == 0 || (nidx < 3 && (*b).mcls < 2) { // model quads pass one dummy index word
+            return 0
+        }
+        let cls: i32 = (*b).mcls
+        var nq: usize = 0
+        var vbytes: u64 = (nverts as u64) * 8
+        var nid: usize = nidx
+        if cls >= 2 {
+            if !(*b).pipe_mod_op.ok || nverts < vkb_state.MQW {
+                return 0 // no model pipeline / no quads: nothing to draw
+            }
+            nq = nverts / vkb_state.MQW
+            vbytes = (nq * 4 * vkb_state.MV_BYTES) as u64
+            nid = nq * 6
+        }
+        let ioff: u64 = (vbytes + 15) / 16 * 16
+        let total: u64 = ioff + (nid as u64) * 4
+        let c: u64 = ensure_tcmd(b)
+        if c == 0 {
+            return 0
+        }
+        var st: vk_mem.Buf = vk_mem.buf_make(&(*b).x, total, vk_mem.U_SRC, vk_mem.MEM_STAGING)
+        if !st.ok {
+            return 0
+        }
+        var ends: [u32; 7] = [0 as u32; 7]
+        if cls >= 2 {
+            model_fill(st.ptr, st.ptr + ioff, verts, nq)
+        } else {
+            rt.mem_copy(st.ptr, verts, nverts * 8)
+            copy_indices(b, st.ptr + ioff, verts, nverts, idx, nidx, inout ends)
+        }
+        (*b).upload_bytes = (*b).upload_bytes + total
+        // slot in the mesh table
+        var s: usize = 0
+        while s < (*b).mcap && rt.ld64((*b).meshes, s * vk_words.MW + vk_words.M_USED) != 0 {
+            s = s + 1
+        }
+        if s >= (*b).mcap {
+            let ncap: usize = (*b).mcap * 2
+            let nm: u64 = rt.heap_alloc(ncap * vk_words.MW * 8)
+            rt.mem_set(nm, 0 as u8, ncap * vk_words.MW * 8)
+            rt.mem_copy(nm, (*b).meshes, (*b).mcap * vk_words.MW * 8)
+            rt.heap_free((*b).meshes, (*b).mcap * vk_words.MW * 8)
+            (*b).meshes = nm
+            (*b).mcap = ncap
+        }
+        let q: usize = s * vk_words.MW
+        var nv: usize = nverts
+        var stride: u64 = 8 as u64
+        var kind: u32 = vk_pool.PAGE_VOXEL
+        if cls >= 2 {
+            nv = nq * 4
+            stride = vkb_state.MV_BYTES as u64
+            kind = vk_pool.PAGE_MODEL
+        }
+        var at: vk_pool.Place = vk_pool.Place { ok: false, page: 0 as u32, voff: 0, ioff: 0, nverts: 0, nidx: 0 }
+        // sorted translucent meshes bring their own index order and stay out of the pages
+        if cls != 3 && s < vk_tables.MAX_SLOTS { at = vk_list.mesh_pool(&(*b).lists, &(*b).x, c, st.buf, kind, stride, nv, nid, ioff, s) }
+        var dv: vk_mem.Buf = vk_mem.buf_none()
+        if !at.ok {
+            dv = vk_mem.buf_make(&(*b).x, total, vk_mem.U_VERTEX | vk_mem.U_INDEX | vk_mem.U_DST, vk_mem.MEM_DEVICE)
+            if !dv.ok {
+                vk_mem.buf_free(&(*b).x, &st)
+                return 0
+            }
+            copy_whole(b, c, st.buf, dv.buf, total)
+        }
+        // the staging buffer goes away once the frame that carries this copy has finished
+        vkb_release.defer_add(b, 1, st.buf, st.a.blk, st.a.off, st.a.size)
+        rt.st64((*b).meshes, q + vk_words.M_USED, 1)
+        rt.st64((*b).meshes, q + vk_words.M_BUF, dv.buf)
+        rt.st64((*b).meshes, q + vk_words.M_BLK, dv.a.blk as u64)
+        rt.st64((*b).meshes, q + vk_words.M_OFF, dv.a.off)
+        rt.st64((*b).meshes, q + vk_words.M_SIZE, dv.a.size)
+        rt.st64((*b).meshes, q + vk_words.M_IOFF, ioff)
+        rt.st64((*b).meshes, q + vk_words.M_PAGE, at.page as u64)
+        rt.st64((*b).meshes, q + vk_words.M_VOFF, at.voff as u64)
+        rt.st64((*b).meshes, q + vk_words.M_POFF, at.ioff as u64)
+        rt.st64((*b).meshes, q + vk_words.M_NV, at.nverts as u64)
+        rt.st64((*b).meshes, q + vk_words.M_NIDX, nid as u64)
+        rt.st64((*b).meshes, q + vk_words.M_KEY, key)
+        rt.st64((*b).meshes, q + vk_words.M_CLS, 0)
+        rt.st64((*b).meshes, q + vk_words.M_NQ, 0)
+        rt.st64((*b).meshes, q + vk_words.M_ORD, mc_quad_sort.QS_NONE)
+        rt.st64((*b).meshes, q + vk_words.M_IB, 0 as u64)
+        draw_bucket.ends_store((*b).meshes + ((q + vk_words.M_ENDS) * 8) as u64, &ends)
+        if cls >= 2 {
+            rt.st64((*b).meshes, q + vk_words.M_CLS, cls as u64)
+            rt.st64((*b).meshes, q + vk_words.M_NQ, nq as u64)
+            if cls == 3 {
+                rt.st64((*b).meshes, q + vk_words.M_IB, vk_mc_order.ord_add(&(*b).orders, &(*b).x, nq))
+                if rt.ld64((*b).meshes, q + vk_words.M_IB) != 0 as u64 {
+                    rt.st64((*b).meshes, q + vk_words.M_ORD, mc_quad_sort.qs_add_quads(&(*b).sorts, verts, nq, vkb_state.MQW))
+                }
+            }
+        }
+        (*b).live = (*b).live + 1
+        return s + 1
+    }
+}
+
+fn mesh_drop_order(b: *mut vkb_state.VkBackend, q: usize) {
+    unsafe {
+        mc_quad_sort.qs_remove(&(*b).sorts, rt.ld64((*b).meshes, q + vk_words.M_ORD))
+        rt.st64((*b).meshes, q + vk_words.M_ORD, mc_quad_sort.QS_NONE)
+        let ib: u64 = rt.ld64((*b).meshes, q + vk_words.M_IB)
+        if ib != 0 as u64 {
+            let buf: vk_mem.Buf = vk_mc_order.ord_take(&(*b).orders, ib)
+            vkb_release.defer_add(b, 0, buf.buf, buf.a.blk, buf.a.off, buf.a.size)
+            rt.st64((*b).meshes, q + vk_words.M_IB, 0 as u64)
+        }
+    }
+}
+
+fn be_mesh_class(o: u64, c: i32) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        (*b).mcls = c
+    }
+}
+
+fn qd(p: u64, i: usize) -> f64 {
+    unsafe { return *((p + (i as u64) * (8 as u64)) as *mut f64) }
+}
+
+// nq quads of MQW f64 (mc_raster.raster_draw_models) -> 4 float vertices each at `vd` (MV_BYTES: pos xyz | u v tile fk | sky block tint ao,
+// the layout of gl_mc.upload_models) and 6 u32 indices at `id`. Quads without a tile (tile 0) are skipped by the CPU raster: degenerate here.
+fn model_fill(vd: u64, id: u64, q: u64, nq: usize) {
+    unsafe {
+        var i: usize = 0
+        while i < nq {
+            let qb: usize = i * vkb_state.MQW
+            var k: usize = 0
+            while k < 4 {
+                let vo: u64 = vd + ((i * 4 + k) * vkb_state.MV_BYTES) as u64
+                *(vo as *mut f32) = qd(q, qb + k) as f32
+                *((vo + 4 as u64) as *mut f32) = qd(q, qb + 4 + k) as f32
+                *((vo + 8 as u64) as *mut f32) = qd(q, qb + 8 + k) as f32
+                *((vo + 12 as u64) as *mut f32) = qd(q, qb + 12 + k) as f32
+                *((vo + 16 as u64) as *mut f32) = qd(q, qb + 16 + k) as f32
+                *((vo + 20 as u64) as *mut f32) = qd(q, qb + 20) as f32
+                *((vo + 24 as u64) as *mut f32) = qd(q, qb + 21) as f32
+                *((vo + 28 as u64) as *mut f32) = qd(q, qb + 22) as f32
+                *((vo + 32 as u64) as *mut f32) = qd(q, qb + 23) as f32
+                *((vo + 36 as u64) as *mut f32) = qd(q, qb + 24) as f32
+                *((vo + 40 as u64) as *mut f32) = qd(q, qb + 26 + k) as f32
+                k = k + 1
+            }
+            let io: u64 = id + (i * 6 * 4) as u64
+            if qd(q, qb + 20) as u32 == 0 as u32 {
+                var z: usize = 0
+                while z < 6 {
+                    *((io + (z * 4) as u64) as *mut u32) = (i * 4) as u32
+                    z = z + 1
+                }
+            } else {
+                quad_idx(io, (i * 4) as u32)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn quad_idx(io: u64, base: u32) {
+    unsafe {
+        *(io as *mut u32) = base
+        *((io + 4 as u64) as *mut u32) = base + 1 as u32
+        *((io + 8 as u64) as *mut u32) = base + 2 as u32
+        *((io + 12 as u64) as *mut u32) = base
+        *((io + 16 as u64) as *mut u32) = base + 2 as u32
+        *((io + 20 as u64) as *mut u32) = base + 3 as u32
+    }
+}
+
+fn be_free(o: u64, h: usize) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if h < 1 || h > (*b).mcap {
+            return
+        }
+        let q: usize = (h - 1) * vk_words.MW
+        if rt.ld64((*b).meshes, q + vk_words.M_USED) == 0 {
+            return
+        }
+        if rt.ld64((*b).meshes, q + vk_words.M_BUF) == 0 as u64 {
+            (*b).lists.meshes = (*b).meshes
+            vk_list.mesh_unpool(&(*b).lists, q, (*b).fr.serial + 1)
+        } else {
+            vkb_release.defer_add(b, 0, rt.ld64((*b).meshes, q + vk_words.M_BUF), rt.ld64((*b).meshes, q + vk_words.M_BLK) as usize,
+                rt.ld64((*b).meshes, q + vk_words.M_OFF), rt.ld64((*b).meshes, q + vk_words.M_SIZE))
+        }
+        mesh_drop_order(b, q)
+        rt.st64((*b).meshes, q + vk_words.M_USED, 0)
+        (*b).live = (*b).live - 1
+    }
+}

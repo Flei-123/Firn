@@ -40,7 +40,7 @@ import mc.mc_lightpkt
 export {
     Container, Section, Chunk, Scratch,
     scratch_new, scratch_free, scratch_set_sky,
-    chunk_decode, chunk_decode_anon, chunk_decode_118, chunk_decode_19, chunk_decode_114, chunk_decode_114n, chunk_decode_legacy8, chunk_is_unload_legacy8, Legacy8Bulk, legacy8_bulk_open, legacy8_bulk_next, legacy8_bulk_complete, legacy8_bulk_free, legacy8_data_len, chunk_decode_for, container_remap, chunk_remap_blocks, chunk_merge_update, chunk_format_supported, chunk_free, scratch_set_keep_light, chunk_apply_light_update, chunk_section, section_replace_biomes, chunk_alloc, chunk_release, section_size,
+    chunk_decode, chunk_decode_anon, chunk_decode_118, chunk_decode_19, chunk_decode_114, chunk_decode_114n, chunk_decode_legacy8, chunk_is_unload_legacy8, Legacy8Bulk, legacy8_bulk_open, legacy8_bulk_next, legacy8_bulk_complete, legacy8_bulk_free, legacy8_data_len, chunk_decode_for, container_remap, chunk_remap_blocks, chunk_merge_update, chunk_format_supported, chunk_free, scratch_set_keep_light, chunk_apply_light_update, chunk_section, section_replace_biomes, chunk_alloc, chunk_release, section_size, container_free, pal_single,
     BlockEntityRef, next_block_entity,
     container_get, container_bits, container_palette_size,
     BLOCKS_PER_SECTION, BIOMES_PER_SECTION, HM_ENTRIES, HM_MAX, HM_NAME_MAX,
@@ -180,9 +180,27 @@ fn container_empty() -> Container {
     return Container { bits: 0 as u32, pal_n: 0 as u32, pal: 0, data: 0, words: 0 }
 }
 
+// Most containers of a world hold one value (air, one biome). Their one-entry palette points into this table: an own
+// heap block would cost a whole page each, some hundred MB over a wide view. Entry v only ever holds v.
+static mut SINGLE: [u16; 65536] = [0 as u16; 65536]
+
+fn pal_single(v: u16) -> u64 {
+    unsafe {
+        SINGLE[v as usize] = v
+        return (&SINGLE[v as usize]) as u64
+    }
+}
+
+fn pal_shared(p: u64) -> bool {
+    unsafe {
+        let base: u64 = (&SINGLE[0]) as u64
+        return p >= base && p < base + 131072 as u64
+    }
+}
+
 fn container_free(c: *mut Container) {
     unsafe {
-        if (*c).pal != 0 {
+        if (*c).pal != 0 && !pal_shared((*c).pal) {
             rt.heap_free((*c).pal, ((*c).pal_n as usize) * 2)
         }
         if (*c).data != 0 {
@@ -250,6 +268,14 @@ fn container_build(sc: *mut Scratch, n: usize, out: *mut Container) -> BytesErro
             rt.st16((*sc).map, rt.ld16((*sc).pal, j as usize) as usize, NONE16)
             j = j + 1 as u32
         }
+        if pn == 1 as u32 {
+            (*out).pal = pal_single(rt.ld16((*sc).pal, 0))
+            (*out).pal_n = pn
+            (*out).bits = 0 as u32
+            (*out).data = 0
+            (*out).words = 0
+            return true
+        }
         let pal: u64 = rt.heap_alloc((pn as usize) * 2)
         if pal == 0 {
             return BytesError::OutOfMemory
@@ -257,12 +283,6 @@ fn container_build(sc: *mut Scratch, n: usize, out: *mut Container) -> BytesErro
         rt.mem_copy(pal, (*sc).pal, (pn as usize) * 2)
         (*out).pal = pal
         (*out).pal_n = pn
-        if pn == 1 as u32 {
-            (*out).bits = 0 as u32
-            (*out).data = 0
-            (*out).words = 0
-            return true
-        }
         let b: u32 = bits_for(pn)
         let words: usize = (n * (b as usize) + 63) / 64
         let data: u64 = rt.heap_alloc(words * 8)
@@ -1463,6 +1483,10 @@ fn container_remap(sc: *mut Scratch, c: *mut Container, n: usize, table: u64, tn
             k = k + 1
         }
         if !dup {
+            if pal_shared((*c).pal) {
+                (*c).pal = pal_single(rt.ld16((*sc).pal, 0))
+                return true
+            }
             rt.mem_copy((*c).pal, (*sc).pal, pn * 2)
             return true
         }

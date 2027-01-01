@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_atlas.fi -- block texture array: full upload and partial tile updates.
+
+import std.rt
+import mc.mc_texture
+import mc.mc_atlas_shadow
+import gpu.vk_mem
+import gpu.vk_desc
+import gpu.vk_frame
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_release
+
+export { vkbe_atlas_tiles_sent, be_atlas }
+
+// ---- atlas -----------------------------------------------------------------------------------------------------------------
+fn atlas_barrier_layers(b: *mut vkb_state.VkBackend) -> u64 {
+    unsafe { if (*b).alayers < 2 { return 2 as u64 } }
+    unsafe { return (*b).alayers as u64 }
+}
+
+fn vkbe_atlas_tiles_sent(b: *mut vkb_state.VkBackend) -> u64 {
+    unsafe { return (*b).atlas_tiles_sent }
+}
+
+fn atlas_update_tiles(b: *mut vkb_state.VkBackend, at: *mut mc_texture.Atlas) -> bool {
+    unsafe {
+        if !(*b).atlas.ok || (*b).tile != (*at).tile { return false }
+        if !mc_atlas_shadow.shadow_matches(&(*b).ash, at) { return false }
+        let total: usize = ((*at).cols as usize) * ((*at).rows as usize)
+        var layers: usize = total
+        if (layers as u64) > (*b).x.max_layers { layers = (*b).x.max_layers as usize }
+        if layers != (*b).alayers { return false }
+        let list: u64 = rt.heap_alloc(layers * 4)
+        if list == 0 { return false }
+        let n: usize = mc_atlas_shadow.shadow_changed_list(&(*b).ash, at, layers, list)
+        if n == 0 {
+            rt.heap_free(list, layers * 4)
+            return true
+        }
+        if n * 2 > layers {
+            rt.heap_free(list, layers * 4)
+            return false
+        }
+        let t: usize = (*at).tile as usize
+        let lbytes: usize = t * t * 4
+        let rgs: u64 = rt.heap_alloc(n * 56)
+        var st: vk_mem.Buf = vk_mem.buf_make(&(*b).x, (n * lbytes) as u64, vk_mem.U_SRC, vk_mem.MEM_STAGING)
+        if rgs == 0 || !st.ok {
+            if rgs != 0 { rt.heap_free(rgs, n * 56) }
+            if st.ok { vk_mem.buf_free(&(*b).x, &st) }
+            rt.heap_free(list, layers * 4)
+            return false
+        }
+        rt.mem_set(rgs, 0 as u8, n * 56)
+        vk_frame.frame_wait_all(&(*b).x, &(*b).fr)
+        var k: usize = 0
+        while k < n {
+            let g: usize = rt.ld32(list, k) as usize
+            mc_atlas_shadow.shadow_tile_gather(&(*b).ash, at, g, st.ptr + (k * lbytes) as u64)
+            let rg: u64 = rgs + (k * 56) as u64
+            vk_mem.w64(rg, 0, (k * lbytes) as u64)
+            vk_mem.w32(rg, 16, 1)
+            vk_mem.w32(rg, 24, g as u64)
+            vk_mem.w32(rg, 28, 1)
+            vk_mem.w32(rg, 44, t as u64)
+            vk_mem.w32(rg, 48, t as u64)
+            vk_mem.w32(rg, 52, 1)
+            k = k + 1
+        }
+        let cmd: u64 = vk_frame.imm_begin(&(*b).x, &(*b).fr)
+        vk_frame.image_barrier(&(*b).x, cmd, (*b).atlas.img, 1, atlas_barrier_layers(b), vk_frame.LAYOUT_SHADER_READ, vk_frame.LAYOUT_TRANSFER_DST,
+            vk_frame.ST_FRAGMENT, vk_frame.ST_TRANSFER, vk_frame.AC_SHADER_READ, vk_frame.AC_TRANSFER_WRITE)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_COPY_B2I, cmd, st.buf, (*b).atlas.img, vk_frame.LAYOUT_TRANSFER_DST, n as u64, rgs, 0, 0, 0, 0)
+        vk_frame.image_barrier(&(*b).x, cmd, (*b).atlas.img, 1, atlas_barrier_layers(b), vk_frame.LAYOUT_TRANSFER_DST, vk_frame.LAYOUT_SHADER_READ,
+            vk_frame.ST_TRANSFER, vk_frame.ST_FRAGMENT, vk_frame.AC_TRANSFER_WRITE, vk_frame.AC_SHADER_READ)
+        vk_frame.imm_submit(&(*b).x, &(*b).fr)
+        vk_mem.buf_free(&(*b).x, &st)
+        rt.heap_free(rgs, n * 56)
+        rt.heap_free(list, layers * 4)
+        (*b).atlas_tiles_sent = (*b).atlas_tiles_sent + n as u64
+        return true
+    }
+}
+
+fn be_atlas(o: u64, a: u64) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        let at: *mut mc_texture.Atlas = a as *mut mc_texture.Atlas
+        if !(*b).ok || (*at).px == 0 {
+            return
+        }
+        if atlas_update_tiles(b, at) {
+            return
+        }
+        vk_frame.frame_wait_all(&(*b).x, &(*b).fr)
+        vkb_release.reap(b)
+        vk_mem.img_free(&(*b).x, &(*b).atlas)
+        mc_atlas_shadow.shadow_free(&(*b).ash)
+        (*b).alayers = 0
+        let t: usize = (*at).tile as usize
+        var layers: usize = ((*at).cols as usize) * ((*at).rows as usize)
+        (*b).layers_lost = 0
+        if (layers as u64) > (*b).x.max_layers {
+            (*b).layers_lost = (layers as i32) - ((*b).x.max_layers as i32)
+            layers = (*b).x.max_layers as usize
+        }
+        var alloc_layers: usize = layers
+        if alloc_layers < 2 {
+            alloc_layers = 2 // the shaders sample a 2D_ARRAY view: a 1-layer image would get a plain 2D view
+        }
+        let row: usize = t * 4
+        let lbytes: usize = t * row
+        let stride: usize = ((*at).w as usize) * 4
+        var st: vk_mem.Buf = vk_mem.buf_make(&(*b).x, (alloc_layers * lbytes) as u64, vk_mem.U_SRC, vk_mem.MEM_STAGING)
+        if !st.ok {
+            return
+        }
+        var l: usize = 0
+        while l < layers {
+            let col: usize = l % ((*at).cols as usize)
+            let rw: usize = l / ((*at).cols as usize)
+            var y: usize = 0
+            while y < t {
+                rt.mem_copy(st.ptr + (l * lbytes + y * row) as u64, (*at).px + ((rw * t + y) * stride + col * row) as u64, row)
+                y = y + 1
+            }
+            l = l + 1
+        }
+        (*b).atlas = vk_mem.img_make(&(*b).x, (*at).tile as u32, (*at).tile as u32, alloc_layers as u32, vk_desc.FMT_RGBA8, 0x6 as u64, 1 as u64)
+        if !(*b).atlas.ok {
+            vk_mem.buf_free(&(*b).x, &st)
+            return
+        }
+        let cmd: u64 = vk_frame.imm_begin(&(*b).x, &(*b).fr)
+        // UNDEFINED -> TRANSFER_DST, copy all layers, -> SHADER_READ_ONLY (visible to the fragment shader)
+        vk_frame.image_barrier(&(*b).x, cmd, (*b).atlas.img, 1, alloc_layers as u64, vk_frame.LAYOUT_UNDEFINED, vk_frame.LAYOUT_TRANSFER_DST,
+            vk_frame.ST_TOP, vk_frame.ST_TRANSFER, 0, vk_frame.AC_TRANSFER_WRITE)
+        (*b).x.top = 0
+        let rg: u64 = vk_mem.xsa(&(*b).x, 56)
+        vk_mem.w32(rg, 16, 1) // aspect colour
+        vk_mem.w32(rg, 24, 0)
+        vk_mem.w32(rg, 28, layers as u64)
+        vk_mem.w32(rg, 44, t as u64)
+        vk_mem.w32(rg, 48, t as u64)
+        vk_mem.w32(rg, 52, 1)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_COPY_B2I, cmd, st.buf, (*b).atlas.img, vk_frame.LAYOUT_TRANSFER_DST, 1, rg, 0, 0, 0, 0)
+        vk_frame.image_barrier(&(*b).x, cmd, (*b).atlas.img, 1, alloc_layers as u64, vk_frame.LAYOUT_TRANSFER_DST, vk_frame.LAYOUT_SHADER_READ,
+            vk_frame.ST_TRANSFER, vk_frame.ST_FRAGMENT, vk_frame.AC_TRANSFER_WRITE, vk_frame.AC_SHADER_READ)
+        vk_frame.imm_submit(&(*b).x, &(*b).fr)
+        vk_mem.buf_free(&(*b).x, &st)
+        (*b).tile = (*at).tile
+        (*b).alayers = layers
+        mc_atlas_shadow.shadow_store(&(*b).ash, at)
+        var i: usize = 0
+        while i < vkb_state.NFR {
+            vk_desc.desc_write_atlas(&(*b).x, &(*b).d, i, (*b).atlas.view)
+            i = i + 1
+        }
+    }
+}

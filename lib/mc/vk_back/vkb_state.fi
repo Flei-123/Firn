@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_state.fi -- types and constants shared by all parts of the Vulkan back end.
+
+import mc.mc_atlas_shadow
+import mc.mc_quad_sort
+import mc.vk_mc_order
+import mc.vk_draw.vk_list
+import gpu.vk
+import gpu.vk_mem
+import gpu.vk_desc
+import gpu.vk_frame
+import gpu.vk_life
+import gpu.vk_quad
+
+export { SC_PRESENTS, SC_SKIPS, SC_REBUILDS, SC_OUT_OF_DATE, SC_SUBOPTIMAL, SC_FORMAT, NFR, UBO_STRIDE, UBO_SLICES, UBO_BYTES, DYN_BYTES, PAGEL_SINGLE, HUD_REC_BYTES, CUBE_IB, CUBE_BYTES, ENT_INST_BYTES, MQW, MV_BYTES, DW, D_KIND, D_BUF, D_BLK, D_OFF, D_SIZE, D_TAG, VkBackend, blank }
+
+const SC_PRESENTS: i32 = 0 // vkbe_sc_stat selectors
+
+const SC_SKIPS: i32 = 1 // frames that were rendered but not presented (acquire failed / swapchain not ready)
+
+const SC_REBUILDS: i32 = 2
+
+const SC_OUT_OF_DATE: i32 = 3
+
+const SC_SUBOPTIMAL: i32 = 4
+
+const SC_FORMAT: i32 = 5 // swapchain VkFormat (44 BGRA8, 37 RGBA8)
+
+const NFR: usize = 2 // frames in flight
+
+const UBO_STRIDE: usize = 512 // one `Frame` slice (320 octets used); >= minUniformBufferOffsetAlignment (256 at most)
+
+const UBO_SLICES: usize = 256 // slices per frame slot: one per (pass / fade / light) state change
+
+const UBO_BYTES: u64 = 131072 // UBO_STRIDE * UBO_SLICES
+
+const DYN_BYTES: u64 = 4194304 // per frame slot: HUD rectangles + entity instances
+
+const PAGEL_SINGLE: u64 = 1073741824 // u_pagel >= 1048576: the whole atlas is ONE array (page 0)
+
+const HUD_REC_BYTES: usize = 24 // one mc_hud.hud_record rectangle: x0 y0 x1 y1 colour mode (u32 each)
+
+const CUBE_IB: u64 = 384 // byte offset of the 36 u16 cube indices (24 vertices * 16 octets before it)
+
+const CUBE_BYTES: u64 = 512
+
+const ENT_INST_BYTES: usize = 48 // 3 x vec4 per box instance
+
+const MQW: usize = 30 // f64 per model quad (mc_model_mesh.MQ_WORDS)
+
+const MV_BYTES: usize = 48 // per model vertex: pos xyz | u v tile fk | sky block tint ao (12 f32)
+
+const DW: usize = 6 // words per deferred release
+
+const D_KIND: usize = 0 // 0 = mesh buffer (+ its allocation), 1 = staging buffer
+
+const D_BUF: usize = 1
+
+const D_BLK: usize = 2
+
+const D_OFF: usize = 3
+
+const D_SIZE: usize = 4
+
+const D_TAG: usize = 5 // free once frames.done >= tag
+
+struct FSlot {
+    col: vk_mem.Img,
+    dep: vk_mem.Img,
+    fb: u64,
+    ubo: vk_mem.Buf,
+    rb: vk_mem.Buf, // read back buffer (w * h * 4)
+    dyn: vk_mem.Buf, // per frame vertex data (HUD runs, entity instances), bump allocated, reset at begin
+}
+
+struct VkBackend {
+    ok: bool,
+    step: i32, // 0 ok, 1 = no Vulkan device/loader, 2 = function table, 3 = frames/descriptors, 4 = render pass/pipelines, 5 = targets, 6 = shaders
+    v: vk.Vk,
+    x: vk_mem.X,
+    fr: vk_frame.Frames,
+    d: vk_desc.Desc,
+    life: vk_life.Life, // pipeline cache (v.cache) + device lost / swapchain bookkeeping
+    cache_path: str,
+    base: u64, // FRAME_SIZE octets: the per-frame part of the Frame UBO, copied into every slice
+    nslice: usize, // slices baked in the current frame
+    slice_off: u64, // dynamic offset of the newest slice
+    ubo_over: u64, // slices that did not fit (state changes beyond UBO_SLICES in one frame)
+    dirty: bool, // pass / fade / light changed since the last bake
+    lists: vk_list.VkDraw, // pool pages and retained draw lists
+    w: i32,
+    h: i32,
+    rp: u64,
+    playout: u64,
+    pipe_op: vk_desc.VPipe,
+    pipe_tr: vk_desc.VPipe,
+    pipe_sky: vk_desc.VPipe,
+    pipe_tint: vk_desc.VPipe,
+    pipe_clear: vk_desc.VPipe,
+    pipe_hud: vk_desc.VPipe,
+    pipe_ent: vk_desc.VPipe,
+    quads: vk_quad.VkQuad, // b.draw_quads (optional: a failed build only disables quads)
+    pipe_mod_op: vk_desc.VPipe, // MESH_MODEL / MESH_MODEL_T pass (optional: a failed build only disables model quads)
+    pipe_mod_tr: vk_desc.VPipe,
+    mcls: i32, // class of the NEXT mesh_upload (mesh_class): 2 = MESH_MODEL, 3 = MESH_MODEL_T
+    sorts: mc_quad_sort.QuadSorts, // draw order of the MESH_MODEL_T meshes
+    orders: vk_mc_order.Orders, // their index buffers
+    cube: vk_mem.Buf, // unit cube for the entity boxes: 24 vertices (pos f32 x3 + face f32) at 0, 36 u16 indices at CUBE_IB
+    ents_drawn: u64,
+    pipe_hud_inv: vk_desc.VPipe,
+    dyn_top: u64,
+    dyn_over: u64, // allocations that did not fit into DYN_BYTES in one frame
+    inv_on: bool, // U_INVERT of the next bake (HUD invert runs)
+    bound: u64, // pipeline currently bound in the recording command buffer (0 = none)
+    fs: [FSlot; 2],
+    atlas: vk_mem.Img,
+    ash: mc_atlas_shadow.AtlasShadow,
+    alayers: usize,
+    atlas_tiles_sent: u64,
+    tile: i32,
+    layers_lost: i32,
+    meshes: u64, // mcap * vk_words.MW words
+    mcap: usize,
+    live: usize,
+    dfr: u64, // dcap * DW words
+    dcap: usize,
+    dn: usize,
+    // frame state
+    cur: usize, // slot being recorded
+    next: usize, // slot the next begin uses
+    in_frame: bool,
+    has_last: bool,
+    last: usize, // newest submitted slot
+    trec: bool, // the upload command buffer of slot `next` is recording
+    readback: bool,
+    lost: bool, // a submit failed (or vkbe_inject_lost): the device is treated as lost; the caller closes and re-opens the back end
+    inject_lost: bool, // simulated loss: the next end() does not submit and marks the back end lost (lavapipe never loses a device)
+    trans: bool,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    fade_a: f64,
+    fade_inv: f64,
+    day: f64,
+    tr: f64,
+    tg: f64,
+    tb: f64,
+    fog_on: bool,
+    fog_start: f64,
+    fog_end: f64,
+    fog_r: f64,
+    fog_g: f64,
+    fog_b: f64,
+    draws: u64,
+    tris: u64,
+    frames: u64,
+    upload_bytes: u64,
+    t0_ns: u64,
+    frame_ns: u64,
+    push: u64, // 16 octets scratch for the push constants (origin.xyz + pool)
+    vb: u64, // 8 octets: the vertex buffer handle for vkCmdBindVertexBuffers + offset
+    // swapchain present (r195): the colour image is blitted into the swapchain image in end(); readback stays for shots / tests
+    sc: vk.Sc,
+    sc_on: bool, // a swapchain on the window exists and its images accept TRANSFER_DST
+    sc_ready: bool, // false while minimised / a rebuild failed: frames are rendered but not presented
+    sc_xid: u64,
+    sc_mode: i32,
+    sc_gen: u64, // life.sc_gen of the last swapchain the per-slot semaphores were made for
+    sc_surface_lost: bool,
+    sc_presents: u64,
+    sc_skips: u64,
+}
+
+fn fslot_none() -> FSlot {
+    return FSlot { col: vk_mem.img_none(), dep: vk_mem.img_none(), fb: 0, ubo: vk_mem.buf_none(), rb: vk_mem.buf_none(), dyn: vk_mem.buf_none() }
+}
+
+fn blank() -> VkBackend {
+    return VkBackend { ok: false, step: 0, v: vk.vk_new(), x: vk_mem.x_new(),
+        fr: vk_frame.Frames { ok: false, pool: 0, n: 0, w: 0, icmd: 0, ifence: 0, serial: 0, done: 0, tpending: false },
+        d: vk_desc.desc_none(), life: vk_life.life_new(), cache_path: "", base: 0, nslice: 0, slice_off: 0, ubo_over: 0, dirty: true,
+        lists: vk_list.draw_none(), w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), quads: vk_quad.quad_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), orders: vk_mc_order.ord_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
+        fs: [fslot_none(); 2], atlas: vk_mem.img_none(), ash: mc_atlas_shadow.shadow_new(), alayers: 0, atlas_tiles_sent: 0 as u64, tile: 0, layers_lost: 0, meshes: 0, mcap: 0, live: 0, dfr: 0, dcap: 0,
+        dn: 0, cur: 0, next: 0, in_frame: false, has_last: false, last: 0, trec: false, readback: true, lost: false, inject_lost: false, trans: false,
+        cx: 0.0, cy: 0.0, cz: 0.0, fade_a: 64.0, fade_inv: 0.0, day: 256.0, tr: 256.0, tg: 256.0, tb: 256.0, fog_on: false,
+        fog_start: 20.0, fog_end: 90.0, fog_r: 150.0, fog_g: 190.0, fog_b: 230.0, draws: 0, tris: 0,
+        frames: 0, upload_bytes: 0, t0_ns: 0, frame_ns: 0, push: 0, vb: 0,
+        sc: vk.sc_blank(), sc_on: false, sc_ready: false, sc_xid: 0, sc_mode: 0, sc_gen: 0, sc_surface_lost: false, sc_presents: 0, sc_skips: 0 }
+}

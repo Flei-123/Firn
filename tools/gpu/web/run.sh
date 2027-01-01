@@ -3,6 +3,7 @@
 # tools/gpu/web/run.sh -- gate 131: the WebGL2 back end (lib/gpu/glweb.fi) in headless Chromium (docs/WEBGL2.md).
 #   1. builds tools/gpu/web/web_main.fi for wasm32-browser (mc_raster + gpu.glweb in one module) and
 #      native_main.fi (mc_raster only), the native one writes the reference frames
+#   web_main.fi also compares the three dimension lightmaps (web_env.fi, "env ... ok=" lines)
 #   2. tools/gpu/web/check.py: loads demos/mcweb into Chromium (WebGL2 = SwiftShader here), checks the in-module compare
 #      (WebGL2 vs mc_raster, thresholds of tools/gpu/dump.fi) and the canvas snapshots vs the native frames (PSNR >= 34 dB)
 # SKIP (exit 0) without chromium / python3 PIL+numpy. NOT covered: a real GPU, Firefox, Safari, mobile browsers.

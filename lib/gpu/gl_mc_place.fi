@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/gpu/gl_mc_place.fi -- finds room for a mesh in a pool page (face buckets, model pages).
 
+import mc.draw.draw_bucket
 import std.rt
 import gpu.gl33
 import gpu.glpool
@@ -130,80 +131,21 @@ fn upload_block(gb: *mut gl_mc.GlBackend, s: usize, verts: u64, idx: u64) {
     }
 }
 
-// Stable counting sort of the triangles by the face direction of their first vertex (mc_mesh face 0..5, 6/7 = other -> bucket 6).
-// Returns a new index array (caller frees nidx * 4 bytes) and stores the 7 bucket ends in the slot; 0 = no allocation.
+// Reorders the indices by face direction and notes the bucket ends in the slot; 0 = no allocation (keep `idx`).
 fn sort_by_face(gb: *mut gl_mc.GlBackend, s: usize, verts: u64, nverts: usize, idx: u64, nidx: usize) -> u64 {
-    let out: u64 = rt.heap_alloc(nidx * 4)
-    if out == 0 {
-        return 0
-    }
-    let cnt: u64 = rt.heap_alloc(gl_mc.FB_N * 8 * 2)
-    var k: usize = 0
-    while k < gl_mc.FB_N * 2 {
-        rt.st64(cnt, k, 0 as u64)
-        k = k + 1
-    }
-    let ntri: usize = nidx / 3
-    var t: usize = 0
-    while t < ntri {
-        let vi: usize = rt.ld32(idx, t * 3) as usize
-        var f: usize = 6
-        if vi < nverts {
-            let fc: usize = ((rt.ld32(verts, vi * 2) >> 24 as u32) & 7 as u32) as usize
-            if fc < 6 {
-                f = fc
-            }
-        }
-        rt.st64(cnt, f, rt.ld64(cnt, f) + 1 as u64)
-        t = t + 1
-    }
-    // cnt[0..6] = counts, cnt[7..13] = write cursors (in triangles), the bucket ends go to the slot
-    var acc: usize = 0
-    k = 0
-    while k < gl_mc.FB_N {
-        rt.st64(cnt, gl_mc.FB_N + k, acc as u64)
-        acc = acc + (rt.ld64(cnt, k) as usize)
-        rt.st64(cnt, k, acc as u64) // end (triangles)
-        k = k + 1
-    }
-    t = 0
-    while t < ntri {
-        let vi: usize = rt.ld32(idx, t * 3) as usize
-        var f: usize = 6
-        if vi < nverts {
-            let fc: usize = ((rt.ld32(verts, vi * 2) >> 24 as u32) & 7 as u32) as usize
-            if fc < 6 {
-                f = fc
-            }
-        }
-        let w: usize = rt.ld64(cnt, gl_mc.FB_N + f) as usize
-        rt.st64(cnt, gl_mc.FB_N + f, (w + 1) as u64)
-        rt.st32(out, w * 3, rt.ld32(idx, t * 3))
-        rt.st32(out, w * 3 + 1, rt.ld32(idx, t * 3 + 1))
-        rt.st32(out, w * 3 + 2, rt.ld32(idx, t * 3 + 2))
-        t = t + 1
-    }
+    var ends: [u32; 7] = [0 as u32; 7]
+    let out: u64 = draw_bucket.sort_by_face(verts, nverts, idx, nidx, inout ends)
+    if out == 0 { return 0 }
     let b: usize = s * gl_mc.SLOT_WORDS
-    unsafe { rt.st64((*gb).slots, b + gl_mc.S_BK, 1 as u64) }
-    var e: usize = 0
-    while e < 4 {
-        let lo: u64 = if e * 2 < gl_mc.FB_N { rt.ld64(cnt, e * 2) * 3 as u64 } else { 0 as u64 }
-        let hi: u64 = if e * 2 + 1 < gl_mc.FB_N { rt.ld64(cnt, e * 2 + 1) * 3 as u64 } else { 0 as u64 }
-        unsafe { rt.st64((*gb).slots, b + gl_mc.S_BKE + e, lo | (hi << 32 as u64)) }
-        e = e + 1
+    unsafe {
+        rt.st64((*gb).slots, b + gl_mc.S_BK, 1 as u64)
+        draw_bucket.ends_store((*gb).slots + ((b + gl_mc.S_BKE) * 8) as u64, &ends)
     }
-    rt.heap_free(cnt, gl_mc.FB_N * 8 * 2)
     return out
 }
 
 fn bk_end(gb: *mut gl_mc.GlBackend, b: usize, k: usize) -> usize {
-    unsafe {
-        let w: u64 = rt.ld64((*gb).slots, b + gl_mc.S_BKE + k / 2)
-        if k % 2 == 0 {
-            return (w & 4294967295 as u64) as usize
-        }
-        return (w >> 32 as u64) as usize
-    }
+    unsafe { return draw_bucket.ends_load((*gb).slots + ((b + gl_mc.S_BKE) * 8) as u64, k) as usize }
 }
 
 // MESH_MODEL / MESH_MODEL_T: nq quads of MQW f64 (mc_raster.raster_draw_models) -> 4 float vertices (MV_F f32: pos xyz | u v tile fk |

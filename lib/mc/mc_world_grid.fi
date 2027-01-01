@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_world_grid.fi -- constant-time column lookup for mc_world: a direct mapped table of chunk pointers
+// indexed by the low bits of (x, z). Loaded columns within a 64 x 64 window never share a slot; columns further apart
+// may, and the second one is counted as shadowed so that the caller knows a miss is not final.
+
+import std.rt
+import mc.mc_chunk
+
+export { Grid, grid_new, grid_free, grid_get, grid_insert, grid_replace, grid_remove, grid_complete }
+
+const SIDE: i32 = 64 // power of two
+const SLOTS: usize = 4096
+
+struct Grid {
+    cells: u64, // SLOTS pointers, 0 until the first insert
+    shadowed: usize, // columns that found their slot taken, since the table was last emptied
+}
+
+fn grid_new() -> Grid { return Grid { cells: 0 as u64, shadowed: 0 } }
+
+fn grid_free(g: *mut Grid) {
+    unsafe {
+        if (*g).cells != 0 as u64 { rt.heap_free((*g).cells, SLOTS * 8) }
+        (*g).cells = 0 as u64
+        (*g).shadowed = 0
+    }
+}
+
+fn slot_of(x: i32, z: i32) -> usize { return ((x & (SIDE - 1)) * SIDE + (z & (SIDE - 1))) as usize }
+
+fn chunk_is(p: u64, x: i32, z: i32) -> bool {
+    unsafe {
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        return (*c).x == x && (*c).z == z
+    }
+}
+
+// The column, or 0 when it is not in the table.
+fn grid_get(g: *mut Grid, x: i32, z: i32) -> u64 {
+    unsafe {
+        if (*g).cells == 0 as u64 { return 0 as u64 }
+        let p: u64 = rt.ld64((*g).cells, slot_of(x, z))
+        if p != 0 as u64 && chunk_is(p, x, z) { return p }
+        return 0 as u64
+    }
+}
+
+// true: a column that grid_get does not return is not loaded at all.
+fn grid_complete(g: *mut Grid) -> bool { unsafe { return (*g).shadowed == 0 } }
+
+// A column whose coordinates are not in the world yet. false: no memory for the table.
+fn grid_insert(g: *mut Grid, p: u64) -> bool {
+    unsafe {
+        if (*g).cells == 0 as u64 {
+            let cells: u64 = rt.heap_alloc(SLOTS * 8)
+            if cells == 0 as u64 { return false }
+            rt.mem_set(cells, 0 as u8, SLOTS * 8)
+            (*g).cells = cells
+        }
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        let s: usize = slot_of((*c).x, (*c).z)
+        if rt.ld64((*g).cells, s) != 0 as u64 { (*g).shadowed = (*g).shadowed + 1 } else { rt.st64((*g).cells, s, p) }
+        return true
+    }
+}
+
+// `old` was replaced by `p` (same coordinates). Call while `old` is still allocated.
+fn grid_replace(g: *mut Grid, old: u64, p: u64) {
+    unsafe {
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        let s: usize = slot_of((*c).x, (*c).z)
+        if rt.ld64((*g).cells, s) == old { rt.st64((*g).cells, s, p) }
+    }
+}
+
+// Call while `p` is still allocated.
+fn grid_remove(g: *mut Grid, p: u64) {
+    unsafe {
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        let s: usize = slot_of((*c).x, (*c).z)
+        if rt.ld64((*g).cells, s) == p { rt.st64((*g).cells, s, 0 as u64) }
+    }
+}

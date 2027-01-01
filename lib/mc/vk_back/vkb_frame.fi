@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_frame.fi -- frame begin and end.
+
+import std.rt
+import std.time
+import mc.mc_camera
+import mc.mc_math
+import mc.draw.draw_anchor
+import gpu.vk
+import gpu.vk_mem
+import gpu.vk_frame
+import gpu.vk_shaders
+import gpu.vk_life
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_swapchain
+import mc.vk_back.vkb_release
+
+export { be_begin, bake, be_end }
+
+// ---- frame ---------------------------------------------------------------------------------------------------------------------
+fn be_begin(o: u64, cam: u64, rgba: u32) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        let c: *mut mc_camera.Camera = cam as *mut mc_camera.Camera
+        if !(*b).ok || (*b).in_frame || (*b).lost {
+            return
+        }
+        if (*b).sc_on && ((*b).life.need_rebuild || (*b).sc_surface_lost || !(*b).sc_ready) { vkb_swapchain.sc_resync(b) }
+        if (*b).lost { return }
+        (*b).t0_ns = (time.monotonic_ns() as u64)
+        let s: usize = (*b).next
+        (*b).cur = s
+        vk_frame.frame_wait(&(*b).x, &(*b).fr, s)
+        vkb_release.reap(b)
+        (*b).cx = (*c).x
+        (*b).cy = (*c).y
+        (*b).cz = (*c).z
+        // projection * view rotation (the camera translation is applied per draw on the CPU, f64)
+        var rot: mc_math.Mat4 = (*c).view
+        rot.m[12] = 0.0
+        rot.m[13] = 0.0
+        rot.m[14] = 0.0
+        var rv: mc_math.Mat4 = mc_math.Mat4 { m: [0.0; 16] }
+        mc_math.mat4_mul(&rv, &(*c).proj, &rot)
+        // per-frame part of the Frame UBO (copied into a fresh slice whenever pass / fade / light change, see bake)
+        let u: u64 = (*b).base
+        var i: usize = 0
+        while i < 16 {
+            vk_mem.wf(u, vk_shaders.U_RV + i * 4, rv.m[i])
+            i = i + 1
+        }
+        var fo: f64 = 0.0
+        if (*b).fog_on { fo = 1.0 }
+        vk_mem.wf(u, vk_shaders.U_FOG, fo)
+        vk_mem.wf(u, vk_shaders.U_FOG + 4, (*b).fog_start)
+        vk_mem.wf(u, vk_shaders.U_FOG + 8, (*b).fog_end)
+        vk_mem.wf(u, vk_shaders.U_FOGC, (*b).fog_r)
+        vk_mem.wf(u, vk_shaders.U_FOGC + 4, (*b).fog_g)
+        vk_mem.wf(u, vk_shaders.U_FOGC + 8, (*b).fog_b)
+        vk_mem.wf(u, vk_shaders.U_TILES, (*b).tile as f64)
+        vk_mem.wf(u, vk_shaders.U_SIZE, (*b).w as f64)
+        vk_mem.wf(u, vk_shaders.U_SIZE + 4, (*b).h as f64)
+        vk_mem.w32(u, vk_shaders.U_PAGEL, vkb_state.PAGEL_SINGLE)
+        vk_mem.w32(u, vk_shaders.U_FILTER, 0)
+        vk_mem.wf(u, vk_shaders.U_H, (*b).h as f64)
+        draw_anchor.anchor_follow(&(*b).lists.anchor, (*b).cx, (*b).cy, (*b).cz)
+        (*b).nslice = 0
+        (*b).dyn_top = 0
+        (*b).inv_on = false
+        (*b).dirty = true
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, s)
+        vk_frame.cmd_begin(&(*b).x, cmd)
+        (*b).x.top = 0
+        let cv: u64 = vk_mem.xsa(&(*b).x, 32)
+        vk_mem.wf(cv, 0, ((rgba & 255 as u32) as f64) / 255.0)
+        vk_mem.wf(cv, 4, (((rgba >> 8 as u32) & 255 as u32) as f64) / 255.0)
+        vk_mem.wf(cv, 8, (((rgba >> 16 as u32) & 255 as u32) as f64) / 255.0)
+        vk_mem.wf(cv, 12, (((rgba >> 24 as u32) & 255 as u32) as f64) / 255.0)
+        vk_mem.wf(cv, 16, 1.0) // depth
+        let bi: u64 = vk_mem.xsa(&(*b).x, 64)
+        vk_mem.w32(bi, 0, 43) // RENDER_PASS_BEGIN_INFO
+        vk_mem.w64(bi, 16, (*b).rp)
+        vk_mem.w64(bi, 24, (*b).fs[s].fb)
+        vk_mem.w32(bi, 40, (*b).w as u64)
+        vk_mem.w32(bi, 44, (*b).h as u64)
+        vk_mem.w32(bi, 48, 2)
+        vk_mem.w64(bi, 56, cv)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BEGIN_RP, cmd, bi, 0, 0, 0, 0, 0, 0, 0, 0)
+        (*b).bound = 0
+        let vp: u64 = vk_mem.xsa(&(*b).x, 24)
+        vk_mem.wf(vp, 4, (*b).h as f64) // negative height = y flip (Vulkan 1.1), GL rasterisation rules
+        vk_mem.wf(vp, 8, (*b).w as f64)
+        vk_mem.wf(vp, 12, 0.0 - ((*b).h as f64))
+        vk_mem.wf(vp, 20, 1.0)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_SET_VP, cmd, 0, 1, vp, 0, 0, 0, 0, 0, 0)
+        let sc: u64 = vk_mem.xsa(&(*b).x, 16)
+        vk_mem.w32(sc, 8, (*b).w as u64)
+        vk_mem.w32(sc, 12, (*b).h as u64)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_SET_SC, cmd, 0, 1, sc, 0, 0, 0, 0, 0, 0)
+        (*b).trans = false
+        (*b).fade_a = 64.0
+        (*b).fade_inv = 0.0
+        (*b).in_frame = true
+    }
+}
+
+// Bakes the current pass / fade / light state into a new UBO slice of the current frame slot and binds set 0 with its dynamic offset.
+fn bake(b: *mut vkb_state.VkBackend, cmd: u64) {
+    unsafe {
+        var n: usize = (*b).nslice
+        if n >= vkb_state.UBO_SLICES {
+            (*b).ubo_over = (*b).ubo_over + 1 as u64
+            n = vkb_state.UBO_SLICES - 1
+        } else {
+            (*b).nslice = n + 1
+        }
+        let off: usize = n * vkb_state.UBO_STRIDE
+        let dst: u64 = (*b).fs[(*b).cur].ubo.ptr + (off as u64)
+        rt.mem_copy(dst, (*b).base, vk_shaders.FRAME_SIZE)
+        vk_mem.wf(dst, vk_shaders.U_FADE, (*b).fade_a)
+        vk_mem.wf(dst, vk_shaders.U_FADE + 4, (*b).fade_inv)
+        vk_mem.wf(dst, vk_shaders.U_FADE + 8, (*b).h as f64)
+        vk_mem.wf(dst, vk_shaders.U_FADE + 12, (*b).w as f64)
+        vk_mem.wf(dst, vk_shaders.U_LIGHT, (*b).day)
+        vk_mem.wf(dst, vk_shaders.U_LIGHT + 4, (*b).tr)
+        vk_mem.wf(dst, vk_shaders.U_LIGHT + 8, (*b).tg)
+        vk_mem.wf(dst, vk_shaders.U_LIGHT + 12, (*b).tb)
+        var tf: u64 = 0
+        if (*b).trans { tf = 1 }
+        vk_mem.w32(dst, vk_shaders.U_TRANS, tf)
+        var iv: u64 = 0
+        if (*b).inv_on { iv = 1 }
+        vk_mem.w32(dst, vk_shaders.U_INVERT, iv)
+        (*b).x.top = 0
+        let ds: u64 = vk_mem.xsa(&(*b).x, 8)
+        vk_mem.w64(ds, 0, vk_mem.r64((*b).d.sets, (*b).cur * 8))
+        let dyn: u64 = vk_mem.xsa(&(*b).x, 8)
+        vk_mem.w32(dyn, 0, off as u64)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_DS, cmd, 0, (*b).playout, 0, 1, ds, 1, dyn, 0, 0)
+        (*b).dirty = false
+    }
+}
+
+fn be_end(o: u64) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).in_frame {
+            return
+        }
+        let s: usize = (*b).cur
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, s)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_END_RP, cmd, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        if (*b).readback {
+            (*b).x.top = 0
+            let rg: u64 = vk_mem.xsa(&(*b).x, 56)
+            vk_mem.w32(rg, 16, 1)
+            vk_mem.w32(rg, 28, 1)
+            vk_mem.w32(rg, 44, (*b).w as u64)
+            vk_mem.w32(rg, 48, (*b).h as u64)
+            vk_mem.w32(rg, 52, 1)
+            vk_mem.cx(&(*b).x, vk_mem.X_CMD_COPY_I2B, cmd, (*b).fs[s].col.img, vk_frame.LAYOUT_TRANSFER_SRC, (*b).fs[s].rb.buf, 1, rg, 0, 0, 0, 0)
+            vk_frame.mem_barrier(&(*b).x, cmd, vk_frame.ST_TRANSFER, vk_frame.ST_HOST, vk_frame.AC_TRANSFER_WRITE, vk_frame.AC_HOST_READ)
+        }
+        // swapchain present: acquire an image (signals the slot's acquire semaphore), blit colour -> swapchain image, to PRESENT_SRC
+        var sc_idx: u64 = 0
+        var sc_go: bool = false
+        if (*b).sc_on && (*b).sc_ready && !(*b).inject_lost {
+            let ra: u64 = vk.sc_acquire(&(*b).v, &(*b).sc, vk_frame.frame_sem_acq(&(*b).fr, s))
+            let cls: i32 = vk_life.sc_note(&(*b).life, ra)
+            if cls == vk_life.CLS_OK || cls == vk_life.CLS_SUBOPTIMAL {
+                sc_go = true
+                sc_idx = (*b).sc.idx
+                vkb_swapchain.sc_blit(b, cmd, vk.sc_image(&(*b).sc, sc_idx))
+            } else if cls == vk_life.CLS_SURFACE_LOST {
+                (*b).sc_surface_lost = true
+            }
+            if !sc_go { (*b).sc_skips = (*b).sc_skips + 1 as u64 }
+        } else if (*b).sc_on {
+            (*b).sc_skips = (*b).sc_skips + 1 as u64
+        }
+        vk_frame.cmd_end(&(*b).x, cmd)
+        var pre: u64 = 0
+        if (*b).trec {
+            // uploads recorded for this slot: make them visible to the vertex / index fetch, then submit them BEFORE the frame
+            let tc: u64 = vk_frame.frame_tcmd(&(*b).fr, s)
+            vk_frame.mem_barrier(&(*b).x, tc, vk_frame.ST_TRANSFER, vk_frame.ST_VERTEX_INPUT, vk_frame.AC_TRANSFER_WRITE,
+                vk_frame.AC_INDEX_READ | vk_frame.AC_VERTEX_READ)
+            vk_frame.cmd_end(&(*b).x, tc)
+            pre = tc
+            (*b).trec = false
+        }
+        if (*b).inject_lost {
+            (*b).inject_lost = false
+            (*b).in_frame = false
+            (*b).lost = true
+            (*b).life.lost = true
+            (*b).life.lost_count = (*b).life.lost_count + 1 as u64
+            return
+        }
+        var wsem: u64 = 0
+        var dsem: u64 = 0
+        if sc_go {
+            wsem = vk_frame.frame_sem_acq(&(*b).fr, s)
+            dsem = vk_frame.frame_sem_done(&(*b).fr, s)
+        }
+        if !vk_frame.frame_submit(&(*b).x, &(*b).fr, s, pre, wsem, dsem) {
+            (*b).in_frame = false
+            (*b).lost = true
+            (*b).life.lost = true
+            (*b).life.lost_count = (*b).life.lost_count + 1 as u64
+            return
+        }
+        if sc_go {
+            let rp: u64 = vk.sc_present(&(*b).v, &(*b).sc, sc_idx, dsem)
+            let pcls: i32 = vk_life.sc_note(&(*b).life, rp)
+            if pcls == vk_life.CLS_DEVICE_LOST {
+                (*b).lost = true
+            } else if pcls == vk_life.CLS_SURFACE_LOST {
+                (*b).sc_surface_lost = true
+            } else if pcls == vk_life.CLS_OK || pcls == vk_life.CLS_SUBOPTIMAL {
+                (*b).sc_presents = (*b).sc_presents + 1 as u64
+            } else {
+                (*b).sc_skips = (*b).sc_skips + 1 as u64 // OUT_OF_DATE: not shown, rebuilt before the next frame
+            }
+        }
+        (*b).in_frame = false
+        (*b).has_last = true
+        (*b).last = s
+        (*b).next = (s + 1) % vkb_state.NFR
+        (*b).frames = (*b).frames + 1 as u64
+    }
+}

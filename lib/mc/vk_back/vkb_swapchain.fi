@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_swapchain.fi -- swapchain present of the window back end.
+
+import gpu.vk
+import gpu.vk_mem
+import gpu.vk_frame
+import gpu.vk_life
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_release
+
+export { sc_start, sc_resync, vkbe_set_vsync, vkbe_sc_on, vkbe_window_pixels, vkbe_sc_stat, sc_blit }
+
+// Swapchain on the window (see vkbe_open_win). Failure only leaves sc_on false.
+fn sc_start(b: *mut vkb_state.VkBackend) {
+    unsafe {
+        if !vk.has_swapchain(&(*b).v) || !vk.has_surface_ext(&(*b).v) { return }
+        if !vk.sc_open(&(*b).v, &(*b).sc, (*b).sc_xid, (*b).w, (*b).h, (*b).sc_mode) {
+            vk.sc_close(&(*b).v, &(*b).sc)
+            return
+        }
+        if !(*b).sc.xfer {
+            vk.sc_close(&(*b).v, &(*b).sc)
+            return
+        }
+        (*b).life.req_w = (*b).w
+        (*b).life.req_h = (*b).h
+        (*b).life.need_rebuild = false
+        (*b).sc_gen = (*b).life.sc_gen
+        (*b).sc_on = true
+        (*b).sc_ready = true
+    }
+}
+
+// The swapchain needs a rebuild (size change, OUT_OF_DATE, SUBOPTIMAL, surface lost) or came back from minimised: wait for the frames, rebuild
+// through vk_life, re-create the per-slot semaphores (a failed acquire / present may leave one signalled). Sets sc_ready.
+fn sc_resync(b: *mut vkb_state.VkBackend) {
+    unsafe {
+        vk_frame.frame_wait_all(&(*b).x, &(*b).fr)
+        vkb_release.reap(b)
+        if (*b).sc_surface_lost {
+            (*b).sc_surface_lost = false
+            if !vk_life.surface_recover(&(*b).v, &(*b).life, &(*b).sc, (*b).sc_xid, (*b).w, (*b).h, (*b).sc_mode) {
+                (*b).sc_ready = false
+                return
+            }
+        }
+        let st: i32 = vk_life.sc_sync(&(*b).v, &(*b).life, &(*b).sc, (*b).w, (*b).h)
+        if st == vk_life.LF_OK {
+            if (*b).life.sc_gen != (*b).sc_gen {
+                vk_frame.frame_sems_reset(&(*b).x, &(*b).fr)
+                (*b).sc_gen = (*b).life.sc_gen
+            }
+            (*b).sc_ready = true
+            return
+        }
+        (*b).sc_ready = false
+        if st == vk_life.LF_DEVICE_LOST { (*b).lost = true }
+    }
+}
+
+fn vkbe_set_vsync(b: *mut vkb_state.VkBackend, on: bool) {
+    unsafe {
+        if !(*b).sc_on || (*b).in_frame { return }
+        if (*b).sc.nosync == !on { return }
+        vk.sc_set_vsync(&(*b).sc, on)
+        (*b).life.need_rebuild = true
+        sc_resync(b)
+    }
+}
+
+// true when end() presents through a swapchain.
+fn vkbe_sc_on(b: *mut vkb_state.VkBackend) -> bool {
+    unsafe { return (*b).sc_on }
+}
+
+// What the X server shows in the window right now (w*h RGBA octets, waits for the queue first). false without a swapchain.
+fn vkbe_window_pixels(b: *mut vkb_state.VkBackend, out: u64) -> bool {
+    unsafe { if !(*b).sc_on { return false } }
+    unsafe { return vk.window_pixels(&(*b).v, &(*b).sc, out) }
+}
+
+// Swapchain counters (SC_*), 0 without a swapchain.
+fn vkbe_sc_stat(b: *mut vkb_state.VkBackend, which: i32) -> u64 {
+    unsafe {
+        if which == vkb_state.SC_PRESENTS { return (*b).sc_presents }
+        if which == vkb_state.SC_SKIPS { return (*b).sc_skips }
+        if which == vkb_state.SC_REBUILDS { return (*b).life.rebuilds }
+        if which == vkb_state.SC_OUT_OF_DATE { return (*b).life.out_of_date }
+        if which == vkb_state.SC_SUBOPTIMAL { return (*b).life.suboptimal }
+        if which == vkb_state.SC_FORMAT { return (*b).sc.fmt }
+        return 0
+    }
+}
+
+// Records the blit of slot colour image (TRANSFER_SRC, final layout of the render pass) into the acquired swapchain image `img` and leaves it in
+// PRESENT_SRC. Format conversion (RGBA8 -> BGRA8) is done by the blit; sizes may differ (NEAREST).
+fn sc_blit(b: *mut vkb_state.VkBackend, cmd: u64, img: u64) {
+    unsafe {
+        let s: usize = (*b).cur
+        vk_frame.image_barrier(&(*b).x, cmd, img, 1, 1, vk_frame.LAYOUT_UNDEFINED, vk_frame.LAYOUT_TRANSFER_DST,
+            vk_frame.ST_TRANSFER | vk_frame.ST_COLOR_OUT, vk_frame.ST_TRANSFER, 0, vk_frame.AC_TRANSFER_WRITE)
+        (*b).x.top = 0
+        let r: u64 = vk_mem.xsa(&(*b).x, 80)
+        vk_mem.w32(r, 0, 1) // srcSubresource: COLOR aspect, mip 0, layer 0, 1 layer
+        vk_mem.w32(r, 12, 1)
+        vk_mem.w32(r, 28, (*b).w as u64) // srcOffsets[1]
+        vk_mem.w32(r, 32, (*b).h as u64)
+        vk_mem.w32(r, 36, 1)
+        vk_mem.w32(r, 40, 1) // dstSubresource
+        vk_mem.w32(r, 52, 1)
+        vk_mem.w32(r, 68, (*b).sc.w as u64) // dstOffsets[1]
+        vk_mem.w32(r, 72, (*b).sc.h as u64)
+        vk_mem.w32(r, 76, 1)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BLIT, cmd, (*b).fs[s].col.img, vk_frame.LAYOUT_TRANSFER_SRC, img, vk_frame.LAYOUT_TRANSFER_DST, 1, r, 0, 0, 0)
+        vk_frame.image_barrier(&(*b).x, cmd, img, 1, 1, vk_frame.LAYOUT_TRANSFER_DST, vk_frame.LAYOUT_PRESENT,
+            vk_frame.ST_TRANSFER, vk_frame.ST_BOTTOM, vk_frame.AC_TRANSFER_WRITE, 0)
+    }
+}

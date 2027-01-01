@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_scene.fi -- scene layer on top of the voxels: sky, tint, HUD, entities, sprites, quads.
+
+import std.rt
+import mc.mc_backend
+import mc.mc_camera
+import mc.mc_sky
+import gpu.vk_mem
+import gpu.vk_frame
+import gpu.vk_shaders
+import gpu.vk_quad
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_open
+import mc.vk_back.vkb_bind
+import mc.vk_back.vkb_frame
+
+export { vkbe_sky, vkbe_tint, be_clear_depth, vkbe_hud, be_ents, be_sheet, be_quads }
+
+// The background of mc_sky.sky_draw_plain: one full-screen strip, colour only (depth and the clear colour stay). Call right after
+// b.begin and before the first b.draw. Float maths in the shader: a pixel may differ by one level.
+fn vkbe_sky(b: *mut vkb_state.VkBackend, cam: *mut mc_camera.Camera, sky: *mut mc_sky.Sky) {
+    unsafe {
+        if !(*b).ok || !(*b).in_frame { return }
+        let u: u64 = (*b).base
+        let hw: f64 = ((*b).w as f64) * 0.5
+        let hh: f64 = ((*b).h as f64) * 0.5
+        vk_mem.wf(u, vk_shaders.U_R, (*cam).rx)
+        vk_mem.wf(u, vk_shaders.U_R + 4, (*cam).ry)
+        vk_mem.wf(u, vk_shaders.U_R + 8, (*cam).rz)
+        vk_mem.wf(u, vk_shaders.U_U, (*cam).ux)
+        vk_mem.wf(u, vk_shaders.U_U + 4, (*cam).uy)
+        vk_mem.wf(u, vk_shaders.U_U + 8, (*cam).uz)
+        vk_mem.wf(u, vk_shaders.U_F, (*cam).fx)
+        vk_mem.wf(u, vk_shaders.U_F + 4, (*cam).fy)
+        vk_mem.wf(u, vk_shaders.U_F + 8, (*cam).fz)
+        vk_mem.wf(u, vk_shaders.U_CAM, hw)
+        vk_mem.wf(u, vk_shaders.U_CAM + 4, hh)
+        vk_mem.wf(u, vk_shaders.U_CAM + 8, hw / (*cam).tan_x)
+        vk_mem.wf(u, vk_shaders.U_CAM + 12, hh / (*cam).tan_y)
+        vk_mem.wf(u, vk_shaders.U_ZEN, (*sky).zr as f64)
+        vk_mem.wf(u, vk_shaders.U_ZEN + 4, (*sky).zg as f64)
+        vk_mem.wf(u, vk_shaders.U_ZEN + 8, (*sky).zb as f64)
+        vk_mem.wf(u, vk_shaders.U_HOR, (*sky).hr as f64)
+        vk_mem.wf(u, vk_shaders.U_HOR + 4, (*sky).hg as f64)
+        vk_mem.wf(u, vk_shaders.U_HOR + 8, (*sky).hb as f64)
+        vk_mem.wf(u, vk_shaders.U_GLC, (*sky).lr as f64)
+        vk_mem.wf(u, vk_shaders.U_GLC + 4, (*sky).lg as f64)
+        vk_mem.wf(u, vk_shaders.U_GLC + 8, (*sky).lb as f64)
+        vk_mem.wf(u, vk_shaders.U_SUN, (*sky).sunx)
+        vk_mem.wf(u, vk_shaders.U_SUN + 4, (*sky).suny)
+        vk_mem.wf(u, vk_shaders.U_SUN + 8, (*sky).sunz)
+        vk_mem.wf(u, vk_shaders.U_SUN + 12, (*sky).glow as f64)
+        var d: u64 = 0
+        if (*sky).discs { d = 1 }
+        vk_mem.w32(u, vk_shaders.U_DISCS, d)
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        vkb_frame.bake(b, cmd)
+        vkb_bind.bind_pipe(b, cmd, (*b).pipe_sky.pipe)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW, cmd, vk_shaders.SKY_VERTS as u64, 1, 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+// mc_sky.sky_tint_frame on the GPU: multiplies every pixel that has geometry (depth < 1) by tint / 256. Call after the world (and the
+// entities), before the HUD. Identity tints (256) draw nothing.
+fn vkbe_tint(b: *mut vkb_state.VkBackend, sky: *mut mc_sky.Sky) {
+    unsafe {
+        if !(*b).ok || !(*b).in_frame { return }
+        if (*sky).tr >= 256 && (*sky).tg >= 256 && (*sky).tb >= 256 { return }
+        let u: u64 = (*b).base
+        vk_mem.wf(u, vk_shaders.U_TINT, ((*sky).tr as f64) / 256.0)
+        vk_mem.wf(u, vk_shaders.U_TINT + 4, ((*sky).tg as f64) / 256.0)
+        vk_mem.wf(u, vk_shaders.U_TINT + 8, ((*sky).tb as f64) / 256.0)
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        vkb_frame.bake(b, cmd)
+        vkb_bind.bind_pipe(b, cmd, (*b).pipe_tint.pipe)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW, cmd, vk_shaders.SKY_VERTS as u64, 1, 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+fn be_clear_depth(o: u64) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).ok || !(*b).in_frame || !(*b).pipe_clear.ok { return }
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        vkb_frame.bake(b, cmd)
+        vkb_bind.bind_pipe(b, cmd, (*b).pipe_clear.pipe)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW, cmd, vk_shaders.SKY_VERTS as u64, 1, 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+// Draws the rectangles recorded by mc_hud.hud_record (6 u32 each: x0 y0 x1 y1 colour mode) over the frame, in the recorded order, one
+// instanced draw per run of equal mode. Call last (after the tint), before b.end.
+fn vkbe_hud(b: *mut vkb_state.VkBackend, rec: *mut rt.Buf) {
+    unsafe {
+        if !(*b).ok || !(*b).in_frame { return }
+        let n: usize = rt.buf_len(rec) / vkb_state.HUD_REC_BYTES
+        if n == 0 { return }
+        let off: u64 = vkb_bind.dyn_alloc(b, (n * vkb_state.HUD_REC_BYTES) as u64)
+        if off == 0xFFFFFFFFFFFFFFFF as u64 { return }
+        let data: u64 = rt.buf_ptr(rec)
+        rt.mem_copy((*b).fs[(*b).cur].dyn.ptr + off, data, n * vkb_state.HUD_REC_BYTES)
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        var i: usize = 0
+        while i < n {
+            let mode: u32 = rt.ld32(data, i * 6 + 5)
+            var j: usize = i + 1
+            while j < n && rt.ld32(data, j * 6 + 5) == mode {
+                j = j + 1
+            }
+            (*b).inv_on = mode == 1 as u32
+            vkb_frame.bake(b, cmd)
+            if (*b).inv_on {
+                vkb_bind.bind_pipe(b, cmd, (*b).pipe_hud_inv.pipe)
+            } else {
+                vkb_bind.bind_pipe(b, cmd, (*b).pipe_hud.pipe)
+            }
+            vkb_bind.bind_dyn_vb(b, cmd, off + (i * vkb_state.HUD_REC_BYTES) as u64)
+            vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW, cmd, 4, (j - i) as u64, 0, 0, 0, 0, 0, 0, 0)
+            i = j
+        }
+        (*b).inv_on = false
+        (*b).dirty = true
+    }
+}
+
+// b.draw_entities: n box records (mc_backend.ENT_WORDS f64 each, world coordinates: centre, size, yaw sin / cos, colour 0..255) as ONE instanced draw of
+// the unit cube, depth tested against the world. Only between begin and end. Returns the boxes drawn. (No culling here: the depth test
+// decides; GL culling only skips boxes that cannot be seen, the picture is byte equal.)
+fn be_ents(o: u64, recs: u64, n: usize) -> u64 {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).ok || !(*b).in_frame || n == 0 {
+            return 0 as u64
+        }
+        let off: u64 = vkb_bind.dyn_alloc(b, (n * vkb_state.ENT_INST_BYTES) as u64)
+        if off == 0xFFFFFFFFFFFFFFFF as u64 {
+            return 0 as u64
+        }
+        let d: u64 = (*b).fs[(*b).cur].dyn.ptr + off
+        var i: usize = 0
+        while i < n {
+            let e: u64 = recs + (i * mc_backend.ENT_BYTES) as u64
+            let q: u64 = d + (i * vkb_state.ENT_INST_BYTES) as u64
+            vk_mem.wf(q, 0, vkb_open.rec_f(e, 0) - (*b).cx)
+            vk_mem.wf(q, 4, vkb_open.rec_f(e, 1) - (*b).cy)
+            vk_mem.wf(q, 8, vkb_open.rec_f(e, 2) - (*b).cz)
+            vk_mem.wf(q, 12, vkb_open.rec_f(e, 6))
+            vk_mem.wf(q, 16, vkb_open.rec_f(e, 3))
+            vk_mem.wf(q, 20, vkb_open.rec_f(e, 4))
+            vk_mem.wf(q, 24, vkb_open.rec_f(e, 5))
+            vk_mem.wf(q, 28, vkb_open.rec_f(e, 7))
+            vk_mem.wf(q, 32, vkb_open.rec_f(e, 8))
+            vk_mem.wf(q, 36, vkb_open.rec_f(e, 9))
+            vk_mem.wf(q, 40, vkb_open.rec_f(e, 10))
+            var em: f64 = 0.0
+            if vkb_open.rec_f(e, 11) < 0.0 - 0.5 { em = 1.0 }
+            vk_mem.wf(q, 44, em)
+            i = i + 1
+        }
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        if (*b).dirty {
+            vkb_frame.bake(b, cmd)
+        }
+        vkb_bind.bind_pipe(b, cmd, (*b).pipe_ent.pipe)
+        (*b).x.top = 0
+        let vbs: u64 = vk_mem.xsa(&(*b).x, 32)
+        vk_mem.w64(vbs, 0, (*b).cube.buf)
+        vk_mem.w64(vbs, 8, (*b).fs[(*b).cur].dyn.buf)
+        vk_mem.w64(vbs, 16, 0)
+        vk_mem.w64(vbs, 24, off)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_VB, cmd, 0, 2, vbs, vbs + 16, 0, 0, 0, 0, 0)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_IB, cmd, (*b).cube.buf, vkb_state.CUBE_IB, 0, 0, 0, 0, 0, 0, 0)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, 36, n as u64, 0, 0, 0, 0, 0, 0, 0)
+        (*b).draws = (*b).draws + 1 as u64
+        (*b).tris = (*b).tris + (12 * n) as u64
+        (*b).ents_drawn = (*b).ents_drawn + n as u64
+        return n as u64
+    }
+}
+
+// b.upload_sheet / b.draw_quads: see gpu.vk_quad.
+fn be_sheet(o: u64, px: u64, w: i32, h: i32) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if (*b).ok { vk_quad.quad_upload(&(*b).quads, &(*b).x, &(*b).fr, px, w, h) }
+    }
+}
+
+fn be_quads(o: u64, recs: u64, n: usize, mode: u32) -> u64 {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).ok || !(*b).in_frame || n == 0 || !vk_quad.quad_ready(&(*b).quads) { return 0 as u64 }
+        let off: u64 = vkb_bind.dyn_alloc(b, (n * vk_quad.INST_BYTES) as u64)
+        if off == 0xFFFFFFFFFFFFFFFF as u64 { return 0 as u64 }
+        vk_quad.quad_pack((*b).fs[(*b).cur].dyn.ptr + off, recs, n, (*b).cx, (*b).cy, (*b).cz)
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        let trans: bool = (*b).trans
+        (*b).trans = mode != mc_backend.QUADS_CUT
+        vkb_frame.bake(b, cmd)
+        let slice: u64 = (((*b).nslice - 1) * vkb_state.UBO_STRIDE) as u64
+        vk_quad.quad_record(&(*b).quads, &(*b).x, cmd, (*b).playout, (*b).cur, slice, (*b).fs[(*b).cur].dyn.buf, off, n, mode)
+        // the quad pipeline and set replaced the bound ones: the next voxel draw binds its own again
+        (*b).trans = trans
+        (*b).bound = 0 as u64
+        (*b).dirty = true
+        (*b).draws = (*b).draws + 1 as u64
+        (*b).tris = (*b).tris + (2 * n) as u64
+        return n as u64
+    }
+}

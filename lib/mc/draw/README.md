@@ -8,3 +8,6 @@
 
 Rule: nothing here talks to a graphics API. A picture that did not change costs no compile and no upload.
 Callers: `lib/gpu/gl_mc_list.fi`, `lib/mc/vk_draw/vk_list.fi`. Gates: `tools/gpu/list_gate.sh`, `tools/gpu/list_vk_gate.sh`.
+
+`draw_bucket` orders a section's triangles by face direction (GL and Vulkan upload) so that `draw_cmds` can skip the
+directions facing away; `tests/8065_mc_draw_bucket.fi`.
