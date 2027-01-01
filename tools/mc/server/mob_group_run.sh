@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/mc/server/mob_group_run.sh <bot.cjs> [difficulty] -- one group scenario against vanilla 1.20.1 and Firn at once, every fact
-#   compared, with a falsified negative control. Groups: bot_mobhostile.cjs.
+#   compared, with a falsified negative control. Groups: bot_mobhostile.cjs, bot_mobpets.cjs.
 set -uo pipefail
 BOT=${1:?usage: mob_group_run.sh <bot.cjs> [difficulty]}
 DIFFICULTY=${2:-hard}
@@ -10,6 +10,6 @@ ERR=0
 pair_run "$BOT" "$DIFFICULTY"
 node "$TOOLS/mob_judge.cjs" "$W/vanilla.json" "$W/firn.json" || ERR=1
 echo "negative control (a falsified fact must fail):"
-if node "$TOOLS/mob_judge.cjs" "$W/vanilla.json" "$W/firn.json" --falsify | grep -q 'FAIL .*falsified'; then echo "  ok    falsified value detected"
+if node "$TOOLS/mob_judge.cjs" "$W/vanilla.json" "$W/firn.json" --falsify | grep 'FAIL .*falsified' >/dev/null; then echo "  ok    falsified value detected"
 else echo "  FAIL  falsified value not detected"; ERR=1; fi
 exit $ERR

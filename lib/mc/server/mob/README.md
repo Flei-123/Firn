@@ -23,16 +23,20 @@ Gate for wither skeleton, zombified piglin, endermite, mooshroom: `tools/mc/serv
 Species with their own rules: `slime.fi` (also the magma cube; hops with `ai/goal/hop.fi`), `cave_spider.fi`; scenario
 `mobai_run.sh species`. `husk.fi` and `stray.fi` derive from zombie and skeleton, `silverfish.fi` comes from spawners.
 
+Shared pieces: `convert.fi` (one mob into another; `submerge.fi` drowning), `tame.fi` + `ai/goal/pet.fi` (pets),
+`ai/goal/ranged.fi` (attacks from a distance), `ai/teleport.fi`, `ai/alert.fi` (pack anger), `golem_build.fi` (called by
+`play/play_place.fi`), `biome_here.fi`. Group gates against vanilla: `tools/mc/server/mob_group_run.sh <bot.cjs>`.
+
 ## Which vanilla 1.20.1 mobs exist
 
 | group | simulated | missing |
 |---|---|---|
-| farm and tame animals | pig, cow, mooshroom, sheep, chicken, cat | wolf, ocelot, horse, donkey, mule, skeleton/zombie horse, camel, llama, trader llama, rabbit, fox, bee, parrot, panda, polar bear, goat, turtle, axolotl, frog, tadpole, sniffer |
+| farm and tame animals | pig, cow, mooshroom, sheep, chicken, cat, wolf, ocelot, rabbit, fox | horse, donkey, mule, skeleton/zombie horse, camel, llama, trader llama, bee, parrot, panda, polar bear, goat, turtle, axolotl, frog, tadpole, sniffer |
 | water and air | - | squid, glow squid, cod, salmon, pufferfish, tropical fish, dolphin, guardian, elder guardian, bat, allay, phantom |
-| overworld monsters | zombie, husk, skeleton, stray, creeper, spider, cave spider, slime, silverfish | drowned, zombie villager, enderman, witch, warden, vex |
+| overworld monsters | zombie, husk, drowned, zombie villager, skeleton, stray, creeper, spider, cave spider, slime, silverfish, enderman, witch | warden, vex |
 | nether and end | magma cube, wither skeleton, zombified piglin, endermite | ghast, blaze, piglin, piglin brute, hoglin, zoglin, strider, shulker, wither, ender dragon |
-| villagers and raids | villager (no professions or trading), iron golem | wandering trader, snow golem, pillager, vindicator, evoker, illusioner, ravager, zombie horse riders |
+| villagers and raids | villager (no professions or trading), iron golem, snow golem | wandering trader, pillager, vindicator, evoker, illusioner, ravager, zombie horse riders |
 
-Also not simulated: swimming and flying path finding, mob sounds, swing animation, attribute packets, leads, riding, taming,
+Also not simulated: swimming and flying path finding, mob sounds, swing animation, attribute packets, leads, riding,
 villager trading, professions and beds, enchantments on spawned equipment.
 Mobs are saved in worlds the server generates itself, not in worlds read from a vanilla save.
