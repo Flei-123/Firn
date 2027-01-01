@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/jpeg/jpeg_output.fi -- coefficients to RGBA rows, one MCU row at a time.
+//
+// Each component keeps a plane of two MCU rows: fancy upsampling looks one component row
+// above and below, so rows at the bottom of an MCU row are only emitted with the next one.
+
+import jpeg.jpeg_color
+import jpeg.jpeg_idct
+import jpeg.jpeg_upsample
+import std.rt
+
+export { Output, Plane, RowSink, output_new, output_begin, output_mcu_row, output_free,
+    GREY, RGB, YCC, CMYK, YCCK }
+
+const GREY: u32 = 0
+const RGB: u32 = 1
+const YCC: u32 = 2
+const CMYK: u32 = 3
+const YCCK: u32 = 4
+
+const PLANE_MCU_ROWS: u32 = 2
+const BLOCK_SIDE: u32 = 8
+const BLOCK_OCTETS: usize = 128
+
+// Receives image row `y` (stored orientation, top to bottom) as `w` RGBA pixels.
+type RowSink = fn(u64, u32, u64)
+
+// One component as the entropy decoder fills it.
+struct Plane {
+    h: u32,
+    v: u32,
+    bw: u32, // blocks per row
+    held: u32, // block rows `coefs` holds; block row r lives at r % held
+    coefs: u64,
+    quant: *mut u16,
+    samples: u64, // PLANE_MCU_ROWS MCU rows of decoded samples
+    line: u64, // one upsampled row
+}
+
+struct Output {
+    w: u32,
+    h: u32,
+    hmax: u32,
+    vmax: u32,
+    mcuy: u32,
+    ncomp: u32,
+    colour: u32,
+    planes: [Plane; 4],
+    rgba: u64, // one row
+    next_y: u32,
+    ready: bool,
+    sink: RowSink,
+    ctx: u64,
+}
+
+fn no_sink(ctx: u64, y: u32, row: u64) {
+}
+
+fn output_new() -> Output {
+    unsafe {
+        let p: Plane = Plane { h: 1, v: 1, bw: 0, held: 0, coefs: 0, quant: 0 as *mut u16, samples: 0, line: 0 }
+        return Output { w: 0, h: 0, hmax: 1, vmax: 1, mcuy: 0, ncomp: 0, colour: GREY, planes: [p, p, p, p], rgba: 0,
+            next_y: 0, ready: false, sink: no_sink, ctx: 0 }
+    }
+}
+
+fn samples_size(p: &Plane) -> usize {
+    return (p.bw * BLOCK_SIDE) as usize * (PLANE_MCU_ROWS * p.v * BLOCK_SIDE) as usize
+}
+
+// Allocates the sample planes and line buffers for the frame described in `o`.
+fn output_begin(o: *mut Output) -> bool {
+    unsafe {
+        var i: u32 = 0
+        while i < (*o).ncomp {
+            let p: *mut Plane = &(*o).planes[i as usize]
+            (*p).samples = rt.heap_alloc(samples_size(p))
+            (*p).line = rt.heap_alloc((*o).w as usize)
+            if (*p).samples == 0 || (*p).line == 0 {
+                return false
+            }
+            i = i + 1
+        }
+        (*o).rgba = rt.heap_alloc((*o).w as usize * 4)
+        (*o).ready = (*o).rgba != 0
+        return (*o).ready
+    }
+}
+
+fn output_free(o: *mut Output) {
+    unsafe {
+        var i: u32 = 0
+        while i < (*o).ncomp {
+            let p: *mut Plane = &(*o).planes[i as usize]
+            if (*p).samples != 0 {
+                rt.heap_free((*p).samples, samples_size(p))
+                (*p).samples = 0
+            }
+            if (*p).line != 0 {
+                rt.heap_free((*p).line, (*o).w as usize)
+                (*p).line = 0
+            }
+            i = i + 1
+        }
+        if (*o).rgba != 0 {
+            rt.heap_free((*o).rgba, (*o).w as usize * 4)
+            (*o).rgba = 0
+        }
+        (*o).ready = false
+    }
+}
+
+// Inverse DCT of MCU row `m` of one component.
+fn transform(p: *mut Plane, m: u32) {
+    unsafe {
+        let stride: usize = ((*p).bw * BLOCK_SIDE) as usize
+        let ring: u32 = PLANE_MCU_ROWS * (*p).v
+        var v: u32 = 0
+        while v < (*p).v {
+            let by: u32 = m * (*p).v + v
+            let first: u64 = (*p).coefs + (((by % (*p).held) * (*p).bw) as usize * BLOCK_OCTETS) as u64
+            let top: u64 = (*p).samples + ((by % ring) as usize * BLOCK_SIDE as usize * stride) as u64
+            var bx: u32 = 0
+            while bx < (*p).bw {
+                jpeg_idct.idct(first + (bx as usize * BLOCK_OCTETS) as u64, (*p).quant, top + (bx * BLOCK_SIDE) as u64, stride)
+                bx = bx + 1
+            }
+            v = v + 1
+        }
+    }
+}
+
+fn convert_row(o: *mut Output) {
+    unsafe {
+        let n: usize = (*o).w as usize
+        var lines: [u64; 4] = [(*o).planes[0].line, (*o).planes[1].line, (*o).planes[2].line, (*o).planes[3].line]
+        if (*o).colour == RGB {
+            jpeg_color.rgb_to_rgba(lines[0], lines[1], lines[2], (*o).rgba, n)
+        } else if (*o).colour == YCC {
+            jpeg_color.ycc_to_rgba(lines[0], lines[1], lines[2], (*o).rgba, n)
+        } else if (*o).colour == CMYK || (*o).colour == YCCK {
+            jpeg_color.cmyk_to_rgba(&lines, (*o).colour == YCCK, (*o).rgba, n)
+        } else {
+            jpeg_color.grey_to_rgba(lines[0], (*o).rgba, n)
+        }
+    }
+}
+
+fn emit_row(o: *mut Output, y: u32) {
+    unsafe {
+        var i: u32 = 0
+        while i < (*o).ncomp {
+            let p: *mut Plane = &(*o).planes[i as usize]
+            let shape: jpeg_upsample.Shape = jpeg_upsample.Shape {
+                w: (*o).w, h: (*o).h, stride: (*p).bw * BLOCK_SIDE, h_samp: (*p).h, v_samp: (*p).v,
+                h_max: (*o).hmax, v_max: (*o).vmax, ring: PLANE_MCU_ROWS * (*p).v * BLOCK_SIDE,
+            }
+            jpeg_upsample.upsample_row(&shape, (*p).samples, y, (*p).line)
+            i = i + 1
+        }
+        convert_row(o)
+        let sink: RowSink = (*o).sink
+        sink((*o).ctx, y, (*o).rgba)
+    }
+}
+
+// MCU rows must arrive in order, with their coefficients in place.
+fn output_mcu_row(o: *mut Output, m: u32) {
+    unsafe {
+        var i: u32 = 0
+        while i < (*o).ncomp {
+            transform(&(*o).planes[i as usize], m)
+            i = i + 1
+        }
+        var limit: u32 = (*o).h
+        if m + 1 < (*o).mcuy {
+            limit = (m + 1) * BLOCK_SIDE * (*o).vmax - (*o).vmax
+        }
+        if limit > (*o).h {
+            limit = (*o).h
+        }
+        while (*o).next_y < limit {
+            emit_row(o, (*o).next_y)
+            (*o).next_y = (*o).next_y + 1
+        }
+    }
+}
