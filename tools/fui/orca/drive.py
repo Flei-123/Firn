@@ -89,10 +89,13 @@ def tab_to(log, what, want):
 
 
 def main():
+    # nothing is discarded before the first check: the window may have the focus, and Orca may have
+    # said so, before this script starts
     log = Log(OUT + "/orca.log")
-    log.new_speech()
     win = xdotool("search", "--sync", "--name", "Settings")[0]
-    step(log, "window takes the focus", r"Settings frame", "windowfocus", "--sync", win)
+    xdotool("windowfocus", "--sync", win)
+    said = []
+    report(hear(log, r"Settings frame", said), "window takes the focus", said)
     # Orca looks the focus up itself on the first key after a window takes it, and then says nothing
     # about the focus event that follows: go to the second control and come back
     press_tab(log, "Tab")
