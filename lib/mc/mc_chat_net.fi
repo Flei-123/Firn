@@ -24,7 +24,7 @@ import mc.mc_chat_types
 import mc.mc_play
 import mc.mc_pkt_field
 
-export { ChatNet, chat_net_new, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, chat_net_load_registry, field_of, component_plain, NBT_PROTOCOL }
+export { ChatNet, chat_net_new, chat_net_is_hidden, chat_net_toggle_hidden, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, chat_net_load_registry, field_of, component_plain, NBT_PROTOCOL }
 
 const NBT_PROTOCOL: i32 = 765
 const TYPE_HOLDER_PROTOCOL: i32 = 767 // 1.21: the chat type is a holder, registry id + 1 (0 = spelled out in the packet)
@@ -35,10 +35,11 @@ struct ChatNet {
     // The parsed translation table points into these bytes.
     lang: rt.Buf,
     types: mc_chat_types.ChatTypes,
+    hidden: rt.Buf, // u64 pairs: players whose chat messages are not shown (Social Interactions)
 }
 
 fn chat_net_new() -> ChatNet {
-    var n: ChatNet = ChatNet { tr: mc_text.tr_new(), lang: rt.buf_new(), types: mc_chat_types.chat_types_new() }
+    var n: ChatNet = ChatNet { tr: mc_text.tr_new(), lang: rt.buf_new(), types: mc_chat_types.chat_types_new(), hidden: rt.buf_new() }
     var j: rt.Buf = rt.buf_new()
     mc_chat_lang.lang_basic(&j)
     mc_text.tr_load(&n.tr, rt.buf_ptr(&j), rt.buf_len(&j))
@@ -51,9 +52,52 @@ fn chat_net_free(n: *mut ChatNet) {
         mc_text.tr_free(&(*n).tr)
         rt.buf_free(&(*n).lang)
     }
+    unsafe { rt.buf_free(&(*n).hidden) }
 }
 
 // `p`/`n` = the bytes of a language file; the table is copied.
+// Index of the pair in `hidden`, or -1.
+fn hidden_at(net: *mut ChatNet, hi: u64, lo: u64) -> i64 {
+    unsafe {
+        var i: usize = 0
+        while i * 16 < rt.buf_len(&(*net).hidden) {
+            let p: u64 = rt.buf_ptr(&(*net).hidden)
+            if rt.ld64(p, i * 2) == hi && rt.ld64(p, i * 2 + 1) == lo { return i as i64 }
+            i = i + 1
+        }
+    }
+    return 0 - 1
+}
+
+fn chat_net_is_hidden(net: *mut ChatNet, hi: u64, lo: u64) -> bool { return hidden_at(net, hi, lo) >= 0 }
+
+fn chat_net_toggle_hidden(net: *mut ChatNet, hi: u64, lo: u64) {
+    let at: i64 = hidden_at(net, hi, lo)
+    unsafe {
+        if at < 0 {
+            var pair: [u64; 2] = [hi, lo]
+            rt.buf_push_bytes(&(*net).hidden, (&pair[0]) as u64, 16)
+            return
+        }
+        // the last pair takes the freed slot
+        let p: u64 = rt.buf_ptr(&(*net).hidden)
+        let last: usize = rt.buf_len(&(*net).hidden) / 16 - 1
+        rt.mem_copy(p + (at as u64) * 16, p + (last * 16) as u64, 16)
+        rt.buf_set_len(&(*net).hidden, last * 16)
+    }
+}
+
+fn from_hidden_player(net: *mut ChatNet, cl: *mut mc_client.Client, id: i32) -> bool {
+    var p: u64 = 0
+    var n: usize = 0
+    if !field_of(cl, id, "senderUuid", &p, &n) || n != 16 { return false }
+    var b: bytes.Bytes = bytes.Bytes { data: p, cap: n, len: n, pos: 0, bad: false }
+    var hi: u64 = 0
+    var lo: u64 = 0
+    let ok: bool = bytes.get_uuid(&b, &hi, &lo) catch false
+    return ok && chat_net_is_hidden(net, hi, lo)
+}
+
 fn chat_net_set_language(net: *mut ChatNet, p: u64, n: usize) -> bool {
     unsafe {
         var next: rt.Buf = rt.buf_new()
@@ -242,7 +286,7 @@ fn chat_on_packet(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.C
             return true
         }
         if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_PLAYER_CHAT) {
-            on_player_chat(net, ch, cl, id, now)
+            if !from_hidden_player(net, cl, id) { on_player_chat(net, ch, cl, id, now) }
             return true
         }
         if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_PROFILELESS_CHAT) {

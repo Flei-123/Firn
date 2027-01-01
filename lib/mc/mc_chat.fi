@@ -16,6 +16,7 @@ import mc.mc_text
 import mc.mc_text_event
 import mc.mc_chat_links
 import mc.mc_fontmap
+import mc.mc_line_edit
 
 export {
     Chat, chat_new, chat_free, chat_add_doc, chat_add_plain, chat_line_count, chat_clear, chat_line_link, chat_line_len, chat_line_ptr, chat_line_color, chat_line_flags, chat_line_colors_ptr, chat_line_flags_ptr, chat_line_time, chat_input_replace,
@@ -39,8 +40,7 @@ struct Chat {
     time: rt.Buf,
     head: usize,
     count: usize,
-    input: rt.Buf,
-    cur: usize,
+    line: mc_line_edit.LineEdit,
     action: rt.Buf,
     action_color: u32,
     action_t: u64,
@@ -64,7 +64,7 @@ fn zero_fill(b: *mut rt.Buf, n: usize) {
 
 fn chat_new() -> Chat {
     var ch: Chat = Chat { text: rt.buf_new(), color: rt.buf_new(), style: rt.buf_new(), lens: rt.buf_new(), time: rt.buf_new(), head: 0, count: 0,
-        input: rt.buf_new(), cur: 0, action: rt.buf_new(), action_color: WHITE, action_t: 0 as u64, open: false, was_open: false, scroll: 0, guard: 0,
+        line: mc_line_edit.line_new(INPUT_MAX), action: rt.buf_new(), action_color: WHITE, action_t: 0 as u64, open: false, was_open: false, scroll: 0, guard: 0,
         regrab: false, received: 0 as u64, sent: 0 as u64,
         links: mc_chat_links.links_new(MAX_LINES, LINE_MAX) }
     zero_fill(&ch.text, MAX_LINES * LINE_MAX)
@@ -82,7 +82,7 @@ fn chat_free(ch: *mut Chat) {
         rt.buf_free(&(*ch).style)
         rt.buf_free(&(*ch).lens)
         rt.buf_free(&(*ch).time)
-        rt.buf_free(&(*ch).input)
+        mc_line_edit.line_free(&(*ch).line)
         rt.buf_free(&(*ch).action)
         mc_chat_links.links_free(&(*ch).links)
     }
@@ -267,147 +267,17 @@ fn chat_action_live(ch: *mut Chat, now: u64) -> bool {
     unsafe { return rt.buf_len(&(*ch).action) > 0 && now < (*ch).action_t + ACTION_MS }
 }
 
-fn chat_input_len(ch: *mut Chat) -> usize { unsafe { return rt.buf_len(&(*ch).input) } }
-fn chat_input_ptr(ch: *mut Chat) -> u64 { unsafe { return rt.buf_ptr(&(*ch).input) } }
-fn chat_input_cursor(ch: *mut Chat) -> usize { unsafe { return (*ch).cur } }
-
-fn chat_input_clear(ch: *mut Chat) {
-    unsafe { rt.buf_clear(&(*ch).input) }
-    unsafe { (*ch).cur = 0 }
-}
-
-fn input_insert(ch: *mut Chat, at: usize, p: *mut rt.Buf) {
-    unsafe {
-        let n: usize = rt.buf_len(p)
-        let old: usize = rt.buf_len(&(*ch).input)
-        zero_fill(&(*ch).input, n)
-        let d: u64 = rt.buf_ptr(&(*ch).input)
-        var i: usize = old
-        while i > at {
-            i = i - 1
-            rt.st8(d, i + n, rt.ld8(d, i))
-        }
-        var k: usize = 0
-        while k < n {
-            rt.st8(d, at + k, rt.ld8(rt.buf_ptr(p), k))
-            k = k + 1
-        }
-        (*ch).cur = at + n
-    }
-}
-
-fn input_remove(ch: *mut Chat, from: usize, to: usize) {
-    unsafe {
-        let len: usize = rt.buf_len(&(*ch).input)
-        let d: u64 = rt.buf_ptr(&(*ch).input)
-        var i: usize = to
-        while i < len {
-            rt.st8(d, from + (i - to), rt.ld8(d, i))
-            i = i + 1
-        }
-        rt.buf_set_len(&(*ch).input, len - (to - from))
-        if (*ch).cur > from { (*ch).cur = from }
-    }
-}
-
-fn chat_input_char(ch: *mut Chat, code: u32) -> bool {
-    unsafe {
-        var enc: rt.Buf = rt.buf_new()
-        if code >= 32 as u32 && code < 127 as u32 {
-            rt.buf_push(&enc, code as u8)
-        } else if code >= 160 as u32 && code < 2048 as u32 {
-            rt.buf_push(&enc, (192 as u32 | (code >> 6)) as u8)
-            rt.buf_push(&enc, (128 as u32 | (code & 63 as u32)) as u8)
-        } else if code >= 2048 as u32 && code < 65536 as u32 {
-            rt.buf_push(&enc, (224 as u32 | (code >> 12)) as u8)
-            rt.buf_push(&enc, (128 as u32 | ((code >> 6) & 63 as u32)) as u8)
-            rt.buf_push(&enc, (128 as u32 | (code & 63 as u32)) as u8)
-        } else if code >= 65536 as u32 && code < 1114112 as u32 {
-            rt.buf_push(&enc, (240 as u32 | (code >> 18)) as u8)
-            rt.buf_push(&enc, (128 as u32 | ((code >> 12) & 63 as u32)) as u8)
-            rt.buf_push(&enc, (128 as u32 | ((code >> 6) & 63 as u32)) as u8)
-            rt.buf_push(&enc, (128 as u32 | (code & 63 as u32)) as u8)
-        }
-        var ok: bool = false
-        let n: usize = rt.buf_len(&enc)
-        if n > 0 && rt.buf_len(&(*ch).input) + n <= INPUT_MAX {
-            input_insert(ch, (*ch).cur, &enc)
-            ok = true
-        }
-        rt.buf_free(&enc)
-        return ok
-    }
-}
-
-fn is_cont(c: u8) -> bool { return c >= 128 as u8 && c < 192 as u8 }
-
-fn chat_input_backspace(ch: *mut Chat) {
-    unsafe {
-        if (*ch).cur == 0 { return }
-        var from: usize = (*ch).cur - 1
-        let d: u64 = rt.buf_ptr(&(*ch).input)
-        while from > 0 && is_cont(rt.ld8(d, from)) { from = from - 1 }
-        input_remove(ch, from, (*ch).cur)
-    }
-}
-
-fn chat_input_delete(ch: *mut Chat) {
-    unsafe {
-        let len: usize = rt.buf_len(&(*ch).input)
-        if (*ch).cur >= len { return }
-        var to: usize = (*ch).cur + 1
-        let d: u64 = rt.buf_ptr(&(*ch).input)
-        while to < len && is_cont(rt.ld8(d, to)) { to = to + 1 }
-        input_remove(ch, (*ch).cur, to)
-    }
-}
-
-fn chat_input_left(ch: *mut Chat) {
-    unsafe {
-        if (*ch).cur == 0 { return }
-        var c: usize = (*ch).cur - 1
-        let d: u64 = rt.buf_ptr(&(*ch).input)
-        while c > 0 && is_cont(rt.ld8(d, c)) { c = c - 1 }
-        (*ch).cur = c
-    }
-}
-
-fn chat_input_right(ch: *mut Chat) {
-    unsafe {
-        let len: usize = rt.buf_len(&(*ch).input)
-        if (*ch).cur >= len { return }
-        var c: usize = (*ch).cur + 1
-        let d: u64 = rt.buf_ptr(&(*ch).input)
-        while c < len && is_cont(rt.ld8(d, c)) { c = c + 1 }
-        (*ch).cur = c
-    }
-}
-
-fn chat_input_home(ch: *mut Chat) { unsafe { (*ch).cur = 0 } }
-fn chat_input_end(ch: *mut Chat) { unsafe { (*ch).cur = rt.buf_len(&(*ch).input) } }
-
-fn chat_input_set(ch: *mut Chat, p: u64, n: usize) {
-    chat_input_clear(ch)
-    var i: usize = 0
-    while i < n && i < INPUT_MAX {
-        unsafe { rt.buf_push(&(*ch).input, rt.ld8(p, i)) }
-        i = i + 1
-    }
-    unsafe { (*ch).cur = rt.buf_len(&(*ch).input) }
-}
-
-fn chat_input_replace(ch: *mut Chat, from: usize, to: usize, p: u64, n: usize) {
-    unsafe {
-        let len: usize = rt.buf_len(&(*ch).input)
-        var a: usize = from
-        var b: usize = to
-        if b > len { b = len }
-        if a > b { a = b }
-        if len - (b - a) + n > INPUT_MAX { return }
-        var ins: rt.Buf = rt.buf_new()
-        rt.buf_push_bytes(&ins, p, n)
-        input_remove(ch, a, b)
-        input_insert(ch, a, &ins)
-        rt.buf_free(&ins)
-    }
-}
+// The input line (editing itself: mc_line_edit).
+fn chat_input_len(ch: *mut Chat) -> usize { unsafe { return mc_line_edit.line_len(&(*ch).line) } }
+fn chat_input_ptr(ch: *mut Chat) -> u64 { unsafe { return mc_line_edit.line_ptr(&(*ch).line) } }
+fn chat_input_cursor(ch: *mut Chat) -> usize { unsafe { return mc_line_edit.line_cursor(&(*ch).line) } }
+fn chat_input_clear(ch: *mut Chat) { unsafe { mc_line_edit.line_clear(&(*ch).line) } }
+fn chat_input_char(ch: *mut Chat, code: u32) -> bool { unsafe { return mc_line_edit.line_char(&(*ch).line, code) } }
+fn chat_input_backspace(ch: *mut Chat) { unsafe { mc_line_edit.line_backspace(&(*ch).line) } }
+fn chat_input_delete(ch: *mut Chat) { unsafe { mc_line_edit.line_delete(&(*ch).line) } }
+fn chat_input_left(ch: *mut Chat) { unsafe { mc_line_edit.line_left(&(*ch).line) } }
+fn chat_input_right(ch: *mut Chat) { unsafe { mc_line_edit.line_right(&(*ch).line) } }
+fn chat_input_home(ch: *mut Chat) { unsafe { mc_line_edit.line_home(&(*ch).line) } }
+fn chat_input_end(ch: *mut Chat) { unsafe { mc_line_edit.line_end(&(*ch).line) } }
+fn chat_input_set(ch: *mut Chat, p: u64, n: usize) { unsafe { mc_line_edit.line_set(&(*ch).line, p, n) } }
+fn chat_input_replace(ch: *mut Chat, from: usize, to: usize, p: u64, n: usize) { unsafe { mc_line_edit.line_replace(&(*ch).line, from, to, p, n) } }

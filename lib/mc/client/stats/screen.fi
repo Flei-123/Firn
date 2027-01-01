@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/client/stats/screen.fi -- the general tab of the statistics window (StatsScreen 1.20.1): one row per statistic, sorted
-// by its translated name, scrolled with the wheel.
+// lib/mc/client/stats/screen.fi -- the statistics window (StatsScreen 1.20.1): the general tab (one row per statistic, sorted
+// by its translated name), the tab buttons and scrolling; the other tabs are drawn by stats/tables.
 
 import input.raw
 import std.rt
+import mc.client.cl_button
 import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.stats.state
+import mc.client.stats.tables
+import mc.client.forms.widgets
 import mc.client.stats.names
 import mc.mc_hud
 import mc.mc_inv_ui
 import mc.mc_raster
-import mc.mc_text
 
 export { frame }
 
@@ -17,20 +21,12 @@ const ROW_H: i32 = 10
 const LIST_TOP: i32 = 32
 const LIST_BOTTOM_MARGIN: i32 = 24
 const LIST_W: i32 = 240
+const TABLE_W: i32 = 350
+const TAB_W: i32 = 70
 const WHITE: u32 = 0xFFFFFFFF
 const GREY: u32 = 0xFF909090
 // colours are 0xAABBGGRR, as the raster expects
 const BACKGROUND: u32 = 0xF0101010
-
-fn label(c: *mut cl_ctx.Ctx, key: str, fallback: str) -> str {
-    var found: str = ""
-    unsafe {
-        let span = mc_text.tr_find(&(*c).chat_net.tr, key.p as u64, key.n)
-        found = str { p: span.p as *u8, n: span.n }
-    }
-    if found.n == 0 { return fallback }
-    return found
-}
 
 fn stat_label(c: *mut cl_ctx.Ctx, id: usize) -> str {
     var key: rt.Buf = rt.buf_new()
@@ -38,7 +34,7 @@ fn stat_label(c: *mut cl_ctx.Ctx, id: usize) -> str {
     let name: str = names.name_of(id)
     rt.buf_push_bytes(&key, prefix.p as u64, prefix.n)
     rt.buf_push_bytes(&key, name.p as u64, name.n)
-    let found: str = label(c, str { p: key.ptr as *u8, n: key.len }, name)
+    let found: str = widgets.tr(c, str { p: key.ptr as *u8, n: key.len }, name)
     rt.buf_free(&key)
     return found
 }
@@ -69,13 +65,13 @@ fn sorted_ids(c: *mut cl_ctx.Ctx, order: *mut [usize; 75]) {
     }
 }
 
-fn scroll_rows(c: *mut cl_ctx.Ctx, shown: i32) -> i32 {
+fn scroll_rows(c: *mut cl_ctx.Ctx, shown: i32, total: i32) -> i32 {
     unsafe {
         let turn: i64 = raw.wheel_y(&(*c).rw) as i64
         var at: i32 = (*c).st.stats.scroll
         if turn > 0 { at -= 3 }
         if turn < 0 { at += 3 }
-        if at > names.COUNT as i32 - shown { at = names.COUNT as i32 - shown }
+        if at > total - shown { at = total - shown }
         if at < 0 { at = 0 }
         (*c).st.stats.scroll = at
         return at
@@ -91,25 +87,77 @@ fn draw_row(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32
     rt.buf_free(&value)
 }
 
+fn draw_general(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, s: i32, shown: i32) {
+    let first: i32 = scroll_rows(c, shown, names.COUNT as i32)
+    var order: [usize; 75] = [0 as usize; 75]
+    sorted_ids(c, &order)
+    var row: i32 = 0
+    while row < shown && first + row < names.COUNT as i32 {
+        var colour: u32 = WHITE
+        if (first + row) % 2 == 1 { colour = GREY }
+        draw_row(c, r, x, (LIST_TOP + row * ROW_H) * s, s, order[(first + row) as usize], colour)
+        row += 1
+    }
+}
+
+fn draw_table(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32, shown: i32, tab: i32) {
+    var list: rt.Buf = rt.buf_new()
+    let total: i32 = tables.rows(c, tab, &list) as i32
+    let first: i32 = scroll_rows(c, shown, total)
+    var x: i32 = 0
+    unsafe { x = ((*c).w - TABLE_W * s) / 2 }
+    tables.draw_header(c, r, x, (LIST_TOP - ROW_H) * s, s, tab)
+    var row: i32 = 0
+    while row < shown && first + row < total {
+        tables.draw_row(c, r, x, (LIST_TOP + row * ROW_H) * s, s, tab, rt.ld64(rt.buf_ptr(&list), (first + row) as usize))
+        row += 1
+    }
+    rt.buf_free(&list)
+}
+
+fn draw_tabs(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, s: i32) {
+    let labels: [str; 4] = ["General", "Blocks", "Items", "Mobs"]
+    var i: i32 = 0
+    while i < 4 {
+        var x: i32 = 0
+        var y: i32 = 0
+        var current: i32 = 0
+        unsafe {
+            x = (*c).w / 2 + (i - 2) * (TAB_W + 2) * s
+            y = (*c).h - 22 * s
+            current = (*c).st.stats.tab
+        }
+        if cl_button.button(c, r, x, y, TAB_W, s, labels[i as usize], current != i) { open_tab(c, i) }
+        i += 1
+    }
+}
+
+fn open_tab(c: *mut cl_ctx.Ctx, tab: i32) {
+    var list: rt.Buf = rt.buf_new()
+    unsafe {
+        (*c).st.stats.tab = tab
+        (*c).st.stats.scroll = 0
+    }
+    var n: usize = names.COUNT
+    if tab != state.TAB_GENERAL { n = tables.rows(c, tab, &list) }
+    cl_env.say(f"mcplay: statistics tab={tab} rows={n}\n")
+    rt.buf_free(&list)
+}
+
 fn frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
     unsafe {
         let s: i32 = mc_hud.hud_scale((*c).w, (*c).h)
         let h: i32 = (*c).h / s
-        let x: i32 = ((*c).w - LIST_W * s) / 2
         mc_hud.hud_rect(r, 0, 0, (*c).w, (*c).h, BACKGROUND)
-        let title: str = label(c, "gui.stats", "Statistics")
-        mc_inv_ui.iui_text(r, ((*c).w - title.n as i32 * 6 * s) / 2, 12 * s, s, title, WHITE, true)
+        let title: str = widgets.tr(c, "gui.stats", "Statistics")
+        mc_inv_ui.iui_text(r, ((*c).w - title.n as i32 * 6 * s) / 2, 8 * s, s, title, WHITE, true)
         var shown: i32 = (h - LIST_TOP - LIST_BOTTOM_MARGIN) / ROW_H
         if shown < 1 { shown = 1 }
-        let first: i32 = scroll_rows(c, shown)
-        var order: [usize; 75] = [0 as usize; 75]
-        sorted_ids(c, &order)
-        var row: i32 = 0
-        while row < shown && first + row < names.COUNT as i32 {
-            var colour: u32 = WHITE
-            if (first + row) % 2 == 1 { colour = GREY }
-            draw_row(c, r, x, (LIST_TOP + row * ROW_H) * s, s, order[(first + row) as usize], colour)
-            row += 1
-        }
+        let tab: i32 = (*c).st.stats.tab
+        if tab == state.TAB_GENERAL { draw_general(c, r, ((*c).w - LIST_W * s) / 2, s, shown) }
+        else { draw_table(c, r, s, shown, tab) }
     }
+    var scale: i32 = 1
+    unsafe { scale = mc_hud.hud_scale((*c).w, (*c).h) }
+    draw_tabs(c, r, scale)
 }

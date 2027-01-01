@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/gameblocks/feature.fi -- opens the operator block windows when such a block is used, and owns them.
+
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.cl_screen
+import mc.client.gameblocks.command
+import mc.client.gameblocks.jigsaw
+import mc.client.gameblocks.state
+import mc.client.gameblocks.structure
+import mc.mc_audio
+import mc.mc_client
+import mc.mc_line_edit
+import mc.mc_pkt_field
+import mc.mc_registry
+import mc.mc_sem
+
+export { install }
+
+const ANSWER_MS: u64 = 5000
+
+fn block_name(c: *mut cl_ctx.Ctx, block_state: i32) -> str {
+    var n: usize = 0
+    var p: u64 = 0
+    unsafe { p = mc_registry.reg_block_name(&(*c).reg, mc_registry.reg_block_of_state(&(*c).reg, block_state), &n) }
+    return str { p: p as *u8, n: n }
+}
+
+fn ends_with(s: str, tail: str) -> bool { return s.n >= tail.n && rt.mem_eq(s.p as u64 + (s.n - tail.n) as u64, tail.p as u64, tail.n) }
+
+fn open(c: *mut cl_ctx.Ctx, id: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        (*e).x = x
+        (*e).y = y
+        (*e).z = z
+        if id == cl_screen.SCR_STRUCTURE { structure.load(c) }
+        if id == cl_screen.SCR_JIGSAW { jigsaw.load(c) }
+    }
+    cl_screen.screen_open(c, id)
+    cl_env.say(f"mcplay: operator block window {id} open\n")
+}
+
+// A right click on a block. Only creative players may edit these; the server checks the operator level itself.
+fn on_used(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32, block_state: i32) {
+    unsafe {
+        if !(*c).creative || (*c).pl.sneaking { return }
+        let name: str = block_name(c, block_state)
+        if ends_with(name, "structure_block") { open(c, cl_screen.SCR_STRUCTURE, x, y, z) }
+        else if ends_with(name, "jigsaw") { open(c, cl_screen.SCR_JIGSAW, x, y, z) }
+        else if ends_with(name, "command_block") {
+            // Its data is not part of the chunk: the server sends it in answer to this click.
+            let e: *mut state.Editor = &(*c).st.gameblock
+            (*e).x = x
+            (*e).y = y
+            (*e).z = z
+            (*e).waiting = true
+            (*e).waiting_since = cl_env.now_ms()
+        }
+    }
+}
+
+fn open_command(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        (*e).waiting = false
+        let at: i32 = mc_audio.mca_state_at(&(*c).world, (*c).dim.min_y, (*e).x, (*e).y, (*e).z)
+        var text: rt.Buf = rt.buf_new()
+        let _ = mc_registry.reg_state_text(&(*c).reg, at, &text)
+        let shown: str = str { p: text.ptr as *u8, n: text.len }
+        command.load(c, block_name(c, at), contains(shown, "conditional=true"))
+        rt.buf_free(&text)
+    }
+    cl_screen.screen_open(c, cl_screen.SCR_COMMAND_BLOCK)
+    cl_env.say(f"mcplay: command block window open\n")
+}
+
+fn contains(s: str, part: str) -> bool {
+    var i: usize = 0
+    while i + part.n <= s.n {
+        if rt.mem_eq(s.p as u64 + i as u64, part.p as u64, part.n) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        if !(*e).waiting || !mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_TILE_ENTITY_DATA) { return }
+        if cl_env.now_ms() - (*e).waiting_since > ANSWER_MS { (*e).waiting = false; return }
+        var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+        if !mc_pkt_field.pkt_view(&(*c).cl, id, "location", &v) || v.len != 8 { return }
+        var want: bytes.Bytes = bytes.bytes_new()
+        bytes.put_position(&want, (*e).x, (*e).y, (*e).z)
+        let same: bool = rt.mem_eq(v.data, bytes.bytes_ptr(&want), 8)
+        bytes.bytes_free(&want)
+        if same { open_command(c) }
+    }
+}
+
+fn on_char(c: *mut cl_ctx.Ctx, code: u32) {
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        let l: *mut mc_line_edit.LineEdit = &(*e).fields[(*e).focus]
+        if mc_line_edit.line_char(l, code) && cl_env.env_flag("MCPLAY_DEBUG", false) {
+            let text: str = str { p: mc_line_edit.line_ptr(l) as *u8, n: mc_line_edit.line_len(l) }
+            cl_env.say(f"mcplay: field text={text}\n")
+        }
+    }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) { unsafe { state.editor_free(&(*c).st.gameblock) } }
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.used = on_used
+    f.packet = on_packet
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+    cl_screen.screen_register(c, cl_screen.SCR_COMMAND_BLOCK, cl_screen.Screen { frame: command.frame, char: on_char, closed: cl_screen.nop_closed })
+    cl_screen.screen_register(c, cl_screen.SCR_STRUCTURE, cl_screen.Screen { frame: structure.frame, char: on_char, closed: cl_screen.nop_closed })
+    cl_screen.screen_register(c, cl_screen.SCR_JIGSAW, cl_screen.Screen { frame: jigsaw.frame, char: on_char, closed: cl_screen.nop_closed })
+}
