@@ -133,23 +133,27 @@ async function grudge(bot, seen) {
   return got
 }
 
-// Far enough away the villager's chunk unloads; it has to come back with the same trades.
+// What stays of the trades across a reload; use counters and demand also move with vanilla's restocking.
+const goods = (bot, list) => (list ? list.trades.map((t) => [name(bot, t.inputItem1), name(bot, t.outputItem)].join('>')).sort().join(' | ') : 'no list')
+
+// Far enough away the villager's chunk unloads (Firn reads it back from its record, vanilla keeps the spawn chunks).
 async function reload(bot, seen) {
   const e = await hired(bot, seen, 'stonecutter', PROFESSIONS.mason)
   await trade(bot, seen, e)
-  await buy(bot, seen, 'clay_ball', 10)
+  await buy(bot, seen, 'clay_ball', 64)
   await close(bot, seen)
-  const before = describe(bot, await trade(bot, seen, e))
+  await bot.until(() => (seen.data.get(e.id) || {}).level === 2, 200)
+  const first = await trade(bot, seen, e)
+  const before = goods(bot, first)
   await close(bot, seen)
-  const old = e.id
   await bot.cmd('tp MobBot 600 ' + bot.state.ground + ' 0', 1000)
   await bot.ticks(200)
   await bot.cmd('tp MobBot 0 ' + bot.state.ground + ' 0', 1000)
-  // Vanilla keeps its spawn chunks loaded and shows the same entity again, Firn reads it from the record.
   const back = await bot.until(() => bot.of('villager').find((v) => !v.gone), 600)
-  console.error(`reload: id before ${old}, after ${back && back.id}`)
+  console.error(`reload: id before ${e.id}, after ${back && back.id}`)
+  await bot.ticks(20)
   const list = back ? await trade(bot, seen, back) : null
-  const got = { sameOffers: describe(bot, list) === before, offers: describe(bot, list) }
+  const got = { offerCount: list ? list.trades.length : 0, sameGoods: goods(bot, list) === before, level: list ? list.villagerLevel : 0 }
   await close(bot, seen)
   return got
 }
