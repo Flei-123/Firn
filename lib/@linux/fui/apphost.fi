@@ -34,6 +34,7 @@ import fui.recorder
 import fui.safeout
 import fui.cursorreq
 import fui.appwinhost
+import plat.backkey
 
 export {
     Hooks, hooks_blank, hooks_new, hooks_set_audit, hooks_set_buf, hooks_set_edited, hooks_set_popups, hooks_set_pump, hooks_set_window, hooks_set_pre_open, hooks_set_look, hooks_set_close_guard, hooks_set_host_metrics, hooks_set_ime, ImeBind, ime_install, run,
@@ -113,6 +114,7 @@ struct Hooks {
     hm_ins: bool,
     hm_cb: fn(u64, f64, f64, f64, f64),
     close_ok: fn(u64) -> bool,
+    guarded: bool, // a close guard is set
 }
 
 // THE INPUT METHOD TABLE (r444b). apphost does NOT import plat.fuitext: that pulls in std.dynlib (libX11), which makes the image a
@@ -237,7 +239,7 @@ fn hooks_blank() -> Hooks {
         ime_commit: ime_commit_none, ime_end: ime_end_none, ime_del: ime_del_none, ime_confirm: ime_end_none,
         ime_spot: ime_spot_none, has_pump: false, pump_ud: 0,
         pump_fd: pump_fd_none, pump_ms: pump_ms_none, pump_step: pump_step_none,
-        win_ud: 0, win_opened: win_opened_none, win_hotkey: win_hotkey_none, pre_open: pre_open_none, hm_text: false, hm_ins: false, hm_cb: hm_cb_none, close_ok: close_ok_none }
+        win_ud: 0, win_opened: win_opened_none, win_hotkey: win_hotkey_none, pre_open: pre_open_none, hm_text: false, hm_ins: false, hm_cb: hm_cb_none, close_ok: close_ok_none, guarded: false }
 }
 
 fn hooks_new(ud: u64, m: *mut theme.Theme, host: *mut fuiwirt.Host,
@@ -255,7 +257,7 @@ fn hooks_new(ud: u64, m: *mut theme.Theme, host: *mut fuiwirt.Host,
             ime_commit: ime_commit_none, ime_end: ime_end_none, ime_del: ime_del_none, ime_confirm: ime_end_none,
             ime_spot: ime_spot_none, has_pump: false, pump_ud: 0,
             pump_fd: pump_fd_none, pump_ms: pump_ms_none, pump_step: pump_step_none,
-            win_ud: 0, win_opened: win_opened_none, win_hotkey: win_hotkey_none, pre_open: pre_open_none, hm_text: false, hm_ins: false, hm_cb: hm_cb_none, close_ok: close_ok_none }
+            win_ud: 0, win_opened: win_opened_none, win_hotkey: win_hotkey_none, pre_open: pre_open_none, hm_text: false, hm_ins: false, hm_cb: hm_cb_none, close_ok: close_ok_none, guarded: false }
     }
 }
 
@@ -303,7 +305,12 @@ fn hooks_set_host_metrics(h: *mut Hooks, ins: bool, text: bool, cb: fn(u64, f64,
 }
 
 fn hooks_set_close_guard(h: *mut Hooks, ok: fn(u64) -> bool) {
-    unsafe { (*h).close_ok = ok }
+    unsafe {
+        (*h).close_ok = ok
+        (*h).guarded = true
+    }
+    // Android: Back would end the activity without asking; held, it reaches the guard below
+    backkey.back_hold(true)
 }
 
 // See `Hooks.pre_open`. Call it before `run`.
@@ -465,7 +472,14 @@ fn extra_open(hp: u64, fonts: u64, fx: *mut fuiwin.Window) -> bool {
 fn extra_step(hp: u64, fx: *mut fuiwin.Window) -> bool {
     unsafe {
         let h: *mut Hooks = hp as *mut Hooks
-        return fuiwin.window_step(fx, (*h).host as *mut fuiwirt.Host, (*h).m as *mut theme.Theme, on_paint, on_act, hp)
+        return stays_open(h, fuiwin.window_step(fx, (*h).host as *mut fuiwirt.Host, (*h).m as *mut theme.Theme, on_paint, on_act, hp))
+    }
+}
+
+// A close request the window's guard refuses (unsaved work) keeps the window.
+fn stays_open(h: *mut Hooks, open: bool) -> bool {
+    unsafe {
+        return open || (!(*h).done((*h).ud) && !(*h).close_ok((*h).ud))
     }
 }
 
@@ -662,8 +676,9 @@ fn run(h: *mut Hooks) -> i32 {
             LIVE_BUSY = 1
             open = fuiwin.window_step(&fx, w, m, on_paint, on_act, h as u64)
             LIVE_BUSY = 0
-            if !open && !(*h).done((*h).ud) && !(*h).close_ok((*h).ud) {
-                open = true
+            open = stays_open(h, open)
+            if (*h).guarded && backkey.back_take() && (*h).close_ok((*h).ud) {
+                open = false
             }
             appwinhost.serve()
             if ph as u64 != 0 {

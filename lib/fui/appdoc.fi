@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MPL-2.0
+// Binds a text field of a fui.app window to a fui.docfile document: new/open/save/save as, the question
+// about unsaved changes (inside the window) and the close guard. One call of poll() serves all windows.
+import std.rt
+import fui.app
+import fui.appctl
+import fui.services
+import fui.docfile
+import fui.docask
+
+export {
+    SLOTS, Spec, configure, attach, detach, count, app_at, name, path, dirty, load, new_doc, open, open_path, save, save_as,
+    close_guard, poll,
+}
+
+const SLOTS: usize = 8
+const NOTICE_TITLE: str = "Document"
+
+struct Spec {
+    open_title: str,
+    filters: str,
+    default_name: str,
+    max_bytes: usize,
+}
+
+// `changed` hears that the window's document got another name or content.
+struct Doc {
+    a: u64,
+    node: usize,
+    changed: fn(*mut app.App),
+}
+
+static mut SPEC: u64 = 0 // *mut Spec on the heap: a static cannot hold a str
+static mut DOCS: [u64; 8] = [0; 8] // *mut Doc, 0 = free; the index is the docfile slot, 0 = main window
+static mut ASKING: u64 = 0 // the window that shows the next question
+
+fn configure(spec: Spec) {
+    unsafe {
+        if SPEC == 0 as u64 {
+            SPEC = rt.heap_alloc(size_of[Spec]())
+            gc_track[Spec](SPEC, size_of[Spec]() as u64)
+        }
+        *(SPEC as *mut Spec) = spec
+    }
+    docfile.set_max_bytes(spec.max_bytes)
+    docask.set_asker(ask_in_window)
+}
+
+fn spec() -> *mut Spec {
+    unsafe { return SPEC as *mut Spec }
+}
+
+fn doc(slot: usize) -> *mut Doc {
+    unsafe { return DOCS[slot] as *mut Doc }
+}
+
+fn slot_of(a: *mut app.App) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            if DOCS[i] != 0 as u64 && (*doc(i)).a == a as u64 { return i }
+            i = i + 1
+        }
+        return SLOTS
+    }
+}
+
+fn attach(a: *mut app.App, node: usize, changed: fn(*mut app.App)) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS && DOCS[i] != 0 as u64 {
+            i = i + 1
+        }
+        if i == SLOTS { return false }
+        let d: *mut Doc = rt.heap_alloc(size_of[Doc]()) as *mut Doc
+        gc_track[Doc](d as u64, size_of[Doc]() as u64)
+        *d = Doc { a: a as u64, node: node, changed: changed }
+        DOCS[i] = d as u64
+        docfile.set_name(i, "")
+        docfile.mark(i, "")
+        app.set_close_guard(a, close_guard)
+        return true
+    }
+}
+
+fn detach(a: *mut app.App) {
+    unsafe {
+        let i: usize = slot_of(a)
+        if i == SLOTS { return }
+        gc_untrack[Doc](DOCS[i])
+        rt.heap_free(DOCS[i], size_of[Doc]())
+        DOCS[i] = 0 as u64
+        if ASKING == a as u64 { ASKING = 0 as u64 }
+    }
+}
+
+fn count() -> usize {
+    unsafe {
+        var n: usize = 0
+        var i: usize = 0
+        while i < SLOTS {
+            if DOCS[i] != 0 as u64 { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+fn app_at(index: usize) -> *mut app.App {
+    unsafe {
+        var seen: usize = 0
+        var i: usize = 0
+        while i < SLOTS {
+            if DOCS[i] != 0 as u64 {
+                if seen == index { return (*doc(i)).a as *mut app.App }
+                seen = seen + 1
+            }
+            i = i + 1
+        }
+        return 0 as u64 as *mut app.App
+    }
+}
+
+fn name(a: *mut app.App) -> str {
+    let i: usize = slot_of(a)
+    if i == SLOTS { return "" }
+    return docfile.name(i)
+}
+
+// "" where the document is no file or the system names no path
+fn path(a: *mut app.App) -> str {
+    let i: usize = slot_of(a)
+    if i == SLOTS { return "" }
+    return docfile.path(i)
+}
+
+fn text_of(slot: usize) -> str {
+    unsafe { return app.text((*doc(slot)).a as *mut app.App, (*doc(slot)).node) }
+}
+
+fn dirty(a: *mut app.App) -> bool {
+    let i: usize = slot_of(a)
+    return i < SLOTS && docfile.dirty(i, text_of(i))
+}
+
+fn any_dirty() -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            if DOCS[i] != 0 as u64 && docfile.dirty(i, text_of(i)) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// the field holds `body` as the saved state of the document
+fn show(slot: usize, body: str) {
+    unsafe {
+        let a: *mut app.App = (*doc(slot)).a as *mut app.App
+        let node: usize = (*doc(slot)).node
+        app.load_text(a, node, body)
+        app.set_text_caret(a, node, 0, 0)
+        app.set_focus(a, node)
+        docfile.mark(slot, app.text(a, node))
+        tell(slot)
+    }
+}
+
+fn tell(slot: usize) {
+    unsafe {
+        let changed: fn(*mut app.App) = (*doc(slot)).changed
+        changed((*doc(slot)).a as *mut app.App)
+    }
+}
+
+// Content that is not a file (a sample): named, but a plain save asks for a file first.
+fn load(a: *mut app.App, name: str, body: str) {
+    let i: usize = slot_of(a)
+    if i == SLOTS { return }
+    docfile.set_name(i, name)
+    show(i, body)
+}
+
+fn ignore_answer(a: *mut app.App, ans: u32) {}
+
+fn notice(a: *mut app.App, text: str) {
+    let shown: bool = appctl.message(a, NOTICE_TITLE, text, ignore_answer)
+}
+
+fn on_discard(a: *mut app.App, ans: u32) {
+    docask.answer(ans == appctl.ANS_OK)
+}
+
+fn ask_in_window(title: str, text: str) -> bool {
+    unsafe {
+        if ASKING == 0 as u64 { return false }
+        // a window busy with another dialog answers "no": the changes stay
+        if !appctl.confirm(ASKING as *mut app.App, title, text, on_discard) { docask.answer(false) }
+        return true
+    }
+}
+
+fn prepare(a: *mut app.App) -> usize {
+    unsafe { ASKING = a as u64 }
+    return slot_of(a)
+}
+
+fn new_doc(a: *mut app.App) {
+    let i: usize = prepare(a)
+    if i < SLOTS { docfile.request_new(i, text_of(i)) }
+}
+
+fn open(a: *mut app.App) {
+    unsafe {
+        let i: usize = prepare(a)
+        if i == SLOTS || docfile.waiting() { return }
+        if !docfile.request_open(i, text_of(i), (*spec()).open_title, (*spec()).filters) {
+            notice(a, "No file dialog is available here.")
+        }
+    }
+}
+
+fn open_path(a: *mut app.App, path: str) {
+    let i: usize = prepare(a)
+    if i < SLOTS { docfile.request_open_path(i, text_of(i), path) }
+}
+
+fn request_save(a: *mut app.App, as_new: bool) {
+    unsafe {
+        let i: usize = prepare(a)
+        if i == SLOTS || docfile.waiting() { return }
+        if !docfile.request_save(i, (*spec()).default_name, text_of(i), as_new) {
+            notice(a, "Saving is not available here.")
+        }
+    }
+}
+
+fn save(a: *mut app.App) { request_save(a, false) }
+
+fn save_as(a: *mut app.App) { request_save(a, true) }
+
+// Closing the main window ends every window, so it asks for all of them.
+fn close_guard(a: *mut app.App) -> bool {
+    let i: usize = prepare(a)
+    if i == SLOTS { return true }
+    var unsaved: bool = docfile.dirty(i, text_of(i))
+    if i == 0 { unsaved = any_dirty() }
+    return docfile.request_close(unsaved)
+}
+
+fn apply(act: u32, slot: usize, ev: *mut services.SvcEvent) {
+    unsafe {
+        if DOCS[slot] == 0 as u64 { return }
+        let a: *mut app.App = (*doc(slot)).a as *mut app.App
+        if act == docfile.ACT_NEW { show(slot, "") }
+        if act == docfile.ACT_LOADED { show(slot, rt.buf_str(&(*ev).data)) }
+        if act == docfile.ACT_SAVED { tell(slot) }
+        if act == docfile.ACT_TOO_LARGE { notice(a, "The file is too large.") }
+        if act == docfile.ACT_FAILED && !(*ev).canceled { notice(a, "The file could not be read or written.") }
+    }
+}
+
+// true: something happened, repaint
+fn poll() -> bool {
+    unsafe {
+        var ev: services.SvcEvent = services.event_new()
+        var slot: usize = 0
+        var got: bool = false
+        var act: u32 = docfile.take(&ev, &slot)
+        while act != docfile.ACT_NONE {
+            got = true
+            // the asking window answered "drop them"
+            if act == docfile.ACT_CLOSE {
+                if ASKING != 0 as u64 { app.quit(ASKING as *mut app.App) }
+            } else {
+                apply(act, slot, &ev)
+            }
+            act = docfile.take(&ev, &slot)
+        }
+        services.event_free(&ev)
+        return got
+    }
+}

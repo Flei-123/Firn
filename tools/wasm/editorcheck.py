@@ -23,6 +23,7 @@ STATUS_BOTTOM = 696
 EDGE = 3
 TEXT_TOP = 160
 TEXT_BOTTOM = 660
+GUTTER_RIGHT = 60
 BUTTON_Y = 54
 BUTTON_NEW = (36, BUTTON_Y)
 BUTTON_OPEN = (110, BUTTON_Y)
@@ -39,7 +40,8 @@ def region_diff(a, b, top, bottom, left=0, right=WIDTH):
 
 
 def ink_rows(img, top, bottom):
-    area = img[top:bottom, EDGE:WIDTH - EDGE]
+    # right of the gutter: its rule runs down the whole field and would count every row
+    area = img[top:bottom, GUTTER_RIGHT:WIDTH - EDGE]
     background = area[0, -5]
     return int((area != background).any(axis=2).any(axis=1).sum())
 

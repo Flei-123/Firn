@@ -5,12 +5,13 @@ import services.svc
 import fui.services
 import fui.svcq
 import fui.editor
-import fui.uistr
 import fui.uiwords
+import fui.docask
 
 export {
-    CMD_NONE, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, ACT_NONE, ACT_LOADED, ACT_SAVED, ACT_FAILED, ACT_CLOSE,
-    init, command_of, mark, dirty, name, set_name, path, unbind, request_open, request_save, request_close, take, waiting, reset,
+    CMD_NONE, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, ACT_NONE, ACT_LOADED, ACT_SAVED, ACT_FAILED, ACT_CLOSE, ACT_NEW, ACT_TOO_LARGE,
+    init, command_of, mark, dirty, name, set_name, path, unbind, set_max_bytes, request_new, request_open, request_open_path,
+    request_save, request_close, take, waiting, reset,
 }
 
 const SLOTS: usize = 64
@@ -24,11 +25,16 @@ const ACT_LOADED: u32 = 1
 const ACT_SAVED: u32 = 2
 const ACT_FAILED: u32 = 3
 const ACT_CLOSE: u32 = 4 // the user agreed to drop the changes: end the program
+const ACT_NEW: u32 = 5 // the slot is a fresh, unnamed document: empty the text field
+const ACT_TOO_LARGE: u32 = 6 // refused: the slot keeps its document
 const PENDING_NONE: u32 = 0
 const PENDING_OPEN: u32 = 1
 const PENDING_SAVE: u32 = 2
 const PENDING_DISCARD: u32 = 3 // asked "discard the changes?", the open follows a yes
 const PENDING_CLOSE: u32 = 4
+const NEXT_PICK: u32 = 0
+const NEXT_PATH: u32 = 1
+const NEXT_NEW: u32 = 2
 const LETTER_O: u32 = 111
 const LETTER_S: u32 = 115
 const CASE_GAP: u32 = 32
@@ -43,8 +49,10 @@ static mut D_PATH: [u64; 64] = [0; 64] // the file a plain save writes; empty = 
 static mut P_KIND: u32 = 0
 static mut P_SLOT: usize = 0
 static mut P_HASH: u64 = 0
-static mut P_TITLE: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 } // the open that waits for the discard answer
+static mut P_NEXT: u32 = 0 // what follows a "yes" to the discard question
+static mut P_TITLE: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 } // dialog title, or the path for NEXT_PATH
 static mut P_FILTERS: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 }
+static mut MAX_BYTES: usize = 0 // 0 = no limit
 
 fn init(app: str) -> bool {
     return svc.set_app(app) == svc.OK
@@ -109,6 +117,11 @@ fn text_hash(text: str) -> u64 {
     unsafe {
         return hash.fnv1a64(text.p as u64, text.n)
     }
+}
+
+// Larger files are refused (ACT_TOO_LARGE) so that a save can never overwrite them with a cut text.
+fn set_max_bytes(n: usize) {
+    unsafe { MAX_BYTES = n }
 }
 
 fn valid(slot: usize) -> bool {
@@ -222,22 +235,66 @@ fn save_direct(target: str, text: str) -> bool {
     }
 }
 
+// queue the file like an answered picker, so take() has one way to load
+fn open_direct(target: str) -> bool {
+    var data: rt.Buf = rt.buf_new()
+    var status: u32 = 0 as u32
+    if services.read_path(target, &data) { status = 1 as u32 }
+    P_KIND = PENDING_OPEN
+    let queued: bool = svcq.push_file(svcq.EV_OPENED, status, base_name(target), target, rt.buf_ptr(&data), rt.buf_len(&data))
+    rt.buf_free(&data)
+    if !queued { P_KIND = PENDING_NONE }
+    return queued
+}
+
+fn proceed() -> bool {
+    unsafe {
+        if P_NEXT == NEXT_PATH { return open_direct(rt.buf_str(&P_TITLE)) }
+        return start_open(rt.buf_str(&P_TITLE), rt.buf_str(&P_FILTERS))
+    }
+}
+
+// Runs the held step at once for a clean slot, else after a "yes" to the question.
+fn after_discard(slot: usize, text: str, next: u32) -> bool {
+    P_SLOT = slot
+    P_NEXT = next
+    if !dirty(slot, text) {
+        if next != NEXT_NEW { return proceed() }
+        P_KIND = PENDING_DISCARD
+        docask.answer(true)
+        return true
+    }
+    P_KIND = PENDING_DISCARD
+    if docask.discard() { return true }
+    P_KIND = PENDING_NONE
+    return false
+}
+
 // true: on its way. Unsaved changes are asked about first; take() starts the picker after a yes.
 fn request_open(slot: usize, text: str, title: str, filters: str) -> bool {
     if P_KIND != PENDING_NONE {
         return false
     }
-    P_SLOT = slot
-    if !dirty(slot, text) {
-        return start_open(title, filters)
-    }
     hold(&P_TITLE, title)
     hold(&P_FILTERS, filters)
-    if !services.confirm(uistr.t("docfile.discard_title", "Unsaved changes"), uistr.t("docfile.discard_text", "Discard the unsaved changes?")) {
+    return after_discard(slot, text, NEXT_PICK)
+}
+
+// Open a file that is already known (a recent list), with the same question as request_open.
+fn request_open_path(slot: usize, text: str, target: str) -> bool {
+    if P_KIND != PENDING_NONE {
         return false
     }
-    P_KIND = PENDING_DISCARD
-    return true
+    hold(&P_TITLE, target)
+    return after_discard(slot, text, NEXT_PATH)
+}
+
+// take() answers ACT_NEW once the old text may go.
+fn request_new(slot: usize, text: str) -> bool {
+    if P_KIND != PENDING_NONE || !valid(slot) {
+        return false
+    }
+    return after_discard(slot, text, NEXT_NEW)
 }
 
 // For a close guard: true = the window may close now. Otherwise the user is asked and take() answers ACT_CLOSE.
@@ -245,19 +302,27 @@ fn request_close(unsaved: bool) -> bool {
     unsafe {
         if !unsaved { return true }
         if P_KIND != PENDING_NONE { return false }
-        // without a way to ask, closing must stay possible
-        if !services.confirm(uistr.t("docfile.discard_title", "Unsaved changes"), uistr.t("docfile.discard_text", "Discard the unsaved changes?")) { return true }
+        // set before asking: the answer may be queued inside the call
         P_KIND = PENDING_CLOSE
-        return false
+        if docask.discard() { return false }
+        // without a way to ask, closing must stay possible
+        P_KIND = PENDING_NONE
+        return true
     }
 }
 
-fn take_discard(ev: *mut services.SvcEvent) {
+fn take_discard(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
     unsafe {
         P_KIND = PENDING_NONE
-        if (*ev).status == services.ANS_YES as u32 {
-            start_open(rt.buf_str(&P_TITLE), rt.buf_str(&P_FILTERS))
+        if (*ev).status != services.ANS_YES as u32 { return ACT_NONE }
+        if P_NEXT != NEXT_NEW {
+            proceed()
+            return take(ev, slot)
         }
+        set_name(P_SLOT, "")
+        mark(P_SLOT, "")
+        *slot = P_SLOT
+        return ACT_NEW
     }
 }
 
@@ -291,10 +356,13 @@ fn waiting() -> bool {
 fn take_opened(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
     unsafe {
         P_KIND = PENDING_NONE
+        *slot = P_SLOT
         if (*ev).status == 0 as u32 {
             return ACT_FAILED
         }
-        *slot = P_SLOT
+        if MAX_BYTES > 0 && rt.buf_len(&(*ev).data) > MAX_BYTES {
+            return ACT_TOO_LARGE
+        }
         bind(P_SLOT, ev)
         return ACT_LOADED
     }
@@ -304,6 +372,7 @@ fn take_saved(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
     unsafe {
         let at: usize = P_SLOT
         P_KIND = PENDING_NONE
+        *slot = at
         if (*ev).status == 0 as u32 {
             return ACT_FAILED
         }
@@ -312,7 +381,6 @@ fn take_saved(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
             D_HASH[at] = P_HASH
             D_MARKED[at] = true
         }
-        *slot = at
         return ACT_SAVED
     }
 }
@@ -323,8 +391,7 @@ fn take(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
             return ACT_NONE
         }
         if (*ev).kind == services.EV_ANSWER && P_KIND == PENDING_DISCARD {
-            take_discard(ev)
-            return take(ev, slot)
+            return take_discard(ev, slot)
         }
         if (*ev).kind == services.EV_ANSWER && P_KIND == PENDING_CLOSE {
             P_KIND = PENDING_NONE

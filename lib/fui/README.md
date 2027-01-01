@@ -20,7 +20,9 @@ on a separate path.
 connect the system's. Gate: `tools/fui/clipshare.sh`.
 
 `appshell.fi` is the one door to notification, tray icon and start at login (`appshell/`). `docfile.fi` is the
-open/save/unsaved-changes flow of document programs.
+open/save/unsaved-changes flow of document programs (`docask.fi` asks the question); `appdoc.fi` binds it to a
+text field of a `fui.app` window (close guard, several windows), `recent.fi` keeps a recent-files list.
+`textops.fi` holds whole-document edits (replace all as one undo step, forget history after a load).
 
 ## Controls
 

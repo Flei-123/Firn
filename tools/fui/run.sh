@@ -1148,12 +1148,14 @@ else
     echo "  chromium missing -- skipped"
 fi
 echo "== 18p7. THE EDITOR PROOF APP (examples/fui_apps/editor): model check, audit, native golden =="
+bash tools/fui/docflow_gate.sh || exit 1
 "$FIRNC" --opt-level=dev -o "$W/editor_check" examples/fui_apps/editor/editor_check_main.fi || exit 1
 "$W/editor_check" --data examples/fui_apps/data || exit 1
 "$FIRNC" --opt-level=dev -o "$W/editor_app" examples/fui_apps/editor/main.fi || exit 1
 FUI_AUDIT=1 "$W/editor_app" --data examples/fui_apps/data || exit 1
 "$W/editor_app" --theme light --size 1100x700 --data examples/fui_apps/data --shot "$W/editor_light.png" || exit 1
 python3 -I tools/fui/refdiff.py compare "$W" tools/fui/golden_editor --tol 0 --max 0 || exit 1
+python3 -I tools/fui/editor_live.py "$W/editor_app" || exit 1
 echo "== 18p7a. IconButton in the app API (fui.appicon): named button, hover, click =="
 build appicon
 "$W/appicon" || exit 1
