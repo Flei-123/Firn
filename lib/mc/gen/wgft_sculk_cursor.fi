@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/wgft_sculk_cursor.fi -- one sculk charge wandering over the ground (vanilla SculkSpreader.ChargeCursor
+// with the sculk, vein and default behaviours) under the worldgen spreader's constants.
+import std.math
+import mc.gen.mg_random
+import mc.gen.wgft_def
+import mc.gen.wgft_region
+import mc.gen.wgft_sculk_vein
+
+export { Cursor, cursor_at, update }
+
+const GROWTH_COST: i32 = 50
+const NO_GROWTH_RADIUS: i32 = 1
+const CHARGE_DECAY_RATE: i32 = 5
+const ADDITIONAL_DECAY_RATE: i32 = 10
+const MAX_RADIUS: i32 = 24
+// A charge that wanders this far sideways from the feature's origin ends (squared).
+const REACH_SQUARED: i32 = 225
+const NO_FACINGS: i32 = 0 - 1
+
+const DEFAULT: i32 = 0
+const SCULK: i32 = 1
+const VEIN: i32 = 2
+
+struct Cursor {
+    x: i32,
+    y: i32,
+    z: i32,
+    charge: i32,
+    decay_delay: i32,
+    update_delay: i32,
+    // Face bits the charge remembers, NO_FACINGS before it saw a sculk block or vein.
+    facings: i32,
+}
+
+// What a cursor's update needs besides the cursor itself.
+struct Walk {
+    r: *mut wgft_region.Region,
+    rng: *mut mg_random.Rng,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    spread_veins: bool,
+}
+
+fn cursor_at(x: i32, y: i32, z: i32, charge: i32) -> Cursor {
+    return Cursor { x: x, y: y, z: z, charge: charge, decay_delay: 1, update_delay: 0, facings: NO_FACINGS }
+}
+
+fn behaviour(r: *wgft_region.Region, code: u16) -> i32 {
+    unsafe { if code == (*(*r).ft).sculk.block { return SCULK } }
+    if wgft_sculk_vein.is_vein(r, code) { return VEIN }
+    return DEFAULT
+}
+
+fn block_of(w: *Walk, c: *Cursor) -> u16 {
+    unsafe { return wgft_region.block_at((*w).r, (*c).x, (*c).y, (*c).z) }
+}
+
+// attemptSpreadVein; true if the block under the cursor may have changed.
+fn spread_vein(w: *Walk, c: *Cursor, kind: i32, state: u16) {
+    unsafe {
+        let r: *mut wgft_region.Region = (*w).r
+        if kind == DEFAULT && (*c).facings == NO_FACINGS {
+            wgft_sculk_vein.spread_all(r, block_of(w, c), (*c).x, (*c).y, (*c).z, wgft_sculk_vein.SAME_ONLY)
+            return
+        }
+        if kind == DEFAULT && (*c).facings != 0 {
+            if (*(*r).ft).air[state as usize] || wgft_sculk_vein.is_water(r, state) { wgft_sculk_vein.regrow(r, (*c).x, (*c).y, (*c).z, (*c).facings) }
+            return
+        }
+        wgft_sculk_vein.spread_all(r, state, (*c).x, (*c).y, (*c).z, wgft_sculk_vein.ALL_KINDS)
+    }
+}
+
+fn can_place_growth(w: *Walk, c: *Cursor) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*w).r
+        let ft: *wgft_def.FtDef = (*r).ft
+        let above: u16 = wgft_region.block_at(r, (*c).x, (*c).y + 1, (*c).z)
+        if !(*ft).air[above as usize] && !wgft_sculk_vein.is_water_block(r, above) { return false }
+        var found: i32 = 0
+        var dy: i32 = 0
+        while dy <= 2 {
+            var dz: i32 = 0 - 4
+            while dz <= 4 {
+                var dx: i32 = 0 - 4
+                while dx <= 4 {
+                    if (*ft).sculk.growth[wgft_region.block_at(r, (*c).x + dx, (*c).y + dy, (*c).z + dz) as usize] { found = found + 1 }
+                    dx = dx + 1
+                }
+                dz = dz + 1
+            }
+            dy = dy + 1
+        }
+        return found <= 2
+    }
+}
+
+fn grow_on_top(w: *Walk, c: *Cursor) {
+    unsafe {
+        let r: *mut wgft_region.Region = (*w).r
+        let shrieker: bool = mg_random.rng_next_int_bound((*w).rng, 11) == 0
+        var wet: usize = 0
+        if wgft_sculk_vein.is_water(r, wgft_region.block_at(r, (*c).x, (*c).y + 1, (*c).z)) { wet = 1 }
+        var code: u16 = (*(*r).ft).sculk.sensor[wet]
+        if shrieker { code = (*(*r).ft).sculk.shrieker[wet] }
+        wgft_sculk_vein.put(r, (*c).x, (*c).y + 1, (*c).z, code)
+    }
+}
+
+fn distance_squared(w: *Walk, c: *Cursor) -> i32 {
+    unsafe {
+        let dx: i32 = (*c).x - (*w).ox
+        let dy: i32 = (*c).y - (*w).oy
+        let dz: i32 = (*c).z - (*w).oz
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+fn decay_penalty(distance: i32, charge: i32) -> i32 {
+    let past: f32 = (math.sqrt(distance as f64) as f32) - (NO_GROWTH_RADIUS as f32)
+    let span: i32 = (MAX_RADIUS - NO_GROWTH_RADIUS) * (MAX_RADIUS - NO_GROWTH_RADIUS)
+    var share: f32 = past * past / (span as f32)
+    if share > 1.0 as f32 { share = 1.0 as f32 }
+    let penalty: i32 = ((charge as f32) * share * (0.5 as f32)) as i32
+    if penalty < 1 { return 1 }
+    return penalty
+}
+
+// SculkBlock.attemptUseCharge: maybe a sensor or shrieker grows on top, else the charge slowly wears off.
+fn use_on_sculk(w: *Walk, c: *Cursor) -> i32 {
+    unsafe {
+        let charge: i32 = (*c).charge
+        if charge == 0 || mg_random.rng_next_int_bound((*w).rng, CHARGE_DECAY_RATE) != 0 { return charge }
+        let distance: i32 = distance_squared(w, c)
+        let near: bool = distance < NO_GROWTH_RADIUS * NO_GROWTH_RADIUS
+        if !near && can_place_growth(w, c) {
+            if mg_random.rng_next_int_bound((*w).rng, GROWTH_COST) < charge { grow_on_top(w, c) }
+            if charge < GROWTH_COST { return 0 }
+            return charge - GROWTH_COST
+        }
+        if mg_random.rng_next_int_bound((*w).rng, ADDITIONAL_DECAY_RATE) != 0 { return charge }
+        if near { return charge - 1 }
+        return charge - decay_penalty(distance, charge)
+    }
+}
+
+fn shuffle(rng: *mut mg_random.Rng, list: *mut [i32; 18], n: usize) {
+    var i: usize = n
+    while i > 1 {
+        let j: usize = mg_random.rng_next_int_bound(rng, i as i32) as usize
+        unsafe {
+            let held: i32 = (*list)[i - 1]
+            (*list)[i - 1] = (*list)[j]
+            (*list)[j] = held
+        }
+        i = i - 1
+    }
+}
+
+// The first face of the vein turns into sculk if it lies on something sculk may replace.
+fn place_sculk(w: *Walk, c: *Cursor) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*w).r
+        let faces: i32 = wgft_sculk_vein.faces_of(r, block_of(w, c))
+        var order: [i32; 18] = [0; 18]
+        var i: usize = 0
+        while i < 6 {
+            order[i] = i as i32
+            i = i + 1
+        }
+        shuffle((*w).rng, &order, 6)
+        i = 0
+        while i < 6 {
+            let d: i32 = order[i]
+            i = i + 1
+            if ((faces >> d) & 1) == 0 { continue }
+            let x: i32 = (*c).x + wgft_sculk_vein.dir_x(d)
+            let y: i32 = (*c).y + wgft_sculk_vein.dir_y(d)
+            let z: i32 = (*c).z + wgft_sculk_vein.dir_z(d)
+            if !(*(*r).ft).sculk.replaceable[wgft_region.block_at(r, x, y, z) as usize] { continue }
+            turn_to_sculk(w, x, y, z, wgft_sculk_vein.opposite(d))
+            return true
+        }
+        return false
+    }
+}
+
+fn turn_to_sculk(w: *Walk, x: i32, y: i32, z: i32, back: i32) {
+    unsafe {
+        let r: *mut wgft_region.Region = (*w).r
+        let sculk: u16 = (*(*r).ft).sculk.block
+        wgft_sculk_vein.put(r, x, y, z, sculk)
+        wgft_sculk_vein.spread_all(r, sculk, x, y, z, wgft_sculk_vein.ALL_KINDS)
+        var d: i32 = 0
+        while d < 6 {
+            if d != back {
+                let nx: i32 = x + wgft_sculk_vein.dir_x(d)
+                let ny: i32 = y + wgft_sculk_vein.dir_y(d)
+                let nz: i32 = z + wgft_sculk_vein.dir_z(d)
+                wgft_sculk_vein.discharge(r, wgft_region.block_at(r, nx, ny, nz), nx, ny, nz)
+            }
+            d = d + 1
+        }
+    }
+}
+
+fn use_charge(w: *Walk, c: *Cursor, kind: i32) -> i32 {
+    unsafe {
+        if kind == SCULK { return use_on_sculk(w, c) }
+        if kind == DEFAULT {
+            if (*c).decay_delay > 0 { return (*c).charge }
+            return 0
+        }
+        if (*w).spread_veins && place_sculk(w, c) { return (*c).charge - 1 }
+        if mg_random.rng_next_int_bound((*w).rng, CHARGE_DECAY_RATE) == 0 { return (*c).charge / 2 }
+        return (*c).charge
+    }
+}
+
+fn open_towards(r: *wgft_region.Region, x: i32, y: i32, z: i32, d: i32) -> bool {
+    return !wgft_sculk_vein.sturdy(r, x + wgft_sculk_vein.dir_x(d), y + wgft_sculk_vein.dir_y(d), z + wgft_sculk_vein.dir_z(d), wgft_sculk_vein.opposite(d))
+}
+
+// A diagonal step needs one of its two straight legs to be open.
+fn unobstructed(r: *wgft_region.Region, x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32) -> bool {
+    if dx * dx + dy * dy + dz * dz == 1 { return true }
+    var along_x: i32 = 5
+    if dx < 0 { along_x = 4 }
+    var along_y: i32 = 1
+    if dy < 0 { along_y = 0 }
+    var along_z: i32 = 3
+    if dz < 0 { along_z = 2 }
+    if dx == 0 { return open_towards(r, x, y, z, along_y) || open_towards(r, x, y, z, along_z) }
+    if dy == 0 { return open_towards(r, x, y, z, along_x) || open_towards(r, x, y, z, along_z) }
+    return open_towards(r, x, y, z, along_x) || open_towards(r, x, y, z, along_y)
+}
+
+// A vein with a face on something sculk could live on.
+fn has_substrate(r: *wgft_region.Region, code: u16, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let faces: i32 = wgft_sculk_vein.faces_of(r, code)
+        var d: i32 = 0
+        while d < 6 {
+            if ((faces >> d) & 1) != 0 && (*(*r).ft).sculk.substrate[wgft_region.block_at(r, x + wgft_sculk_vein.dir_x(d), y + wgft_sculk_vein.dir_y(d), z + wgft_sculk_vein.dir_z(d)) as usize] { return true }
+            d = d + 1
+        }
+        return false
+    }
+}
+
+// The 18 neighbours that share a face or an edge, x running fastest, each as index into the 3x3x3 cube.
+fn neighbour_cells(out: *mut [i32; 18]) {
+    var n: usize = 0
+    var at: i32 = 0
+    while at < 27 {
+        let dx: i32 = at % 3 - 1
+        let dy: i32 = (at / 3) % 3 - 1
+        let dz: i32 = at / 9 - 1
+        if (dx == 0 || dy == 0 || dz == 0) && at != 13 {
+            unsafe { (*out)[n] = at }
+            n = n + 1
+        }
+        at = at + 1
+    }
+}
+
+// Where the charge goes next; false if it stays.
+fn move_target(w: *Walk, c: *Cursor, out: *mut [i32; 3]) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*w).r
+        var cells: [i32; 18] = [0; 18]
+        neighbour_cells(&cells)
+        shuffle((*w).rng, &cells, 18)
+        var found: bool = false
+        var i: usize = 0
+        while i < 18 {
+            let dx: i32 = cells[i] % 3 - 1
+            let dy: i32 = (cells[i] / 3) % 3 - 1
+            let dz: i32 = cells[i] / 9 - 1
+            i = i + 1
+            let x: i32 = (*c).x + dx
+            let y: i32 = (*c).y + dy
+            let z: i32 = (*c).z + dz
+            let code: u16 = wgft_region.block_at(r, x, y, z)
+            if behaviour(r, code) == DEFAULT || !unobstructed(r, (*c).x, (*c).y, (*c).z, dx, dy, dz) { continue }
+            (*out)[0] = x
+            (*out)[1] = y
+            (*out)[2] = z
+            found = true
+            if has_substrate(r, code, x, y, z) { break }
+        }
+        return found
+    }
+}
+
+// After the charge was used: move on, and take over what the new block says about faces and delays.
+fn advance(w: *Walk, c: *mut Cursor, kind: i32, state: u16) {
+    unsafe {
+        var now: u16 = state
+        var to: [i32; 3] = [0; 3]
+        if move_target(w, c, &to) {
+            if kind == VEIN { wgft_sculk_vein.discharge((*w).r, state, (*c).x, (*c).y, (*c).z) }
+            (*c).x = to[0]
+            (*c).y = to[1]
+            (*c).z = to[2]
+            let dx: i32 = (*c).x - (*w).ox
+            let dz: i32 = (*c).z - (*w).oz
+            if dx * dx + dz * dz >= REACH_SQUARED {
+                (*c).charge = 0
+                return
+            }
+            now = block_of(w, c)
+        }
+        if behaviour((*w).r, now) != DEFAULT { (*c).facings = wgft_sculk_vein.faces_of((*w).r, now) }
+        var delay: i32 = 1
+        if kind == DEFAULT {
+            delay = (*c).decay_delay - 1
+            if delay < 0 { delay = 0 }
+        }
+        (*c).decay_delay = delay
+        (*c).update_delay = 1
+    }
+}
+
+fn update(r: *mut wgft_region.Region, rng: *mut mg_random.Rng, ox: i32, oy: i32, oz: i32, spread_veins: bool, c: *mut Cursor) {
+    unsafe {
+        if (*c).charge <= 0 { return }
+        if (*c).update_delay > 0 {
+            (*c).update_delay = (*c).update_delay - 1
+            return
+        }
+        var w: Walk = Walk { r: r, rng: rng, ox: ox, oy: oy, oz: oz, spread_veins: spread_veins }
+        var state: u16 = block_of(&w, c)
+        var kind: i32 = behaviour(r, state)
+        if spread_veins {
+            spread_vein(&w, c, kind, state)
+            // A sculk block keeps what it was; anything else is read again after spreading.
+            if kind != SCULK {
+                state = block_of(&w, c)
+                kind = behaviour(r, state)
+            }
+        }
+        (*c).charge = use_charge(&w, c, kind)
+        if (*c).charge <= 0 {
+            if kind == VEIN { wgft_sculk_vein.discharge(r, state, (*c).x, (*c).y, (*c).z) }
+            return
+        }
+        advance(&w, c, kind, state)
+    }
+}

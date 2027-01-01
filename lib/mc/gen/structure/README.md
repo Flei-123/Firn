@@ -21,10 +21,11 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
 
 - Ported: villages, pillager outpost (jigsaw), buried treasure, desert pyramid, jungle temple, swamp hut
   (`code/`), stronghold (`code/stronghold/`), Nether fortress (`code/fortress/`), trail ruins (jigsaw), mineshafts (`code/mineshaft/`), igloo, shipwreck, ocean ruin, ruined portal,
-  nether fossil, end city with its ship (`tmpl/`), bastion remnant (jigsaw). The other structure types do not start and end
+  ocean monument (`code/monument/`), woodland mansion (`tmpl/mansion/`), nether fossil, end city with its ship (`tmpl/`), bastion remnant (jigsaw). The other structure types do not start and end
   the weighted draw.
-- Missing: ocean monument, woodland mansion, ancient city (needs the `sculk_patch` feature). With these all
-  structure types of vanilla 1.20.1 would be ported.
+- All structure types of vanilla 1.20.1 are ported. The ancient city places sculk through the `sculk_patch`
+  feature (`../wgft_sculk*.fi`); gate `tools/mc/wgen/ancient_city_gate.sh`. The `sculk_vein` biome feature
+  (`multiface_growth`) is not ported.
 - Vanilla rechecks fence connections once a chunk is complete (`markPosForPostprocessing`); we keep the states as
   placed, which is what the block gates compare.
 - Archaeology loot is recorded, but the server has no brushing yet.
@@ -51,5 +52,7 @@ The data is extracted from the user's own jar (`tools/mc/wgen/extract_struct_dat
   structures block by block.
 - `tools/mc/wgen/nether_gate.sh`, `end_gate.sh`: bastions, fortresses, fossils, nether portals and end cities block by
   block.
+- `tools/mc/wgen/monument_gate.sh`: ocean monuments with their elder guardians.
+- `tools/mc/wgen/mansion_gate.sh`: a woodland mansion with chests and residents.
 - `tools/mc/wgen/trail_ruins_gate.sh`: trail ruins with their archaeology loot.
 - `tools/mc/wgen/village_server_gate.sh`: the same village as the server delivers it, with its chests, against the real server.

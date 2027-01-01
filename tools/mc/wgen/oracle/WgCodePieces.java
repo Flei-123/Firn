@@ -74,8 +74,16 @@ final class WgCodePieces {
 
     /** The mobs a code piece puts into chunk `at`, in the dump's line format. */
     static void entities(StructurePiece piece, ChunkPos at, List<String> out) {
+        if (piece.getClass().getName().contains("OceanMonumentPieces")) {
+            elders(piece, at, out);
+            return;
+        }
         if (piece instanceof EndCityPieces.EndCityPiece city) {
-            markers(city, at, out);
+            markers(city, at, out, EndCityPieces.class);
+            return;
+        }
+        if (piece.getClass().getName().contains("WoodlandMansionPieces")) {
+            markers((TemplateStructurePiece) piece, at, out, null);
             return;
         }
         if (!(piece instanceof SwampHutPiece hut)) return;
@@ -99,8 +107,36 @@ final class WgCodePieces {
         out.add(place + "cat");
     }
 
-    // Shulkers and the elytra frame of an end city stand where their data markers are.
-    private static void markers(EndCityPieces.EndCityPiece piece, ChunkPos at, List<String> out) {
+    // The elder guardians of a monument: both wing rooms and the penthouse, at fixed spots of their own boxes.
+    private static void elders(StructurePiece building, ChunkPos at, List<String> out) {
+        try {
+            var children = building.getClass().getDeclaredField("childPieces");
+            children.setAccessible(true);
+            var world = StructurePiece.class.getDeclaredMethod("getWorldPos", int.class, int.class, int.class);
+            world.setAccessible(true);
+            for (Object child : (List<?>) children.get(building)) {
+                String type = child.getClass().getSimpleName();
+                int[] spot;
+                if (type.equals("OceanMonumentPenthouse")) {
+                    spot = new int[] {6, 1, 6};
+                } else if (type.equals("OceanMonumentWingRoom")) {
+                    var design = child.getClass().getDeclaredField("mainDesign");
+                    design.setAccessible(true);
+                    spot = design.getInt(child) == 0 ? new int[] {11, 2, 16} : new int[] {11, 5, 13};
+                } else {
+                    continue;
+                }
+                BlockPos pos = (BlockPos) world.invoke(child, spot[0], spot[1], spot[2]);
+                if (!new ChunkPos(pos).equals(at)) continue;
+                out.add((pos.getX() * 1000L + 500) + " " + pos.getY() * 1000L + " " + (pos.getZ() * 1000L + 500) + " 0 elder_guardian");
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // Mobs and frames stand where their template's data markers are.
+    private static void markers(TemplateStructurePiece piece, ChunkPos at, List<String> out, Class<?> family) {
         try {
             var template = TemplateStructurePiece.class.getDeclaredField("template");
             var settings = TemplateStructurePiece.class.getDeclaredField("placeSettings");
@@ -111,13 +147,23 @@ final class WgCodePieces {
             for (var info : found) {
                 String mark = info.nbt() == null ? "" : info.nbt().getString("metadata");
                 BlockPos pos = info.pos();
-                String kind = mark.startsWith("Sentry") ? "shulker" : mark.startsWith("Elytra") ? "item_frame" : null;
+                String kind = family == null ? mansionMob(mark)
+                        : mark.startsWith("Sentry") ? "shulker" : mark.startsWith("Elytra") ? "item_frame" : null;
                 if (kind == null || !new ChunkPos(pos).equals(at)) continue;
                 out.add((pos.getX() * 1000L + 500) + " " + pos.getY() * 1000L + " " + (pos.getZ() * 1000L + 500) + " 0 " + kind);
             }
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static String mansionMob(String mark) {
+        return switch (mark) {
+            case "Mage" -> "evoker";
+            case "Warrior" -> "vindicator";
+            case "Group of Allays" -> "allay";
+            default -> null;
+        };
     }
 
     // The stronghold piece classes are not visible from here.

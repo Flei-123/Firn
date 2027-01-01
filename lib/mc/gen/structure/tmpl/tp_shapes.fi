@@ -70,11 +70,16 @@ fn block_index(t: *st_tpl.Tpl, bx: i32, by: i32, bz: i32) -> i32 {
     }
 }
 
+// Index of the template block that lands on world position (x, y, z), -1 if none does.
+fn index_at(p: *tp_place.Placement, x: i32, y: i32, z: i32) -> i32 {
+    unsafe { return block_index((*p).tpl, tp_place.local_x(p, x, z), y - (*p).y, tp_place.local_z(p, x, z)) }
+}
+
 // The turned template state id of block b.
 fn placed_state(p: *tp_place.Placement, b: *st_tpl.TBlock) -> i32 {
     unsafe {
         let states: *mut st_state.States = (*(*p).lib).states
-        return st_state.state_at(states, st_tpl.tpl_state((*p).tpl, b, (*p).palette)).rot[(*p).rot as usize]
+        return st_state.state_at(states, tp_place.template_state(p, b)).rot[(*p).rot as usize]
     }
 }
 
@@ -85,20 +90,40 @@ fn state_text(p: *tp_place.Placement, id: i32) -> str {
     }
 }
 
-fn text_at(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) -> str {
+// The block the shapes see at (x, y, z).
+fn code_at(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) -> u16 {
     unsafe {
-        let dx: i32 = x - tp_place.cell_x(p, 0, 0)
-        let dz: i32 = z - tp_place.cell_z(p, 0, 0)
-        // Turning back is turning the rest of the circle.
-        let back: i32 = (4 - (*p).rot) & 3
-        let at: i32 = block_index((*p).tpl, tp_place.turned_x(back, dx, dz), y - (*p).y, tp_place.turned_z(back, dx, dz))
+        let at: i32 = index_at(p, x, y, z)
         // Where the other chunk may sit at another height, only what is really there counts.
         if at >= 0 && !(*p).whole && ((*p).level_across_chunks || tp_place.may_write(p, x, y, z)) {
             let b: *st_tpl.TBlock = st_tpl.tpl_block((*p).tpl, at as usize)
-            if tp_place.kept(p, b, skip_air) { return state_text(p, placed_state(p, b)) }
+            if tp_place.kept(p, b, skip_air) { return st_state.state_code((*(*p).lib).states, placed_state(p, b)) }
         }
-        let states: *mut st_state.States = (*(*p).lib).states
-        return st_state.text_of_code(states, wgft_region.block_at((*p).region, x, y, z))
+        return wgft_region.block_at((*p).region, x, y, z)
+    }
+}
+
+fn text_of(p: *tp_place.Placement, code: u16) -> str {
+    unsafe { return st_state.text_of_code((*(*p).lib).states, code) }
+}
+
+fn full_sides(p: *tp_place.Placement, code: u16) -> bool {
+    unsafe { return (*(*(*p).region).ft).sturdy_side[code as usize] }
+}
+
+fn around_of(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool, out: *mut tp_connect.Around) {
+    unsafe {
+        var codes: [u16; 4] = [0 as u16; 4]
+        codes[0] = code_at(p, x, y, z - 1, skip_air)
+        codes[1] = code_at(p, x + 1, y, z, skip_air)
+        codes[2] = code_at(p, x, y, z + 1, skip_air)
+        codes[3] = code_at(p, x - 1, y, z, skip_air)
+        var d: usize = 0
+        while d < 4 {
+            (*out).side[d] = text_of(p, codes[d])
+            (*out).full[d] = full_sides(p, codes[d])
+            d = d + 1
+        }
     }
 }
 
@@ -123,20 +148,20 @@ fn reshape(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) {
         let states: *mut st_state.States = (*(*p).lib).states
         let me: str = st_state.text_of_code(states, wgft_region.block_at((*p).region, x, y, z))
         if tp_connect.is_lower_door(me) {
-            sync_door(p, x, y, z, me, text_at(p, x, y + 1, z, skip_air))
+            sync_door(p, x, y, z, me, text_of(p, code_at(p, x, y + 1, z, skip_air)))
             return
         }
         let stairs: bool = tp_connect.is_stairs(me)
         let wall: bool = tp_wall.is_wall(me)
         if !stairs && !wall && !tp_connect.is_fence(me) && !tp_connect.is_pane(me) { return }
-        var around: tp_connect.Around = tp_connect.Around { side: [""; 4] }
-        around.side[0] = text_at(p, x, y, z - 1, skip_air)
-        around.side[1] = text_at(p, x + 1, y, z, skip_air)
-        around.side[2] = text_at(p, x, y, z + 1, skip_air)
-        around.side[3] = text_at(p, x - 1, y, z, skip_air)
+        var around: tp_connect.Around = tp_connect.Around { side: [""; 4], full: [false; 4] }
+        around_of(p, x, y, z, skip_air, &around)
         var next: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
         if stairs { st_text.with_prop(me, "shape", tp_connect.stair_shape(me, &around), &next) }
-        if wall { tp_wall.wall_shape(me, &around, text_at(p, x, y + 1, z, skip_air), &next) }
+        if wall {
+            let above: u16 = code_at(p, x, y + 1, z, skip_air)
+            tp_wall.wall_shape(me, &around, text_of(p, above), full_sides(p, above), &next)
+        }
         if !stairs && !wall { tp_connect.fence_shape(me, &around, &next) }
         set_registered(p, x, y, z, st_text.text_str(&next))
     }
@@ -185,10 +210,7 @@ fn soak_all(p: *tp_place.Placement, skip_air: bool) {
 // Whether this template places a block at the world position.
 fn places(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) -> bool {
     unsafe {
-        let dx: i32 = x - tp_place.cell_x(p, 0, 0)
-        let dz: i32 = z - tp_place.cell_z(p, 0, 0)
-        let back: i32 = (4 - (*p).rot) & 3
-        let at: i32 = block_index((*p).tpl, tp_place.turned_x(back, dx, dz), y - (*p).y, tp_place.turned_z(back, dx, dz))
+        let at: i32 = index_at(p, x, y, z)
         return at >= 0 && tp_place.kept(p, st_tpl.tpl_block((*p).tpl, at as usize), skip_air)
     }
 }
@@ -210,6 +232,23 @@ fn reshape_outside(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: boo
     reshape_edge(p, x + 1, y, z, (x & 15) == 15, skip_air)
     reshape_edge(p, x, y, z - 1, (z & 15) == 0, skip_air)
     reshape_edge(p, x, y, z + 1, (z & 15) == 15, skip_air)
+    reshape_below(p, x, y - 1, z, skip_air)
+}
+
+// Only a wall looks up: its arms grow tall and its post changes under whatever lands on it, and a wall that grew
+// does the same to the wall it stands on.
+fn reshape_below(p: *tp_place.Placement, x: i32, y: i32, z: i32, skip_air: bool) {
+    unsafe {
+        let states: *mut st_state.States = (*(*p).lib).states
+        var at: i32 = y
+        while tp_place.may_write(p, x, at, z) && !places(p, x, at, z, skip_air) {
+            let before: u16 = wgft_region.block_at((*p).region, x, at, z)
+            if !tp_wall.is_wall(st_state.text_of_code(states, before)) { return }
+            reshape(p, x, at, z, skip_air)
+            if wgft_region.block_at((*p).region, x, at, z) == before { return }
+            at = at - 1
+        }
+    }
 }
 
 fn update_neighbours(k: *Shapes, p: *tp_place.Placement, skip_air: bool) {

@@ -19,7 +19,7 @@ import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStr
 public class WgStartOracle {
     // Firn prints in structure set order (the set names sorted), so this list follows it.
     static final List<String> NAMES = List.of(
-            "buried_treasure", "desert_pyramid", "end_city", "igloo", "jungle_pyramid", "mineshaft", "mineshaft_mesa", "bastion_remnant", "fortress", "trail_ruins",
+            "ancient_city", "buried_treasure", "monument", "mansion", "desert_pyramid", "end_city", "igloo", "jungle_pyramid", "mineshaft", "mineshaft_mesa", "bastion_remnant", "fortress", "trail_ruins",
             "nether_fossil", "ocean_ruin_cold", "ocean_ruin_warm",
             "pillager_outpost", "ruined_portal", "ruined_portal_desert", "ruined_portal_jungle", "ruined_portal_mountain",
             "ruined_portal_nether", "ruined_portal_ocean", "ruined_portal_swamp", "shipwreck", "shipwreck_beached", "stronghold", "swamp_hut",
