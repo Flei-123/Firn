@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Potion, dispenser and enchantment bot of tools/mc/server/items_run.sh (through box_run.sh): prints what it saw as JSON.
+// Potion, dispenser, enchantment and block click bot of tools/mc/server/items_run.sh (through box_run.sh): prints what it saw as JSON.
 'use strict'
 const path = require('path')
 const { api } = require('./box_api.cjs')
@@ -7,12 +7,13 @@ const { startBot } = require('./box_wire763.cjs')
 const potions = require('./items/potions.cjs')
 const dispensing = require('./items/dispense_items.cjs')
 const enchants = require('./items/enchants.cjs')
+const hands = require('./items/hands.cjs')
 
 const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_modules'
 const data = require(path.join(root, 'minecraft-data'))('1.20.1')
 const typeName = (id) => (data.entitiesArray.find((e) => e.internalId === id) || data.entities[id] || {}).name
 
-const cases = { ...potions, ...dispensing, ...enchants }
+const cases = { ...potions, ...dispensing, ...enchants, ...hands }
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : Object.keys(cases)
 
 function listen(bot) {
