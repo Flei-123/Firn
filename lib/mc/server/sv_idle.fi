@@ -4,34 +4,45 @@
 
 import std.net
 import std.time
+import std.rt
 import mc.mc_version
 import mc.server.sv_state
 
-export { idle_wait }
+export { idle_wait, idle_entries }
 
 // Bounds how long a stop request can go unnoticed.
 const LONGEST_WAIT_MS: i64 = 50
-const FDS: usize = 33
 
-fn idle_wait(srv: *mut sv_state.Server, ms: i64) {
+// Poll entries of everything that must wake the server early: the listener and every connection not yet playing.
+// Returns how many words were written; `fds` needs room for one per session slot plus one.
+fn idle_entries(srv: *mut sv_state.Server, fds: u64) -> usize {
     unsafe {
-        var fds: [u64; 33] = [0 as u64; 33]
-        fds[0] = net.wait_entry((*srv).listener.fd)
+        rt.st64(fds, 0, net.wait_entry((*srv).listener.fd))
         var n: usize = 1
         var i: usize = 0
         while i < sv_state.session_slots(srv) {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
             // Play packets are read by the tick: waking for them would spin until then.
-            if (*s).used && !(*s).closing && (*s).state != mc_version.ST_PLAY && n < FDS {
-                fds[n] = net.wait_entry((*s).wire.conn.fd)
+            if (*s).used && !(*s).closing && (*s).state != mc_version.ST_PLAY {
+                rt.st64(fds, n, net.wait_entry((*s).wire.conn.fd))
                 n = n + 1
             }
             i = i + 1
         }
+        return n
+    }
+}
+
+fn idle_wait(srv: *mut sv_state.Server, ms: i64) {
+    unsafe {
+        let bytes_n: usize = (sv_state.session_slots(srv) + 1) * 8
+        let fds: u64 = rt.heap_alloc(bytes_n)
+        let n: usize = idle_entries(srv, fds)
         var wait: i64 = ms
         if wait > LONGEST_WAIT_MS { wait = LONGEST_WAIT_MS }
         if wait < 1 { wait = 1 }
         // A descriptor that stays readable (accept failing for lack of descriptors) must not turn into a busy loop.
-        if net.wait_readable(&fds[0], n, wait) { time.sleep_ms(1 as u64) }
+        if net.wait_readable(fds as *mut u64, n, wait) { time.sleep_ms(1 as u64) }
+        rt.heap_free(fds, bytes_n)
     }
 }

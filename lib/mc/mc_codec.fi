@@ -38,6 +38,7 @@ import std.deflate
 import std.crypto.aes
 
 export {
+    wire_send_framed, wire_record_start, wire_record_drop, wire_recorded_ptr, wire_recorded_len,
     WireError, Wire,
     wire_open, wire_close, wire_set_threshold, wire_read_packet,
     wire_send_packet, wire_cork, wire_flush, wire_backlog, wire_timeout, wire_poll_gate, wire_stat_in, wire_stat_inflated,
@@ -95,6 +96,7 @@ struct Wire {
     iv_rx: [u8; 16], // the CFB8 shift registers, one per direction, for the life of the connection
     iv_tx: [u8; 16],
     gate: bool, // r277: fill() asks poll(0) before every read (never blocks, never waits for a timer tick)
+    recorder: bool,
     cork: bool, // packets wait in `pending` until wire_flush: one system call for many packets
     pending: bytes.Bytes,
     stalled_ns: u64, // when a corked write last stopped making progress, 0 = not stuck
@@ -105,7 +107,7 @@ fn wire_open(c: net.Conn) -> Wire {
         var zero16: [u8; 16] = [0; 16]
         return Wire { conn: c, rbuf: 0, rcap: 0, rstart: 0, rend: 0,
             threshold: 0 - 1, zin: rt.buf_new(), zout: rt.buf_new(),
-            frame: bytes.bytes_new(), cork: false, pending: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
+            frame: bytes.bytes_new(), recorder: false, cork: false, pending: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
             n_compressed: 0, crypt: false, aes: aes.aes128_new((&zero16[0]) as u64),
             iv_rx: [0; 16], iv_tx: [0; 16], gate: false, stalled_ns: 0 }
     }
@@ -393,18 +395,66 @@ fn wire_send_packet(w: *mut Wire, id: i32, body: *mut bytes.Bytes) -> WireError!
         if !bytes.bytes_ok(f) {
             return WireError::TooBig
         }
-        if (*w).crypt {
-            aes.aes_cfb8_encrypt(&(*w).aes, (&(*w).iv_tx[0]) as u64, bytes.bytes_ptr(f),
-                bytes.bytes_len(f), bytes.bytes_ptr(f))
-        }
-        if (*w).cork {
-            bytes.put_bytes(&(*w).pending, f)
-            if bytes.bytes_len(&(*w).pending) >= CORK_LIMIT { let written: usize = try wire_flush(w) }
-            return bytes.bytes_len(f)
-        }
-        return try write_out(w, bytes.bytes_ptr(f), bytes.bytes_len(f))
+        return try send_octets(w, bytes.bytes_ptr(f), bytes.bytes_len(f))
     }
 }
+
+// Encrypts behind `at` bytes of the pending queue; CFB8 is a stream, so a run of frames encrypts like single frames.
+fn queue_octets(w: *mut Wire, p: u64, n: usize) {
+    unsafe {
+        let at: usize = bytes.bytes_len(&(*w).pending)
+        bytes.put_raw(&(*w).pending, p, n)
+        if (*w).crypt {
+            let q: u64 = bytes.bytes_ptr(&(*w).pending) + at as u64
+            aes.aes_cfb8_encrypt(&(*w).aes, (&(*w).iv_tx[0]) as u64, q, n, q)
+        }
+    }
+}
+
+// `p` may point into w.frame (wire_send_packet), which is then encrypted in place on the direct path.
+fn send_octets(w: *mut Wire, p: u64, n: usize) -> WireError!usize {
+    unsafe {
+        if (*w).cork {
+            queue_octets(w, p, n)
+            if !(*w).recorder && bytes.bytes_len(&(*w).pending) >= CORK_LIMIT { let written: usize = try wire_flush(w) }
+            return n
+        }
+        if (*w).crypt {
+            bytes.bytes_clear(&(*w).pending)
+            queue_octets(w, p, n)
+            let sent: usize = try write_out(w, bytes.bytes_ptr(&(*w).pending), n)
+            bytes.bytes_clear(&(*w).pending)
+            return sent
+        }
+        return try write_out(w, p, n)
+    }
+}
+
+// Frames recorded on a recorder wire of the same compression threshold, sent to this connection.
+fn wire_send_framed(w: *mut Wire, p: u64, n: usize) -> WireError!usize {
+    if n == 0 { return 0 as usize }
+    return try send_octets(w, p, n)
+}
+
+// A recorder has no socket: wire_send_packet only collects the framed (never encrypted) octets, for replay to many wires.
+fn wire_record_start(w: *mut Wire, threshold: i32) {
+    unsafe {
+        (*w).recorder = true
+        (*w).cork = true
+        (*w).threshold = threshold
+        bytes.bytes_clear(&(*w).pending)
+    }
+}
+
+// Drops what was recorded, then closes like any wire (which would otherwise try to flush it).
+fn wire_record_drop(w: *mut Wire) {
+    unsafe { bytes.bytes_clear(&(*w).pending) }
+    wire_close(w)
+}
+
+fn wire_recorded_ptr(w: *mut Wire) -> u64 { unsafe { return bytes.bytes_ptr(&(*w).pending) } }
+
+fn wire_recorded_len(w: *mut Wire) -> usize { unsafe { return bytes.bytes_len(&(*w).pending) } }
 
 fn write_out(w: *mut Wire, p: u64, n: usize) -> WireError!usize {
     unsafe {
