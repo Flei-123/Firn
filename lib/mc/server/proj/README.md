@@ -10,5 +10,5 @@ Flying things: arrows, snowballs and eggs, after vanilla 1.20.1. Each is an `ent
 
 - `proj_persist.fi`: an arrow as a record (`ent/ent_record.fi`); snowballs and eggs are not saved.
 
-Not simulated: no enchantments or tipped arrows, no critical particles beyond the metadata flag, victims are
-searched in the whole entity table.
+Potions in flight live in `../potion`. Not simulated: no critical particles beyond the metadata flag, victims are searched in the
+whole entity table, a tipped arrow forgets its potion when saved.

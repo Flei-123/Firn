@@ -2,7 +2,11 @@
 // lib/mc/server/use/use_bow.fi -- drawing and loosing the bow (vanilla 1.20.1 BowItem). The draw lives in the same session
 // fields as eating; releasing the button ends it here before use_food clears them.
 
+import mc.server.ent.ent_table
 import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.potion.effect_color
+import mc.server.vitals.effects.effect_state
 import mc.server.inv.sv_inv
 import mc.server.mob.mob_items
 import mc.server.proj.proj_launch
@@ -21,14 +25,27 @@ const ARROW_SPEED: f64 = 3.0
 const ARROW_DAMAGE: f64 = 2.0
 const INACCURACY: f64 = 1.0
 const EYE_HEIGHT: f64 = 1.62
+const GLOW_TICKS: i32 = 200
+
+fn is_ammo(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32) -> bool {
+    if sv_inv.slot_count(s, slot) <= 0 { return false }
+    let name: str = mob_items.item_name(srv, sv_inv.slot_item(s, slot))
+    return name == "arrow" || name == "tipped_arrow" || name == "spectral_arrow"
+}
 
 // Slot of the arrows a shot takes from, -1 without any.
 fn arrow_slot(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> i32 {
-    let arrow: i32 = equip.item_named(srv, "arrow")
-    var k: i32 = 0
-    while k < sv_inv.SLOTS {
-        if sv_inv.slot_item(s, k) == arrow && sv_inv.slot_count(s, k) > 0 { return k }
-        k = k + 1
+    if is_ammo(srv, s, sv_inv.OFFHAND) { return sv_inv.OFFHAND }
+    let held: i32 = use_hand.hand_slot(s, use_hand.HAND_MAIN)
+    if is_ammo(srv, s, held) { return held }
+    // Vanilla walks the hotbar before the main rows.
+    for k in 0..sv_inv.HOTBAR_COUNT {
+        if is_ammo(srv, s, sv_inv.HOTBAR_FIRST + k as i32) { return sv_inv.HOTBAR_FIRST + k as i32 }
+    }
+    var slot: i32 = sv_inv.MAIN_FIRST
+    while slot < sv_inv.MAIN_END {
+        if is_ammo(srv, s, slot) { return slot }
+        slot = slot + 1
     }
     return 0 - 1
 }
@@ -53,13 +70,21 @@ fn power_of(drawn: i32) -> f64 {
     return p
 }
 
-fn shoot(srv: *mut sv_state.Server, s: *mut sv_state.Session, power: f64) {
+// `ammo` is what leaves the string: it decides what a hit does and what can be picked up again.
+fn shoot(srv: *mut sv_state.Server, s: *mut sv_state.Session, power: f64, ammo: stack.Stack) {
     unsafe {
         // A player's entity carries the player's entity id.
-        let shot: proj_rec.Shot = proj_rec.Shot { owner_eid: (*s).eid, damage: ARROW_DAMAGE, critical: power >= 1.0,
-            pickup: !use_hand.hand_is_creative(s), stuck: false, stuck_ticks: 0, effect: 0, effect_ticks: 0 }
-        proj_launch.launch(srv, proj_rec.KIND_ARROW, [(*s).x, (*s).y + EYE_HEIGHT - 0.1, (*s).z], ray.ray_look((*s).yaw, (*s).pitch),
-            power * ARROW_SPEED, INACCURACY, shot)
+        var shot: proj_rec.Shot = proj_rec.shot_new((*s).eid, ARROW_DAMAGE)
+        shot.critical = power >= 1.0
+        shot.pickup = !use_hand.hand_is_creative(s)
+        if equip.item_is(srv, ammo.item, "tipped_arrow") { shot.color = effect_color.color_of(srv, ammo) }
+        if equip.item_is(srv, ammo.item, "spectral_arrow") {
+            shot.effect = effect_state.GLOWING
+            shot.effect_ticks = GLOW_TICKS
+        }
+        let e: *mut ent_table.Entity = proj_launch.launch(srv, proj_rec.KIND_ARROW, [(*s).x, (*s).y + EYE_HEIGHT - 0.1, (*s).z],
+            ray.ray_look((*s).yaw, (*s).pitch), power * ARROW_SPEED, INACCURACY, shot)
+        if e as u64 != 0 as u64 { (*e).stack = stack.with_count(ammo, 1) }
     }
 }
 
@@ -76,7 +101,9 @@ fn loose(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
     if power < MIN_POWER { return }
     let ammo: i32 = arrow_slot(srv, s)
     if !use_hand.hand_is_creative(s) && ammo < 0 { return }
-    shoot(srv, s, power)
+    var arrow: stack.Stack = stack.of(equip.item_named(srv, "arrow"), 1)
+    if ammo >= 0 { arrow = sv_inv.slot_get(s, ammo) }
+    shoot(srv, s, power, arrow)
     if ammo >= 0 { use_hand.hand_consume(srv, s, ammo, 1) }
     use_hand.hand_wear(srv, s, slot, 1)
 }

@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/potion/proj_potion.fi -- the thrown splash or lingering potion (vanilla ThrownPotion). The bottle is the
+// entity's `stack`.
+
+import std.math
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.item.equip
+import mc.server.potion.dowse
+import mc.server.potion.effect_color
+import mc.server.potion.living_near
+import mc.server.potion.potion_apply
+import mc.server.potion.proj_cloud
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_rec
+import mc.server.recipes.brewing
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+
+export { potion_kind }
+
+const SIZE: f64 = 0.25
+const RANGE_CHUNKS: i32 = 4
+const INTERVAL: i32 = 10
+const GRAVITY: f64 = 0.05
+const WATER_DRAG: f64 = 0.8
+const META_ITEM: i32 = 8
+const REACH: f64 = 4.0
+const REACH_UP: f64 = 2.0
+const LASTING_FLOOR: i32 = 20
+const EVENT_SPLASH: i32 = 2002
+const EVENT_SPLASH_INSTANT: i32 = 2007
+
+fn water_sensitive(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        return (*e).type_id == ent_kind.kind_type_id(t, "enderman") || (*e).type_id == ent_kind.kind_type_id(t, "blaze")
+            || (*e).type_id == ent_kind.kind_type_id(t, "strider") || (*e).type_id == ent_kind.kind_type_id(t, "snow_golem")
+    }
+}
+
+fn distance_sq(e: *mut ent_table.Entity, v: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        let dx: f64 = (*v).x - (*e).x
+        let dy: f64 = (*v).y - (*e).y
+        let dz: f64 = (*v).z - (*e).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+// Water hurts what cannot stand it and puts burning players out; other potions hand their effects around.
+fn burst(srv: *mut sv_state.Server, e: *mut ent_table.Entity, struck: *mut ent_table.Entity, water: bool) {
+    unsafe {
+        var near: living_near.Area = living_near.living_in(srv, (*e).x, (*e).z, (*e).y - REACH_UP, (*e).y + SIZE + REACH_UP, REACH + SIZE / 2.0)
+        while true {
+            let victim: *mut ent_table.Entity = living_near.next_living(srv, &near)
+            if victim as u64 == 0 as u64 { return }
+            let d2: f64 = distance_sq(e, victim)
+            if d2 >= REACH * REACH { continue }
+            if water {
+                if (*victim).kind == ent_table.KIND_PLAYER { (*sv_state.session_at(srv, (*victim).owner as usize)).vit.fire_ticks = 0 }
+                else if water_sensitive(srv, victim) { ent_hurt.hurt_entity(srv, victim, damage_kind.MAGIC, 1.0f, e) }
+                continue
+            }
+            var factor: f64 = 1.0 - math.sqrt(d2) / REACH
+            if victim as u64 == struck as u64 { factor = 1.0 }
+            potion_apply.affect(srv, victim, e, (*e).stack,
+                potion_apply.Dose { strength: factor, share: factor, divisor: 1, floor_ticks: LASTING_FLOOR })
+        }
+    }
+}
+
+fn shatter(srv: *mut sv_state.Server, e: *mut ent_table.Entity, hit: proj_flight.Hit) {
+    unsafe {
+        let water: bool = brewing.potion_is(srv, (*e).stack, "water")
+        let has_effects: bool = brewing.effects_of(srv, (*e).stack, 0).n > 0
+        if water && hit.kind == proj_flight.HIT_BLOCK { dowse.dowse_around(&(*srv).rs, hit.block.x, hit.block.y, hit.block.z, hit.block.face) }
+        if water {
+            burst(srv, e, 0 as *mut ent_table.Entity, true)
+        } else if has_effects {
+            if equip.item_is(srv, (*e).stack.item, "lingering_potion") { proj_cloud.cloud_spawn(srv, (*e).x, (*e).y, (*e).z, (*e).stack) }
+            else { burst(srv, e, hit.victim, false) }
+        }
+        var event: i32 = EVENT_SPLASH
+        if potion_apply.instant_in(srv, (*e).stack) { event = EVENT_SPLASH_INSTANT }
+        sv_effects.effect_event(srv, event, math.floor((*e).x) as i32, math.floor((*e).y) as i32, math.floor((*e).z) as i32,
+            effect_color.color_of(srv, (*e).stack))
+    }
+}
+
+fn potion_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe { (*e).age = (*e).age + 1 }
+    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    if hit.kind == proj_flight.HIT_NONE {
+        proj_flight.advance(srv, e, GRAVITY, WATER_DRAG)
+        unsafe { if proj_flight.strayed(srv, e) { (*e).dead = true } }
+        return
+    }
+    unsafe {
+        (*e).x = (*e).x + (*e).vx * hit.t
+        (*e).y = (*e).y + (*e).vy * hit.t
+        (*e).z = (*e).z + (*e).vz * hit.t
+        (*e).dead = true
+    }
+    shatter(srv, e, hit)
+}
+
+fn potion_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    unsafe { ent_meta.meta_item(m, META_ITEM, (*e).stack) }
+}
+
+fn potion_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, SIZE, SIZE)
+    k.range_chunks = RANGE_CHUNKS
+    k.interval = INTERVAL
+    k.persist = false
+    k.blocks_building = false
+    k.tick = potion_tick
+    k.meta = potion_meta
+    k.released = proj_rec.shot_released
+    return k
+}

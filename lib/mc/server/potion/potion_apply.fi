@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/potion/potion_apply.fi -- what a potion does to one living entity (vanilla ThrownPotion.applySplash,
+// AreaEffectCloud.tick and Arrow.doPostHurtEffects). Mobs take instant effects only, they carry no status effects yet.
+
+import std.text
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_table
+import mc.server.item.stack
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.recipes.brewing
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.effects.effect_fx
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effects
+import mc.server.vitals.hunger
+
+export { Dose, dose_new, affect, instant_in }
+
+const HEAL_BASE: i32 = 4
+const HARM_BASE: i32 = 6
+
+// How much of the potion arrives.
+struct Dose {
+    // Share of instant effects.
+    strength: f64,
+    // Share of lasting effects.
+    share: f64,
+    // The duration is cut to this fraction (cloud 4, arrow 8).
+    divisor: i32,
+    // Lasting effects that would end within this many ticks are dropped.
+    floor_ticks: i32,
+}
+
+fn dose_new(strength: f64, divisor: i32) -> Dose {
+    return Dose { strength: strength, share: 1.0, divisor: divisor, floor_ticks: 0 }
+}
+
+fn undead(e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let sp: *mut mob_species.Species = mob_world.species_of(e)
+        return ((*sp).flags & mob_species.SP_UNDEAD) != 0 as u32
+    }
+}
+
+fn harm(srv: *mut sv_state.Server, victim: *mut ent_table.Entity, source: *mut ent_table.Entity, amount: f32) {
+    ent_hurt.hurt_entity(srv, victim, damage_kind.MAGIC, amount, source)
+}
+
+fn heal(srv: *mut sv_state.Server, victim: *mut ent_table.Entity, amount: f32) {
+    unsafe {
+        if (*victim).kind == ent_table.KIND_PLAYER {
+            hunger.heal(sv_state.session_at(srv, (*victim).owner as usize), amount)
+            return
+        }
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(victim)
+        var health: f32 = (*m).health + amount
+        if health > (*m).attrs.max_health { health = (*m).attrs.max_health }
+        (*m).health = health
+    }
+}
+
+// Healing hurts the undead and harming heals them.
+fn instant(srv: *mut sv_state.Server, victim: *mut ent_table.Entity, source: *mut ent_table.Entity, effect: i32, amplifier: i32, strength: f64) {
+    var heals: bool = effect == effect_state.INSTANT_HEALTH
+    if mob_rec.is_mob(victim) && undead(victim) { heals = !heals }
+    var base: i32 = HARM_BASE
+    if heals { base = HEAL_BASE }
+    let amount: f32 = ((strength * (base << amplifier) as f64 + 0.5) as i32) as f32
+    if heals { heal(srv, victim, amount) } else { harm(srv, victim, source, amount) }
+}
+
+fn lasting(srv: *mut sv_state.Server, victim: *mut ent_table.Entity, effect: i32, ticks: i32, amplifier: i32) {
+    unsafe {
+        if (*victim).kind != ent_table.KIND_PLAYER { return }
+        effects.apply(srv, sv_state.session_at(srv, (*victim).owner as usize), effect, ticks, amplifier, effect_fx.FLAGS_SHOWN)
+    }
+}
+
+// True when any effect of the potion works at once (the other splash sound and particles).
+fn instant_in(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    var k: usize = 0
+    while true {
+        let effect: str = brewing.effects_of(srv, st, k)
+        if effect.n == 0 { return false }
+        let id: i32 = text.int32(text.field(effect, ":", 0))
+        if id == effect_state.INSTANT_HEALTH || id == effect_state.INSTANT_DAMAGE { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// `source` is who gets the blame for harm.
+fn affect(srv: *mut sv_state.Server, victim: *mut ent_table.Entity, source: *mut ent_table.Entity, st: stack.Stack, dose: Dose) {
+    var k: usize = 0
+    while true {
+        let effect: str = brewing.effects_of(srv, st, k)
+        if effect.n == 0 { return }
+        k = k + 1
+        let id: i32 = text.int32(text.field(effect, ":", 0))
+        let amplifier: i32 = text.int32(text.field(effect, ":", 2))
+        if id == effect_state.INSTANT_HEALTH || id == effect_state.INSTANT_DAMAGE {
+            instant(srv, victim, source, id, amplifier, dose.strength)
+        } else {
+            var ticks: i32 = (dose.share * (text.int32(text.field(effect, ":", 1)) / dose.divisor) as f64 + 0.5) as i32
+            if ticks < 1 { ticks = 1 }
+            if ticks > dose.floor_ticks { lasting(srv, victim, id, ticks, amplifier) }
+        }
+    }
+}
