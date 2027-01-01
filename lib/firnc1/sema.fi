@@ -84,6 +84,7 @@ import errshape
 import errview
 import membership
 import asynctype
+import unsafecheck
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
     // what matchcheck.fi and patcheck.fi build on
@@ -111,7 +112,9 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     sema_mv_moved_set, sema_moved, sema_moved_any, sema_consumed_set, sema_consumed, sema_call_target,
     sema_type_has_gc, sema_type_raster, sema_leave_set, sema_leave, sema_needs_drop, sema_drop_name,
     sema_fn_index, sema_recv_by_address,
-    say, elen }
+    say, elen,
+    // what unsafecheck.fi builds on
+    NONE, arith_ptr, block, deprecation_check, gcp, has_gc, is_lent, struct_behind_ptr }
 
 const NONE: u32 = 4294967295
 // kinds in `v_lent` beyond 1, a lent raw pointer (`self`)
@@ -1078,104 +1081,12 @@ fn count_error(s: *mut Sema) {
     unsafe { (*s).err = (*s).err + 1 }
 }
 
-fn unsafe_site(s: *mut Sema, e: u32, what: u64, n: usize) {
-    unsafe {
-        let pos: u64 = ast.expr_pos(tree(s), e)
-        let level: u32 = unsafety.uns_level(&(*s).uns, tree(s), pos)
-        if level == 0 {
-            return
-        }
-        rt.buf_clear(&(*s).dmsg)
-        rt.buf_push_bytes(&(*s).dmsg, what, n)
-        var suffix: [u8; 56] = " is only allowed inside an 'unsafe' block or 'unsafe fn'"
-        rt.buf_push_bytes(&(*s).dmsg, (&suffix[0]) as u64, 56)
-        if level == unsafety.MODE_WARN {
-            unsafety.uns_warn(&(*s).uns, tree(s), pos, &(*s).dmsg)
-            return
-        }
-        report.pend_add(&(*s).pend, pos, elen(s, e), &(*s).dmsg)
-        (*s).err = (*s).err + 1
-    }
-}
-
-// A read or write of what `ptr` points at, reported at `e`.
-fn unsafe_site_deref(s: *mut Sema, e: u32, ptr: u32) {
-    // a `*p` the compiler wrote itself (indexsugar.fi)
-    if is_lent(s, ptr) || types.is_reference(table(s), sema_ty(s, ptr)) || ast.e_number(tree(s), e) == 1 { return }
-    var what: [u8; 27] = "dereferencing a raw pointer"
-    unsafe { unsafe_site(s, e, (&what[0]) as u64, 27) }
-}
-
-fn unsafe_site_index(s: *mut Sema, e: u32) {
-    var what: [u8; 22] = "indexing a raw pointer"
-    unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
-}
-
-fn unsafe_site_asm(s: *mut Sema, e: u32) {
-    var what: [u8; 15] = "inline assembly"
-    unsafe { unsafe_site(s, e, (&what[0]) as u64, 15) }
-}
-
-fn unsafe_site_cast(s: *mut Sema, e: u32) {
-    var what: [u8; 18] = "a raw pointer cast"
-    unsafe { unsafe_site(s, e, (&what[0]) as u64, 18) }
-}
-
-// N13 (compiler/src/gcraw.rs): a raw copy of a `Gc[T]` is no root of the collector.
-fn gc_raw_cast(s: *mut Sema, e: u32, src: u32, dst: u32) {
-    if !has_gc(s) || ast.e_number(tree(s), e) == ast.AS_BY_COMPILER {
-        return
-    }
-    unsafe {
-        let g: *mut gc.Gc = gcp(s)
-        if gc.gc_is_gc_ptr(g, table(s), src) && types.is_ptr(table(s), dst) && !gc.gc_is_gc_ptr(g, table(s), dst) {
-            var what: [u8; 34] = "turning a Gc[T] into a raw pointer"
-            unsafe_site(s, e, (&what[0]) as u64, 34)
-        }
-    }
-}
-
-// `(&x) as dyn I` is how an interface value is made; the address is known to
-// be good, unlike that of a pointer kept in a variable.
-fn unsafe_interface_cast(s: *mut Sema, e: u32, src: u32) {
-    let b: *mut ast.Tree = tree(s)
-    // a `Gc[T]` source is no raw pointer (same rule as unsafe_sites.rs)
-    if has_gc(s) && gc.gc_is_gc_ptr(gcp(s), table(s), src) { return }
-    if !sema_lends(s, ast.e_a(b, e)) { unsafe_site_cast(s, e) }
-}
-
 // Is the address `e` stands for known to be good: `&x`, or a lent parameter as
 // it was passed in?
 fn sema_lends(s: *mut Sema, e: u32) -> bool {
     let b: *mut ast.Tree = tree(s)
     let address_of: bool = ast.e_kind(b, e) == ast.E_UN && (ast.e_a(b, e) == 2 || ast.e_a(b, e) == 5) // `&x`, `inout x`
     return address_of || is_lent(s, e)
-}
-
-fn unsafe_site_arith(s: *mut Sema, e: u32) {
-    var what: [u8; 22] = "raw pointer arithmetic"
-    unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
-}
-
-fn unsafe_site_call(s: *mut Sema, e: u32) {
-    var what: [u8; 22] = "a call of an unsafe fn"
-    unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
-}
-
-// Indexing a `&T`, or a lent receiver of a container (`for x in self`), reaches
-// into the container; there is no pointer arithmetic.
-fn unsafe_ptr_index(s: *mut Sema, bt: u32, e: u32) {
-    if arith_ptr(s, bt) && !types.is_reference(table(s), bt) {
-        if is_lent(s, ast.e_a(tree(s), e)) && struct_behind_ptr(s, bt) != NONE { return }
-        unsafe_site_index(s, e)
-    }
-}
-
-fn unsafe_call_check(s: *mut Sema, f: u32, e: u32) {
-    if ast.fn_unsafe(tree(s), f as usize) == 1 {
-        unsafe_site_call(s, e)
-    }
-    deprecation_check(s, f, e)
 }
 
 fn deprecation_check(s: *mut Sema, f: u32, e: u32) {
@@ -1224,17 +1135,6 @@ fn return_check(s: *mut Sema, name: u32, body: u32, pos: u64) {
         }
         report.pend_add_note(&(*s).pend, pos, length, &(*s).dmsg, &note)
         (*s).err = (*s).err + 1
-    }
-}
-
-fn unsafe_body(s: *mut Sema, f: u32) {
-    let marked: bool = ast.fn_unsafe(tree(s), f as usize) == 1
-    if marked {
-        unsafe { unsafety.uns_enter(&(*s).uns) }
-    }
-    block(s, ast.fn_body(tree(s), f as usize), true)
-    if marked {
-        unsafe { unsafety.uns_leave(&(*s).uns) }
     }
 }
 
@@ -3142,36 +3042,6 @@ fn const_eval(s: *mut Sema, e: u32, good: *mut bool) -> i64 {
 // `note` is the context type or NONE. The result is always a concrete
 // type; on error, the error type.
 
-// A call argument against its parameter type. `f(&[1, 2, 3])` borrows a literal: the lowering
-// already gives a literal a stack slot when its address is wanted, and only arguments may ask,
-// so the expression itself cannot store or return the reference (temp_ref.rs in firnc0).
-// `e`, of type `t`, goes to a parameter that reaches through it without
-// `unsafe`, so a raw pointer has to be vouched for here.
-fn unsafe_site_lend(s: *mut Sema, e: u32, t: u32) {
-    unsafe {
-        if types.ty_kind(table(s), t) != types.K_PTR || types.is_reference(table(s), t) { return }
-        if has_gc(s) && gc.gc_is_gc_ptr(gcp(s), table(s), t) { return }
-        if sema_lends(s, e) || ast.e_number(tree(s), e) == 1 { return }
-        var what: [u8; 58] = "lending a raw pointer to a reference parameter or receiver"
-        unsafe_site(s, e, (&what[0]) as u64, 58)
-    }
-}
-
-// The parameters of `f` whose pointer type hides that they are lent (`*self`,
-// `&self`, `inout`); `&T` parameters are seen by `argument`.
-fn unsafe_lent_params(s: *mut Sema, e: u32, f: usize) {
-    unsafe {
-        let b: *mut ast.Tree = tree(s)
-        let poff: u32 = ast.fn_poff(b, f)
-        for k in 0 as u32..ast.e_c(b, e) {
-            if k >= ast.fn_plen(b, f) || ast.param_borrows(b, poff + k) == 0 { continue }
-            if types.is_reference(table(s), types.param_ty_resolved(table(s), f, k)) { continue }
-            let arg: u32 = ast.child_at(b, ast.e_b(b, e) + k)
-            unsafe_site_lend(s, arg, sema_ty(s, arg))
-        }
-    }
-}
-
 // `&x` for an `inout` parameter would hide the write, and a reference handed to a
 // plain pointer parameter could be kept there. Twin of refparam.rs::hook_calls;
 // `first` skips the receiver of a method call.
@@ -3235,7 +3105,7 @@ fn reference_param_in(s: *mut Sema, e: u32) -> u32 {
 
 fn argument(s: *mut Sema, e: u32, note: u32) -> u32 {
     let t: u32 = argument_value(s, e, note)
-    if note != NONE && types.is_reference(table(s), note) { unsafe_site_lend(s, e, t) }
+    if note != NONE && types.is_reference(table(s), note) { unsafecheck.unsafe_site_lend(s, e, t) }
     return t
 }
 
@@ -3488,7 +3358,7 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
             return (*s).t_error
         }
         if struct_behind_ptr(s, bt) != NONE {
-            unsafe_site_deref(s, ast.e_a(tree(s), e), ast.e_a(tree(s), e))
+            unsafecheck.unsafe_site_deref(s, ast.e_a(tree(s), e), ast.e_a(tree(s), e))
             return field_ty(s, types.ty_a(table(s), bt), name, e)
         }
         if types.ty_kind(table(s), bt) == types.K_STRUCT {
@@ -4161,7 +4031,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
                 return NONE
             }
             var fx: u32 = (*s).lv_fixed
-            unsafe_ptr_index(s, bt, e)
+            unsafecheck.unsafe_ptr_index(s, bt, e)
             let t: u32 = index_ty(s, bt, ast.e_b(b, e), e)
             remember(s, e, t)
             if str_like(s, bt) {
@@ -4176,7 +4046,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             let t0: u32 = expr(s, ast.e_b(b, e), NONE)
             var t: u32 = (*s).t_error
             if types.ty_kind(table(s), t0) == types.K_PTR {
-                unsafe_site_deref(s, e, ast.e_b(b, e))
+                unsafecheck.unsafe_site_deref(s, e, ast.e_b(b, e))
                 t = types.ty_a(table(s), t0)
             } else if !is_error(s, t0) {
                 var mq2019: [u8; 39] = "dereference expects a pointer, found %t"
@@ -4268,7 +4138,7 @@ fn unary(s: *mut Sema, e: u32, note: u32) -> u32 {
         }
         let t: u32 = expr(s, inner, NONE)
         if types.ty_kind(table(s), t) == types.K_PTR {
-            unsafe_site_deref(s, e, inner)
+            unsafecheck.unsafe_site_deref(s, e, inner)
             return types.ty_a(table(s), t)
         }
         if is_error(s, t) {
@@ -4489,7 +4359,7 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
 
         // HOOK ptrarith (round GAPS): `p + n`, `p - n`, `p - q`.
         if (op == 0 || op == 1) && arith_ptr(s, probe(s, l)) {
-            unsafe_site_arith(s, e)
+            unsafecheck.unsafe_site_arith(s, e)
             return ptr_binary(s, op, l, r, ast.expr_pos(tree(s), e))
         }
         // arithmetic and bit operations: the already typed operand takes
@@ -5429,7 +5299,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             say(s, field_name_pos(s, e), intern.intern_length(names(s), m) as u32, (&mq4008[0]) as u64, 28, (sn) as u64, (m) as u64, 0, 0)
             return (*s).t_error
         }
-        unsafe_call_check(s, f, e)
+        unsafecheck.unsafe_call_check(s, f, e)
         check_private_method(s, sn, m, field_name_pos(s, e))
         note_thread_call(s, ast.fn_name(b, f as usize), e)
         let plen: u32 = ast.fn_plen(b, f as usize)
@@ -5493,7 +5363,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             }
             k = k + 1
         }
-        unsafe_lent_params(s, e, f as usize)
+        unsafecheck.unsafe_lent_params(s, e, f as usize)
         reference_args_check(s, e, f as usize, display_name(s, sn, m), 1)
         return types.ret_ty_the_func(table(s), f as usize)
     }
@@ -5698,7 +5568,7 @@ fn asm_reg_check(s: *mut Sema, e: u32, reg: u32, wo: u32) -> bool {
 
 fn asm_check(s: *mut Sema, blk: u32, e: u32) -> u32 {
     unsafe {
-        unsafe_site_asm(s, e)
+        unsafecheck.unsafe_site_asm(s, e)
         let b: *mut ast.Tree = tree(s)
         let off: u32 = ast.e_b(b, e)
         let cnt: u32 = ast.e_c(b, e)
@@ -6096,7 +5966,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             if zkind == 4 {
                 // a zeroed `&T` or `fn` value would be a null that safe code may follow
                 var what: [u8; 31] = "taking the zero value of a type"
-                unsafe_site(s, e, (&what[0]) as u64, 31)
+                unsafecheck.unsafe_site(s, e, (&what[0]) as u64, 31)
                 return st
             }
             if zkind >= 2 {
@@ -6633,7 +6503,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             }
             return (*s).t_error
         }
-        unsafe_call_check(s, f, e)
+        unsafecheck.unsafe_call_check(s, f, e)
         note_thread_call(s, name, e)
         let plen: u32 = ast.fn_plen(b, f as usize)
         // `fmt_shape(f, value)`: lowering adds the description, so only the
@@ -6679,7 +6549,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             }
             k = k + 1
         }
-        unsafe_lent_params(s, e, f as usize)
+        unsafecheck.unsafe_lent_params(s, e, f as usize)
         reference_args_check(s, e, f as usize, name, 0)
         return types.ret_ty_the_func(table(s), f as usize)
     }
@@ -7170,7 +7040,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                 return expr(s, e, note)
             }
             let bt: u32 = expr(s, ast.e_a(b, e), NONE)
-            unsafe_ptr_index(s, bt, e)
+            unsafecheck.unsafe_ptr_index(s, bt, e)
             return index_ty(s, bt, ast.e_b(b, e), e)
         }
         if a == ast.E_CALL {
@@ -7227,7 +7097,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                         return (*s).t_error
                     }
                     note_table_uses(s, ii, types.st_name(table(s), types.ty_a(table(s), inner) as usize))
-                    unsafe_interface_cast(s, e, src)
+                    unsafecheck.unsafe_interface_cast(s, e, src)
                     return dst
                 }
             }
@@ -7257,9 +7127,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             if is_error(s, src) || is_error(s, dst) {
                 return dst
             }
-            gc_raw_cast(s, e, src, dst)
+            unsafecheck.gc_raw_cast(s, e, src, dst)
             if (types.is_ptr(table(s), src) || types.is_ptr(table(s), dst)) && !(has_gc(s) && gc.gc_is_gc_ptr(gcp(s), table(s), src)) && ast.e_number(b, e) != ast.AS_BY_COMPILER {
-                unsafe_site_cast(s, e)
+                unsafecheck.unsafe_site_cast(s, e)
             }
             // Round GAPS (wrapcast.rs): `as%` between integer types only.
             if wrapping && (!is_int(s, src) || !is_int(s, dst)) {
@@ -9081,7 +8951,7 @@ fn sema_run(s: *mut Sema) {
                 param_declare(s, ast.fn_poff(b, i) + k, types.param_ty_resolved(table(s), i, k))
                 k = k + 1
             }
-            unsafe_body(s, i as u32)
+            unsafecheck.unsafe_body(s, i as u32)
             return_check(s, ast.fn_name(b, i), ast.fn_body(b, i), ast.fn_pos(b, i))
             range_off(s)
             i = i + 1

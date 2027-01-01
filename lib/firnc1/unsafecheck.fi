@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// The places that need `unsafe` (twin of the `require_unsafe*` calls in
+// compiler/src/sema.rs; rules: docs/UNSAFE.md). The type checker calls in here
+// where it meets one.
+
+import rt
+import ast
+import types
+import gc
+import report
+import unsafety
+import indexsugar
+import sema
+
+export { gc_raw_cast, unsafe_body, unsafe_call_check, unsafe_interface_cast, unsafe_lent_params, unsafe_ptr_index, unsafe_site, unsafe_site_arith, unsafe_site_asm, unsafe_site_cast, unsafe_site_deref, unsafe_site_lend }
+
+fn unsafe_site(s: *mut sema.Sema, e: u32, what: u64, n: usize) {
+    unsafe {
+        let pos: u64 = ast.expr_pos(sema.tree(s), e)
+        let level: u32 = unsafety.uns_level(&(*s).uns, sema.tree(s), pos)
+        if level == 0 {
+            return
+        }
+        rt.buf_clear(&(*s).dmsg)
+        rt.buf_push_bytes(&(*s).dmsg, what, n)
+        var suffix: [u8; 56] = " is only allowed inside an 'unsafe' block or 'unsafe fn'"
+        rt.buf_push_bytes(&(*s).dmsg, (&suffix[0]) as u64, 56)
+        if level == unsafety.MODE_WARN {
+            unsafety.uns_warn(&(*s).uns, sema.tree(s), pos, &(*s).dmsg)
+            return
+        }
+        report.pend_add(&(*s).pend, pos, sema.elen(s, e), &(*s).dmsg)
+        (*s).err = (*s).err + 1
+    }
+}
+
+// A read or write of what `ptr` points at, reported at `e`.
+fn unsafe_site_deref(s: *mut sema.Sema, e: u32, ptr: u32) {
+    // a `*p` the compiler wrote itself (indexsugar.fi)
+    if sema.is_lent(s, ptr) || types.is_reference(sema.table(s), sema.sema_ty(s, ptr)) || ast.e_number(sema.tree(s), e) == 1 { return }
+    var what: [u8; 27] = "dereferencing a raw pointer"
+    unsafe { unsafe_site(s, e, (&what[0]) as u64, 27) }
+}
+
+fn unsafe_site_index(s: *mut sema.Sema, e: u32) {
+    var what: [u8; 22] = "indexing a raw pointer"
+    unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
+}
+
+fn unsafe_site_asm(s: *mut sema.Sema, e: u32) {
+    var what: [u8; 15] = "inline assembly"
+    unsafe { unsafe_site(s, e, (&what[0]) as u64, 15) }
+}
+
+fn unsafe_site_cast(s: *mut sema.Sema, e: u32) {
+    var what: [u8; 18] = "a raw pointer cast"
+    unsafe { unsafe_site(s, e, (&what[0]) as u64, 18) }
+}
+
+// N13 (compiler/src/gcraw.rs): a raw copy of a `Gc[T]` is no root of the collector.
+fn gc_raw_cast(s: *mut sema.Sema, e: u32, src: u32, dst: u32) {
+    if !sema.has_gc(s) || ast.e_number(sema.tree(s), e) == ast.AS_BY_COMPILER {
+        return
+    }
+    unsafe {
+        let g: *mut gc.Gc = sema.gcp(s)
+        if gc.gc_is_gc_ptr(g, sema.table(s), src) && types.is_ptr(sema.table(s), dst) && !gc.gc_is_gc_ptr(g, sema.table(s), dst) {
+            var what: [u8; 34] = "turning a Gc[T] into a raw pointer"
+            unsafe_site(s, e, (&what[0]) as u64, 34)
+        }
+    }
+}
+
+// `(&x) as dyn I` is how an interface value is made; the address is known to
+// be good, unlike that of a pointer kept in a variable.
+fn unsafe_interface_cast(s: *mut sema.Sema, e: u32, src: u32) {
+    let b: *mut ast.Tree = sema.tree(s)
+    // a `Gc[T]` source is no raw pointer (same rule as unsafe_sites.rs)
+    if sema.has_gc(s) && gc.gc_is_gc_ptr(sema.gcp(s), sema.table(s), src) { return }
+    if !sema.sema_lends(s, ast.e_a(b, e)) { unsafe_site_cast(s, e) }
+}
+
+fn unsafe_site_arith(s: *mut sema.Sema, e: u32) {
+    var what: [u8; 22] = "raw pointer arithmetic"
+    unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
+}
+
+fn unsafe_site_call(s: *mut sema.Sema, e: u32) {
+    var what: [u8; 22] = "a call of an unsafe fn"
+    unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
+}
+
+// Indexing a `&T`, or a lent receiver of a container (`for x in self`), reaches
+// into the container; there is no pointer arithmetic.
+fn unsafe_ptr_index(s: *mut sema.Sema, bt: u32, e: u32) {
+    if sema.arith_ptr(s, bt) && !types.is_reference(sema.table(s), bt) {
+        if sema.is_lent(s, ast.e_a(sema.tree(s), e)) && sema.struct_behind_ptr(s, bt) != sema.NONE { return }
+        unsafe_site_index(s, e)
+    }
+}
+
+fn unsafe_call_check(s: *mut sema.Sema, f: u32, e: u32) {
+    if ast.fn_unsafe(sema.tree(s), f as usize) == 1 {
+        unsafe_site_call(s, e)
+    }
+    sema.deprecation_check(s, f, e)
+}
+
+fn unsafe_body(s: *mut sema.Sema, f: u32) {
+    let marked: bool = ast.fn_unsafe(sema.tree(s), f as usize) == 1
+    if marked {
+        unsafe { unsafety.uns_enter(&(*s).uns) }
+    }
+    sema.block(s, ast.fn_body(sema.tree(s), f as usize), true)
+    if marked {
+        unsafe { unsafety.uns_leave(&(*s).uns) }
+    }
+}
+
+// A call argument against its parameter type. `f(&[1, 2, 3])` borrows a literal: the lowering
+// already gives a literal a stack slot when its address is wanted, and only arguments may ask,
+// so the expression itself cannot store or return the reference (temp_ref.rs in firnc0).
+// `e`, of type `t`, goes to a parameter that reaches through it without
+// `unsafe`, so a raw pointer has to be vouched for here.
+fn unsafe_site_lend(s: *mut sema.Sema, e: u32, t: u32) {
+    unsafe {
+        if types.ty_kind(sema.table(s), t) != types.K_PTR || types.is_reference(sema.table(s), t) { return }
+        if sema.has_gc(s) && gc.gc_is_gc_ptr(sema.gcp(s), sema.table(s), t) { return }
+        if sema.sema_lends(s, e) || ast.e_number(sema.tree(s), e) == 1 { return }
+        var what: [u8; 58] = "lending a raw pointer to a reference parameter or receiver"
+        unsafe_site(s, e, (&what[0]) as u64, 58)
+    }
+}
+
+// The parameters of `f` whose pointer type hides that they are lent (`*self`,
+// `&self`, `inout`); `&T` parameters are seen by `argument`.
+fn unsafe_lent_params(s: *mut sema.Sema, e: u32, f: usize) {
+    unsafe {
+        let b: *mut ast.Tree = sema.tree(s)
+        let poff: u32 = ast.fn_poff(b, f)
+        for k in 0 as u32..ast.e_c(b, e) {
+            if k >= ast.fn_plen(b, f) || ast.param_borrows(b, poff + k) == 0 { continue }
+            if types.is_reference(sema.table(s), types.param_ty_resolved(sema.table(s), f, k)) { continue }
+            let arg: u32 = ast.child_at(b, ast.e_b(b, e) + k)
+            unsafe_site_lend(s, arg, sema.sema_ty(s, arg))
+        }
+    }
+}
