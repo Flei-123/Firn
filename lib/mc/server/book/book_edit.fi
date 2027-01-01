@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/book/book_edit.fi -- edit_book: new pages for a writable book, or signing it into a written one.
+
+import std.rt
+import std.bytes
+import std.nbt
+import mc.mc_sem
+import mc.mc_version
+import mc.server.book.book_item
+import mc.server.inv.sv_inv
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.menu.sync
+import mc.server.sv_send
+import mc.server.sv_state
+
+export { edit_handle }
+
+const MAX_PAGES: i32 = 100
+// Longest page the packet and an NBT string carry.
+const PAGE_LIMIT: usize = 32767
+const OFFHAND_SLOT: i32 = 40
+const TAG_DROP_PAGES: str = "pages filtered_pages"
+const TAG_DROP_SIGNED: str = "pages filtered_pages author title filtered_title"
+
+fn put_head(out: *mut bytes.Bytes, kind: u8, name: str) {
+    bytes.put_u8(out, kind)
+    bytes.put_u16(out, name.n as u16)
+    bytes.put_raw(out, name.p as u64, name.n)
+}
+
+fn put_text(out: *mut bytes.Bytes, p: u64, n: usize) {
+    bytes.put_u16(out, n as u16)
+    bytes.put_raw(out, p, n)
+}
+
+// A signed page is a text component, a draft page is the plain text.
+fn put_page(out: *mut bytes.Bytes, p: u64, n: usize, signed: bool) {
+    if !signed {
+        put_text(out, p, n)
+        return
+    }
+    var json: rt.Buf = rt.buf_new()
+    sv_send.json_text(&json, p, n)
+    put_text(out, rt.buf_ptr(&json), rt.buf_len(&json))
+    rt.buf_free(&json)
+}
+
+// The "pages" list from the packet's array (count, then strings); false on a malformed one.
+fn put_pages(out: *mut bytes.Bytes, raw: *mut bytes.Bytes, signed: bool) -> bool {
+    var count: i32 = bytes.get_varint(raw) catch (0 - 1)
+    if count < 0 || count > MAX_PAGES { return false }
+    var kind: u8 = nbt.TAG_STRING
+    if count == 0 { kind = nbt.TAG_END }
+    nbt.nbt_list_open(out, "pages".p as u64, 5, kind, count)
+    var i: i32 = 0
+    while i < count {
+        let n: i32 = bytes.get_varint(raw) catch (0 - 1)
+        if n < 0 || n as usize > PAGE_LIMIT || raw.pos + n as usize > raw.len { return false }
+        put_page(out, raw.data + raw.pos as u64, n as usize, signed)
+        raw.pos = raw.pos + n as usize
+        i = i + 1
+    }
+    return true
+}
+
+// The packet's optional title: a flag byte, then the string.
+fn read_title(srv: *mut sv_state.Server, id: i32, body: *mut bytes.Bytes, p: *mut u64, n: *mut usize) -> bool {
+    var v: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !sv_send.field_span(srv, mc_version.ST_PLAY, id, "title", body, &v) || v.len < 2 || rt.ld8(v.data, 0) == 0 as u8 { return false }
+    v.pos = 1
+    let len: i32 = bytes.get_varint(&v) catch (0 - 1)
+    if len < 0 || v.pos + len as usize > v.len { return false }
+    unsafe {
+        *p = v.data + v.pos as u64
+        *n = len as usize
+    }
+    return true
+}
+
+fn put_signature(out: *mut bytes.Bytes, s: *mut sv_state.Session, p: u64, n: usize) {
+    unsafe {
+        put_head(out, nbt.TAG_STRING, "author")
+        put_text(out, (&(*s).name[0]) as u64, (*s).name_n)
+    }
+    put_head(out, nbt.TAG_STRING, "filtered_title")
+    put_text(out, p, n)
+    put_head(out, nbt.TAG_STRING, "title")
+    put_text(out, p, n)
+}
+
+fn rewritten(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes, old: stack.Stack) -> stack.Stack {
+    var raw: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    if !sv_send.field_span(srv, mc_version.ST_PLAY, id, "pages", body, &raw) { return old }
+    var title: u64 = 0
+    var title_n: usize = 0
+    let signed: bool = read_title(srv, id, body, &title, &title_n)
+    var extra: bytes.Bytes = bytes.bytes_new()
+    var out: stack.Stack = old
+    if put_pages(&extra, &raw, signed) && title_n <= PAGE_LIMIT {
+        var drop: str = TAG_DROP_PAGES
+        var base: stack.Stack = old
+        if signed {
+            put_signature(&extra, s, title, title_n)
+            drop = TAG_DROP_SIGNED
+            base.item = equip.item_named(srv, book_item.WRITTEN)
+        }
+        out = tag_edit.rewrite(srv, base, drop, &extra)
+    }
+    bytes.bytes_free(&extra)
+    return out
+}
+
+fn edit_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_EDIT_BOOK) { return false }
+    var slot: i32 = 0
+    if !sv_send.field_varint(srv, mc_version.ST_PLAY, id, "hand", body, &slot) { return true }
+    var k: i32 = 0 - 1
+    if slot >= 0 && slot < sv_inv.HOTBAR_COUNT { k = sv_inv.HOTBAR_FIRST + slot }
+    if slot == OFFHAND_SLOT { k = sv_inv.OFFHAND }
+    if k < 0 { return true }
+    let old: stack.Stack = sv_inv.slot_get(s, k)
+    if !book_item.is_writable(srv, old) { return true }
+    sv_inv.slot_put(s, k, rewritten(srv, s, id, body, old))
+    sync.push_slot(srv, s, k)
+    return true
+}
