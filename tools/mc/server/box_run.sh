@@ -2,6 +2,7 @@
 # tools/mc/server/box_run.sh -- containers of the Firn server against the REAL vanilla server of the same protocol with the same node bot: crafting table,
 # chest, double chest, breaking, other boxes, furnace with tick timing, hopper/dropper/dispenser, survival mining drops.
 # Env: BOX_PROTOCOL=763|777  BOX_BOT=bot_place_core.cjs (block placement core instead of the containers)  BOX_ONLY=crafting,chest,breaking,others,furnace,comparator,machines,drops  BOX_KEEP=<dir>
+# BOX_ANIMALS=true keeps summoned animals alive on both servers.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -37,7 +38,7 @@ white-list=false
 enforce-whitelist=false
 spawn-monsters=false
 difficulty=peaceful
-spawn-animals=false
+spawn-animals=${BOX_ANIMALS:-false}
 spawn-npcs=false
 generate-structures=false
 gamemode=creative
@@ -58,7 +59,7 @@ grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did 
 node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
 # Started only now: the tick limit of the Firn server must not run out while vanilla is still busy.
 if [ $BOX_PROTOCOL = 763 ]; then
-  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 > "$W/f.out" 2>&1 &
+  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 --spawning $([ "${BOX_ANIMALS:-false}" = true ] && echo 2 || echo 0) > "$W/f.out" 2>&1 &
 else
   ( cd "$W/firn" && exec "$W/mcsrv" nogui --protocol 777 --port "$FPORT" < "$W/firn/in" > "$W/f.out" 2>&1 ) &
 fi
