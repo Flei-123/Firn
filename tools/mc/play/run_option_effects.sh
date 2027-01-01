@@ -19,6 +19,16 @@ ground_shot() {
     bad "$1: the ground did not finish drawing"
 }
 
+# say_hello NAME: a loaded client opens the chat box late and loses the first letters, so try again
+say_hello() {
+    local i
+    for i in 1 2 3; do
+        key t; sleep 1.5; xdotool type --delay 40 "hello$1"; key Return
+        wait_log "$W/server.log" "<$NAME> hello$1\$" 10 && return
+    done
+    return 1
+}
+
 # run NAME OPTION_LINE...: a fresh client with these options.txt lines; screenshots and log are kept as NAME
 run() {
     local label=$1; shift
@@ -31,16 +41,15 @@ run() {
     ground_shot "$label-ground"
     cmd "tp $NAME 0.5 -60 20.5 0 10"
     sleep 3
-    shot "$label-glint1"; sleep 0.7; shot "$label-glint2"
+    # far enough apart that even a loaded machine has drawn new frames in between
+    shot "$label-glint1"; sleep 2.5; shot "$label-glint2"
     cmd "effect give $NAME minecraft:nausea 60"
     sleep 6
     cmd "effect clear $NAME"
     cmd "advancement revoke $NAME everything"
     cmd "advancement grant $NAME only minecraft:story/mine_stone"
     wait_log "$C" 'toast gone after_ms=' 25 || bad "$label: the toast did not leave"
-    # typing before the chat box is open loses the first letters
-    key t; sleep 1.5; xdotool type --delay 40 "hello$label"; key Return
-    wait_log "$W/server.log" "hello$label" 10 || bad "$label: the chat message did not reach the server"
+    say_hello "$label" || bad "$label: the chat message did not reach the server"
     sleep 1
     shot "$label-plain"; key F3; sleep 1; shot "$label-debug"; key F3
     cp "$C" "$W/$label.out"
