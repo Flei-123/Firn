@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/jpeg/jpeg_color_simd.fi -- YCbCr to RGBA, eight pixels per step (SSE2/NEON/wasm).
+//
+// Same rounding as the scalar `ycc`: every coefficient is split into a whole part, added
+// as 16-bit, and a rest that fits 16 bits, multiplied with `maddwd` into 32 bits.
+
+export { ycc_blocks }
+
+const PIXELS: usize = 8
+
+// WHY a bias: there is no arithmetic 32-bit shift; with 256 << 16 added the sum is never
+// negative, so the logical shift is exact and 256 is taken off again afterwards.
+const BIASED_HALF: u64 = 0x0100800001008000
+const BIAS_WORDS: u64 = 0x0100010001000100
+
+// Pairs of signed 16-bit factors, low lane first.
+const RED_FACTORS: u64 = 0x000066E9000066E9 // (26345, 0)          91881  = 65536 + 26345
+const BLUE_FACTORS: u64 = 0x0000C5A20000C5A2 // (-14942, 0)         116130 = 2 * 65536 - 14942
+const GREEN_FACTORS: u64 = 0x492EA7E6492EA7E6 // (cb -22554, cr 18734) -46802 = -65536 + 18734
+const CENTRE_WORDS: u64 = 0x0080008000800080
+const ALL_OPAQUE: u64 = 0xFFFFFFFFFFFFFFFF
+
+#[inline]
+fn twice(word: u64) -> v128 {
+    unsafe {
+        return __v128_from_u64(word, word)
+    }
+}
+
+// Eight octets as eight 16-bit lanes.
+#[inline]
+fn widen(p: u64) -> v128 {
+    unsafe {
+        return __v128_unpacklo8(__v128_from_u64(*(p as *mut u64), 0), __v128_zero())
+    }
+}
+
+// (low, high pairs * factors + rounding) >> 16, back to eight 16-bit lanes.
+#[inline]
+fn scaled(low: v128, high: v128, factors: v128) -> v128 {
+    unsafe {
+        let half: v128 = twice(BIASED_HALF)
+        let first: v128 = __v128_shr32(__v128_add32(__v128_maddwd(low, factors), half), 16)
+        let second: v128 = __v128_shr32(__v128_add32(__v128_maddwd(high, factors), half), 16)
+        return __v128_sub16(__v128_packs32(first, second), twice(BIAS_WORDS))
+    }
+}
+
+// Converts the leading whole blocks of `n` pixels; returns how many pixels are done.
+fn ycc_blocks(luma: u64, cb: u64, cr: u64, out: u64, n: usize) -> usize {
+    var i: usize = 0
+    unsafe {
+        while i +% PIXELS <= n {
+            let y: v128 = widen(luma +% i as u64)
+            let u: v128 = __v128_sub16(widen(cb +% i as u64), twice(CENTRE_WORDS))
+            let v: v128 = __v128_sub16(widen(cr +% i as u64), twice(CENTRE_WORDS))
+            let zero: v128 = __v128_zero()
+            let red: v128 = __v128_add16(__v128_add16(y, v),
+                scaled(__v128_unpacklo16(v, zero), __v128_unpackhi16(v, zero), twice(RED_FACTORS)))
+            let blue: v128 = __v128_add16(__v128_add16(y, __v128_add16(u, u)),
+                scaled(__v128_unpacklo16(u, zero), __v128_unpackhi16(u, zero), twice(BLUE_FACTORS)))
+            let green: v128 = __v128_add16(__v128_sub16(y, v),
+                scaled(__v128_unpacklo16(u, v), __v128_unpackhi16(u, v), twice(GREEN_FACTORS)))
+            // packus clamps to 0..255, then R G B A are interleaved.
+            let rg: v128 = __v128_unpacklo8(__v128_packus16(red, red), __v128_packus16(green, green))
+            let ba: v128 = __v128_unpacklo8(__v128_packus16(blue, blue), twice(ALL_OPAQUE))
+            __v128_store((out +% (i *% 4) as u64) as *mut u8, __v128_unpacklo16(rg, ba))
+            __v128_store((out +% (i *% 4 +% 16) as u64) as *mut u8, __v128_unpackhi16(rg, ba))
+            i = i +% PIXELS
+        }
+    }
+    return i
+}
