@@ -7,6 +7,11 @@ impl Scan<'_> {
     pub(super) fn int_intervals(&mut self) -> Vec<Iv> {
         let f = self.f;
         let mut ivs: Vec<Iv> = Vec::new();
+        let mut constants = wide_constants(f, &self.alloc.imms);
+        // a merged constant stands for a group that is written elsewhere too
+        for p in self.coalesced.values() {
+            constants.remove(p);
+        }
         for v in 0..self.nv {
             if self.spans.start[v] == usize::MAX {
                 self.st.no_interval += 1;
@@ -53,7 +58,11 @@ impl Scan<'_> {
                     self.st.cross_call_exact += 1;
                 }
             }
-            ivs.push(Iv { val: v as Val, start: s, end: e, weight: self.spans.weight[v], killed, is_cell: false });
+            let mut weight = self.spans.weight[v];
+            if constants.contains(&(v as Val)) {
+                weight = constant_weight(weight);
+            }
+            ivs.push(Iv { val: v as Val, start: s, end: e, weight, killed, is_cell: false });
         }
         self.add_int_cells(&mut ivs);
         ivs.sort_by_key(|i| (i.start, i.end, i.val));

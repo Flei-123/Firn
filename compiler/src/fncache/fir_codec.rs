@@ -44,6 +44,7 @@ wire_enum!(SimdKind {
     90 => CpuFeatures, 91 => LoadWide, 92 => StoreWide, 93 => LowU64, 94 => Half,
     95 => MoveMaskF64, 96 => HasAvx2, 97 => ZeroUpper, 98 => Join,
     99 => SadU8, 100 => MaddUbs, 101 => MaddWd, 102 => Ctz64,
+    103 => Clz64, 104 => MulHi64,
 });
 
 wire_enum!(Op {

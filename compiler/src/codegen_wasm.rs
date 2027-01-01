@@ -128,6 +128,7 @@
 //!   * debug information.
 
 mod sums;
+mod wide_mul;
 
 use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Module, Op, Term, UnOp, Val, WrapSatKind};
 use crate::syscalls::{self, Wasm as Sys};
@@ -220,7 +221,7 @@ fn wasm_simd_kind(k: crate::simd::SimdKind) -> bool {
             | K::Shl64 | K::Shr64 | K::Blend16 | K::AesEnc | K::AesEncLast | K::AesDec
             | K::AesDecLast | K::AesImc | K::AesKeyGenAssist | K::Sha256Rnds2 | K::Sha256Msg1
             | K::Sha256Msg2 | K::Pclmul | K::Crc32U8 | K::Crc32U64 | K::CpuFeatures
-            | K::SadU8 | K::MaddUbs | K::MaddWd | K::Ctz64
+            | K::SadU8 | K::MaddUbs | K::MaddWd | K::Ctz64 | K::Clz64 | K::MulHi64
             | K::Store64 | K::AddF32 | K::SubF32 | K::MulF32 | K::TruncF32I32 | K::CvtI32F32
             | K::CmpLtF32 | K::CmpLeF32 | K::CmpNltF32 | K::CmpGt32
             | K::DivF32 | K::MinF32 | K::MaxF32 | K::SqrtF32 | K::ShufF32 | K::MoveMaskF32
@@ -3233,6 +3234,12 @@ impl<'a> Fx<'a> {
                 self.num(w::I64_CTZ);
                 self.put(i, VT::I64);
             }
+            K::Clz64 => {
+                self.get(arg(0)?, VT::I64);
+                self.num(w::I64_CLZ);
+                self.put(i, VT::I64);
+            }
+            K::MulHi64 => self.scalar_mulhi64(i, arg(0)?, arg(1)?),
             K::AesEnc
             | K::AesEncLast
             | K::AesDec

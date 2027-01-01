@@ -11,10 +11,15 @@ mod coalesce;
 mod float_places;
 mod float_registers;
 mod int_registers;
+mod remat;
+mod second_chance;
 mod spans;
+#[cfg(test)]
+mod tests;
 
 use clobbers::*;
 use float_places::*;
+use remat::*;
 use spans::*;
 
 /// What the phases of one allocation share.
