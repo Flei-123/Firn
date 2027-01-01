@@ -37,3 +37,4 @@ vanilla's scheduled ticks. Put new support rules there instead of into a `shape`
 Gates: `tools/mc/server/rs_run.sh place` (every block item against vanilla 1.20.1), `rs_run.sh support` (losing the
 support; set `PLACE_PART=k/3`, one full run overflows the server's entity table), `rs_run.sh fluid` (gravity),
 `BOX_BOT=bot_place_core.cjs box_run.sh` (a short core of placement and support, `BOX_PROTOCOL=763|777`).
+| `bk_frosted_ice.fi` | frosted ice of the frost walker enchantment: scheduled melting |

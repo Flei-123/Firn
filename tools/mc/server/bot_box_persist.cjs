@@ -2,11 +2,13 @@
 // bot_box_persist.cjs <host> <port> write|read: fills the inventory and a chest, or reports what is in them, for box_persist_run.sh.
 'use strict'
 const { api } = require('./box_api.cjs')
-const { startBot } = require('./box_wire763.cjs')
+const { startBot, plainNbt } = require('./box_wire763.cjs')
 
 // Above the player's head: free in any terrain. A click on air puts the block right there, as in vanilla.
 const CHEST = [2, 3, 0]
 const STAND = [-2, 3, 0]
+const SIGN_BASE = [0, 3, 2]
+const SIGN_TYPE = 7
 const BREW_STARTED_TICKS = 100
 const tool = { damage: 7, enchantments: [['efficiency', 3], ['unbreaking', 2]] }
 
@@ -48,9 +50,31 @@ async function stations(a, bot, phase) {
   return { brew }
 }
 
+// A written sign: read back from the update packet while writing, from the chunk after the restart.
+async function sign(a, bot, phase, chunkSigns) {
+  if (phase !== 'write') return chunkSigns.join(' ')
+  const [x, y, z] = SIGN_BASE
+  await a.give(38, 'stone', 1)
+  await a.hold(38)
+  await a.use(x, y, z)
+  await a.give(38, 'oak_sign', 1)
+  let shown = ''
+  bot.c.on('tile_entity_data', (d) => { shown = plainNbt(d.nbtData) })
+  await a.use(x, y, z)
+  const location = { x: bot.base.x + x, y: bot.base.y + y + 1, z: bot.base.z + z }
+  bot.c.write('update_sign', { location, isFrontText: true, text1: 'kept', text2: '', text3: '', text4: 'after restart' })
+  await a.ticks(5)
+  await a.give(38, null)
+  return shown
+}
+
 async function main() {
   const phase = process.argv[4]
-  const bot = await startBot('KeepBot')
+  const chunkSigns = []
+  const listen = (c) => c.on('map_chunk', (d) => {
+    for (const e of d.blockEntities) if (e.type === SIGN_TYPE && e.nbtData) chunkSigns.push(plainNbt(e.nbtData))
+  })
+  const bot = await startBot('KeepBot', listen)
   const a = api(bot)
   if (phase === 'write') await fill(a)
   else {
@@ -59,7 +83,7 @@ async function main() {
   }
   const chest = { window: a.window(), block: a.block(...CHEST), ...a.contents() }
   await a.close()
-  const out = { ...chest, ...(await stations(a, bot, phase)), errors: bot.w.errors }
+  const out = { ...chest, ...(await stations(a, bot, phase)), sign: await sign(a, bot, phase, chunkSigns), errors: bot.w.errors }
   console.log(JSON.stringify(out))
   process.exit(0)
 }

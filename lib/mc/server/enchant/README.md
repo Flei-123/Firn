@@ -17,3 +17,4 @@ Callers: `vitals/damage.fi`, `vitals/dig/`, `mob/combat/player_attack.fi`, `mob/
 `loot/chest_table.fi`. Gates: `tools/mc/server/enchant_test.fi` (`firnc --test`), `tools/mc/server/items_run.sh` (against vanilla).
 
 Not simulated: binding curse, frost walker, soul speed, and everything of crossbow and trident (those items have no use yet).
+- `walkers.fi`: frost walker and soul speed when a player enters a block (`vitals/movement.fi`).

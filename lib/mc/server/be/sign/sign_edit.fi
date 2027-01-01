@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/sign/sign_edit.fi -- the text editor of a sign: who may open it and what comes back from it.
+
+import std.rt
+import std.bytes
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.be.be_access
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.be_sync
+import mc.server.be.sign.sign_data
+import mc.server.play.play_fields
+import mc.server.sv_block_sync
+import mc.server.sv_send
+import mc.server.sv_state
+
+export { placed, open, held_by_other, sign_at, update_handle }
+
+// Vanilla playerIsTooFarAwayToEdit: squared distance from the feet to the block corner.
+const EDIT_RANGE_SQ: f64 = 64.0
+// Longest line the packet allows, in bytes.
+const LINE_LIMIT: usize = 1536
+// First byte of the UTF-8 form of the section sign that starts a formatting code.
+const SECTION_LEAD: u8 = 194 as u8
+const SECTION_TAIL: u8 = 167 as u8
+
+// The record of the sign at a position, 0 when there is no sign.
+fn sign_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> *mut be_store.Record {
+    if !be_kind.is_sign(be_access.kind_at(srv, x, y, z)) { return 0 as *mut be_store.Record }
+    return be_access.record_at(srv, x, y, z)
+}
+
+fn near(s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let dx: f64 = (*s).x - x as f64
+        let dy: f64 = (*s).y - y as f64
+        let dz: f64 = (*s).z - z as f64
+        return dx * dx + dy * dy + dz * dz <= EDIT_RANGE_SQ
+    }
+}
+
+// An editor who walked away or left no longer holds the sign; checked on demand, so idle signs cost nothing.
+fn held_by_other(srv: *mut sv_state.Server, s: *mut sv_state.Session, r: *mut be_store.Record) -> bool {
+    unsafe {
+        let editor: i32 = (*be_store.sign_of(r)).editor
+        if editor == 0 || editor == (*s).slot as i32 + 1 { return false }
+        let other: *mut sv_state.Session = sv_state.session_at(srv, (editor - 1) as usize)
+        return sv_state.session_in(srv, other) && near(other, (*r).x, (*r).y, (*r).z)
+    }
+}
+
+fn open(srv: *mut sv_state.Server, s: *mut sv_state.Session, r: *mut be_store.Record, front: bool) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe {
+        (*be_store.sign_of(r)).editor = (*s).slot as i32 + 1
+        // the editor needs the block, which may still wait in this tick's block changes
+        sv_block_sync.sync_resend(srv, s, (*r).x, (*r).y, (*r).z)
+        mc_encode.vals_i64(&v, "location.x", (*r).x as i64)
+        mc_encode.vals_i64(&v, "location.y", (*r).y as i64)
+        mc_encode.vals_i64(&v, "location.z", (*r).z as i64)
+    }
+    mc_encode.vals_bool(&v, "isFrontText", front)
+    sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_OPEN_SIGN_ENTITY, &v)
+    rt.buf_free(&v)
+}
+
+// A freshly placed sign opens its front for writing.
+fn placed(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) {
+    let r: *mut be_store.Record = sign_at(srv, x, y, z)
+    if r as u64 == 0 as u64 { return }
+    be_sync.broadcast(srv, r)
+    open(srv, s, r, true)
+}
+
+// Plain text as the JSON component vanilla stores, without formatting codes; nothing for an empty line.
+fn literal(p: u64, n: usize, out: *mut rt.Buf) {
+    var plain: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < n {
+        if rt.ld8(p, i) == SECTION_LEAD && i + 1 < n && rt.ld8(p, i + 1) == SECTION_TAIL {
+            i = i + 3
+        } else {
+            rt.buf_push(&plain, rt.ld8(p, i))
+            i = i + 1
+        }
+    }
+    if rt.buf_len(&plain) > 0 { sv_send.json_text(out, rt.buf_ptr(&plain), rt.buf_len(&plain)) }
+    rt.buf_free(&plain)
+}
+
+fn read_line(srv: *mut sv_state.Server, id: i32, name: str, body: *mut bytes.Bytes, side: *mut sign_data.Side, i: usize) {
+    var p: u64 = 0
+    var n: usize = 0
+    if !sv_send.field_text(srv, mc_version.ST_PLAY, id, name, body, &p, &n) || n > LINE_LIMIT { return }
+    var json: rt.Buf = rt.buf_new()
+    literal(p, n, &json)
+    sign_data.set_line(side, i, rt.buf_ptr(&json), rt.buf_len(&json))
+    rt.buf_free(&json)
+}
+
+fn write_text(srv: *mut sv_state.Server, s: *mut sv_state.Session, r: *mut be_store.Record, id: i32, body: *mut bytes.Bytes) {
+    var front: bool = true
+    if !sv_send.field_bool(srv, mc_version.ST_PLAY, id, "isFrontText", body, &front) { return }
+    unsafe {
+        let g: *mut sign_data.Sign = be_store.sign_of(r)
+        if (*g).waxed || (*g).editor != (*s).slot as i32 + 1 || !near(s, (*r).x, (*r).y, (*r).z) { return }
+        let names: [str; 4] = ["text1", "text2", "text3", "text4"]
+        let side: *mut sign_data.Side = sign_data.side_of(g, front)
+        for i in 0..4 { read_line(srv, id, names[i as usize], body, side, i as usize) }
+        (*g).editor = 0
+    }
+    be_access.touch(r)
+    be_sync.broadcast(srv, r)
+}
+
+fn update_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) -> bool {
+    if !sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_UPDATE_SIGN) { return false }
+    var x: i32 = 0
+    var y: i32 = 0
+    var z: i32 = 0
+    if !play_fields.field_position(srv, id, body, &x, &y, &z) { return true }
+    let r: *mut be_store.Record = sign_at(srv, x, y, z)
+    if r as u64 != 0 as u64 { write_text(srv, s, r, id, body) }
+    return true
+}
