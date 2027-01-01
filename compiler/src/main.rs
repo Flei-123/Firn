@@ -199,6 +199,7 @@ mod loadpre;
 mod storemerge;
 mod sroa;
 mod unroll;
+mod unroll_runtime;
 mod vectorize;
 mod wide;
 mod vec2reg;
