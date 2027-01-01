@@ -32,19 +32,23 @@ import mc.mc_version
 import mc.mc_schema
 import mc.mc_entity_layout
 import mc.mc_entity_path
+import mc.entity_data.state
+import mc.entity_data.read
 
 export {
     Store, Entity, store_new, store_free, store_get, store_count, store_player_count,
     store_player_name, store_slot_cap, store_at, store_drawable_at, entity_on_packet, entity_dump, store_clear, store_interp, angle_delta,
-    KIND_OBJECT, KIND_LIVING, KIND_PLAYER, MAX_ENTITIES, MAX_PLAYERS, NAME_MAX,
+    KIND_OBJECT, KIND_LIVING, KIND_PLAYER, KIND_ORB, MAX_ENTITIES, MAX_PLAYERS, NAME_MAX,
 }
 
 const KIND_OBJECT: i32 = 0
 const KIND_LIVING: i32 = 1
 const KIND_PLAYER: i32 = 2
+const KIND_ORB: i32 = 3
 const MAX_ENTITIES: usize = 1048576
 const MAX_PLAYERS: usize = 65536
 const NAME_MAX: usize = 32
+const EXTRAS_PROTOCOL: i32 = 763 // spawn tail and experience orbs are only read for this version
 const BAD: i32 = 0 - 2147483647 - 1
 
 // records start with two key words so one table type serves both
@@ -77,6 +81,7 @@ struct Entity {
     rinit: bool,
     swing: f64,
     swing_amount: f64,
+    data: state.EntData, // metadata, equipment, links (mc.entity_data)
 }
 
 struct Player {
@@ -254,7 +259,7 @@ fn ent_empty() -> Entity {
     return Entity {
         k0: 0, k1: 0, id: 0, kind: 0, type_id: 0 - 1, has_uuid: false, on_ground: false, uuid_hi: 0,
         uuid_lo: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, vx: 0, vy: 0, vz: 0, name_len: 0,
-        name: [0 as u8; 32], rx: 0.0, ry: 0.0, rz: 0.0, ryaw: 0.0, rpitch: 0.0, rinit: false, swing: 0.0, swing_amount: 0.0,
+        name: [0 as u8; 32], rx: 0.0, ry: 0.0, rz: 0.0, ryaw: 0.0, rpitch: 0.0, rinit: false, swing: 0.0, swing_amount: 0.0, data: state.data_new(),
     }
 }
 
@@ -742,6 +747,33 @@ fn ent_spawn(s: *mut Store, f: *mut Fields, kind: i32) {
     }
 }
 
+fn apply_tail(s: *mut Store, id: i32, tail: &read.SpawnTail) {
+    unsafe {
+        let e: *mut Entity = store_get(s, id)
+        if (e as u64) == 0 as u64 { return }
+        (*e).data.object_data = tail.data
+        (*e).vx = tail.vx
+        (*e).vy = tail.vy
+        (*e).vz = tail.vz
+    }
+}
+
+// add_experience_orb: id, position, i16 value. Its type id stays -1: the packet names none.
+fn spawn_orb(s: *mut Store, b: *mut bytes.Bytes) {
+    let p0: usize = bytes.bytes_pos(b)
+    var f: Fields = fields_empty()
+    if parse_layout("EvXdYdZd", b, &f) && bytes.bytes_remaining(b) >= 2 {
+        let value: i16 = bytes.get_i16(b) catch (0 as i16)
+        f.type_id = 0 - 1
+        ent_spawn(s, &f, KIND_ORB)
+        unsafe {
+            let e: *mut Entity = store_get(s, f.id)
+            if (e as u64) != 0 as u64 { (*e).data.object_data = value as i32 }
+        }
+    }
+    bytes.bytes_set_pos(b, p0)
+}
+
 // move / look / teleport / sync of a known entity
 fn ent_update(s: *mut Store, f: *mut Fields) {
     unsafe {
@@ -1041,6 +1073,10 @@ fn entity_on_packet(s: *mut Store, v: *mut mc_version.Version, id: i32, body: *m
         if id < 0 {
             return false
         }
+        if (*v).protocol == EXTRAS_PROTOCOL && (*v).sem[mc_sem.SEM_PLAY_S2C_SPAWN_EXPERIENCE_ORB] == id {
+            spawn_orb(s, body)
+            return true
+        }
         var sem: usize = 99
         if (*v).sem[mc_sem.SEM_PLAY_S2C_SPAWN_ENTITY] == id {
             sem = mc_entity_layout.KIND_SPAWN_OBJECT
@@ -1089,6 +1125,8 @@ fn entity_on_packet(s: *mut Store, v: *mut mc_version.Version, id: i32, body: *m
         }
         var f: Fields = fields_empty()
         let ok: bool = parse_layout(prog, body, &f)
+        var tail: read.SpawnTail = read.SpawnTail { head_yaw: 0, data: 0, vx: 0, vy: 0, vz: 0 }
+        let tailed: bool = ok && sem == mc_entity_layout.KIND_SPAWN_OBJECT && (*v).protocol == EXTRAS_PROTOCOL && read.read_spawn_tail(body, &tail)
         bytes.bytes_set_pos(body, p0)
         if !ok || !f.has_id {
             (*s).bad = (*s).bad + 1 as u64
@@ -1102,6 +1140,7 @@ fn entity_on_packet(s: *mut Store, v: *mut mc_version.Version, id: i32, body: *m
                 kind = KIND_PLAYER
             }
             ent_spawn(s, &f, kind)
+            if tailed { apply_tail(s, f.id, &tail) }
         } else if sem == mc_entity_layout.KIND_VELOCITY {
             let e: *mut Entity = store_get(s, f.id)
             if (e as u64) == 0 as u64 {

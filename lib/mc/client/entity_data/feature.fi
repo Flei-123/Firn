@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/entity_data/feature.fi -- set_entity_data, set_equipment, set_passengers and set_entity_link into the entity
+// store (mc.entity_data). The own player is not in the store, so his data sits here. Only protocol 763.
+
+import std.bytes
+import mc.mc_client
+import mc.mc_entity
+import mc.mc_sem
+import mc.entity_data.state
+import mc.entity_data.read
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+
+export { SelfData, self_data_new, install, own_data }
+
+const MAX_PASSENGERS: i32 = 64
+
+struct SelfData {
+    data: state.EntData,
+    log: bool, // MCPLAY_ENT_LOG: one line per applied packet, for the gates
+}
+
+fn self_data_new() -> SelfData { return SelfData { data: state.data_new(), log: false } }
+
+fn own_data(c: *mut cl_ctx.Ctx) -> *mut state.EntData { unsafe { return &(*c).st.self_data.data } }
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        (*c).st.self_data.data = state.data_new()
+        (*c).st.self_data.log = cl_env.env_flag("MCPLAY_ENT_LOG", false)
+    }
+}
+
+// The data record of entity `id`, 0 for an unknown one.
+fn data_of(c: *mut cl_ctx.Ctx, id: i32) -> *mut state.EntData {
+    unsafe {
+        if id == (*c).fx.own { return own_data(c) }
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, id)
+        if e as u64 == 0 as u64 { return 0 as u64 as *mut state.EntData }
+        return &(*e).data
+    }
+}
+
+fn log_data(c: *mut cl_ctx.Ctx, id: i32, d: *mut state.EntData, ok: bool) {
+    unsafe {
+        if !(*c).st.self_data.log { return }
+        let flags: i32 = state.num(d, state.IDX_FLAGS, 0)
+        let pose: i32 = state.num(d, state.IDX_POSE, 0)
+        cl_env.say(f"mcplay: ent data id={id} ok={ok} flags={flags} pose={pose} name={(*d).name_len} item={(*d).item.id} v8={state.num(d, 8, -1)} v15={state.num(d, 15, -1)} frozen={state.num(d, state.IDX_FROZEN, 0)}\n")
+    }
+}
+
+fn on_metadata(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    let id: i32 = bytes.get_varint(b) catch (0 - 1)
+    let d: *mut state.EntData = data_of(c, id)
+    if d as u64 == 0 as u64 { return }
+    let ok: bool = read.read_metadata(b, d)
+    log_data(c, id, d, ok)
+}
+
+fn on_equipment(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    let id: i32 = bytes.get_varint(b) catch (0 - 1)
+    let d: *mut state.EntData = data_of(c, id)
+    if d as u64 == 0 as u64 { return }
+    if !read.read_equipment(b, d) { return }
+    unsafe {
+        if (*c).st.self_data.log {
+            cl_env.say(f"mcplay: ent equipment id={id} main={(*d).equip[state.EQUIP_MAINHAND].id} head={(*d).equip[state.EQUIP_HEAD].id} chest={(*d).equip[state.EQUIP_CHEST].id}\n")
+        }
+    }
+}
+
+// Vehicle id, count, passenger ids. The list is complete: everybody else got off this vehicle.
+fn on_passengers(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    let vehicle: i32 = bytes.get_varint(b) catch (0 - 1)
+    let n: i32 = bytes.get_varint(b) catch 0
+    if vehicle < 0 || n < 0 || n > MAX_PASSENGERS { return }
+    unsafe {
+        let cap: usize = mc_entity.store_slot_cap(&(*c).ents)
+        var i: usize = 0
+        while i < cap {
+            let e: *mut mc_entity.Entity = mc_entity.store_at(&(*c).ents, i)
+            if e as u64 != 0 as u64 && (*e).data.vehicle == vehicle { (*e).data.vehicle = 0 - 1 }
+            i = i + 1
+        }
+        if (*own_data(c)).vehicle == vehicle { (*own_data(c)).vehicle = 0 - 1 }
+        var k: i32 = 0
+        while k < n {
+            let d: *mut state.EntData = data_of(c, bytes.get_varint(b) catch (0 - 1))
+            if d as u64 != 0 as u64 { (*d).vehicle = vehicle }
+            k = k + 1
+        }
+    }
+}
+
+// Two i32: the leashed entity and its holder, 0 = released.
+fn on_link(c: *mut cl_ctx.Ctx, b: *mut bytes.Bytes) {
+    if bytes.bytes_remaining(b) < 8 { return }
+    let id: i32 = bytes.get_i32(b) catch (0 - 1)
+    let holder: i32 = bytes.get_i32(b) catch 0
+    let d: *mut state.EntData = data_of(c, id)
+    if d as u64 == 0 as u64 { return }
+    unsafe {
+        if holder == 0 {
+            (*d).leash_holder = 0 - 1
+        } else {
+            (*d).leash_holder = holder
+        }
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if (*c).cl.ver.protocol != 763 { return }
+        var b: bytes.Bytes = *mc_client.client_body(&(*c).cl)
+        if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_ENTITY_METADATA) {
+            on_metadata(c, &b)
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_ENTITY_EQUIPMENT) {
+            on_equipment(c, &b)
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_SET_PASSENGERS) {
+            on_passengers(c, &b)
+        } else if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_ATTACH_ENTITY) {
+            on_link(c, &b)
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_reset
+    f.reset = on_reset
+    f.packet = on_packet
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_data/read.fi -- the bodies (after the entity id) of set_entity_data and set_equipment, and the spawn fields the
+// position layout does not cover. Protocol 763; serializer ids are the registration order of EntityDataSerializers.
+
+import std.bytes
+import mc.mc_text
+import mc.entity_data.state
+import mc.entity_data.read_item
+
+export { read_metadata, read_equipment, read_spawn_tail, SpawnTail }
+
+const END: u8 = 255
+
+const T_BYTE: i32 = 0
+const T_INT: i32 = 1
+const T_LONG: i32 = 2
+const T_FLOAT: i32 = 3
+const T_STRING: i32 = 4
+const T_COMPONENT: i32 = 5
+const T_OPT_COMPONENT: i32 = 6
+const T_ITEM: i32 = 7
+const T_BOOL: i32 = 8
+const T_ROTATIONS: i32 = 9
+const T_BLOCK_POS: i32 = 10
+const T_OPT_BLOCK_POS: i32 = 11
+const T_DIRECTION: i32 = 12
+const T_OPT_UUID: i32 = 13
+const T_BLOCK_STATE: i32 = 14
+const T_OPT_BLOCK_STATE: i32 = 15
+const T_VILLAGER: i32 = 18
+const T_OPT_VARINT: i32 = 19
+const T_POSE: i32 = 20
+const T_CAT: i32 = 21
+const T_FROG: i32 = 22
+const T_PAINTING: i32 = 24
+const T_SNIFFER: i32 = 25
+const T_VECTOR3: i32 = 26
+const T_QUATERNION: i32 = 27
+
+struct SpawnTail {
+    head_yaw: i32, // angle byte
+    data: i32,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+}
+
+fn skip(b: *mut bytes.Bytes, n: usize) -> bool {
+    if bytes.bytes_remaining(b) < n { return false }
+    let p0: usize = bytes.bytes_pos(b)
+    let p1: usize = bytes.bytes_skip(b, n) catch p0
+    return p1 == p0 + n
+}
+
+fn varint(b: *mut bytes.Bytes, out: *mut i32) -> bool {
+    if bytes.bytes_remaining(b) < 1 { return false }
+    let before: usize = bytes.bytes_pos(b)
+    unsafe { *out = bytes.get_varint(b) catch (0 as i32) }
+    return bytes.bytes_pos(b) > before
+}
+
+fn varlong(b: *mut bytes.Bytes) -> bool {
+    var i: usize = 0
+    while i < 10 {
+        if bytes.bytes_remaining(b) < 1 { return false }
+        let c: u8 = bytes.get_u8(b) catch (0 as u8)
+        if (c & 128 as u8) == 0 as u8 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// A length-prefixed string; the view points into the packet.
+fn string(b: *mut bytes.Bytes, p: *mut u64, n: *mut usize) -> bool {
+    var len: i32 = 0
+    if !varint(b, &len) || len < 0 || (len as usize) > bytes.bytes_remaining(b) { return false }
+    unsafe {
+        *p = bytes.bytes_ptr(b) + bytes.bytes_pos(b) as u64
+        *n = len as usize
+    }
+    return skip(b, len as usize)
+}
+
+fn store_name(d: *mut state.EntData, json: u64, n: usize) {
+    var doc: mc_text.TextDoc = mc_text.text_new()
+    unsafe {
+        (*d).name_len = 0
+        if mc_text.text_from_json(&doc, json, n, 0 as *mut mc_text.Translations) {
+            var len: usize = mc_text.text_len(&doc)
+            if len > state.NAME_CAP { len = state.NAME_CAP }
+            var i: usize = 0
+            while i < len {
+                (*d).name[i] = *((mc_text.text_ptr(&doc) + i as u64) as *mut u8)
+                i = i + 1
+            }
+            (*d).name_len = len
+        }
+    }
+    mc_text.text_free(&doc)
+}
+
+// Optional<Component> is the custom name; other component entries are only skipped.
+fn component(b: *mut bytes.Bytes, d: *mut state.EntData, index: i32, optional: bool) -> bool {
+    if optional {
+        if bytes.bytes_remaining(b) < 1 { return false }
+        if !(bytes.get_bool(b) catch false) {
+            if index == state.IDX_NAME { unsafe { (*d).name_len = 0 } }
+            return true
+        }
+    }
+    var p: u64 = 0
+    var n: usize = 0
+    if !string(b, &p, &n) { return false }
+    if index == state.IDX_NAME { store_name(d, p, n) }
+    return true
+}
+
+fn rotations(b: *mut bytes.Bytes, d: *mut state.EntData, index: i32) -> bool {
+    if bytes.bytes_remaining(b) < 12 { return false }
+    let slot: i32 = index - state.ROT_FIRST
+    var k: i32 = 0
+    while k < 3 {
+        let v: f32 = bytes.get_f32(b) catch (0.0 as f32)
+        if slot >= 0 && slot < state.ROT_COUNT { unsafe { (*d).rot[(slot * 3 + k) as usize] = v } }
+        k = k + 1
+    }
+    return true
+}
+
+// Varint-like entries, stored as they are.
+fn integer(t: i32) -> bool {
+    return t == T_INT || t == T_DIRECTION || t == T_BLOCK_STATE || t == T_OPT_BLOCK_STATE || t == T_OPT_VARINT || t == T_POSE
+        || t == T_CAT || t == T_FROG || t == T_PAINTING || t == T_SNIFFER
+}
+
+fn skip_optional(b: *mut bytes.Bytes, n: usize) -> bool {
+    if bytes.bytes_remaining(b) < 1 { return false }
+    if !(bytes.get_bool(b) catch false) { return true }
+    return skip(b, n)
+}
+
+// One value of serializer `t`. false = unknown serializer or short read.
+fn value(b: *mut bytes.Bytes, d: *mut state.EntData, index: i32, t: i32, num: *mut i32, real: *mut f32) -> bool {
+    if integer(t) { return varint(b, num) }
+    if t == T_BYTE || t == T_BOOL {
+        if bytes.bytes_remaining(b) < 1 { return false }
+        unsafe { *num = (bytes.get_u8(b) catch (0 as u8)) as i32 }
+        return true
+    }
+    if t == T_FLOAT {
+        if bytes.bytes_remaining(b) < 4 { return false }
+        unsafe { *real = bytes.get_f32(b) catch (0.0 as f32) }
+        return true
+    }
+    if t == T_LONG { return varlong(b) }
+    if t == T_STRING {
+        var p: u64 = 0
+        var n: usize = 0
+        return string(b, &p, &n)
+    }
+    if t == T_COMPONENT { return component(b, d, index, false) }
+    if t == T_OPT_COMPONENT { return component(b, d, index, true) }
+    if t == T_ITEM { unsafe { return read_item.read_item(b, &(*d).item) } }
+    if t == T_ROTATIONS { return rotations(b, d, index) }
+    if t == T_BLOCK_POS { return skip(b, 8) }
+    if t == T_OPT_BLOCK_POS { return skip_optional(b, 8) }
+    if t == T_OPT_UUID { return skip_optional(b, 16) }
+    if t == T_VILLAGER {
+        var skipped: i32 = 0
+        return varint(b, &skipped) && varint(b, &skipped) && varint(b, num) // type, profession, level
+    }
+    if t == T_VECTOR3 { return skip(b, 12) }
+    if t == T_QUATERNION { return skip(b, 16) }
+    // NBT, particle and global position only occur on entities that are not drawn from them (parrot shoulders, effect clouds,
+    // the player's death point) and their length depends on their content: the rest of the list is given up.
+    return false
+}
+
+// A list of (u8 index, varint serializer, value) ended by 255. Entries read before a failing one are kept.
+fn read_metadata(b: *mut bytes.Bytes, d: *mut state.EntData) -> bool {
+    while bytes.bytes_remaining(b) > 0 {
+        let index: u8 = bytes.get_u8(b) catch END
+        if index == END { return true }
+        var t: i32 = 0
+        if !varint(b, &t) { return false }
+        var num: i32 = 0
+        var real: f32 = 0.0 as f32
+        if !value(b, d, index as i32, t, &num, &real) { return false }
+        if (index as usize) < state.N_VALUES {
+            unsafe {
+                (*d).values[index as usize] = num
+                (*d).reals[index as usize] = real
+                (*d).seen = (*d).seen | (1 as u32 << index as u32)
+            }
+        }
+    }
+    return false
+}
+
+// Slot bytes with the high bit set while more follow, then the item.
+fn read_equipment(b: *mut bytes.Bytes, d: *mut state.EntData) -> bool {
+    var more: bool = true
+    while more {
+        if bytes.bytes_remaining(b) < 2 { return false }
+        let head: u8 = bytes.get_u8(b) catch (0 as u8)
+        more = (head & 128 as u8) != 0 as u8
+        let slot: usize = (head & 127 as u8) as usize
+        var item: state.Item = state.item_none()
+        if !read_item.read_item(b, &item) { return false }
+        if slot < state.EQUIP_SLOTS { unsafe { (*d).equip[slot] = item } }
+    }
+    return true
+}
+
+// add_entity after yaw and pitch: head yaw byte, varint data, three i16 velocity.
+fn read_spawn_tail(b: *mut bytes.Bytes, out: *mut SpawnTail) -> bool {
+    if bytes.bytes_remaining(b) < 1 { return false }
+    unsafe { (*out).head_yaw = (bytes.get_u8(b) catch (0 as u8)) as i32 }
+    var data: i32 = 0
+    if !varint(b, &data) || bytes.bytes_remaining(b) < 6 { return false }
+    unsafe {
+        (*out).data = data
+        (*out).vx = (bytes.get_i16(b) catch (0 as i16)) as i32
+        (*out).vy = (bytes.get_i16(b) catch (0 as i16)) as i32
+        (*out).vz = (bytes.get_i16(b) catch (0 as i16)) as i32
+    }
+    return true
+}
