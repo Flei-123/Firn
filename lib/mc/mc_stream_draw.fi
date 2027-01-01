@@ -2,9 +2,10 @@
 // lib/mc/mc_stream_draw.fi -- what mc_stream draws, kept between frames.
 //
 // `recs` holds every section of the cull graph that has a mesh (empty air is not in it), front to back. It is
-// collected again only when the graph or a mesh changes. The frustum is tested again only when the camera moved or
-// turned, and the two draw lists (opaque front to back, translucent back to front) are rewritten only when a section
-// appeared in or left the view: a standing camera costs nothing here.
+// collected again only when the graph or a mesh changes. The big opaque list (front to back) is written then, with
+// EVERY record; when the camera moves or turns, only the `off` flags of the sections that entered or left the view
+// change. The small translucent list (back to front) holds the visible sections only and is rewritten: hidden items in
+// it would break its page stretches into many draw calls. A standing camera costs nothing here.
 
 import std.rt
 import std.vec
@@ -22,7 +23,8 @@ struct Rec {
     model: u32,
     trans: u32,
     trans_model: u32,
-    fade: u32 // mc_drawlist.FADE_NONE or a fade word (LOD cross-fade of the column)
+    fade: u32, // mc_drawlist.FADE_NONE or a fade word (LOD cross-fade of the column)
+    op_at: u32 // first item of this section in the opaque list
 }
 
 struct DrawSet {
@@ -82,7 +84,7 @@ fn ds_update(d: *mut DrawSet, cull: *mut mc_cull.Cull, cam: *mut mc_camera.Camer
     unsafe {
         if !(*d).fresh && (*d).view_rev == view_rev { return }
         (*d).view_rev = view_rev
-        var changed: bool = (*d).fresh
+        var changed: bool = false
         let n: usize = vec.vec_len[Rec](&(*d).recs)
         var i: usize = 0
         while i < n {
@@ -90,31 +92,72 @@ fn ds_update(d: *mut DrawSet, cull: *mut mc_cull.Cull, cam: *mut mc_camera.Camer
             let v: u8 = if mc_cull_graph.cull_view_test(cull, cam, (*r).key) { 1 as u8 } else { 0 as u8 }
             if v != vec.vec_at[u8](&(*d).seen, i) {
                 vec.vec_set[u8](&(*d).seen, i, v)
+                if !(*d).fresh { show(d, r, v != 0 as u8) }
                 changed = true
             }
             i = i + 1
         }
+        if (*d).fresh {
+            write_opaque(d)
+            write_trans(d)
+        } else if changed {
+            mc_drawlist.dl_vis_changed(&(*d).opaque)
+            write_trans(d)
+        }
         (*d).fresh = false
-        if changed { write_lists(d) }
     }
 }
 
-fn write_lists(d: *mut DrawSet) {
+fn opaque_items(r: *mut Rec) -> u32 {
+    unsafe { return (if (*r).opaque != 0 as u32 { 1 as u32 } else { 0 as u32 }) + (if (*r).model != 0 as u32 { 1 as u32 } else { 0 as u32 }) }
+}
+
+// Adds or removes one section from the counters.
+fn count(d: *mut DrawSet, r: *mut Rec, on: bool) {
+    unsafe {
+        let step: u32 = if on { 1 as u32 } else { 0 as u32 -% 1 as u32 }
+        (*d).visible = (*d).visible +% step
+        if opaque_items(r) > 0 as u32 { (*d).drawn = (*d).drawn +% step }
+    }
+}
+
+fn set_opaque(d: *mut DrawSet, r: *mut Rec, off: bool) {
+    unsafe {
+        var k: u32 = 0 as u32
+        while k < opaque_items(r) {
+            mc_drawlist.dl_set_off(&(*d).opaque, ((*r).op_at + k) as usize, off)
+            k = k + 1 as u32
+        }
+    }
+}
+
+// A section entered or left the view: flip its items, keep the list.
+fn show(d: *mut DrawSet, r: *mut Rec, on: bool) {
+    set_opaque(d, r, !on)
+    count(d, r, on)
+}
+
+fn write_opaque(d: *mut DrawSet) {
     unsafe {
         mc_drawlist.dl_clear(&(*d).opaque)
-        mc_drawlist.dl_clear(&(*d).trans)
         (*d).drawn = 0 as u32
-        (*d).drawn_trans = 0 as u32
         (*d).visible = 0 as u32
         let n: usize = vec.vec_len[Rec](&(*d).recs)
         var i: usize = 0
         while i < n {
-            if vec.vec_at[u8](&(*d).seen, i) != 0 as u8 {
-                (*d).visible = (*d).visible + 1 as u32
-                add_opaque(d, vec.vec_elem_ptr[Rec](&(*d).recs, i))
-            }
+            let r: *mut Rec = vec.vec_elem_ptr[Rec](&(*d).recs, i)
+            add_opaque(d, r)
+            if vec.vec_at[u8](&(*d).seen, i) != 0 as u8 { count(d, r, true) } else { set_opaque(d, r, true) }
             i = i + 1
         }
+    }
+}
+
+fn write_trans(d: *mut DrawSet) {
+    unsafe {
+        mc_drawlist.dl_clear(&(*d).trans)
+        (*d).drawn_trans = 0 as u32
+        var i: usize = vec.vec_len[Rec](&(*d).recs)
         while i > 0 {
             i = i - 1
             if vec.vec_at[u8](&(*d).seen, i) != 0 as u8 { add_trans(d, vec.vec_elem_ptr[Rec](&(*d).recs, i)) }
@@ -124,19 +167,18 @@ fn write_lists(d: *mut DrawSet) {
 
 fn add_opaque(d: *mut DrawSet, r: *mut Rec) {
     unsafe {
-        if (*r).opaque == 0 as u32 && (*r).model == 0 as u32 { return }
+        (*r).op_at = mc_drawlist.dl_len(&(*d).opaque) as u32
         if (*r).opaque != 0 as u32 { mc_drawlist.dl_add(&(*d).opaque, (*r).opaque as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
         if (*r).model != 0 as u32 { mc_drawlist.dl_add(&(*d).opaque, (*r).model as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
-        (*d).drawn = (*d).drawn + 1 as u32
     }
 }
 
 fn add_trans(d: *mut DrawSet, r: *mut Rec) {
     unsafe {
         if (*r).trans == 0 as u32 && (*r).trans_model == 0 as u32 { return }
+        (*d).drawn_trans = (*d).drawn_trans + 1 as u32
         if (*r).trans != 0 as u32 { mc_drawlist.dl_add(&(*d).trans, (*r).trans as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
         if (*r).trans_model != 0 as u32 { mc_drawlist.dl_add(&(*d).trans, (*r).trans_model as usize, (*r).x, (*r).y, (*r).z, (*r).fade) }
-        (*d).drawn_trans = (*d).drawn_trans + 1 as u32
     }
 }
 

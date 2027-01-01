@@ -9,6 +9,7 @@ import mc.mc_drawlist
 import mc.mc_prof
 import mc.mc_quad_sort
 import mc.draw.draw_cmds
+import mc.draw.draw_vis
 import gpu.gl33
 import gpu.gl_mc
 import gpu.gl_mc_model
@@ -16,13 +17,16 @@ import gpu.gl_mc_origin
 import gpu.gl_mc_place
 import gpu.gl_mc_replay
 
-export { GlCmdList, cl_new, cl_free, flush_batch, draw_list }
+export { GlCmdList, Packed, cl_new, cl_free, flush_batch, draw_list }
+
+struct Packed { first: u32, count: u32 } // the visible commands of one run in the MODE_MULTI arrays
 
 struct GlCmdList {
     core: draw_cmds.CmdList,
     counts: vec.Vec[i32], // MODE_MULTI
     offsets: vec.Vec[u64],
     bases: vec.Vec[i32],
+    packed: vec.Vec[Packed], // per run
     ind_buf: u32, // MODE_INDIRECT
     sort_due: bool,
     sort_x: f64, sort_y: f64, sort_z: f64 // camera of the last translucent sort pass
@@ -30,7 +34,7 @@ struct GlCmdList {
 
 fn cl_new() -> GlCmdList {
     return GlCmdList { core: draw_cmds.cmds_new(), counts: vec.vec_new[i32](), offsets: vec.vec_new[u64](),
-        bases: vec.vec_new[i32](), ind_buf: 0 as u32, sort_due: false, sort_x: 0.0, sort_y: 0.0, sort_z: 0.0 }
+        bases: vec.vec_new[i32](), packed: vec.vec_new[Packed](), ind_buf: 0 as u32, sort_due: false, sort_x: 0.0, sort_y: 0.0, sort_z: 0.0 }
 }
 
 fn cl_free(c: *mut GlCmdList, g: *mut gl33.Gl) {
@@ -39,6 +43,7 @@ fn cl_free(c: *mut GlCmdList, g: *mut gl33.Gl) {
         vec.vec_free[i32](&(*c).counts)
         vec.vec_free[u64](&(*c).offsets)
         vec.vec_free[i32](&(*c).bases)
+        vec.vec_free[Packed](&(*c).packed)
         if (*c).ind_buf != 0 as u32 { gl33.gl_delete_buffer(g, (*c).ind_buf) }
         (*c).ind_buf = 0 as u32
     }
@@ -101,27 +106,53 @@ fn compile(gb: *mut gl_mc.GlBackend, c: *mut GlCmdList, l: *mut mc_drawlist.Draw
     unsafe {
         gl_mc_origin.org_reserve(&(*gb).org, &(*gb).g, (*gb).slot_cap)
         draw_cmds.cmds_compile(&(*c).core, l, src, (*gb).layout_rev, (*gb).org.at.rev)
-        if (*gb).mode == gl_mc.MODE_INDIRECT { upload_commands(gb, c) } else { split_commands(c) }
+        publish_commands(gb, c)
         (*c).sort_due = true
         (*gb).list_builds = (*gb).list_builds + 1 as u64
     }
     mc_prof.prof_add(mc_prof.PH_FLB, mc_prof.prof_active_now() - t0)
 }
 
-// glMultiDrawElementsBaseVertex takes three arrays instead of the command structs.
+// Hands the commands to the form the draw call reads. A section that became visible also needs its quads sorted.
+fn publish_commands(gb: *mut gl_mc.GlBackend, c: *mut GlCmdList) {
+    unsafe {
+        if (*gb).mode == gl_mc.MODE_INDIRECT { upload_commands(gb, c) } else { split_commands(c) }
+        (*c).sort_due = true
+    }
+}
+
+// glMultiDrawElementsBaseVertex takes three arrays instead of the command structs. Only the visible commands go in:
+// a zero count (what a hidden command would need) draws a wrong picture with some drivers, so each run gets its own
+// packed range.
 fn split_commands(c: *mut GlCmdList) {
     unsafe {
         vec.vec_clear[i32](&(*c).counts)
         vec.vec_clear[u64](&(*c).offsets)
         vec.vec_clear[i32](&(*c).bases)
+        vec.vec_clear[Packed](&(*c).packed)
         var i: usize = 0
-        while i < vec.vec_len[draw_cmds.Cmd](&(*c).core.cmds) {
-            let cmd: *mut draw_cmds.Cmd = vec.vec_elem_ptr[draw_cmds.Cmd](&(*c).core.cmds, i)
-            vec.vec_push[i32](&(*c).counts, (*cmd).count as i32)
-            vec.vec_push[u64](&(*c).offsets, ((*cmd).first as u64) * 4 as u64)
-            vec.vec_push[i32](&(*c).bases, (*cmd).base_vertex as i32)
+        while i < vec.vec_len[draw_cmds.Run](&(*c).core.runs) {
+            pack_run(c, vec.vec_elem_ptr[draw_cmds.Run](&(*c).core.runs, i))
             i = i + 1
         }
+    }
+}
+
+fn pack_run(c: *mut GlCmdList, r: *mut draw_cmds.Run) {
+    unsafe {
+        let start: u32 = vec.vec_len[i32](&(*c).counts) as u32
+        var k: usize = (*r).first as usize
+        let end: usize = if (*r).kind == draw_cmds.RUN_SINGLE { k } else { k + (*r).count as usize }
+        while k < end {
+            let cmd: *mut draw_cmds.Cmd = vec.vec_elem_ptr[draw_cmds.Cmd](&(*c).core.cmds, k)
+            if (*cmd).instances != 0 as u32 {
+                vec.vec_push[i32](&(*c).counts, (*cmd).count as i32)
+                vec.vec_push[u64](&(*c).offsets, ((*cmd).first as u64) * 4 as u64)
+                vec.vec_push[i32](&(*c).bases, (*cmd).base_vertex as i32)
+            }
+            k = k + 1
+        }
+        vec.vec_push[Packed](&(*c).packed, Packed { first: start, count: vec.vec_len[i32](&(*c).counts) as u32 - start })
     }
 }
 
@@ -158,7 +189,11 @@ fn draw_list(gb: *mut gl_mc.GlBackend, l: *mut mc_drawlist.DrawList) -> u64 {
         flush_batch(gb)
         let c: *mut GlCmdList = if (*l).id == 0 as u32 { &(*gb).cmd_opaque } else { &(*gb).cmd_trans }
         var src: draw_cmds.Source = source(gb)
-        if !draw_cmds.cmds_current(&(*c).core, l, &src, (*gb).layout_rev, (*gb).org.at.rev) { compile(gb, c, l, &src) }
+        if !draw_cmds.cmds_current(&(*c).core, l, &src, (*gb).layout_rev, (*gb).org.at.rev) {
+            compile(gb, c, l, &src)
+        } else if draw_vis.cmds_sync_visibility(&(*c).core, l) {
+            publish_commands(gb, c)
+        }
         let t0: u64 = mc_prof.prof_active_now()
         gl_mc_replay.replay(gb, c)
         mc_prof.prof_add(mc_prof.PH_FLG, mc_prof.prof_active_now() - t0)
