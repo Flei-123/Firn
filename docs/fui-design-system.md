@@ -100,6 +100,7 @@ DS2a settings, icon button, breadcrumb (immediate mode, colours/sizes via the ad
 
 - `ds_settings`: `panel_new`, `begin(p,c,x,y,w,px,py)`, `end(p,c)`, `y_end(p)`, `body_height(c,plain,with_sub)`.
 - `ds_settings` rows: `row_plain`, `row_chevron`, `row_toggle`, `row_combo(list "a|b")`, `row_slider(lo,hi,unit)`, `row_button(label)`, `row_value(value,chevron)` (all `(p,c,id,icon,title,sub,...)`, id < 48).
+- `ds_settings` form grids: `place_field(p,c,id,x,y,w,h,title,hint)`, `place_combo(p,c,id,x,y,w,h,title,list)`; `title` names the control, the caller draws the label.
 - `ds_settings.section(p,c,title)` heading; `ds_settings_input`: `row_segment(list "a|b")`, `row_colors(names, "#rrggbb|..")`, `row_field(hint)` (`ds_settings.set_text`/`text_of`). An app with its own navigation uses these rows directly (`examples/fui_apps/settings`), `ds_tpl_settings` adds navigation, search and touch.
 - `ds_settings` groups: `group_begin(p,c,id,icon,title,sub,body_h) -> expanded`, `group_end`, `expanded`, `set_expanded`.
 - `ds_settings` input: `press`/`release`/`click` -> activated id, `fired` (consumed), `pointer(kind,x,y)` for the slider drag, `key`, `text`, `focus_id`, `set_focus`, `reset`.
