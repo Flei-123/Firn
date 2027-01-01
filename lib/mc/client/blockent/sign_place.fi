@@ -5,6 +5,7 @@
 import std.rt
 import mc.mc_registry
 import mc.client.cl_ctx
+import mc.mc_text_glyphs
 import mc.client.block_props
 import mc.client.dye
 import mc.client.signs.sign_kind
@@ -23,6 +24,8 @@ export { sign_place, glow_near }
 
 const SIGN_LINE_H: f64 = 10.0
 const HANGING_LINE_H: f64 = 9.0
+const SIGN_LINE_W: i32 = 90
+const HANGING_LINE_W: i32 = 60
 const TEXT_SCALE: f64 = 0.015625
 const GLOWING_BLACK_OUTLINE: u32 = 0xF0EBCC
 const OUTLINE_RANGE_SQ: f64 = 256.0 // the outline of glowing text is drawn within 16 blocks
@@ -80,57 +83,72 @@ fn dark_colour(rgb: u32, glow: bool) -> u32 {
     return (r << 16) | (g << 8) | b
 }
 
-fn outline(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, x: f64, y: f64, p: u64, n: usize) {
-    var dy: i32 = 0 - 1
-    while dy <= 1 {
-        var dx: i32 = 0 - 1
-        while dx <= 1 {
-            if dx != 0 || dy != 0 { world_text.text_emit(out, pen, x + dx as f64, y + dy as f64, 0.0, p, n) }
-            dx = dx + 1
+// A line of one side, laid out: its glyphs, how many fit on the board, and where it starts.
+struct Placed {
+    line: mc_text_glyphs.GlyphLine,
+    n: usize,
+    x: f64,
+    y: f64,
+}
+
+fn outline(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, at: *mut Placed) {
+    unsafe {
+        (*pen).forced = true
+        var dy: i32 = 0 - 1
+        while dy <= 1 {
+            var dx: i32 = 0 - 1
+            while dx <= 1 {
+                if dx != 0 || dy != 0 { world_text.text_emit(out, pen, (*at).x + dx as f64, (*at).y + dy as f64, 0.0, &(*at).line, (*at).n) }
+                dx = dx + 1
+            }
+            dy = dy + 1
         }
-        dy = dy + 1
+        (*pen).forced = false
+    }
+}
+
+// Dyed text is darkened unless it glows; a colour set by the text itself is drawn as it is.
+fn line_emit(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, at: *mut Placed, rgb: u32, glow: bool, near: bool) {
+    unsafe {
+        if glow {
+            (*pen).light = 1.0
+            if near || rgb == 0 as u32 {
+                (*pen).colour = dark_colour(rgb, true)
+                outline(out, pen, at)
+            }
+            (*pen).colour = rgb
+        } else {
+            (*pen).colour = dark_colour(rgb, false)
+        }
+        world_text.text_emit(out, pen, (*at).x, (*at).y, TEXT_LIFT, &(*at).line, (*at).n)
     }
 }
 
 // The four lines of one side, centred; `near` = close enough for the outline of glowing text.
-fn lines(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, side: *mut sign_text.Side, line_h: f64, near: bool) {
-    var rgb: u32 = 0 as u32
-    var glow: bool = false
-    unsafe {
-        rgb = dye.dye_text((*side).colour)
-        glow = (*side).glow
+fn lines(out: *mut quad_list.QuadList, pen: *mut world_text.Pen, side: *mut sign_text.Side, hanging: bool, near: bool) {
+    var line_h: f64 = SIGN_LINE_H
+    var max_w: i32 = SIGN_LINE_W
+    if hanging {
+        line_h = HANGING_LINE_H
+        max_w = HANGING_LINE_W
     }
-    let light: f64 = unsafe_light(pen)
+    var light: f64 = 1.0
+    unsafe { light = (*pen).light }
     var i: usize = 0
     while i < sign_text.SIGN_LINES {
-        var p: u64 = 0
-        var n: usize = 0
+        var at: Placed = Placed { line: mc_text_glyphs.line_new(), n: 0, x: 0.0, y: i as f64 * line_h - 2.0 * line_h }
         unsafe {
-            p = rt.buf_ptr(&(*side).lines[i])
-            n = rt.buf_len(&(*side).lines[i])
+            mc_text_glyphs.line_from_doc(&at.line, &(*side).docs[i])
+            at.n = world_text.text_fit(&at.line, max_w)
+            at.x = 0.0 - (world_text.text_width(&at.line, at.n) / 2) as f64
+            (*pen).light = light
+            line_emit(out, pen, &at, dye.dye_text((*side).colour), (*side).glow, near)
         }
-        let x: f64 = 0.0 - (world_text.text_width(p, n) / 2) as f64
-        let y: f64 = i as f64 * line_h - 2.0 * line_h
-        unsafe {
-            if glow {
-                (*pen).light = 1.0
-                if near || rgb == 0 as u32 {
-                    (*pen).colour = dark_colour(rgb, true)
-                    outline(out, pen, x, y, p, n)
-                }
-                (*pen).colour = rgb
-            } else {
-                (*pen).light = light
-                (*pen).colour = dark_colour(rgb, false)
-            }
-        }
-        world_text.text_emit(out, pen, x, y, TEXT_LIFT, p, n)
+        mc_text_glyphs.line_free(&at.line)
         i += 1
     }
     unsafe { (*pen).light = light }
 }
-
-fn unsafe_light(pen: *mut world_text.Pen) -> f64 { unsafe { return (*pen).light } }
 
 // Frame of the text plane of one side: pixels, y down, z out of that side.
 fn text_frame(f: xform.Xf, hanging: bool, front: bool) -> xform.Xf {
@@ -150,8 +168,6 @@ fn text_frame(f: xform.Xf, hanging: bool, front: bool) -> xform.Xf {
 fn both_sides(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, f: xform.Xf, hanging: bool, at: *mut scan.Found, light: f64, near: bool) {
     var atlas: sheet.Sprite = sheet.Sprite { x: 0, y: 0, w: 0, h: 0 }
     unsafe { if !world_text.atlas_of(&(*c).st.quads.sheet, &atlas) { return } }
-    var line_h: f64 = SIGN_LINE_H
-    if hanging { line_h = HANGING_LINE_H }
     var side: sign_text.Side = sign_text.side_new()
     var n: i32 = 0
     while n < 2 {
@@ -159,8 +175,8 @@ fn both_sides(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, f: xform.Xf, han
         var found: bool = false
         unsafe { found = sign_text.side_read(&(*c).st.be_store, (*at).x, (*at).y, (*at).z, front, &side) }
         if found {
-            var pen: world_text.Pen = world_text.Pen { atlas: atlas, xf: text_frame(f, hanging, front), colour: 0 as u32, light: light }
-            lines(out, &pen, &side, line_h, near)
+            var pen: world_text.Pen = world_text.Pen { atlas: atlas, xf: text_frame(f, hanging, front), colour: 0 as u32, forced: false, light: light }
+            lines(out, &pen, &side, hanging, near)
         }
         n = n + 1
     }

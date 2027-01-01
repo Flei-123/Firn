@@ -3,25 +3,31 @@
 // the vertex colour tints.
 
 import std.rt
+import std.bytes
 import mc.mc_gui_tex
 import mc.mc_hud_vfont
+import mc.mc_text
+import mc.mc_text_glyphs
 import mc.quad.quad_list
 import mc.quad.sheet
 import mc.quad.xform
 
-export { Pen, atlas_of, text_width, text_emit }
+export { Pen, atlas_of, text_width, text_fit, text_emit }
 
 const NAME: str = "font:ascii-atlas"
 const CELL: i32 = 8
 const COLUMNS: i32 = 16
 const SIDE: i32 = 128
 const WHITE_PIXEL: u32 = 0xFFFFFFFF
+const SOLID: i32 = 0 // glyph 0 is never written, so its cell serves as the plain white of underlines and strikes
+const ITALIC_LEAN: f64 = 1.0 // vanilla leans a letter one pixel right at its top and one pixel left at its bottom
 
 // Where and how a line is written: `xf` maps text pixels (x right, y down) to the world.
 struct Pen {
     atlas: sheet.Sprite,
     xf: xform.Xf,
-    colour: u32, // 0xRRGGBB
+    colour: u32, // 0xRRGGBB, used where the text sets no colour of its own
+    forced: bool, // true overrides the colours of the text (outlines)
     light: f64,
 }
 
@@ -41,6 +47,14 @@ fn draw_cell(px: u64, code: i32) {
     }
 }
 
+fn fill_cell(px: u64, code: i32) {
+    var i: i32 = 0
+    while i < CELL * CELL {
+        rt.st32(px, (((code / COLUMNS) * CELL + i / CELL) * SIDE + (code % COLUMNS) * CELL + i % CELL) as usize, WHITE_PIXEL)
+        i = i + 1
+    }
+}
+
 // The glyph atlas in the sheet (built on first use); false while the font is not loaded or the sheet is full.
 fn atlas_of(sh: *mut sheet.Sheet, out: *mut sheet.Sprite) -> bool {
     var i: i32 = sheet.sheet_lookup(sh, NAME)
@@ -52,7 +66,7 @@ fn atlas_of(sh: *mut sheet.Sheet, out: *mut sheet.Sprite) -> bool {
         rt.mem_set(px, 0 as u8, bytes)
         var code: i32 = 0
         while code < 256 {
-            draw_cell(px, code)
+            if code == SOLID { fill_cell(px, code) } else { draw_cell(px, code) }
             code = code + 1
         }
         var t: mc_gui_tex.GuiTex = mc_gui_tex.GuiTex { w: SIDE, h: SIDE, px: px }
@@ -64,22 +78,38 @@ fn atlas_of(sh: *mut sheet.Sheet, out: *mut sheet.Sprite) -> bool {
     return true
 }
 
-fn text_width(p: u64, n: usize) -> i32 { return mc_hud_vfont.vtext_width(p, 0 as u64, 0, n) }
+fn style_of(l: *mut mc_text_glyphs.GlyphLine) -> u64 { unsafe { return rt.buf_ptr(&(*l).style) } }
 
-fn glyph(out: *mut quad_list.QuadList, pen: *mut Pen, x: f64, y: f64, z: f64, code: i32) {
+// Width in text pixels of the glyphs [0, n) of `l`.
+fn text_width(l: *mut mc_text_glyphs.GlyphLine, n: usize) -> i32 {
+    unsafe { return mc_hud_vfont.vtext_width(rt.buf_ptr(&(*l).text), style_of(l), 0, n) }
+}
+
+// How many glyphs of `l` fit into `max_w` pixels, cut at a word end like vanilla's line split.
+fn text_fit(l: *mut mc_text_glyphs.GlyphLine, max_w: i32) -> usize {
+    unsafe {
+        let p: u64 = rt.buf_ptr(&(*l).text)
+        var n: usize = mc_hud_vfont.vtext_wrap(p, style_of(l), 0, rt.buf_len(&(*l).text), max_w)
+        while n > 0 && rt.ld8(p, n - 1) == 32 as u8 { n = n - 1 }
+        return n
+    }
+}
+
+// A w x h piece of atlas cell `code` at (x, y); `lean` shears it for italics.
+fn cell_quad(out: *mut quad_list.QuadList, pen: *mut Pen, x: f64, y: f64, z: f64, w: f64, h: f64, code: i32, rgb: u32, lean: f64) {
     var o: [f64; 3] = [0.0; 3]
     var u: [f64; 3] = [0.0; 3]
     var v: [f64; 3] = [0.0; 3]
     var q: quad_list.Quad = quad_list.quad_new()
     unsafe {
-        xform.xf_point(&(*pen).xf, x, y, z, &o)
-        xform.xf_point(&(*pen).xf, x + CELL as f64, y, z, &u)
-        xform.xf_point(&(*pen).xf, x, y + CELL as f64, z, &v)
+        xform.xf_point(&(*pen).xf, x + lean, y, z, &o)
+        xform.xf_point(&(*pen).xf, x + lean + w, y, z, &u)
+        xform.xf_point(&(*pen).xf, x - lean, y + h, z, &v)
         q.u0 = ((*pen).atlas.x + (code % COLUMNS) * CELL) as f64
         q.v0 = ((*pen).atlas.y + (code / COLUMNS) * CELL) as f64
-        q.r = ((((*pen).colour >> 16) & 255 as u32) as f64 * (*pen).light) as i32
-        q.g = ((((*pen).colour >> 8) & 255 as u32) as f64 * (*pen).light) as i32
-        q.b = (((*pen).colour & 255 as u32) as f64 * (*pen).light) as i32
+        q.r = (((rgb >> 16) & 255 as u32) as f64 * (*pen).light) as i32
+        q.g = (((rgb >> 8) & 255 as u32) as f64 * (*pen).light) as i32
+        q.b = ((rgb & 255 as u32) as f64 * (*pen).light) as i32
     }
     q.u1 = q.u0 + CELL as f64
     q.v1 = q.v0 + CELL as f64
@@ -95,14 +125,32 @@ fn glyph(out: *mut quad_list.QuadList, pen: *mut Pen, x: f64, y: f64, z: f64, co
     quad_list.list_add(out, &q)
 }
 
-// Writes the line p[0..n] with its top left corner at (x, y), `z` above the text plane.
-fn text_emit(out: *mut quad_list.QuadList, pen: *mut Pen, x: f64, y: f64, z: f64, p: u64, n: usize) {
+// One styled glyph with its underline and strike; returns its advance.
+fn glyph(out: *mut quad_list.QuadList, pen: *mut Pen, x: f64, y: f64, z: f64, code: u8, flags: u32, rgb: u32) -> f64 {
+    let adv: f64 = mc_hud_vfont.vfont_adv(code as u32, flags) as f64
+    let size: f64 = CELL as f64
+    var lean: f64 = 0.0
+    if (flags & mc_text.F_ITALIC) != 0 as u32 { lean = ITALIC_LEAN }
+    if code != 32 as u8 {
+        cell_quad(out, pen, x, y, z, size, size, code as i32, rgb, lean)
+        if (flags & mc_text.F_BOLD) != 0 as u32 { cell_quad(out, pen, x + 1.0, y, z, size, size, code as i32, rgb, lean) }
+    }
+    if (flags & mc_text.F_UNDERLINED) != 0 as u32 { cell_quad(out, pen, x - 1.0, y + 8.0, z, adv + 1.0, 1.0, SOLID, rgb, 0.0) }
+    if (flags & mc_text.F_STRIKETHROUGH) != 0 as u32 { cell_quad(out, pen, x - 1.0, y + 3.5, z, adv + 1.0, 1.0, SOLID, rgb, 0.0) }
+    return adv
+}
+
+// Writes the first n glyphs of `l` with their top left corner at (x, y), `z` above the text plane.
+fn text_emit(out: *mut quad_list.QuadList, pen: *mut Pen, x: f64, y: f64, z: f64, l: *mut mc_text_glyphs.GlyphLine, n: usize) {
     var at: f64 = x
     var i: usize = 0
     while i < n {
-        let code: u8 = rt.ld8(p, i)
-        if code != 32 as u8 { glyph(out, pen, at, y, z, code as i32) }
-        at = at + mc_hud_vfont.vfont_adv(code as u32, 0 as u32) as f64
+        unsafe {
+            var rgb: u32 = (*pen).colour
+            let own: i32 = bytes.bits_i32(rt.ld32(rt.buf_ptr(&(*l).rgb), i))
+            if own >= 0 && !(*pen).forced { rgb = own as u32 }
+            at = at + glyph(out, pen, at, y, z, rt.ld8(rt.buf_ptr(&(*l).text), i), rt.ld8(style_of(l), i) as u32, rgb)
+        }
         i = i + 1
     }
 }

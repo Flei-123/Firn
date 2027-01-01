@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/piston/draw.fi -- the carried blocks, the head and the base of a running stroke as quads.
+
+import mc.client.cl_ctx
+import mc.client.world_env
+import mc.client.objects.model_cache
+import mc.client.objects.scene
+import mc.client.piston.pose
+import mc.client.piston.sim
+import mc.client.piston.state
+import mc.quad.quad_list
+import mc.quad.xform
+import mc.server.block.bk_query
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_piston_state
+
+export { draw_movers }
+
+// One block model `off` blocks along `dir` from the cell.
+fn block_at(c: *mut cl_ctx.Ctx, s: scene.Scene, m: rs_piston_state.Mover, block: i32, off: f64) {
+    unsafe {
+        var f: xform.Xf = xform.xf_identity()
+        xform.xf_translate(&f, m.x as f64 + off * rs_dir.dir_dx(m.dir) as f64, m.y as f64 + off * rs_dir.dir_dy(m.dir) as f64,
+            m.z as f64 + off * rs_dir.dir_dz(m.dir) as f64)
+        model_cache.emit_block(&(*c).st.piston.models, s, block, &f)
+    }
+}
+
+fn head_of(rs: *mut rs_core.Rs, base: i32, short: bool) -> i32 {
+    var head: i32 = bk_query.with_dir(rs, bk_query.default_of(rs, "piston_head"), "facing", bk_query.facing_of(rs, base))
+    var kind: str = "normal"
+    if bk_query.is_named(rs, base, "sticky_piston") { kind = "sticky" }
+    head = bk_query.with_text(rs, head, "type", kind)
+    return bk_query.with_flag(rs, head, "short", short)
+}
+
+fn one(c: *mut cl_ctx.Ctx, rs: *mut rs_core.Rs, s: scene.Scene, m: rs_piston_state.Mover, partial: f64) {
+    let p: f64 = pose.progress_of(m.age, partial)
+    let off: f64 = pose.offset_of(m.extending, p)
+    if bk_query.is_named(rs, m.moved, "piston_head") {
+        block_at(c, s, m, bk_query.with_flag(rs, m.moved, "short", pose.short_moved_head(p)), off)
+    } else if m.source && !m.extending {
+        // the head comes back while the base stands still
+        block_at(c, s, m, head_of(rs, m.moved, pose.short_returning_head(p)), off)
+        block_at(c, s, m, bk_query.with_flag(rs, m.moved, "extended", true), 0.0)
+    } else {
+        block_at(c, s, m, m.moved, off)
+    }
+}
+
+// Returns the number of quads added.
+fn draw_movers(c: *mut cl_ctx.Ctx, partial: f64, now: u64) -> usize {
+    var total: usize = 0
+    unsafe {
+        let rs: *mut rs_core.Rs = sim.sim_of(&(*c).st.piston)
+        let s: scene.Scene = scene.Scene { c: c, now_ms: now }
+        var env: world_env.Env = world_env.env_new(c, 0 - 1)
+        var i: usize = 0
+        while i < rs_piston_state.MAX_MOVERS {
+            let m: rs_piston_state.Mover = (*rs).pistons.movers[i]
+            i = i + 1
+            // the server's own block may already have replaced the cell
+            let hold: bool = (*c).st.piston.hold
+            if !m.live || (!hold && !bk_query.is_named(rs, bk_query.state_at(rs, m.x, m.y, m.z), "moving_piston")) { continue }
+            let from: usize = quad_list.list_count(&(*c).st.quads.cut)
+            var at: rs_piston_state.Mover = m
+            var part: f64 = partial
+            if hold {
+                at.age = 2
+                part = 0.0
+            }
+            one(c, rs, s, at, part)
+            // vanilla lights the block with the cell it comes from: the destination still counts as filled
+            var back: f64 = 1.0
+            if !m.extending { back = -1.0 }
+            let light: f64 = world_env.env_brightness(&env, m.x as f64 + 0.5 - back * rs_dir.dir_dx(m.dir) as f64,
+                m.y as f64 + 0.5 - back * rs_dir.dir_dy(m.dir) as f64, m.z as f64 + 0.5 - back * rs_dir.dir_dz(m.dir) as f64)
+            quad_list.list_modulate(&(*c).st.quads.cut, from, light, light, light)
+            total = total + quad_list.list_count(&(*c).st.quads.cut) - from
+        }
+    }
+    return total
+}

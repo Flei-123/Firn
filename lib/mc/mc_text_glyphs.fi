@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_text_glyphs.fi -- walks a styled TextDoc as font glyphs. The one way from JSON text to what is drawn: chat and
+// sign text both read their characters, colours and styles through it.
+
+import std.rt
+import std.bytes
+import mc.mc_text
+import mc.mc_fontmap
+
+export { Cursor, Glyph, GlyphLine, glyph_next, line_new, line_free, line_from_doc }
+
+const NEWLINE: u8 = 10
+
+struct Cursor {
+    at: usize, // octet offset in the doc's text
+    span: usize,
+}
+
+struct Glyph {
+    code: u8, // cell of the font atlas
+    newline: bool,
+    rgb: i32, // mc_text.NO_COLOR when the text does not set one
+    flags: u32,
+    event: u32,
+}
+
+// One unwrapped line, one entry per glyph: `rgb` holds an i32 each, `style` the mc_text flags.
+struct GlyphLine {
+    text: rt.Buf,
+    rgb: rt.Buf,
+    style: rt.Buf,
+}
+
+// Reads the glyph at the cursor and moves past it; false at the end of the text.
+fn glyph_next(doc: *mut mc_text.TextDoc, cur: *mut Cursor, out: *mut Glyph) -> bool {
+    let p: u64 = mc_text.text_ptr(doc)
+    let n: usize = mc_text.text_len(doc)
+    unsafe {
+        let i: usize = (*cur).at
+        if i >= n { return false }
+        *out = Glyph { code: 0 as u8, newline: rt.ld8(p, i) == NEWLINE, rgb: mc_text.NO_COLOR, flags: 0 as u32, event: 0 as u32 }
+        let spans: usize = mc_text.text_span_count(doc)
+        while (*cur).span < spans && mc_text.text_span_off(doc, (*cur).span) + mc_text.text_span_len(doc, (*cur).span) <= i { (*cur).span = (*cur).span + 1 }
+        let s: usize = (*cur).span
+        if s < spans && mc_text.text_span_off(doc, s) <= i {
+            (*out).rgb = mc_text.text_span_color(doc, s)
+            (*out).flags = mc_text.text_span_flags(doc, s)
+            (*out).event = mc_text.text_span_event(doc, s)
+        }
+        var used: usize = 1
+        if !(*out).newline {
+            var cp: u32 = 0 as u32
+            used = mc_fontmap.fontmap_decode(p, n, i, &cp)
+            (*out).code = mc_fontmap.fontmap_glyph(cp) as u8
+        }
+        (*cur).at = i + used
+    }
+    return true
+}
+
+fn line_new() -> GlyphLine { return GlyphLine { text: rt.buf_new(), rgb: rt.buf_new(), style: rt.buf_new() } }
+
+fn line_free(l: *mut GlyphLine) {
+    unsafe {
+        rt.buf_free(&(*l).text)
+        rt.buf_free(&(*l).rgb)
+        rt.buf_free(&(*l).style)
+    }
+}
+
+// Appends the first line of `doc` to `l`.
+fn line_from_doc(l: *mut GlyphLine, doc: *mut mc_text.TextDoc) {
+    var cur: Cursor = Cursor { at: 0, span: 0 }
+    var g: Glyph = Glyph { code: 0 as u8, newline: false, rgb: mc_text.NO_COLOR, flags: 0 as u32, event: 0 as u32 }
+    while glyph_next(doc, &cur, &g) {
+        if g.newline { return }
+        unsafe {
+            let count: usize = rt.buf_len(&(*l).text)
+            rt.buf_push(&(*l).text, g.code)
+            rt.buf_push(&(*l).style, g.flags as u8)
+            var i: i32 = 0
+            while i < 4 {
+                rt.buf_push(&(*l).rgb, 0 as u8)
+                i = i + 1
+            }
+            rt.st32(rt.buf_ptr(&(*l).rgb), count, bytes.bits_u32(g.rgb))
+        }
+    }
+}
