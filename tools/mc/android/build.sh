@@ -7,7 +7,17 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 OUT=${1:-$ROOT/build/android/mcplay/mcplay.apk}
 ABI=${2:-arm64}
-exec bash "$ROOT/tools/android/build.sh" "$ROOT/demos/mcplay/main.fi" \
+
+# Our own synthesised sound bank goes into the APK (assets/sounds, listed in files.txt for lib/@android/plat/bundled_assets.fi).
+. "$ROOT/tools/testkit/firnc.sh"
+ASSETS=$(mktemp -d)
+trap 'rm -rf "$ASSETS"' EXIT
+FIRNLIB="$ROOT/lib" "$FIRNC" -o "$ASSETS/gen" "$ROOT/tools/sounds/gen/main.fi"
+"$ASSETS/gen" "$ROOT/tools/sounds/mc.json" "$ASSETS/pack/sounds"
+(cd "$ASSETS/pack/sounds" && sha256sum -- * > "$ASSETS/files.txt")
+mv "$ASSETS/files.txt" "$ASSETS/pack/sounds/"
+
+bash "$ROOT/tools/android/build.sh" "$ROOT/demos/mcplay/main.fi" \
     --name mcplay --package org.firn.mcplay --abi "$ABI" --out "$OUT" \
     --permission android.permission.INTERNET --env-file "$HERE/env.txt" \
-    --orientation sensorLandscape --fullscreen
+    --orientation sensorLandscape --fullscreen --assets "$ASSETS/pack"

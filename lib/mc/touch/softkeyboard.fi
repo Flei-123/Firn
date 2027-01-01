@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/touch/softkeyboard.fi -- the on-screen keyboard for EVERY text field of mcplay.
+//
+// A field calls `softkb_request(bottom)` while it draws itself focused; each window loop calls `softkb_frame` once per turn
+// and feeds the batch into its normal key / character handling. On a desktop `window.text_input` says no and nothing happens.
+
+import fui.textbuf
+import plat.kbd
+import input.raw
+import window.window
+import mc.mc_hud
+import mc.touch.softtext
+
+export { softkb_request, softkb_reshow, softkb_frame, softkb_pan, softkb_key, softkb_up, softkb_close }
+
+const SC_BACKSPACE: u32 = 14
+const SC_ENTER: u32 = 28
+
+// The keyboard needs something to delete, or a backspace in a still empty mirror would go unnoticed.
+const PADDING: str = "        "
+const REFILL_BELOW: usize = 4
+const REFILL_ABOVE: usize = 900
+
+static mut TB: textbuf.TextBuf = textbuf.TextBuf { p: 0 as u64, n: 0, cap: 0, caret: 0, anchor: 0, comp_a: 0, comp_b: 0, secret: 0 as u32, ime_next: 0 as u32, drag: 0 as u32, scroll: 0.0, jr: 0 as u64, rev: 0 as u64, dirty_on: 0 as u32, dirty_pre: 0, dirty_suf: 0 }
+static mut STORE: [u8; 1024] = [0 as u8; 1024]
+static mut SEEN: [u8; 1024] = [0 as u8; 1024]
+static mut SEEN_N: usize = 0
+static mut STROKES: softtext.Strokes = softtext.Strokes { items: [0 as u32; 512], head: 0, tail: 0 }
+static mut WANTED: i32 = 0
+static mut BOTTOM: i32 = 0
+static mut ATTACHED: bool = false
+static mut SHOW_AGAIN: bool = false
+static mut READY: bool = false
+
+// `bottom` = lower edge of the focused field in window pixels; the view is moved up until it is above the keyboard.
+fn softkb_request(bottom: i32) {
+    unsafe { if bottom > WANTED { WANTED = bottom } }
+}
+
+fn remember() {
+    unsafe {
+        let n: usize = textbuf.tb_len(&TB)
+        let p: u64 = textbuf.tb_ptr(&TB)
+        var i: usize = 0
+        while i < n {
+            SEEN[i] = *((p + i as u64) as *mut u8)
+            i += 1
+        }
+        SEEN_N = n
+    }
+}
+
+fn refill() {
+    unsafe {
+        textbuf.tb_set_text(&TB, PADDING.p as u64, PADDING.n)
+        remember()
+        kbd.kbd_reset_input()
+    }
+}
+
+fn attach(win: *mut window.Window) {
+    unsafe {
+        if !READY {
+            textbuf.tb_init(&TB, (&STORE[0]) as u64, 1023)
+            READY = true
+        }
+        refill()
+        if !ATTACHED { mc_hud.hud_hold_height(window.height(win) as i32) }
+        ATTACHED = window.text_input(win, true, false, (&TB) as u64)
+    }
+}
+
+fn read_edits(win: *mut window.Window) {
+    unsafe {
+        let flags: u32 = window.text_sync(win, (&TB) as u64)
+        if (flags & window.TI_CHANGED) != 0 as u32 {
+            softtext.strokes_diff(&STROKES, (&SEEN[0]) as u64, SEEN_N, textbuf.tb_ptr(&TB), textbuf.tb_len(&TB))
+            remember()
+        }
+        if (flags & window.TI_ENTER) != 0 as u32 { softtext.strokes_push(&STROKES, softtext.SOFT_ENTER) }
+        let n: usize = textbuf.tb_len(&TB)
+        if !textbuf.tb_has_comp(&TB) && (n < REFILL_BELOW || n > REFILL_ABOVE) { refill() }
+    }
+}
+
+// The system can close the keyboard behind our back (Back); a tap on the field asks for it again.
+fn softkb_reshow() {
+    unsafe { SHOW_AGAIN = true }
+}
+
+fn feed_key(rw: *mut raw.Raw, sc: u32) {
+    raw.raw_feed(rw, window.EV_RAWKEY, sc, 0 as u32, 0 as u32, 0 as u32)
+    raw.raw_feed(rw, window.EV_RAWKEY_UP, sc, 0 as u32, 1 as u32, 0 as u32)
+}
+
+// A phone delivers no raw scancodes: Enter, Delete and Back arrive as window keys and are translated for every loop.
+fn softkb_key(rw: *mut raw.Raw, sym: u32) {
+    if sym == window.K_RETURN { feed_key(rw, SC_ENTER) }
+    if sym == window.K_BACK { feed_key(rw, SC_BACKSPACE) }
+    if sym == window.K_ESCAPE { feed_key(rw, raw.KEY_ESC) }
+}
+
+// The window goes away: its field is gone too, and the next window must not inherit the keyboard.
+fn softkb_close(win: *mut window.Window) {
+    unsafe {
+        if ATTACHED { let gone: bool = window.text_input(win, false, false, 0 as u64) }
+        ATTACHED = false
+        SHOW_AGAIN = false
+        WANTED = 0
+        STROKES = softtext.strokes_new()
+        mc_hud.hud_hold_height(0)
+    }
+}
+
+// Keys go into `rw` directly; the characters come back in `out` for the caller's EV_CHAR handling.
+fn softkb_frame(win: *mut window.Window, rw: *mut raw.Raw, out: *mut softtext.Batch) {
+    unsafe {
+        let want: bool = WANTED > 0
+        BOTTOM = WANTED
+        WANTED = 0
+        if want && (!ATTACHED || SHOW_AGAIN) {
+            attach(win)
+        } else if !want && ATTACHED {
+            ATTACHED = false
+            mc_hud.hud_hold_height(0)
+            let gone: bool = window.text_input(win, false, false, 0 as u64)
+        }
+        SHOW_AGAIN = false
+        if ATTACHED { read_edits(win) }
+        softtext.strokes_batch(&STROKES, out)
+        if (*out).key == softtext.SOFT_BACKSPACE { feed_key(rw, SC_BACKSPACE) }
+        if (*out).key == softtext.SOFT_ENTER { feed_key(rw, SC_ENTER) }
+    }
+}
+
+fn softkb_up() -> bool { unsafe { return ATTACHED } }
+
+// Screen pixels a full size picture has to move up in a window of `visible` pixels so the focused field stays in sight.
+fn softkb_pan(visible: i32) -> i32 {
+    unsafe {
+        if !ATTACHED || visible <= 0 || BOTTOM <= visible { return 0 }
+        return BOTTOM - visible
+    }
+}
