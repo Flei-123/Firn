@@ -46,7 +46,7 @@ else
     fail "summon facts differ:"; cat "$W/diff"
 fi
 SUMMON_NEG=1 timeout 90 node tools/mc/server/summon_bot.cjs 127.0.0.1 "$PORT" >"$W/neg.facts" 2>&1
-if { diff "$W/vanilla.facts" "$W/neg.facts" || true; } | grep -q '^> plain_tnt exploded_soon=false'; then
+if { diff "$W/vanilla.facts" "$W/neg.facts" || true; } | grep >/dev/null -c '^> plain_tnt exploded_soon=false'; then
     pass "negative control: a fused TNT is noticed"
 else
     fail "negative control did not fail as expected"; cat "$W/neg.facts"

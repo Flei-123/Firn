@@ -1,0 +1,42 @@
+// expect_exit: 0
+// tests/8082_mc_wire_stall.fi -- a corked wire whose peer never reads keeps the rest and returns at once.
+
+import std.net
+import std.rt
+import std.time
+import std.bytes
+import mc.mc_codec
+
+const PACKET: usize = 262144
+const PACKETS: usize = 64 // 16 MiB, far more than the socket buffers hold
+const LIMIT_NS: u64 = 2000000000
+
+fn main() -> i32 {
+    let loopback: u32 = net.ipv4(127 as u8, 0 as u8, 0 as u8, 1 as u8)
+    var server: net.Listener = net.listener_new_nb(loopback, 0 as u16, 4) catch net.listener_from_fd(0 - 1)
+    var peer: net.Conn = net.connect_tcp(loopback, net.listener_port(&server)) catch net.conn_from_fd(0 - 1)
+    var fds: [u64; 1] = [0 as u64; 1]
+    unsafe { fds[0] = net.wait_entry(server.fd) }
+    net.wait_readable(&fds[0], 1, 2000)
+    var accepted: net.Conn = net.accept_nb(&server) catch net.conn_from_fd(0 - 1)
+    if !net.conn_is_open(&accepted) || !net.conn_is_open(&peer) { return 1 }
+    var wire: mc_codec.Wire = mc_codec.wire_open(accepted)
+    mc_codec.wire_cork(&wire, true)
+    var body: bytes.Bytes = bytes.bytes_new()
+    bytes.put_zero(&body, PACKET)
+    let began: u64 = time.monotonic_ns()
+    var i: usize = 0
+    while i < PACKETS {
+        let sent: usize = mc_codec.wire_send_packet(&wire, 1, &body) catch 0
+        if sent == 0 { return 2 }
+        i = i + 1
+    }
+    let flushed: usize = mc_codec.wire_flush(&wire) catch 99
+    if time.monotonic_ns() - began > LIMIT_NS { return 3 }
+    if mc_codec.wire_backlog(&wire) == 0 { return 4 }
+    bytes.bytes_free(&body)
+    mc_codec.wire_close(&wire)
+    net.close(&peer)
+    net.close_listener(&server)
+    return 0
+}

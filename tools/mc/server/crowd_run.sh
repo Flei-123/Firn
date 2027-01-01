@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# tools/mc/server/crowd_run.sh -- many walking players at once: everybody gets in and stays, the server holds 20 ticks per second,
-# and a client that stops reading does not slow the others. CPU and memory are printed, the same crowd can run on vanilla.
+# tools/mc/server/crowd_run.sh -- many walking players at once: everybody gets in and stays and the server holds 20 ticks per
+# second (a client that stops reading: tests/8082). CPU and memory are printed, the same crowd can run on vanilla.
 # Env: FIRNC, PERF_SRV (ready release-safe mcsrv), CROWD_N (200), CROWD_VIEW (5), CROWD_VANILLA=1, CROWD_PROFILE=<ticks> (print
 # the server's CPU time per tick phase), MC_JARS, JAVA.
 set -uo pipefail
@@ -40,8 +40,6 @@ crowd() {
         sleep 8
     done
     sleep "$join_s"
-    CROWD_STALL=1 node tools/mc/server/crowd_bot.cjs 127.0.0.1 "$port" 9999 1 $((WINDOW_S + 40)) >"$W/$label.stall" 2>&1 &
-    BOTS="$BOTS $!"
     before=$($cpu "$pid")
     sleep "$WINDOW_S"
     after=$($cpu "$pid")
@@ -72,7 +70,7 @@ if [ "${CROWD_VANILLA:-0}" = 1 ]; then
     mkdir -p "$W/vanilla"
     printf 'eula=true\n' >"$W/vanilla/eula.txt"
     printf '%s\n' online-mode=false "server-port=$PORT" level-type=flat "max-players=$((N + 5))" "view-distance=$VIEW" \
-        "simulation-distance=$VIEW" gamemode=creative spawn-monsters=false spawn-animals=false spawn-protection=0 >"$W/vanilla/server.properties"
+        "simulation-distance=$VIEW" gamemode=creative spawn-monsters=false spawn-animals=false spawn-protection=0 max-tick-time=-1 >"$W/vanilla/server.properties"
     mkfifo "$W/console"
     (cd "$W/vanilla" && exec "$JAVA" -Xmx4G -jar "$JARS/server-1.20.1.jar" nogui <"$W/console" >"$W/vanilla.out" 2>&1) &
     SPID=$!
