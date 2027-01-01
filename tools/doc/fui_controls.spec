@@ -105,11 +105,11 @@ appctl.teaching_tip | A flyout that points out a feature. | appctl.teaching_tip(
 app.list | A list of rows; add them with list_item, close with end. chosen returns the row node. | let l: usize = app.list(a); app.list_item(a, "", "Report", "Today", "", clicked); app.end(a)
 + app.list_item app.chosen
 app.vlist_new | A virtual list: only visible rows are built, for thousands of rows. | app.vlist_new(a, "Rows", 300, 200, 1000, fill_row, 0 as u64)
-+ app.vlist_model app.vlist_set_count app.vlist_changed app.vlist_selected app.vlist_select app.vlist_set_row_pt
++ app.vlist_model app.vlist_set_count app.vlist_changed app.vlist_selected app.vlist_select app.vlist_set_row_selected app.vlist_set_row_pt
 + app.vlist_set_bar_pt app.vlist_tap_rel_x app.vlist_on_pick app.vlist_on_activate app.vlist_on_long app.vlist_on_sort
 + app.vlist_moving app.tick_flings app.vlist_forget_click
 appctl.table | A table with sorting and cell editing. | let tb: usize = appctl.table(a, "Files", 400, 200, 2, changed); appctl.table_col(a, tb, 0, "Name", 200, true); appctl.table_add_row(a, tb)
-+ appctl.table_col appctl.table_add_row appctl.table_set appctl.table_cell appctl.table_rows appctl.table_cursor_row
++ appctl.table_col appctl.table_row_header appctl.table_caption appctl.table_add_row appctl.table_set appctl.table_cell appctl.table_rows appctl.table_cursor_row
 + appctl.table_cursor_col appctl.table_set_cursor appctl.table_event appctl.table_event_row appctl.table_event_col
 + appctl.table_sort appctl.table_sort_col appctl.table_sort_desc appctl.table_editing appctl.table_edit_text
 + appctl.table_cell_rect appctl.table_begin appctl.table_commit appctl.table_cancel appctl.table_edit_caret appctl.table_edit_anchor

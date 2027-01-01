@@ -268,6 +268,26 @@ The focused row (the chosen one of a single-select list); NONE if none.
 
 Choose row `i` (NONE = nothing) and scroll it into view. Does not call `on_pick`.
 
+### `fn vlist_set_row_selected(a: *mut App, id: usize, row: usize, on: bool) -> bool`
+
+### `const CLIP_COPY: u32`
+
+### `const CLIP_CUT: u32`
+
+### `const CLIP_PASTE: u32`
+
+### `fn text_char_box(a: *mut App, id: usize, from: usize, to: usize, out: *mut [i64; 4]) -> bool`
+
+The box (x, y, w, h) around the bytes [from, to) on the line of `from`. false: `id` is no text field.
+
+### `fn text_offset_at(a: *mut App, id: usize, x: f64, y: f64) -> usize`
+
+The byte offset of the character under (x, y); NONE outside the text.
+
+### `fn text_clip(a: *mut App, id: usize, op: u32, from: usize, to: usize) -> bool`
+
+Copy, cut or paste on the bytes [from, to) through the field's editor, as Ctrl+C / X / V do. `paste` ignores `to` and inserts at `from`.
+
 ### `fn vlist_on_pick(a: *mut App, id: usize, f: fn(*mut App, usize, usize))`
 
 `f(a, id, row)` runs when the USER changed the selection (click, arrows, typeahead).
@@ -1217,6 +1237,14 @@ The "..." button of the toolbar (NONE before toolbar_end).
 ### `fn table(a: *mut app.App, name: str, w: usize, h: usize, cols: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
 ### `fn table_col(a: *mut app.App, id: usize, col: usize, title: str, width: usize, readonly: bool)`
+
+### `fn table_row_header(a: *mut app.App, id: usize, col: usize)`
+
+`col` names its row for a screen reader (row header)
+
+### `fn table_caption(a: *mut app.App, id: usize, label: usize)`
+
+the visible label node that titles the table
 
 ### `fn table_add_row(a: *mut app.App, id: usize) -> usize`
 
