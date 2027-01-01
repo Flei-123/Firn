@@ -101,7 +101,7 @@ fn range_div_enabled() -> bool {
     std::env::var_os("FIRN_NO_RANGEDIV").is_none()
 }
 
-const MAX_OBJECT_LEN: i128 = 1 << 62;
+pub(crate) const MAX_OBJECT_LEN: i128 = 1 << 62;
 
 fn checked_index_facts_enabled() -> bool {
     use std::sync::OnceLock;
@@ -1527,7 +1527,12 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
         let ana = Ana::new(f);
         let mut plan = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
+            let mut facts = crate::blockfacts::BlockFacts::default();
             for (ii, inst) in b.insts.iter().enumerate() {
+                if ii > 0 {
+                    facts.record(&b.insts[ii - 1], |v| f.val_ty(v));
+                }
+                let range_as = |v: Val, t: FTy| ana.range_as(v, t, bi).map(|r| facts.narrow(v, r));
                 let ty = inst.ty;
                 let full = match ty_range(ty) {
                     Some(x) => x,
@@ -1549,7 +1554,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*idx) {
                             continue;
                         }
-                        if let (Some(d), Some(r)) = (inst.dst, ana.range_as(*idx, FTy::U64, bi)) {
+                        if let (Some(d), Some(r)) = (inst.dst, range_as(*idx, FTy::U64)) {
                             if r.0 >= 0 && r.1 < *len as i128 {
                                 idx_hits.push((bi, ii, d, *idx));
                             }
@@ -1576,11 +1581,11 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*a) || f.is_secret(*rhs) {
                             continue;
                         }
-                        let ra = match ana.range_as(*a, ty, bi) {
+                        let ra = match range_as(*a, ty) {
                             Some(x) => x,
                             None => continue,
                         };
-                        let rb = match ana.range_as(*rhs, ty, bi) {
+                        let rb = match range_as(*rhs, ty) {
                             Some(x) => x,
                             None => continue,
                         };
@@ -1596,7 +1601,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*src) {
                             continue;
                         }
-                        match ana.range_as(*src, *from, bi) {
+                        match range_as(*src, *from) {
                             Some(r) if fits(r, full) => Op::Cast { src: *src, from: *from },
                             _ => continue,
                         }
@@ -1605,7 +1610,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*a) || f.is_secret(*rhs) {
                             continue;
                         }
-                        let rb = match ana.range_as(*rhs, ty, bi) {
+                        let rb = match range_as(*rhs, ty) {
                             Some(x) => x,
                             None => continue,
                         };
@@ -1616,7 +1621,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         }
                         // The signed special case: `MIN / -1` has no result.
                         if ty.signed() {
-                            let ra = match ana.range_as(*a, ty, bi) {
+                            let ra = match range_as(*a, ty) {
                                 Some(x) => x,
                                 None => continue,
                             };

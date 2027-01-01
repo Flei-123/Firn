@@ -6,6 +6,13 @@
 use crate::fir::{BinOp, CmpOp, FTy, Op, Val};
 use crate::simd::SimdKind;
 use crate::vectorize::build::Em;
+use crate::vectorize::Plan;
+
+/// The top bit of a constant operand in its lane.
+pub(crate) fn sign_of(plan: &Plan, v: Val) -> Option<bool> {
+    let v = plan.rep.get(&v).copied().unwrap_or(v);
+    plan.consts.get(&v).map(|&k| (k >> (plan.ebits - 1)) & 1 == 1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Overflow {
@@ -30,8 +37,18 @@ impl Overflow {
         }
     }
 
-    /// A vector with the top bit set in every lane where `r = a op b` overflowed.
-    pub(crate) fn bits(self, em: &mut Em, a: Val, b: Val, r: Val) -> Val {
+    /// A vector with the top bit set in every lane where `r = a op b` overflowed. `signs` are
+    /// the sign bits of `a` and `b` where one is the same known constant in every lane.
+    pub(crate) fn bits(self, em: &mut Em, a: Val, b: Val, r: Val, signs: (Option<bool>, Option<bool>)) -> Val {
+        // addition commutes, so a constant first operand counts too
+        let adds = matches!(self, Overflow::SignedAdd | Overflow::UnsignedAdd);
+        let (a, b, b_negative) = match signs {
+            (Some(na), None) if adds => (b, a, Some(na)),
+            (_, sb) => (a, b, sb),
+        };
+        if let Some(bits) = b_negative.and_then(|negative| self.bits_by_constant(em, a, r, negative)) {
+            return bits;
+        }
         match self {
             Overflow::SignedAdd => {
                 let x = em.vector(SimdKind::Xor, a, r);
@@ -58,6 +75,22 @@ impl Overflow {
                 em.vector(SimdKind::Or, low, passed)
             }
         }
+    }
+
+    /// With the sign of `b` known, only one way of `a` crossing to `r` is an overflow (or carry,
+    /// or borrow): one `andnot` instead of two to four operations and their copies.
+    fn bits_by_constant(self, em: &mut Em, a: Val, r: Val, negative: bool) -> Option<Val> {
+        // `andnot(x, y)` is `!x & y`.
+        let rose = (a, r);
+        let fell = (r, a);
+        let (x, y) = match (self, negative) {
+            // sign went from clear in `a` to set in `r`
+            (Overflow::SignedAdd, false) | (Overflow::SignedSub, true) | (Overflow::UnsignedSub, false) => rose,
+            (Overflow::SignedAdd, true) | (Overflow::SignedSub, false) | (Overflow::UnsignedAdd, false) => fell,
+            // an unsigned constant with the top bit set needs the general formula
+            (Overflow::UnsignedAdd | Overflow::UnsignedSub, true) => return None,
+        };
+        Some(em.vector(SimdKind::AndNot, x, y))
     }
 }
 

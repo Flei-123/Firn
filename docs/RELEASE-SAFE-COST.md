@@ -392,3 +392,35 @@ Still above 1.2x, and why:
 | `fannkuch` | 1.38 | the swap loop runs at most five times; LLVM unrolls it completely, Firn keeps test and branch |
 | `matmul` | 1.37 | two real overflow checks (`imul`, `add`) per element of an 8x unrolled loop; release-fast is 0.89x |
 | `vecsum` | 1.27 | the vector loop carries the overflow test that `rustc -O` does not have; release-fast is 0.86x |
+
+## 01.01.2027: release-safe against release-fast (r1803)
+
+Goal: `release-safe` executes at most 5 % more instructions than `release-fast`. NOT reached.
+37 pairs of `bench/rust_suite.sh` (SSE2, callgrind), safe / fast, before -> after:
+
+| | before | after |
+|---|---:|---:|
+| arithmetic mean | 1.171x | 1.154x |
+| geometric mean | 1.153x | 1.139x |
+| `spectral_norm` | 1.224x | 1.000x |
+| `vecstore` | 1.844x | 1.469x |
+| `strbuild` | 1.255x | 1.225x |
+
+No program got worse at release-safe.
+
+- `loopver_offset.rs`: `BUF[base + j]` with a bounded `j` is tested once in front of the loop.
+- `vectorize/guard.rs`: with a constant operand the lane overflow test is one `andnot`.
+- `blockfacts.rs`: an index check bounds its index for the rest of its block (`buf[n] = x; n = n + 1`).
+
+What is left, by program (safe / fast):
+
+| program | ratio | cause |
+|---|---:|---|
+| `qsort` | 1.61 | data-dependent indices; the check hands back a copy that is read in other blocks (`idxreuse.rs` is block local), the checked loop is not rotated |
+| `matmul`, `matmul700` | 1.54, 1.40 | two real overflow checks (`imul`, `add`) per element |
+| `vecforeign`, `vecsum` | 1.53, 1.49 | overflow of loaded data, tested per lane |
+| `vecstore` | 1.47 | same, for `+ 1` on loaded data |
+| `binary_trees`, `fib40`, `fib` | 1.45, 1.42, 1.36 | not the checks alone: release-fast turns the second recursion into a loop with an accumulator, which release-safe cannot (a checked sum must not be re-associated: operands and place of the panic would change) |
+
+The three recursive programs and the four with overflow checks on data already add more than the whole
+5 % budget. Reaching it needs a language decision (what a panic reports, or which overflow is checked when).

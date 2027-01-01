@@ -9,7 +9,8 @@
 //!
 //! An index into a fixed-size array is tested the same way: the value it enters the loop with is
 //! compared with the length, which is all a counter that only goes down needs (`hi` of a
-//! reversal). The copy is kept only if the range analysis then really drops a check.
+//! reversal). For `outside + counter` see `loopver_offset.rs`. The copy is kept only if the range
+//! analysis then really drops a check.
 //!
 //! Runs once, after the inliner and before partial unrolling. `FIRN_NO_LOOPVER=1` switches it off.
 
@@ -142,6 +143,11 @@ fn deciding_values(f: &Func, region: &[BlockId]) -> Vec<Tested> {
         Some(t) => t.below = t.below.min(below),
         None => out.push(Tested { value, below }),
     };
+    for (value, below) in crate::loopver_offset::offset_bounds(f, region, &inside) {
+        if unknown(value) {
+            add(value, below);
+        }
+    }
     for i in insts() {
         let operands = match &i.op {
             Op::CheckedBin { a, b, .. } if is_overflow_check(i) => [*a, *b],

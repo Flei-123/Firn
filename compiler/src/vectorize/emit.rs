@@ -10,7 +10,7 @@ use crate::vectorize::exit::{leave_mid_loop, rejoin_scalar, values_after, Exit};
 use crate::vectorize::linear::{self, lane_type, Start};
 use crate::vectorize::{wide, Cls, Plan, Step};
 use crate::vectorize::alias::guard_overlaps;
-use crate::vectorize::guard::{failed, forbidden_bits, sum_bound, top_bit_somewhere, SumBound};
+use crate::vectorize::guard::{failed, forbidden_bits, sign_of, sum_bound, top_bit_somewhere, SumBound};
 use crate::vectorize::ops::{pair_kind, shift_add_kinds, LaneOp};
 
 /// How many chunks the vector loop runs, and how many elements that is.
@@ -203,7 +203,8 @@ impl Chunk {
             }
             Step::Overflow { kind, a, b, r } => {
                 let (va, vb, vr) = (get(&self.vmap, *a)?, get(&self.vmap, *b)?, get(&self.vmap, *r)?);
-                let bits = kind.bits(em, va, vb, vr);
+                let signs = (sign_of(plan, *a), sign_of(plan, *b));
+                let bits = kind.bits(em, va, vb, vr, signs);
                 collect(em, &mut self.masks.overflow, bits);
             }
             Step::Bounded { acc, x } => {
