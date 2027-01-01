@@ -13,13 +13,22 @@ const REPORT_MS = 5000
 const bots = []
 const ages = []
 let columns = 0
+const reasons = {} // why connections were lost, reason -> count
+
+function drop (bot, reason) {
+  if (bot.lost) return
+  bot.lost = true
+  const key = String(reason).slice(0, 80)
+  reasons[key] = (reasons[key] || 0) + 1
+}
 
 function join (index, onPlay) {
   const client = mc.createClient({ host, port: Number(portArg), username: 'Crowd' + index, auth: 'offline', version: '1.20.1', hideErrors: true })
   const bot = { client, index, pos: null, ticks: 0, lost: false }
   client.on('map_chunk', () => { columns++ })
-  client.on('end', () => { bot.lost = true })
-  client.on('error', () => { bot.lost = true })
+  client.on('kick_disconnect', (d) => drop(bot, 'kick ' + d.reason))
+  client.on('end', (why) => drop(bot, 'end ' + why))
+  client.on('error', (e) => drop(bot, 'error ' + e.message))
   client.on('position', (d) => {
     bot.pos = { x: d.x, y: d.y, z: d.z }
     client.write('teleport_confirm', { teleportId: d.teleportId })
@@ -54,6 +63,6 @@ for (let i = 0; i < Number(countArg); i++) {
   }, i * JOIN_GAP_MS)
 }
 setInterval(() => {
-  console.log(JSON.stringify({ live: bots.filter((b) => b.pos && !b.lost).length, lost: bots.filter((b) => b.lost).length, columns, tps: tickRate() }))
+  console.log(JSON.stringify({ live: bots.filter((b) => b.pos && !b.lost).length, lost: bots.filter((b) => b.lost).length, columns, tps: tickRate(), reasons }))
 }, REPORT_MS)
 setTimeout(() => process.exit(0), Number(secondsArg) * 1000)

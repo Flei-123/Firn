@@ -54,11 +54,14 @@ crowd() {
         tps=$(echo "$line" | sed -n 's/.*"tps":\([0-9.]*\).*/\1/p' | awk -v m="$tps" '{ print ($1 < m) ? $1 : m }')
     done
     # CPU over the ticks that really ran: a slow server runs fewer than 20 a second.
-    per_tick=$(awk -v a="$after" -v b="$before" -v r="$tps" -v w="$WINDOW_S" 'BEGIN { printf "%.2f", (r > 0 && r < 99) ? (a - b) / (r * w) : 0 }')
-    echo "  $label: players=$live lost=$lost tps=${tps} rss_mb=$(rss_mb "$pid") cpu_ms_per_tick=$per_tick load=$(cut -d' ' -f1 /proc/loadavg)"
+    per_tick=$(awk -v a="$after" -v b="$before" -v r="$tps" -v w="$WINDOW_S" 'BEGIN { if (r > 0 && r < 99) printf "%.2f", (a - b) / (r * w); else print "unmeasured" }')
+    echo "  $label: players=$live lost=$lost tps=${tps} rss_mb=$(rss_mb "$pid") cpu_ms_per_tick=$per_tick cpu_cores=$(awk -v a="$after" -v b="$before" -v w="$WINDOW_S" 'BEGIN { printf "%.2f", (a - b) / (w * 1000) }') load=$(cut -d' ' -f1 /proc/loadavg)"
+    # Vanilla is the comparison, not the subject: its numbers are printed and judge nothing.
+    [ "$label" = firn ] || return 0
     if [ "$live" -eq "$N" ] && [ "$lost" -eq 0 ]; then pass "$label: all $N players in"; else fail "$label: $live of $N players, $lost lost"; fi
     if awk -v v="$tps" -v l="$MIN_TPS" 'BEGIN { exit !(v >= l && v < 99) }'; then pass "$label: tick rate $tps"; else fail "$label: tick rate $tps below $MIN_TPS"; fi
-    [ "$label" != firn ] || check "$label: CPU ms per tick" "$per_tick" "$CPU_LIMIT_MS"
+    if [ "$per_tick" = unmeasured ]; then fail "$label: CPU ms per tick unmeasured"; else check "$label: CPU ms per tick" "$per_tick" "$CPU_LIMIT_MS"; fi
+    [ "$lost" -eq 0 ] || grep -ho '"reasons":{.*}' "$W/$label".bots* | sort | uniq -c | tail -n 4
 }
 
 build_server "$W/mcsrv"
@@ -81,7 +84,7 @@ if [ "${CROWD_VANILLA:-0}" = 1 ]; then
     (cd "$W/vanilla" && exec "$JAVA" -Xmx4G -jar "$JARS/server-1.20.1.jar" nogui <"$W/console" >"$W/vanilla.out" 2>&1) &
     SPID=$!
     exec 3>"$W/console"
-    wait_line "$W/vanilla.out" 'Done (' 120 || { fail "vanilla did not start"; exit 1; }
+    wait_line "$W/vanilla.out" 'Done (' 600 || { fail "vanilla did not start"; exit 1; }
     calm_vanilla "$SPID"
     crowd vanilla "$PORT" "$SPID" vanilla_cpu_ms
     kill -0 "$SPID" 2>/dev/null || { fail "vanilla died"; tail -n 15 "$W/vanilla.out" | cut -c1-200; }
