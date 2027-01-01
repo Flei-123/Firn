@@ -4,6 +4,7 @@
 import std.rt
 import mc.server.ent.ent_codec as codec
 import mc.server.ent.ent_table
+import mc.server.item.stack
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_spawn
 import mc.server.mob.mob_species
@@ -14,13 +15,18 @@ export { mob_saved, mob_write, mob_restore, MOB_WORDS }
 
 // Record layout: 0-3 species name, 4-6 position, 7 yaw and head yaw, 8 health, 9 age and love, 10 fire and air, 11 flags and
 // persistence, 12 variant and state, 13 timer and fall distance, 14-15 uuid, 16-17 owner, 18 walking speed (rolled at
-// birth for some species), 19-20 home block.
-const MOB_WORDS: usize = 21
+// birth for some species), 19-20 home block, 21 gear header (flags and maximum health), 22-33 two words per equipment slot.
+const MOB_WORDS: usize = 34
 const NAME_WORDS: usize = 4
 const NAME_BYTES: usize = 32
 const POS_SCALE: f64 = 4096.0
 const FINE_SCALE: f64 = 1024.0
 const SPEED_SCALE: f64 = 1000000.0
+const GEAR_AT: usize = 17
+const GEAR_SLOTS: usize = 6
+// Records written before mobs had equipment hold zeroes here; such a mob keeps what its species just rolled.
+const HAS_GEAR: i32 = 1
+const PICKS_UP: i32 = 2
 
 fn mob_saved(e: *mut ent_table.Entity) -> bool {
     unsafe { return (*e).used && !(*e).dead && mob_rec.is_mob(e) && (*mob_rec.mob_of(e)).health > 0.0f }
@@ -64,6 +70,39 @@ fn mob_write(out: u64, at: usize, e: *mut ent_table.Entity) {
         rt.st64(out, a + 14, codec.enc_fixed((*m).attrs.speed, SPEED_SCALE))
         rt.st64(out, a + 15, codec.pack((*m).home_x, (*m).home_z))
         rt.st64(out, a + 16, codec.pack((*m).home_y, 0))
+        write_gear(out, a + GEAR_AT, m)
+    }
+}
+
+fn write_gear(out: u64, at: usize, m: *mut mob_rec.Mob) {
+    unsafe {
+        var flags: i32 = HAS_GEAR
+        if (*m).picks_up { flags = flags | PICKS_UP }
+        rt.st64(out, at, codec.pack(flags, ((*m).attrs.max_health as f64 * FINE_SCALE) as i32))
+        var slot: usize = 0
+        while slot < GEAR_SLOTS {
+            let it: stack.Stack = (*m).gear[slot]
+            rt.st64(out, at + 1 + slot * 2, codec.pack(it.item, it.count))
+            rt.st64(out, at + 2 + slot * 2, codec.pack(it.damage, ((*m).drop_chance[slot] as f64 * FINE_SCALE) as i32))
+            slot = slot + 1
+        }
+    }
+}
+
+fn read_gear(p: u64, at: usize, m: *mut mob_rec.Mob) {
+    unsafe {
+        let flags: i32 = codec.unpack_high(rt.ld64(p, at))
+        if (flags & HAS_GEAR) == 0 { return }
+        (*m).picks_up = (flags & PICKS_UP) != 0
+        (*m).attrs.max_health = (codec.unpack_low(rt.ld64(p, at)) as f64 / FINE_SCALE) as f32
+        var slot: usize = 0
+        while slot < GEAR_SLOTS {
+            var it: stack.Stack = stack.of(codec.unpack_high(rt.ld64(p, at + 1 + slot * 2)), codec.unpack_low(rt.ld64(p, at + 1 + slot * 2)))
+            it.damage = codec.unpack_high(rt.ld64(p, at + 2 + slot * 2))
+            (*m).gear[slot] = it
+            (*m).drop_chance[slot] = (codec.unpack_low(rt.ld64(p, at + 2 + slot * 2)) as f64 / FINE_SCALE) as f32
+            slot = slot + 1
+        }
     }
 }
 
@@ -73,6 +112,7 @@ fn restore(e: *mut ent_table.Entity, p: u64, a: usize) {
         (*e).head_yaw = (codec.unpack_low(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
         (*e).sent_head = (*e).head_yaw
         (*m).body_yaw = (*e).yaw
+        read_gear(p, a + GEAR_AT, m)
         (*m).health = codec.dec_fixed(rt.ld64(p, a + 4), FINE_SCALE) as f32
         mob_spawn.set_age(e, codec.unpack_high(rt.ld64(p, a + 5)))
         (*m).love = codec.unpack_low(rt.ld64(p, a + 5))
