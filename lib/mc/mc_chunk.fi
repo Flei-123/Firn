@@ -41,6 +41,7 @@ export {
     Container, Section, Chunk, Scratch,
     scratch_new, scratch_free, scratch_set_sky,
     chunk_decode, chunk_decode_anon, chunk_decode_118, chunk_decode_19, chunk_decode_114, chunk_decode_114n, chunk_decode_legacy8, chunk_is_unload_legacy8, Legacy8Bulk, legacy8_bulk_open, legacy8_bulk_next, legacy8_bulk_complete, legacy8_bulk_free, legacy8_data_len, chunk_decode_for, container_remap, chunk_remap_blocks, chunk_merge_update, chunk_format_supported, chunk_free, scratch_set_keep_light, chunk_apply_light_update, chunk_section, section_replace_biomes, chunk_alloc, chunk_release, section_size,
+    BlockEntityRef, next_block_entity,
     container_get, container_bits, container_palette_size,
     BLOCKS_PER_SECTION, BIOMES_PER_SECTION, HM_ENTRIES, HM_MAX, HM_NAME_MAX,
 }
@@ -81,6 +82,7 @@ struct Chunk {
     nsec: usize,
     secs: u64, // array of Section
     nbe: i32, // number of block entities in the packet
+    be_at: usize, // CF_CONTAINERS_118: body offset of the first block entity (valid while the packet body is)
     nhm: usize,
     hm_name: [u8; 128], // HM_MAX names of up to HM_NAME_MAX octets
     hm_nlen: [usize; 4],
@@ -439,7 +441,7 @@ fn chunk_free(c: *mut Chunk) {
 // A heap allocated Chunk (the world keeps pointers to them). Same
 // non-root-module size_of workaround as section_size().
 fn chunk_size() -> usize {
-    var a: [Chunk; 2] = [Chunk { x: 0, z: 0, nsec: 0, secs: 0, nbe: 0, nhm: 0,
+    var a: [Chunk; 2] = [Chunk { x: 0, z: 0, nsec: 0, secs: 0, nbe: 0, be_at: 0, nhm: 0,
             hm_name: [0; 128], hm_nlen: [0; 4], hm_val: 0, sky_n: 0, block_n: 0,
             light_hash: 0 as u64, bio: 0, ground_up: 1, sec_mask: 65535, light: 0 }; 2]
     unsafe { return ((&a[1]) as u64 - (&a[0]) as u64) as usize }
@@ -457,6 +459,7 @@ fn chunk_alloc() -> u64 {
         (*c).nsec = 0
         (*c).secs = 0
         (*c).nbe = 0
+        (*c).be_at = 0
         (*c).nhm = 0
         (*c).hm_val = 0
         (*c).sky_n = 0
@@ -696,21 +699,37 @@ fn read_sections(data: *mut bytes.Bytes, c: *mut Chunk, sc: *mut Scratch, want: 
     }
 }
 
-// Skips one block entity: packed x/z (u8), y (i16), type (varint), optional NBT.
-fn skip_block_entity(b: *mut bytes.Bytes, anon: bool) -> BytesError!bool {
-    try bytes.get_u8(b)
-    try bytes.get_i16(b)
-    try bytes.get_varint(b)
+// One block entity of a 1.18+ chunk packet. `nbt_at` / `nbt_len` are the whole tag in the body, type octet first.
+struct BlockEntityRef {
+    x: i32, y: i32, z: i32, // x and z are inside the column (0..15)
+    kind: i32,
+    nbt_at: usize,
+    nbt_len: usize,
+}
+
+// Reads one block entity: packed x/z (u8), y (i16), type (varint), optional NBT.
+fn next_block_entity(b: *mut bytes.Bytes, anon: bool, out: *mut BlockEntityRef) -> BytesError!bool {
+    let xz: u8 = try bytes.get_u8(b)
+    let y: i16 = try bytes.get_i16(b)
+    let kind: i32 = try bytes.get_varint(b)
+    let at: usize = bytes.bytes_pos(b)
     let t: u8 = try bytes.get_u8(b)
-    if t == 0 as u8 {
-        return true // no NBT
+    if t != 0 as u8 {
+        // the type octet has been read; a named root follows (u16 name length) unless it is nameless (1.20.2+)
+        if !anon {
+            let nl: u16 = try bytes.get_u16(b)
+            try bytes.bytes_skip(b, nl as usize)
+        }
+        nbt.nbt_skip_payload(b, t) catch false
     }
-    // the type octet has been read; a named root follows (u16 name length) unless it is nameless (1.20.2+)
-    if !anon {
-        let nl: u16 = try bytes.get_u16(b)
-        try bytes.bytes_skip(b, nl as usize)
+    unsafe {
+        (*out).x = (xz >> 4) as i32
+        (*out).z = (xz & 15 as u8) as i32
+        (*out).y = y as i32
+        (*out).kind = kind
+        (*out).nbt_at = at
+        (*out).nbt_len = bytes.bytes_pos(b) - at
     }
-    nbt.nbt_skip_payload(b, t) catch false
     return true
 }
 
@@ -824,6 +843,7 @@ fn chunk_decode_118(b: *mut bytes.Bytes, sc: *mut Scratch, c: *mut Chunk, nsec: 
         (*c).nhm = 0
         (*c).hm_val = 0
         (*c).nbe = 0
+        (*c).be_at = 0
         (*c).sky_n = 0
         (*c).block_n = 0
         (*c).light_hash = 14695981039346656037 as u64
@@ -848,9 +868,11 @@ fn chunk_decode_118(b: *mut bytes.Bytes, sc: *mut Scratch, c: *mut Chunk, nsec: 
         if nbe < 0 || nbe > 65536 {
             return BytesError::Range
         }
+        (*c).be_at = bytes.bytes_pos(b)
         var i: i32 = 0
+        var skipped: BlockEntityRef = BlockEntityRef { x: 0, y: 0, z: 0, kind: 0, nbt_at: 0, nbt_len: 0 }
         while i < nbe {
-            try skip_block_entity(b, anon)
+            try next_block_entity(b, anon, &skipped)
             i = i + 1
         }
         (*c).nbe = nbe
@@ -996,6 +1018,7 @@ fn chunk_decode_19(b: *mut bytes.Bytes, sc: *mut Scratch, c: *mut Chunk) -> Byte
         (*c).hm_val = 0
         (*c).bio = 0
         (*c).nbe = 0
+        (*c).be_at = 0
         (*c).sky_n = 0
         (*c).block_n = 0
         (*c).light_hash = 14695981039346656037 as u64
@@ -1226,6 +1249,7 @@ fn chunk_decode_114n(b: *mut bytes.Bytes, sc: *mut Scratch, c: *mut Chunk, proto
         (*c).hm_val = 0
         (*c).bio = 0
         (*c).nbe = 0
+        (*c).be_at = 0
         (*c).sky_n = 0
         (*c).block_n = 0
         (*c).light_hash = 14695981039346656037 as u64
@@ -1580,6 +1604,7 @@ fn legacy8_column(data: *mut bytes.Bytes, x: i32, z: i32, mask: i32, ground_up: 
         (*c).hm_val = 0
         (*c).bio = 0
         (*c).nbe = 0
+        (*c).be_at = 0
         (*c).sky_n = 0
         (*c).block_n = 0
         (*c).light_hash = 14695981039346656037 as u64

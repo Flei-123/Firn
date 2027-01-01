@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/beacon.fi -- what a beacon's beam looks like, worked out from the blocks around it like the game
+// does on the client (BeaconBlockEntity.tick): the pyramid below it and the glass in the column above.
+
+import std.rt
+import mc.mc_blockset
+import mc.mc_registry
+import mc.client.cl_ctx
+import mc.client.dye
+
+export { Beam, beam_probe, beam_hash, MAX_SECTIONS }
+
+const MAX_SECTIONS: usize = 16
+const WHITE_BEAM: u32 = 16383998
+const CEILING: i32 = 320
+
+struct Beam {
+    height: [i32; 16],
+    colour: [u32; 16], // 0xRRGGBB
+    n: usize, // 0 = no beam
+}
+
+fn beam_none() -> Beam { return Beam { height: [0; 16], colour: [0 as u32; 16], n: 0 } }
+
+fn name_at(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32, n: *mut usize) -> u64 {
+    unsafe {
+        *n = 0
+        let s: i32 = mc_blockset.world_get_block(&(*c).world, (*c).dim.min_y, x, y, z)
+        if s < 0 { return 0 }
+        let block: i32 = mc_registry.reg_block_of_state(&(*c).reg, s)
+        if block < 0 { return 0 }
+        return mc_registry.reg_block_name(&(*c).reg, block, n)
+    }
+}
+
+fn is_named(p: u64, n: usize, s: str) -> bool { return n == s.length() && rt.mem_eq(p, s.p as u64, n) }
+
+fn ends_with(p: u64, n: usize, s: str) -> bool { return n > s.length() && rt.mem_eq(p + (n - s.length()) as u64, s.p as u64, s.length()) }
+
+// Dye colour of stained glass (block or pane), or dye.COUNT.
+fn glass_colour(p: u64, n: usize) -> u8 {
+    let block: str = "_stained_glass"
+    let pane: str = "_stained_glass_pane"
+    if ends_with(p, n, block) { return dye.dye_of(p, n - block.length(), dye.COUNT) }
+    if ends_with(p, n, pane) { return dye.dye_of(p, n - pane.length(), dye.COUNT) }
+    return dye.COUNT
+}
+
+fn pyramid_block(p: u64, n: usize) -> bool {
+    return is_named(p, n, "iron_block") || is_named(p, n, "gold_block") || is_named(p, n, "diamond_block")
+    || is_named(p, n, "emerald_block") || is_named(p, n, "netherite_block")
+}
+
+// A beacon works when at least the 3x3 layer below it is complete.
+fn has_base(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32) -> bool {
+    var dz: i32 = 0 - 1
+    while dz <= 1 {
+        var dx: i32 = 0 - 1
+        while dx <= 1 {
+            var n: usize = 0
+            let p: u64 = name_at(c, x + dx, y - 1, z + dz, &n)
+            if n == 0 || !pyramid_block(p, n) { return false }
+            dx = dx + 1
+        }
+        dz = dz + 1
+    }
+    return true
+}
+
+// Whether the beam stops here: a block that lets no light through, bedrock excepted.
+fn blocks_beam(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32) -> bool {
+    var n: usize = 0
+    let p: u64 = name_at(c, x, y, z, &n)
+    if n == 0 || is_named(p, n, "bedrock") { return false }
+    unsafe {
+        let s: i32 = mc_blockset.world_get_block(&(*c).world, (*c).dim.min_y, x, y, z)
+        return rt.ld8((*c).g.tb.opaque, s as usize) != 0 as u8
+    }
+}
+
+fn average(a: u32, b: u32) -> u32 { return ((a & 0xFEFEFE) >> 1) + ((b & 0xFEFEFE) >> 1) }
+
+// Starts a new section or grows the last one: only the first glass sets the colour outright, later ones mix.
+fn add_glass(b: *mut Beam, colour: u32) {
+    unsafe {
+        var next: u32 = colour
+        if (*b).n > 1 { next = average((*b).colour[(*b).n - 1], colour) }
+        if (*b).n > 1 && next == (*b).colour[(*b).n - 1] {
+            (*b).height[(*b).n - 1] = (*b).height[(*b).n - 1] + 1
+            return
+        }
+        if (*b).n >= MAX_SECTIONS { return }
+        (*b).colour[(*b).n] = next
+        (*b).height[(*b).n] = 1
+        (*b).n = (*b).n + 1
+    }
+}
+
+fn beam_probe(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32) -> Beam {
+    var b: Beam = beam_none()
+    if !has_base(c, x, y, z) { return b }
+    b.colour[0] = WHITE_BEAM
+    b.height[0] = 1
+    b.n = 1
+    var at: i32 = y + 1
+    while at < CEILING {
+        var n: usize = 0
+        let p: u64 = name_at(c, x, at, z, &n)
+        var glass: u8 = dye.COUNT
+        if n > 0 { glass = glass_colour(p, n) }
+        if glass < dye.COUNT { add_glass(&b, dye.dye_tint(glass)) }
+        else if blocks_beam(c, x, at, z) { return beam_none() }
+        else { b.height[b.n - 1] = b.height[b.n - 1] + 1 }
+        at = at + 1
+    }
+    return b
+}
+
+fn beam_hash(b: *mut Beam) -> u64 {
+    var h: u64 = 14695981039346656037
+    unsafe {
+        var i: usize = 0
+        while i < (*b).n {
+            h = (h ^ (((*b).colour[i] as u64) << 16 | ((*b).height[i] as u64))) *% 1099511628211
+            i = i + 1
+        }
+    }
+    return h
+}

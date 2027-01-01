@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/outline/edges.fi -- the edges of the union of a few boxes, like the game's merged voxel shape: the space is
+// cut at every box coordinate, and a grid line piece is an edge when the four cells around it do not form a flat face or a
+// solid block.
+
+import std.math
+import mc.mc_model_pick
+import mc.client.outline.shape
+
+export { Seg, Segs, segs_new, edges_of, MAX_SEGS }
+
+const MAX_SEGS: usize = 192
+const MAX_CUTS: usize = 32
+const SAME: f64 = 0.00001
+
+struct Seg {
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+}
+
+struct Segs {
+    list: [Seg; 192],
+    n: usize,
+}
+
+// The sorted coordinates of all box faces along one axis.
+struct Cuts {
+    at: [f64; 32],
+    n: usize,
+}
+
+fn seg_none() -> Seg { return Seg { ax: 0.0, ay: 0.0, az: 0.0, bx: 0.0, by: 0.0, bz: 0.0 } }
+
+fn segs_new() -> Segs { return Segs { list: [seg_none(); 192], n: 0 } }
+
+fn cut(c: *mut Cuts, v: f64) {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n && (*c).at[i] < v - SAME { i = i + 1 }
+        if i < (*c).n && math.fabs((*c).at[i] - v) <= SAME { return }
+        if (*c).n >= MAX_CUTS { return }
+        var k: usize = (*c).n
+        while k > i {
+            (*c).at[k] = (*c).at[k - 1]
+            k = k - 1
+        }
+        (*c).at[i] = v
+        (*c).n = (*c).n + 1
+    }
+}
+
+fn low(b: mc_model_pick.MpBox, axis: i32) -> f64 { if axis == 0 { return b.x0 } if axis == 1 { return b.y0 } return b.z0 }
+fn high(b: mc_model_pick.MpBox, axis: i32) -> f64 { if axis == 0 { return b.x1 } if axis == 1 { return b.y1 } return b.z1 }
+
+fn cuts_of(boxes: *mut shape.Boxes, axis: i32) -> Cuts {
+    var c: Cuts = Cuts { at: [0.0; 32], n: 0 }
+    unsafe {
+        var i: usize = 0
+        while i < (*boxes).n {
+            cut(&c, low((*boxes).list[i], axis))
+            cut(&c, high((*boxes).list[i], axis))
+            i = i + 1
+        }
+    }
+    return c
+}
+
+// Is the point inside any box?
+fn filled(boxes: *mut shape.Boxes, p: [f64; 3]) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*boxes).n {
+            let b: mc_model_pick.MpBox = (*boxes).list[i]
+            if p[0] > b.x0 && p[0] < b.x1 && p[1] > b.y0 && p[1] < b.y1 && p[2] > b.z0 && p[2] < b.z1 { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The middle of cell `i` of the cuts; i = 0 and i = n are outside.
+fn middle(c: *mut Cuts, i: usize) -> f64 {
+    unsafe {
+        if i == 0 { return (*c).at[0] - 1.0 }
+        if i == (*c).n { return (*c).at[(*c).n - 1] + 1.0 }
+        return ((*c).at[i - 1] + (*c).at[i]) * 0.5
+    }
+}
+
+// Odd number of filled cells around the line, or two opposite ones.
+fn is_edge(boxes: *mut shape.Boxes, axis: i32, along: f64, u: *mut Cuts, i: usize, v: *mut Cuts, k: usize) -> bool {
+    var hit: [bool; 4] = [false; 4]
+    var n: usize = 0
+    var q: usize = 0
+    while q < 4 {
+        var p: [f64; 3] = [0.0; 3]
+        p[axis as usize] = along
+        p[((axis + 1) % 3) as usize] = middle(u, i + q % 2)
+        p[((axis + 2) % 3) as usize] = middle(v, k + q / 2)
+        hit[q] = filled(boxes, p)
+        if hit[q] { n = n + 1 }
+        q = q + 1
+    }
+    return n % 2 == 1 || (n == 2 && hit[0] == hit[3])
+}
+
+fn push(out: *mut Segs, axis: i32, from: f64, to: f64, u: f64, v: f64) {
+    unsafe {
+        if (*out).n >= MAX_SEGS { return }
+        var a: [f64; 3] = [0.0; 3]
+        a[axis as usize] = from
+        a[((axis + 1) % 3) as usize] = u
+        a[((axis + 2) % 3) as usize] = v
+        var b: [f64; 3] = a
+        b[axis as usize] = to
+        (*out).list[(*out).n] = Seg { ax: a[0], ay: a[1], az: a[2], bx: b[0], by: b[1], bz: b[2] }
+        (*out).n = (*out).n + 1
+    }
+}
+
+// The edges along one axis; neighbouring pieces on the same line are joined.
+fn axis_edges(boxes: *mut shape.Boxes, out: *mut Segs, axis: i32) {
+    var along: Cuts = cuts_of(boxes, axis)
+    var u: Cuts = cuts_of(boxes, (axis + 1) % 3)
+    var v: Cuts = cuts_of(boxes, (axis + 2) % 3)
+    var i: usize = 0
+    while i < u.n {
+        var k: usize = 0
+        while k < v.n {
+            var from: f64 = 0.0
+            var open: bool = false
+            var s: usize = 1
+            while s <= along.n {
+                let on: bool = s < along.n && is_edge(boxes, axis, middle(&along, s), &u, i, &v, k)
+                if on && !open { from = along.at[s - 1] }
+                if !on && open { push(out, axis, from, along.at[s - 1], u.at[i], v.at[k]) }
+                open = on
+                s = s + 1
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+fn edges_of(boxes: *mut shape.Boxes, out: *mut Segs) {
+    unsafe { (*out).n = 0 }
+    var axis: i32 = 0
+    while axis < 3 {
+        axis_edges(boxes, out, axis)
+        axis = axis + 1
+    }
+}

@@ -2,11 +2,14 @@
 // lib/mc/client/blockent/kinds.fi -- which block states are drawn as a box model, and taking them out of the cube mesher.
 
 import std.rt
+import mc.client.dye
+import mc.client.signs.sign_kind
 import mc.mc_registry
 import mc.mc_mesh
 
 export { Kinds, kinds_new, kinds_free, kinds_scan, kinds_hide, kind_of, colour_of,
-    K_NONE, K_CHEST, K_TRAPPED, K_ENDER, K_SHULKER, K_BED, COLOUR_NONE, color_name }
+    K_NONE, K_CHEST, K_TRAPPED, K_ENDER, K_SHULKER, K_BED, K_SIGN, K_BANNER, K_HEAD, K_POT, K_PORTAL, K_GATEWAY, K_CONDUIT, K_BELL, K_TABLE, K_LECTERN, K_BEACON,
+    K_CAMPFIRE, K_STRUCTURE, COLOUR_NONE }
 
 const K_NONE: u8 = 0
 const K_CHEST: u8 = 1
@@ -14,19 +17,26 @@ const K_TRAPPED: u8 = 2
 const K_ENDER: u8 = 3
 const K_SHULKER: u8 = 4
 const K_BED: u8 = 5
+const K_SIGN: u8 = 6 // standing, wall and hanging: sign_kind tells them apart by name
+const K_BANNER: u8 = 7
+const K_HEAD: u8 = 8
+const K_POT: u8 = 9
+const K_PORTAL: u8 = 10
+const K_GATEWAY: u8 = 11
+const K_CONDUIT: u8 = 12
+// from here on the block keeps its cube model and the entity part is drawn on top
+const K_ADDON: u8 = 20
+const K_BELL: u8 = 20
+const K_TABLE: u8 = 21
+const K_LECTERN: u8 = 22
+const K_BEACON: u8 = 23
+const K_CAMPFIRE: u8 = 24
+const K_STRUCTURE: u8 = 25
 const COLOUR_NONE: u8 = 16 // the undyed shulker box
 const NSTATE: usize = 65536
 
 struct Kinds {
     tab: u64, // u16 [NSTATE]: kind | colour << 8
-}
-
-fn color_name(i: u8) -> str {
-    if i == 0 { return "white" } if i == 1 { return "orange" } if i == 2 { return "magenta" } if i == 3 { return "light_blue" }
-    if i == 4 { return "yellow" } if i == 5 { return "lime" } if i == 6 { return "pink" } if i == 7 { return "gray" }
-    if i == 8 { return "light_gray" } if i == 9 { return "cyan" } if i == 10 { return "purple" } if i == 11 { return "blue" }
-    if i == 12 { return "brown" } if i == 13 { return "green" } if i == 14 { return "red" } if i == 15 { return "black" }
-    return ""
 }
 
 fn kinds_new() -> Kinds { return Kinds { tab: 0 } }
@@ -42,15 +52,36 @@ fn equals(p: u64, n: usize, s: str) -> bool { return n == s.length() && rt.mem_e
 
 fn ends_with(p: u64, n: usize, s: str) -> bool { return n >= s.length() && rt.mem_eq(p + (n - s.length()) as u64, s.p as u64, s.length()) }
 
+// The kinds that are exactly one block.
+fn named(p: u64, n: usize) -> u8 {
+    if equals(p, n, "decorated_pot") { return K_POT }
+    if equals(p, n, "end_portal") { return K_PORTAL }
+    if equals(p, n, "end_gateway") { return K_GATEWAY }
+    if equals(p, n, "conduit") { return K_CONDUIT }
+    if equals(p, n, "bell") { return K_BELL }
+    if equals(p, n, "enchanting_table") { return K_TABLE }
+    if equals(p, n, "lectern") { return K_LECTERN }
+    if equals(p, n, "beacon") { return K_BEACON }
+    if equals(p, n, "campfire") || equals(p, n, "soul_campfire") { return K_CAMPFIRE }
+    if equals(p, n, "structure_block") { return K_STRUCTURE }
+    return K_NONE
+}
+
 // kind | colour << 8 of the block named p[0..n]
 fn classify(p: u64, n: usize) -> u16 {
     if equals(p, n, "chest") { return K_CHEST as u16 }
     if equals(p, n, "trapped_chest") { return K_TRAPPED as u16 }
     if equals(p, n, "ender_chest") { return K_ENDER as u16 }
     if equals(p, n, "shulker_box") { return (K_SHULKER as u16) | (COLOUR_NONE as u16) << 8 }
+    if sign_kind.kind_of(p, n).wood_n > 0 { return K_SIGN as u16 }
+    if ends_with(p, n, "_banner") { return K_BANNER as u16 }
+    if ends_with(p, n, "_head") && !equals(p, n, "piston_head") { return K_HEAD as u16 }
+    if ends_with(p, n, "_skull") { return K_HEAD as u16 }
+    let single: u8 = named(p, n)
+    if single != K_NONE { return single as u16 }
     var c: u8 = 0
     while c < COLOUR_NONE {
-        let cn: str = color_name(c)
+        let cn: str = dye.dye_name(c)
         let l: usize = cn.length()
         if n > l && rt.mem_eq(p, cn.p as u64, l) {
             let rest: u64 = p + l as u64
@@ -94,14 +125,20 @@ fn kind_of(k: *mut Kinds, state: i32) -> u8 { return (entry(k, state) & 255 as u
 
 fn colour_of(k: *mut Kinds, state: i32) -> u8 { return (entry(k, state) >> 8) as u8 }
 
-// The mesher draws nothing for these states any more and their neighbours keep their faces. Call before the first mesh;
-// picking and collision have their own tables and are not touched.
-fn kinds_hide(k: *mut Kinds, tb: *mut mc_mesh.MeshTables) {
+// The mesher draws nothing for the states that a model replaces, and their neighbours keep their faces. `tb` are the shared
+// tables, `copies` the opaque tables the renderers made of them (translucency pass); picking and collision have their own.
+fn kinds_hide(k: *mut Kinds, tb: *mut mc_mesh.MeshTables, copies: [u64; 4]) {
     var s: usize = 0
     while s < NSTATE {
-        if kind_of(k, s as i32) != K_NONE {
+        let kind: u8 = kind_of(k, s as i32)
+        if kind != K_NONE && kind < K_ADDON {
             unsafe {
                 rt.st8((*tb).opaque, s, 0 as u8)
+                var i: usize = 0
+                while i < 4 {
+                    if copies[i] != 0 { rt.st8(copies[i], s, 0 as u8) }
+                    i = i + 1
+                }
                 var f: usize = 0
                 while f < 6 {
                     rt.st16((*tb).tiles, s * 6 + f, 0 as u16)
