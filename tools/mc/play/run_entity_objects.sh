@@ -11,7 +11,7 @@ MODE=${1:-on}
 [ "$MODE" = vk ] && export MCPLAY_GFX=vk
 
 world_up
-client_up 60
+client_up 120
 cmd "fill -6 -60 7 6 -56 7 minecraft:stone"
 cmd "setblock 5 -60 4 minecraft:rail[shape=ascending_east]"
 cmd "summon minecraft:chest_minecart 5.5 -60 4.5"
