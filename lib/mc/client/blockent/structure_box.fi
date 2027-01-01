@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/client/blockent/structure_box.fi -- the outline a structure block in save mode (or load mode with "show bounding
-// box") draws around its structure (StructureBlockRenderer 1.20.1, unrotated).
+// box") draws around its structure, turned and mirrored like it would be placed. Only operators in creative mode and
+// spectators see it (StructureBlockRenderer 1.20.1).
 
+import std.math
 import std.rt
+import mc.mc_game_mode
 import mc.mc_nbt
 import mc.client.cl_ctx
 import mc.client.blockent.scan
@@ -10,10 +13,11 @@ import mc.client.blockent.store
 import mc.quad.quad_list
 import mc.quad.sheet
 
-export { structure_place }
+export { structure_place, structure_visible, structure_bounds, Bounds }
 
 const THICK: f64 = 0.02
 const GREY: i32 = 229 // 0.9
+const OPERATOR_LEVEL: i32 = 2
 
 fn number(d: *mut mc_nbt.Doc, name: str) -> i64 {
     let n: u32 = mc_nbt.nbt_get(d, mc_nbt.doc_root(d), name.p as u64, name.length())
@@ -66,19 +70,86 @@ fn outline(out: *mut quad_list.QuadList, white: sheet.Sprite, x: f64, y: f64, z:
     }
 }
 
+// Player.canUseGameMasterBlocks or spectator
+fn structure_visible(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        let mode: i32 = (*c).health.mode
+        if mode == mc_game_mode.MODE_SPECTATOR { return true }
+        return (*c).st.blockent.op_level >= OPERATOR_LEVEL && mc_game_mode.gm_creative(mode, (*c).creative)
+    }
+}
+
+// The box on the ground plan, relative to the structure block.
+struct Bounds {
+    x0: f64, z0: f64,
+    x1: f64, z1: f64,
+}
+
+// `rotation` counts quarter turns clockwise; `mirror` is 1 for LEFT_RIGHT and 2 for FRONT_BACK. (px, pz) is the offset and
+// (sx, sz) the size before turning.
+fn structure_bounds(px: f64, pz: f64, sx: f64, sz: f64, rotation: i32, mirror: i32) -> Bounds {
+    var w: f64 = sx
+    var d: f64 = sz
+    if mirror == 1 { d = 0.0 - sz }
+    if mirror == 2 { w = 0.0 - sx }
+    var x: f64 = px
+    var z: f64 = pz
+    if rotation == 1 {
+        if d >= 0.0 { x = px + 1.0 }
+        if w < 0.0 { z = pz + 1.0 }
+        return Bounds { x0: x, z0: z, x1: x - d, z1: z + w }
+    }
+    if rotation == 2 {
+        if w >= 0.0 { x = px + 1.0 }
+        if d >= 0.0 { z = pz + 1.0 }
+        return Bounds { x0: x, z0: z, x1: x - w, z1: z - d }
+    }
+    if rotation == 3 {
+        if d < 0.0 { x = px + 1.0 }
+        if w >= 0.0 { z = pz + 1.0 }
+        return Bounds { x0: x, z0: z, x1: x + d, z1: z - w }
+    }
+    if w < 0.0 { x = px + 1.0 }
+    if d < 0.0 { z = pz + 1.0 }
+    return Bounds { x0: x, z0: z, x1: x + w, z1: z + d }
+}
+
+// The position of the string tag `name` in `values`, 0 when absent.
+fn choice(d: *mut mc_nbt.Doc, name: str, values: [str; 4]) -> i32 {
+    let n: u32 = mc_nbt.nbt_get(d, mc_nbt.doc_root(d), name.p as u64, name.length())
+    if n == 0 as u32 { return 0 }
+    var len: usize = 0
+    let p: u64 = mc_nbt.nbt_str(d, n, &len)
+    var i: i32 = 1
+    while i < 4 {
+        let v: str = values[i as usize]
+        if len > 0 && len == v.length() && rt.mem_eq(p, v.p as u64, len) { return i }
+        i = i + 1
+    }
+    return 0
+}
+
+fn boxed(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, at: *mut scan.Found, d: *mut mc_nbt.Doc) {
+    let sx: i64 = number(d, "sizeX")
+    let sy: i64 = number(d, "sizeY")
+    let sz: i64 = number(d, "sizeZ")
+    if sx < 1 as i64 || sy < 1 as i64 || sz < 1 as i64 { return }
+    let b: Bounds = structure_bounds(number(d, "posX") as f64, number(d, "posZ") as f64, sx as f64, sz as f64,
+        choice(d, "rotation", ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"]),
+        choice(d, "mirror", ["NONE", "LEFT_RIGHT", "FRONT_BACK", ""]))
+    unsafe {
+        let white: sheet.Sprite = sheet.sheet_get(&(*c).st.quads.sheet, 0)
+        // edges grow from their low end
+        outline(out, white, (*at).x as f64 + math.fmin(b.x0, b.x1), (*at).y as f64 + number(d, "posY") as f64,
+            (*at).z as f64 + math.fmin(b.z0, b.z1), math.fabs(b.x1 - b.x0), sy as f64, math.fabs(b.z1 - b.z0))
+    }
+}
+
 fn structure_place(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, at: *mut scan.Found) {
+    if !structure_visible(c) { return }
     var d: mc_nbt.Doc = mc_nbt.doc_new()
     unsafe {
-        if store.store_doc(&(*c).st.be_store, (*at).x, (*at).y, (*at).z, &d) && shown(&d) {
-            let sx: i64 = number(&d, "sizeX")
-            let sy: i64 = number(&d, "sizeY")
-            let sz: i64 = number(&d, "sizeZ")
-            if sx >= 1 as i64 && sy >= 1 as i64 && sz >= 1 as i64 {
-                let white: sheet.Sprite = sheet.sheet_get(&(*c).st.quads.sheet, 0)
-                outline(out, white, (*at).x as f64 + number(&d, "posX") as f64, (*at).y as f64 + number(&d, "posY") as f64,
-                    (*at).z as f64 + number(&d, "posZ") as f64, sx as f64, sy as f64, sz as f64)
-            }
-        }
+        if store.store_doc(&(*c).st.be_store, (*at).x, (*at).y, (*at).z, &d) && shown(&d) { boxed(c, out, at, &d) }
     }
     mc_nbt.doc_free(&d)
 }
