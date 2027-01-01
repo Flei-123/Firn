@@ -16,8 +16,18 @@ open_window() {
     bad "window did not open: $1"
 }
 put_block() { cmd "setblock $SPOT minecraft:air"; cmd "setblock $SPOT $1"; }
-type_text() { [ "${SCREEN_NEG:-0}" = 1 ] || xdotool type --delay 80 "$1"; sleep 0.5; }
-done_button() { click_at 270 $((WIN_H - 36)) 1; }
+# type_text TEXT FIELD: type TEXT and wait until the client's field reads FIELD
+type_text() {
+    [ "${SCREEN_NEG:-0}" = 1 ] && return
+    xdotool type --delay 80 "$1"
+    wait_log "$W/client.out" "mcplay: field text=$2\$" 30 || bad "the field does not read $2"
+}
+# done_button LINE: click Done and wait until the client reports LINE, its packet
+done_button() {
+    click_at 270 $((WIN_H - 36)) 1
+    wait_log "$W/client.out" "$1" 30 || bad "Done did not send: $1"
+    sleep 1
+}
 
 start_server
 export MCPLAY_DEBUG=1
@@ -29,25 +39,26 @@ cmd "tp $NAME 0.5 -60 0.5 0 0"
 click_at $((WIN_W / 2)) $((WIN_H / 2)) 1
 put_block minecraft:command_block
 open_window 'command block window open'
-type_text "say gate"
+type_text "say gate" "say gate"
 click_at 630 320 1 # "Needs Redstone" -> "Always Active"
 sleep 1 # the new label is drawn with the next picture
 shot command
-done_button
+done_button 'mcplay: command block sent'
 server_data "the command is stored" "data get block $SPOT Command" 'say gate'
 server_data "always active is stored" "data get block $SPOT auto" ': 1b'
 
-put_block 'minecraft:structure_block[mode=save]'
+put_block 'minecraft:structure_block[mode=save]{mode:"SAVE",integrity:0.25f}'
 open_window 'operator block window 11 open'
-type_text "gate:hut"
+type_text "gate:hut" "gate:hut"
 shot structure
-done_button
+done_button 'mcplay: structure block sent'
 server_data "the structure name is stored" "data get block $SPOT name" 'gate:hut'
+server_data "Done keeps the integrity the window was opened with" "data get block $SPOT integrity" ': 0.25f'
 
 put_block minecraft:jigsaw
 open_window 'operator block window 12 open'
-type_text "x"
+type_text "x" "minecraft:emptyx"
 shot jigsaw
-done_button
+done_button 'mcplay: jigsaw block sent'
 server_data "the jigsaw name is stored" "data get block $SPOT name" 'minecraft:emptyx'
 finish
