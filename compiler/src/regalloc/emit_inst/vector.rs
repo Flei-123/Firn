@@ -60,6 +60,9 @@ fn binary_mnemonic(kind: crate::simd::SimdKind) -> Option<&'static str> {
         K::CmpEq8 => "pcmpeqb",
         K::CmpEq16 => "pcmpeqw",
         K::MulHi16 => "pmulhw",
+        K::SadU8 => "psadbw",
+        K::MaddUbs => "pmaddubsw",
+        K::MaddWd => "pmaddwd",
         K::ShufF32 => "shufps",
         _ => return None,
     })
@@ -282,6 +285,12 @@ pub(super) fn emit_vector_to_scalar(
             ra.load_full(e, "rax", args[0]);
             ra.load_full(e, "rcx", args[1]);
             e.line("crc32 rax, rcx");
+            ra.store_dst(e, d, "rax");
+        }
+        crate::simd::SimdKind::Ctz64 => {
+            let d = i.dst.ok_or("internal error: ctz without target")?;
+            ra.load_full(e, "rax", args[0]);
+            crate::simd::emit_ctz64(e);
             ra.store_dst(e, d, "rax");
         }
         crate::simd::SimdKind::CpuFeatures => {

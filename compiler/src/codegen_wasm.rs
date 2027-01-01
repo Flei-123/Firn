@@ -127,6 +127,8 @@
 //!     name (`syscalls.rs`).
 //!   * debug information.
 
+mod sums;
+
 use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Module, Op, Term, UnOp, Val, WrapSatKind};
 use crate::syscalls::{self, Wasm as Sys};
 use crate::wasm_cfg::{self, Cfg};
@@ -218,6 +220,7 @@ fn wasm_simd_kind(k: crate::simd::SimdKind) -> bool {
             | K::Shl64 | K::Shr64 | K::Blend16 | K::AesEnc | K::AesEncLast | K::AesDec
             | K::AesDecLast | K::AesImc | K::AesKeyGenAssist | K::Sha256Rnds2 | K::Sha256Msg1
             | K::Sha256Msg2 | K::Pclmul | K::Crc32U8 | K::Crc32U64 | K::CpuFeatures
+            | K::SadU8 | K::MaddUbs | K::MaddWd | K::Ctz64
             | K::Store64 | K::AddF32 | K::SubF32 | K::MulF32 | K::TruncF32I32 | K::CvtI32F32
             | K::CmpLtF32 | K::CmpLeF32 | K::CmpNltF32 | K::CmpGt32
             | K::DivF32 | K::MinF32 | K::MaxF32 | K::SqrtF32 | K::ShufF32 | K::MoveMaskF32
@@ -3209,6 +3212,19 @@ impl<'a> Fx<'a> {
                 self.release(v, mn);
                 self.release(v, t);
                 self.put(i, v);
+            }
+            K::SadU8 => self.simd_sad_u8(i, arg(0)?, arg(1)?),
+            K::MaddUbs => self.simd_madd_ubs(i, arg(0)?, arg(1)?),
+            K::MaddWd => {
+                self.get(arg(0)?, v);
+                self.get(arg(1)?, v);
+                self.ins(Ins::SimdOp(w::I32X4_DOT_I16X8_S));
+                self.put(i, v);
+            }
+            K::Ctz64 => {
+                self.get(arg(0)?, VT::I64);
+                self.num(w::I64_CTZ);
+                self.put(i, VT::I64);
             }
             K::AesEnc
             | K::AesEncLast

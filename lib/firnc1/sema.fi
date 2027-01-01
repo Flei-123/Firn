@@ -40,6 +40,7 @@ import err
 import gc
 import iface
 import core
+import simd
 import nogc
 import escape
 import moves
@@ -3268,6 +3269,89 @@ fn expr(s: *mut Sema, e: u32, note: u32) -> u32 {
     }
 }
 
+fn simd_ty(s: *mut Sema, letter: u8) -> u32 {
+    if letter == 86 as u8 { return types.v128_ty(table(s), names(s)) }
+    var k: u32 = types.K_U64
+    if letter == 68 as u8 { k = types.K_U32 }
+    if letter == 66 as u8 { k = types.K_U8 }
+    let t: u32 = types.new_ty(table(s), k, 0, 0)
+    if letter == 80 as u8 { return types.new_ty(table(s), types.K_PTR, types.new_ty(table(s), types.K_U8, 0, 0), 0) }
+    if letter == 77 as u8 { return types.new_ty(table(s), types.K_PTR, types.new_ty(table(s), types.K_U8, 0, 0), 1) }
+    return t
+}
+
+fn simd_accepts(s: *mut Sema, letter: u8, got: u32) -> bool {
+    let k: u32 = types.ty_kind(table(s), got)
+    if letter == 86 as u8 { return types.is_v128(table(s), names(s), got) }
+    if letter == 80 as u8 || letter == 77 as u8 {
+        return k == types.K_PTR && types.ty_kind(table(s), types.ty_a(table(s), got)) == types.K_U8
+    }
+    if letter == 68 as u8 { return k == types.K_U32 }
+    if letter == 66 as u8 { return k == types.K_U8 }
+    return k == types.K_U64 || k == types.K_USIZE
+}
+
+// The extra last argument is encoded into the instruction, so only a literal will do.
+fn simd_immediate(s: *mut Sema, name: u32, e: u32, max: i64) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = tree(s)
+        if ast.e_kind(b, e) != ast.E_INT {
+            var m0: [u8; 52] = "the last argument of '%n' has to be a literal number"
+            say(s, ast.expr_pos(b, e), elen(s, e), (&m0[0]) as u64, 52, (name) as u64, 0, 0, 0)
+            return false
+        }
+        let v: u64 = ast.e_number(b, e)
+        if v > max as u64 {
+            var m1: [u8; 56] = "'%n': the immediate value has to lie in 0..=%d, found %d"
+            say(s, ast.expr_pos(b, e), elen(s, e), (&m1[0]) as u64, 56, (name) as u64, max as u64, v, 0)
+            return false
+        }
+        // Part of the instruction, not a value: firnc0 leaves it untyped, which reads as i64.
+        remember(s, e, types.new_ty(table(s), types.K_I64, 0, 0))
+        return true
+    }
+}
+
+// A call of an intrinsic of simd.fi: arity, operand types, immediate; the result type.
+fn simd_call(s: *mut Sema, e: u32, sig: *simd.Sig) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = tree(s)
+        let off: u32 = ast.e_b(b, e)
+        let cnt: u32 = ast.e_c(b, e)
+        var want: u32 = sig.nparam
+        if sig.imm_max >= 0 { want += 1 }
+        if cnt != want {
+            var k: u32 = 0
+            while k < cnt {
+                infer(s, ast.child_at(b, off + k))
+                k += 1
+            }
+            var mq: [u8; 37] = "'%n' expects %d argument(s), found %d"
+            say(s, ast.expr_pos(b, e), elen(s, e), (&mq[0]) as u64, 37, (sig.name) as u64, (want) as u64, (cnt) as u64, 0)
+            return (*s).t_error
+        }
+        var k: u32 = 0
+        while k < sig.nparam {
+            let arg: u32 = ast.child_at(b, off + k)
+            let letter: u8 = sig.params[k as usize]
+            let wanted: u32 = simd_ty(s, letter)
+            let got: u32 = expr(s, arg, wanted)
+            if is_error(s, got) { return (*s).t_error }
+            if !simd_accepts(s, letter, got) {
+                var mt: [u8; 40] = "'%n' expects %t as argument %d, found %t"
+                say(s, ast.expr_pos(b, arg), elen(s, arg), (&mt[0]) as u64, 40, (sig.name) as u64, (wanted) as u64, (k + 1) as u64, (got) as u64)
+                return (*s).t_error
+            }
+            k += 1
+        }
+        if sig.imm_max >= 0 && !simd_immediate(s, sig.name, ast.child_at(b, off + sig.nparam), sig.imm_max) {
+            return (*s).t_error
+        }
+        if sig.ret == 45 as u8 { return types.new_ty(table(s), types.K_VOID, 0, 0) }
+        return simd_ty(s, sig.ret)
+    }
+}
+
 // Gives every subexpression a concrete type, without checking the contents.
 fn infer(s: *mut Sema, e: u32) {
     unsafe { expr(s, e, (*s).t_i64) }
@@ -4268,7 +4352,7 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
             }
             let only_equal: bool = op == 10 || op == 11
             // r364: tuples compare element by element
-            if only_equal && types.ty_kind(table(s), lt) == types.K_STRUCT
+            if only_equal && types.ty_kind(table(s), lt) == types.K_STRUCT && !types.is_v128(table(s), names(s), lt)
             && comparable(s, lt, op, ast.expr_pos(tree(s), e), NONE) {
                 return (*s).t_bool
             }
@@ -6262,6 +6346,13 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                     require_text_loop(s, ast.child_at(b, off))
                 }
                 return (*s).t_usize
+            }
+            // The vector and crypto intrinsics (simd.fi). A user function wins.
+            if fn_search(s, name) == NONE {
+                let isig: simd.Sig = simd.find(names(s), name)
+                if isig.shape != simd.SHAPE_NONE {
+                    return simd_call(s, e, &isig)
+                }
             }
             // `__atomic_add(p, delta)` (atomic.rs, ROUND 47): atomic
             // read-add-write, the result is the OLD value. Basis of the

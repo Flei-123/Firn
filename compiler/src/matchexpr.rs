@@ -43,7 +43,8 @@ fn single_statement_block(p: &mut Parser) -> Block {
     Block { stmts, span: Parser::join(start, last), end: last }
 }
 
-fn block_value(p: &mut Parser, mut body: Block) -> Expr {
+// The one rule for value blocks: a lone expression is the value itself.
+pub(crate) fn block_value(p: &mut Parser, mut body: Block) -> Expr {
     finish(p, &mut body);
     if body.stmts.len() == 1 && matches!(body.stmts[0], Stmt::Expr(_)) {
         if let Some(Stmt::Expr(e)) = body.stmts.pop() {

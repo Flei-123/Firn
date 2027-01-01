@@ -76,6 +76,14 @@ const PASSES: &[Late] = &[
         run: |f| usize::from(crate::wrapbr::run(f)),
         tidy: Tidy::DeadInsts,
     },
+    // Before the address passes, which then shape the four copies.
+    Late {
+        name: "unroll-runtime",
+        applies: native,
+        skips_secret: true,
+        run: |f| crate::unroll_runtime::run(f),
+        tidy: Tidy::BlocksAndInsts,
+    },
     Late {
         name: "scalephi",
         applies: native,

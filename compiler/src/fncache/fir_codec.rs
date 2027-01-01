@@ -43,6 +43,7 @@ wire_enum!(SimdKind {
     85 => Sha256Msg1, 86 => Sha256Msg2, 87 => Pclmul, 88 => Crc32U8, 89 => Crc32U64,
     90 => CpuFeatures, 91 => LoadWide, 92 => StoreWide, 93 => LowU64, 94 => Half,
     95 => MoveMaskF64, 96 => HasAvx2, 97 => ZeroUpper, 98 => Join,
+    99 => SadU8, 100 => MaddUbs, 101 => MaddWd, 102 => Ctz64,
 });
 
 wire_enum!(Op {

@@ -19,15 +19,19 @@
 
 use crate::abi::{self, ArgClass};
 use crate::ast::{Program, TypeExpr};
+use crate::diag::Diags;
 use crate::types::{Type, TypeCtx};
 use crate::fx::HashMap;
 
-pub fn render(p: &Program) -> String {
+pub fn render(p: &Program, dg: &mut Diags) -> String {
     // 1. Register the structs (order = declaration order).
     let mut tcx = TypeCtx::new();
     let mut idx: HashMap<String, usize> = HashMap::default();
     for s in &p.structs {
         let i = tcx.declare(&s.name);
+        let la = crate::layout_attrs::read(s, dg);
+        tcx.structs[i].packed = la.packed;
+        tcx.structs[i].min_align = la.min_align;
         idx.insert(s.name.clone(), i);
     }
     // 2. Resolve the fields. A struct may contain one declared LATER in the
@@ -85,7 +89,7 @@ pub fn render(p: &Program) -> String {
                 " (arg {} size {} class {})",
                 tyname(&t, &tcx),
                 tcx.size_of(&t),
-                class(abi::classify(&t, &tcx))
+                class_of(&t, &tcx)
             ));
         }
         let rt = match &f.ret {
@@ -96,13 +100,22 @@ pub fn render(p: &Program) -> String {
             " (ret {} size {} class {} sret {})",
             tyname(&rt, &tcx),
             tcx.size_of(&rt),
-            class(abi::classify(&rt, &tcx)),
+            class_of(&rt, &tcx),
             if abi::ret_needs_sret(&rt, &tcx) { 1 } else { 0 }
         ));
         o.push_str(")\n");
     }
     o.push_str(")\n");
     o
+}
+
+/// How a `v128` travels is internal to each compiler (firnc0: `xmm` registers, firnc1: by
+/// address) and their objects are never linked together: only size and alignment are compared.
+fn class_of(t: &Type, tcx: &TypeCtx) -> String {
+    match t {
+        Type::V128 => "own".to_string(),
+        _ => class(abi::classify(t, tcx)),
+    }
 }
 
 /// **ROUND 71** — the class is written per eightbyte. `int1`/`int2` keep
@@ -200,6 +213,7 @@ fn resolve(t: &TypeExpr, idx: &HashMap<String, usize>) -> Type {
             "char" => Type::Char,
             "f64" => Type::F64,
             "f32" => Type::F32,
+            "v128" => Type::V128,
             other => match idx.get(other) {
                 Some(i) => Type::Struct(*i),
                 None => Type::Error,

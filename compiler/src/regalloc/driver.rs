@@ -393,6 +393,7 @@ pub(super) fn unsupported_basic(f: &Func) -> Option<String> {
                         kind,
                         crate::simd::SimdKind::Crc32U8
                             | crate::simd::SimdKind::Crc32U64
+                            | crate::simd::SimdKind::Ctz64
                             | crate::simd::SimdKind::CpuFeatures
                             | crate::simd::SimdKind::HasAvx2
                             | crate::simd::SimdKind::ZeroUpper

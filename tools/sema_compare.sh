@@ -17,6 +17,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/testkit/parallel.sh
+. tools/testkit/reject.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -32,14 +33,9 @@ if [ ! -x "$DUMP" ] || [ -n "$(find bin lib/firnc1 -name '*.fi' -newer "$DUMP" -
     "$FIRNC" bin/semadump.fi -o "$DUMP" || exit 1
 fi
 
-# KNOWN DEVIATION: tests/590_f64.fi, the literal `1e308`. No type error
-# but the floating point rounding case from round 20 -- the value is already
-# wrong in the token.
-KNOWN="tests/590_f64.fi"
-
 same=0
 different=0
-known=0
+rejected=0
 noncore=0
 comptime=0
 skipped=0
@@ -68,6 +64,10 @@ compare_one() {
         echo "+comptime 1"
         return 0
     fi
+    if rejected_by_both "$rc" "$f"; then
+        echo "+rejected 1"
+        return 0
+    fi
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/semv_a.txt "$TMPD"/semv_b.txt; then
         echo "+same 1"
         # Every " :" is a typed expression.
@@ -76,23 +76,20 @@ compare_one() {
         return 0
     fi
     echo "+different 1"
-    if echo "$KNOWN" | tr ' ' '\n' | grep >/dev/null -cxF "$f"; then
-        echo "+known 1"
-    else
-        echo "!differing $f (rc=$rc)"
-    fi
+    echo "!differing $f (rc=$rc)"
     return 0
 }
 par_compare compare_one < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
 
 echo "SAME:          $same"
-echo "DIFFERENT:     $different   (known and named: $known)"
+echo "DIFFERENT:     $different"
+echo "BOTH REJECT:   $rejected"
 echo "EXPRESSIONS:   $exprs  (each with the same type as in firnc0)"
 echo "NOT CORE:      $noncore"
 echo "COMPTIME:      $comptime  (constant evaluation at compile time, not ported)"
 echo "SKIPPED:       $skipped  (firnc0 does not check the file on its own)"
 if [ -n "$first" ]; then
-    echo "first unexpected deviation: $first"
+    echo "first deviation: $first"
     printf "  all differing files:$differing\n"
     ff=${first%% *}
     diff <("$FIRNC" --emit=types "$ff" 2>/dev/null) <("$DUMP" "$ff" 2>/dev/null) | head -6

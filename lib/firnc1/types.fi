@@ -40,6 +40,7 @@ export { Types, types_new, types_free, types_resolve, types_resolve_structs, typ
     new_ty, resolve, ty_equal, compatible, is_int, is_ptr, is_reference,
     is_sign, bits_of, name_of, struct_index, base_ty,
     base_ty_name, st_field_ty,
+    v128_ty, is_v128, is_v128_struct,
     STR_INDEX, str_is_view, str_same_view, str_like, str_is_builtin, str_receiver_fits,
     types_struct_reserve, types_struct_define,
     types_struct_append, types_error_set, types_gc_set,
@@ -358,6 +359,33 @@ fn word_class(t: *mut Types, i: u32, which: u64) -> u32 {
     return c
 }
 
+// System V passes an aggregate with a misaligned scalar (`#[packed]`) in memory.
+// Two array elements are enough: the rest repeats their alignment.
+fn has_unaligned_field(t: *mut Types, i: u32, base: u64) -> bool {
+    let k: u32 = ty_kind(t, i)
+    if k == K_STRUCT {
+        let si: usize = ty_a(t, i) as usize
+        var n: u32 = 0
+        while n < st_flen(t, si) {
+            let f: u32 = st_foff(t, si) + n
+            if has_unaligned_field(t, sf_ty(t, f), base + sf_offset(t, f)) { return true }
+            n = n + 1
+        }
+        return false
+    }
+    if k == K_ARR {
+        let el: u32 = ty_a(t, i)
+        var n2: u64 = 0
+        while n2 < ty_n(t, i) && n2 < 2 {
+            if has_unaligned_field(t, el, base + n2 * size_of(t, el)) { return true }
+            n2 = n2 + 1
+        }
+        return false
+    }
+    let au: u64 = alignment_of(t, i)
+    return au > 1 && base % au != 0
+}
+
 // The number of integer words, or CLASS_MEM for the memory class.
 fn class_of(t: *mut Types, i: u32) -> u32 {
     let k: u32 = ty_kind(t, i)
@@ -369,7 +397,7 @@ fn class_of(t: *mut Types, i: u32) -> u32 {
         if g == 0 {
             return 0
         }
-        if g > MAX_REGISTER_AGGREGATE {
+        if g > MAX_REGISTER_AGGREGATE || has_unaligned_field(t, i, 0) {
             return CLASS_MEM
         }
         return ((g + 7) / 8) as u32
@@ -685,6 +713,10 @@ fn resolve(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner, te: u32) -
         if si >= 0 {
             return new_ty(t, K_STRUCT, si as u32, 0)
         }
+        var vw: [u8; 4] = "v128"
+        if intern.intern_equal(it, nr, (&vw[0]) as u64, 4) {
+            return v128_ty(t, it)
+        }
         if (*t).unk == 0 {
             (*t).unk_first = te
         }
@@ -759,6 +791,48 @@ fn tuple_ty(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner, el: *mut 
         vec_set[u64](&(*t).s_size, idx as usize, round_up(offset, max_a))
         vec_set[u64](&(*t).s_align, idx as usize, max_a)
         return new_ty(t, K_STRUCT, idx, 0)
+    }
+}
+
+// The built-in `v128`: sixteen opaque octets, handled like a struct of two words that no
+// source text can name (twin of `Type::V128`). Made on first use, so that programs without
+// it keep their struct numbering.
+fn v128_ty(t: *mut Types, it: *mut intern.Interner) -> u32 {
+    unsafe {
+        var word: [u8; 4] = "v128"
+        let nr: u32 = intern.intern_number(it, (&word[0]) as u64, 4) as u32
+        let known: i32 = struct_index(t, nr)
+        if known >= 0 {
+            return new_ty(t, K_STRUCT, known as u32, 0)
+        }
+        let idx: u32 = types_struct_append(t, nr)
+        let off: u32 = vec_len[u32](&(*t).f_name) as u32
+        let wide: u32 = new_ty(t, K_U64, 0, 0)
+        var lo: [u8; 3] = " lo"
+        var hi: [u8; 3] = " hi"
+        vec_push[u32](&(*t).f_name, intern.intern_number(it, (&lo[0]) as u64, 3) as u32)
+        vec_push[u32](&(*t).f_name, intern.intern_number(it, (&hi[0]) as u64, 3) as u32)
+        vec_push[u32](&(*t).f_ty, wide)
+        vec_push[u32](&(*t).f_ty, wide)
+        vec_push[u64](&(*t).f_offset, 0)
+        vec_push[u64](&(*t).f_offset, 8)
+        vec_set[u32](&(*t).s_foff, idx as usize, off)
+        vec_set[u32](&(*t).s_flen, idx as usize, 2)
+        vec_set[u64](&(*t).s_size, idx as usize, 16)
+        vec_set[u64](&(*t).s_align, idx as usize, 16)
+        return new_ty(t, K_STRUCT, idx, 0)
+    }
+}
+
+fn is_v128(t: *mut Types, it: *mut intern.Interner, ty: u32) -> bool {
+    return ty_kind(t, ty) == K_STRUCT && is_v128_struct(t, it, ty_a(t, ty) as usize)
+}
+
+fn is_v128_struct(t: *mut Types, it: *mut intern.Interner, index: usize) -> bool {
+    var word: [u8; 4] = "v128"
+    unsafe {
+        let nr: u32 = intern.intern_number(it, (&word[0]) as u64, 4) as u32
+        return struct_index(t, nr) == index as i32
     }
 }
 

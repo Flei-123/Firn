@@ -194,6 +194,21 @@ fn add_test_runner(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()
     Ok(())
 }
 
+/// The root file alone as the canonical dumps (`--emit=ast-canon`, `types`, `layout`) see it.
+/// Machine selection belongs to it because the parser of `firnc1` drops foreign functions itself.
+pub(crate) fn parse_root(src: &str, dg: &mut Diags) -> Option<Program> {
+    let toks = crate::lexer::lex(src, dg);
+    let mut prog = crate::parser::parse(&toks, dg);
+    if !dg.has_errors() {
+        crate::archsel::select(&mut prog, dg);
+    }
+    if dg.has_errors() {
+        None
+    } else {
+        Some(prog)
+    }
+}
+
 /// Everything between the parser and the type check: machine selection, generics, default
 /// arguments, lambda sugar, contracts.
 fn expand(prog: &mut Program, dg: &mut Diags) -> Step<()> {

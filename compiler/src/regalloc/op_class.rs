@@ -59,6 +59,9 @@ pub(crate) fn v128_ra_kind(k: crate::simd::SimdKind) -> bool {
             | K::CmpEq8
             | K::CmpEq16
             | K::MulHi16
+            | K::SadU8
+            | K::MaddUbs
+            | K::MaddWd
             | K::ShufF32
             | K::SqrtF32
             | K::RcpF32
@@ -150,6 +153,9 @@ pub(crate) fn two_address_simd(k: crate::simd::SimdKind) -> bool {
             | K::CmpEq8
             | K::CmpEq16
             | K::MulHi16
+            | K::SadU8
+            | K::MaddUbs
+            | K::MaddWd
             | K::ShufF32
             | K::Shl32
             | K::Shr32
