@@ -9,6 +9,14 @@ const alive = (bot, species) => bot.of(species).filter((e) => !e.gone)
 const hurtDragon = (bot, amount) =>
   bot.cmd(`execute in minecraft:the_end run damage @e[type=ender_dragon,limit=1] ${amount} minecraft:player_attack by ${bot.client.username}`, 1500)
 
+// The bar right after a hit of 50, before the crystals heal the dragon again.
+async function firstDrop(bot, bars) {
+  const mark = bars.log.length
+  await hurtDragon(bot, 50)
+  const lower = bars.log.slice(mark).filter((d) => d.action === 2).map((d) => d.health)
+  return lower.length ? round(Math.min(...lower)) : undefined
+}
+
 async function arrive(bot, bars) {
   await enterEnd(bot)
   await bot.until(() => bars.first() && alive(bot, 'ender_dragon').length, 600)
@@ -48,9 +56,7 @@ async function breakCrystal(bot, bars) {
 }
 
 async function wound(bot, bars) {
-  await hurtDragon(bot, 50)
-  const bar = bars.first()
-  return { progress: bar && round(bar.health) }
+  return { progress: await firstDrop(bot, bars) }
 }
 
 async function die(bot, bars, changes) {
@@ -76,6 +82,8 @@ async function setCrystal(bot, x, y, z) {
 
 async function respawn(bot, bars) {
   const floor = bot.state.floor
+  // the dragon's experience lies on the podium and would block the crystals
+  await bot.cmd('execute in minecraft:the_end run kill @e[type=experience_orb]', 800)
   await bot.hold('end_crystal')
   for (const [x, z] of [[3, 0], [-3, 0], [0, 3], [0, -3]]) {
     await bot.cmd(`execute in minecraft:the_end run tp ${bot.client.username} ${x * 1.6 + 0.5} ${floor + 2} ${z * 1.6 + 0.5}`, 500)
@@ -92,16 +100,15 @@ const STAGES = {
   async fight(bot, facts, bars, changes) {
     await bot.cmd('gamerule doMobSpawning false')
     await bot.cmd('gamerule mobGriefing false')
-    facts.arrive = await arrive(bot, bars)
-    facts.flight = await flies(bot)
-    facts.podium = await podium(bot, changes)
-    facts.crystal = await breakCrystal(bot, bars)
-    facts.wound = await wound(bot, bars)
-    facts.death = await die(bot, bars, changes)
-    facts.respawn = await respawn(bot, bars)
+    const steps = [['arrive', () => arrive(bot, bars)], ['flight', () => flies(bot)], ['podium', () => podium(bot, changes)],
+      ['crystal', () => breakCrystal(bot, bars)], ['wound', () => wound(bot, bars)], ['death', () => die(bot, bars, changes)],
+      ['respawn', () => respawn(bot, bars)]]
+    for (const [name, step] of steps) {
+      facts[name] = await step()
+      process.stderr.write(`${name} ${JSON.stringify(facts[name])}\n`)
+    }
     // leave a wounded dragon behind for the restart
-    await hurtDragon(bot, 50)
-    facts.respawn.wounded = round((bars.first() || {}).health)
+    facts.respawn.wounded = await firstDrop(bot, bars)
   },
   async restart(bot, facts, bars) {
     await enterEnd(bot)
