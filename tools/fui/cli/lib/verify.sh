@@ -28,6 +28,8 @@ verify_check_tools() {
     if verify_has "$targets" web; then
         command -v chromium >/dev/null || fui_die 4 "chromium not found (needed for --verify)"
         command -v python3 >/dev/null || fui_die 4 "python3 not found (needed for --verify)"
+        python3 -I -c 'import numpy, PIL, websocket' 2>/dev/null \
+            || fui_die 4 "python3 modules numpy, PIL and websocket are needed for --verify"
     fi
     ! verify_has "$targets" android || verify_android_check_tools
 }
@@ -45,9 +47,8 @@ verify_require_build() {
 
 verify_web() {
     verify_native_shots
-    web_serve_start "$OUT/web"
-    web_shot index.html "$OUT/verify/web.png" "$APP_W" "$APP_H" "$OUT/verify/chrome.log"
-    web_serve_stop
+    web_shot "$OUT/web" index.html "$OUT/verify/web.png" "$APP_W" "$APP_H" "$OUT/verify/chrome.log" \
+        || { cat "$OUT/verify/chrome.log" >&2; fui_die 3 "no web screenshot for $APP_PACKAGE"; }
     python3 -I "$FUI_ROOT/tools/wasm/screencmp.py" "$LIMIT" "$APP_PACKAGE" "$OUT/verify/web.png" \
         "$OUT/verify/native-light.png" "$OUT/verify/native-dark.png" || fui_die 3 "pixel gate failed for $APP_PACKAGE"
 }

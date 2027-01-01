@@ -67,7 +67,7 @@ class StaticServer:
 
 
 class Browser:
-    def __init__(self, window=(1000, 800), gl=False, download_dir=None):
+    def __init__(self, window=(1000, 800), gl=False, download_dir=None, extra_args=()):
         self.next_id = 0
         self.events = []
         self.errors = []
@@ -76,7 +76,7 @@ class Browser:
         self.port = port = free_port()
         self.proc = subprocess.Popen(
             ["chromium", "--headless=new", "--no-sandbox", "--hide-scrollbars",
-             "--force-color-profile=srgb", *(SOFTWARE_GL if gl else SOFTWARE_2D),
+             "--force-color-profile=srgb", *(SOFTWARE_GL if gl else SOFTWARE_2D), *extra_args,
              "--remote-debugging-port=%d" % port, "--window-size=%d,%d" % window, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.ws = self._connect(port)
@@ -191,11 +191,11 @@ class Browser:
         self.call("Page.navigate", url=url)
 
     def open(self, url, timeout=30.0):
-        """Navigate and wait for the first picture; False (and the page's error) when none comes."""
+        """Navigate and wait for the first complete picture; False (and the page's error) when none comes."""
         self.navigate(url)
         t0 = time.time()
         while time.time() - t0 < timeout:
-            if self.frames() >= 1:
+            if self.ready():
                 return True
             err = self.page_error()
             if err:
@@ -203,6 +203,9 @@ class Browser:
                 return False
             time.sleep(0.05)
         return False
+
+    def ready(self):
+        return self.js("document.body && document.body.dataset.ready") == "yes"
 
     def page_error(self):
         return self.js("document.body && document.body.dataset.error")
