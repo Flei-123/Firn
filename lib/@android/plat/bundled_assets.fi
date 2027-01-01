@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/@android/plat/bundled_assets.fi -- copies the APK assets <set>/ into a directory, because loaders such as
+// audio.bank read real files. <set>/files.txt is `sha256sum` output: one line per file, and a changed line means a
+// changed package, so the copy runs once per app version.
+import std.rt
+import std.fs
+import android.activity
+
+export { unpack }
+
+const LIST_NAME: str = "files.txt"
+// 64 hex digits and two blanks in front of each name
+const NAME_COLUMN: usize = 66
+const NEWLINE: u8 = 10 as u8
+
+fn push_str(b: *mut rt.Buf, s: str) { unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) } }
+
+fn view(b: *mut rt.Buf) -> str { unsafe { return str { p: rt.buf_data(b), n: rt.buf_len(b) } } }
+
+// "<dir>/<name>" with the closing NUL rt.write_file needs.
+fn join_path(dir: *mut rt.Buf, name: str, out: *mut rt.Buf) {
+    unsafe {
+        rt.buf_push_bytes(out, rt.buf_ptr(dir), rt.buf_len(dir))
+        push_str(out, "/")
+        push_str(out, name)
+        rt.buf_push(out, 0 as u8)
+    }
+}
+
+fn copy_file(set: str, name: str, dest: *mut rt.Buf) -> bool {
+    unsafe {
+        var asset: rt.Buf = rt.buf_new()
+        push_str(&asset, set)
+        push_str(&asset, "/")
+        push_str(&asset, name)
+        var data: rt.Buf = rt.buf_new()
+        var path: rt.Buf = rt.buf_new()
+        join_path(dest, name, &path)
+        let ok: bool = activity.activity_asset_read(view(&asset), &data)
+            && rt.write_file(rt.buf_ptr(&path), rt.buf_ptr(&data), rt.buf_len(&data))
+        rt.buf_free(&asset)
+        rt.buf_free(&data)
+        rt.buf_free(&path)
+        return ok
+    }
+}
+
+fn copy_listed(set: str, list: *mut rt.Buf, dest: *mut rt.Buf) -> bool {
+    unsafe {
+        var at: usize = 0
+        while at < rt.buf_len(list) {
+            var end: usize = at
+            while end < rt.buf_len(list) && rt.buf_at(list, end) != NEWLINE { end += 1 }
+            if end > at + NAME_COLUMN {
+                let name: str = str { p: ((rt.buf_ptr(list) as usize) + at + NAME_COLUMN) as *u8, n: end - at - NAME_COLUMN }
+                if !copy_file(set, name, dest) { return false }
+            }
+            at = end + 1
+        }
+        return true
+    }
+}
+
+fn up_to_date(list: *mut rt.Buf, marker: *mut rt.Buf) -> bool {
+    unsafe {
+        var old: rt.Buf = rt.buf_new()
+        var same: bool = rt.read_file(rt.buf_ptr(marker), &old) && rt.buf_len(&old) == rt.buf_len(list)
+        var i: usize = 0
+        while same && i < rt.buf_len(list) {
+            same = rt.buf_at(&old, i) == rt.buf_at(list, i)
+            i += 1
+        }
+        rt.buf_free(&old)
+        return same
+    }
+}
+
+// False: the APK carries no such set, or the copy failed.
+fn unpack(set: str, dest: *mut rt.Buf) -> bool {
+    unsafe {
+        var asset: rt.Buf = rt.buf_new()
+        push_str(&asset, set)
+        push_str(&asset, "/")
+        push_str(&asset, LIST_NAME)
+        var list: rt.Buf = rt.buf_new()
+        var ok: bool = activity.activity_asset_read(view(&asset), &list)
+        var marker: rt.Buf = rt.buf_new()
+        join_path(dest, LIST_NAME, &marker)
+        if ok && !up_to_date(&list, &marker) {
+            let made: bool = fs.mkdir_all(view(dest)) catch false
+            // the list is written last: an interrupted copy is repeated at the next start
+            ok = made && copy_listed(set, &list, dest)
+                && rt.write_file(rt.buf_ptr(&marker), rt.buf_ptr(&list), rt.buf_len(&list))
+        }
+        rt.buf_free(&asset)
+        rt.buf_free(&list)
+        rt.buf_free(&marker)
+        return ok
+    }
+}
