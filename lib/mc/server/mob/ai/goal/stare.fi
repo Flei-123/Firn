@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/stare.fi -- taking offence at being looked at (vanilla 1.20.1 EnderMan.isLookingAtMe,
+// EndermanLookForPlayerGoal and EndermanFreezeWhenLookedAt).
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.inv.sv_inv
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.ai.teleport
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+import mc.server.world.ray
+
+export { stare_goal, freeze_goal, is_stared_at }
+
+// The closer to the middle of the view, the smaller this slack per block of distance.
+const AIM_SLACK: f64 = 0.025
+const AGGRO_TICKS: i32 = 5
+const NEAR_SQ: f64 = 16.0
+const FAR_SQ: f64 = 256.0
+const CHASE_AFTER: i32 = 30
+const FREEZE_SQ: f64 = 256.0
+
+fn looks_at(srv: *mut sv_state.Server, p: *mut ent_table.Entity, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let s: *mut sv_state.Session = sense.player_session(srv, p)
+        if s as u64 == 0 as u64 || !sense.is_prey(srv, p) { return false }
+        if mob_items.item_name(srv, sv_inv.slot_item(s, sv_inv.ARMOR_FIRST)) == "carved_pumpkin" { return false }
+        let view: [f64; 3] = ray.ray_look((*s).yaw, (*s).pitch)
+        let dx: f64 = (*e).x - (*p).x
+        let dy: f64 = sense.eye_of(srv, e) - sense.eye_of(srv, p)
+        let dz: f64 = (*e).z - (*p).z
+        let d: f64 = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d < 0.0001 { return false }
+        let dot: f64 = (view[0] * dx + view[1] * dy + view[2] * dz) / d
+        return dot > 1.0 - AIM_SLACK / d && sense.sees(srv, p, e)
+    }
+}
+
+fn starer(srv: *mut sv_state.Server, e: *mut ent_table.Entity, range: f64) -> *mut ent_table.Entity {
+    unsafe {
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            i = i + 1
+            if !sv_state.session_in(srv, s) { continue }
+            let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*s).eid)
+            if p as u64 == 0 as u64 { continue }
+            let dx: f64 = (*p).x - (*e).x
+            let dz: f64 = (*p).z - (*e).z
+            if dx * dx + dz * dz <= range * range && looks_at(srv, p, e) { return p }
+        }
+        return 0 as *mut ent_table.Entity
+    }
+}
+
+// Vanilla DATA_STARED_AT: set while a player it is angry with, or about to be, looks at it.
+fn is_stared_at(e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let a: *mut st.Ai = st.ai_of(e)
+        for i in 0..(*a).ntargets {
+            let g: *mut st.Goal = &(*a).targets[i]
+            if (*g).running && (*g).tick as u64 == watch as u64 { return true }
+        }
+        return false
+    }
+}
+
+fn dist_sq(a: *mut ent_table.Entity, b: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        let dx: f64 = (*a).x - (*b).x
+        let dy: f64 = (*a).y - (*b).y
+        let dz: f64 = (*a).z - (*b).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+fn can_stare(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let p: *mut ent_table.Entity = starer(srv, e, (*mob_rec.mob_of(e)).attrs.follow_range)
+        if p as u64 == 0 as u64 { return false }
+        (*g).eid = (*p).eid
+        return true
+    }
+}
+
+fn start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = AGGRO_TICKS
+        // Ticks spent too far away.
+        (*g).range = 0.0
+        (*e).meta_dirty = true
+    }
+}
+
+fn keeps(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*g).eid)
+        if p as u64 == 0 as u64 || !sense.is_prey(srv, p) { return false }
+        if (*mob_rec.mob_of(e)).target_eid != (*g).eid { return looks_at(srv, p, e) }
+        let range: f64 = (*mob_rec.mob_of(e)).attrs.follow_range
+        return dist_sq(e, p) <= range * range
+    }
+}
+
+fn close_in(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, p: *mut ent_table.Entity) {
+    unsafe {
+        let d: f64 = dist_sq(e, p)
+        if looks_at(srv, p, e) {
+            if d < NEAR_SQ { teleport.teleport_random(srv, e) }
+            (*g).range = 0.0
+        } else if d > FAR_SQ {
+            (*g).range = (*g).range + 1.0
+            if (*g).range >= CHASE_AFTER as f64 && teleport.teleport_towards(srv, e, p) { (*g).range = 0.0 }
+        }
+    }
+}
+
+fn watch(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*g).eid)
+        if p as u64 == 0 as u64 { return }
+        if (*g).timer > 0 {
+            (*g).timer = (*g).timer - 1
+            if (*g).timer == 0 {
+                (*mob_rec.mob_of(e)).target_eid = (*g).eid
+                (*e).meta_dirty = true
+            }
+            return
+        }
+        close_in(srv, e, g, p)
+    }
+}
+
+fn forget(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*mob_rec.mob_of(e)).target_eid = 0
+        (*e).meta_dirty = true
+    }
+}
+
+fn stare_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_TARGET, can_stare)
+    g.can_continue = keeps
+    g.start = start
+    g.tick = watch
+    g.stop = forget
+    g.every_tick = true
+    return g
+}
+
+// The angry one stands still and returns the look while its victim is close and watching.
+fn held(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid)
+        if p as u64 == 0 as u64 || (*p).kind != ent_table.KIND_PLAYER || dist_sq(e, p) > FREEZE_SQ || !looks_at(srv, p, e) { return false }
+        (*g).eid = (*p).eid
+        return true
+    }
+}
+
+fn halt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { nav.nav_stop(st.ai_of(e)) }
+
+fn glare(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*g).eid)
+        if p as u64 != 0 as u64 { controls.look_at(st.ai_of(e), (*p).x, sense.eye_of(srv, p), (*p).z) }
+    }
+}
+
+fn freeze_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_JUMP, held)
+    g.start = halt
+    g.tick = glare
+    return g
+}

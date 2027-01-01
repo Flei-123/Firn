@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/carry.fi -- taking blocks away and setting them down elsewhere (vanilla 1.20.1 EndermanTakeBlockGoal and
+// EndermanLeaveBlockGoal). The carried block state is the mob's `variant`.
+
+import std.math
+import mc.mc_registry
+import mc.server.block.bk_query
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.sv_block_sync
+import mc.server.sv_blocks
+import mc.server.sv_state
+import mc.server.vitals.gamerules
+
+export { take_goal, place_goal }
+
+// Vanilla rolls these per tick; goals are only asked every other tick.
+const TAKE_ONE_IN: i32 = 10
+const PLACE_ONE_IN: i32 = 1000
+
+// Block tag enderman_holdable of 1.20.1.
+const HOLDABLE: str = "dandelion torchflower poppy blue_orchid allium azure_bluet red_tulip orange_tulip white_tulip pink_tulip oxeye_daisy cornflower lily_of_the_valley wither_rose dirt grass_block coarse_dirt podzol rooted_dirt moss_block mud muddy_mangrove_roots mycelium sand red_sand gravel brown_mushroom red_mushroom tnt cactus clay pumpkin carved_pumpkin melon crimson_fungus crimson_nylium crimson_roots warped_fungus warped_nylium warped_roots"
+
+fn holdable(srv: *mut sv_state.Server, state: i32) -> bool {
+    return mob_items.listed(HOLDABLE, bk_name(srv, state))
+}
+
+fn bk_name(srv: *mut sv_state.Server, state: i32) -> str {
+    unsafe {
+        var n: usize = 0
+        let block: i32 = mc_registry.reg_block_of_state(&(*srv).rs.reg, state)
+        let p: u64 = mc_registry.reg_block_name(&(*srv).rs.reg, block, &n)
+        return str { p: p as *u8, n: n }
+    }
+}
+
+fn griefing(srv: *mut sv_state.Server) -> bool {
+    unsafe { return gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING) }
+}
+
+fn cell(srv: *mut sv_state.Server, e: *mut ent_table.Entity, reach: i32, rise: i32) -> [i32; 3] {
+    unsafe {
+        return [math.floor((*e).x - reach as f64 + sense.unit(srv) * (2 * reach) as f64) as i32,
+            math.floor((*e).y + sense.unit(srv) * rise as f64) as i32,
+            math.floor((*e).z - reach as f64 + sense.unit(srv) * (2 * reach) as f64) as i32]
+    }
+}
+
+fn can_take(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return (*mob_rec.mob_of(e)).variant == 0 && griefing(srv) && sense.chance(srv, TAKE_ONE_IN) }
+}
+
+fn take(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let at: [i32; 3] = cell(srv, e, 2, 3)
+    let state: i32 = sv_blocks.block_get(srv, at[0], at[1], at[2])
+    if state <= 0 || !holdable(srv, state) { return }
+    sv_block_sync.sync_apply(srv, at[0], at[1], at[2], 0)
+    unsafe {
+        (*mob_rec.mob_of(e)).variant = state
+        (*mob_rec.mob_of(e)).persistent = true
+        (*e).meta_dirty = true
+    }
+}
+
+fn can_place(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return (*mob_rec.mob_of(e)).variant != 0 && griefing(srv) && sense.chance(srv, PLACE_ONE_IN) }
+}
+
+fn place(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let at: [i32; 3] = cell(srv, e, 1, 2)
+    unsafe {
+        if sv_blocks.block_get(srv, at[0], at[1], at[2]) != 0 { return }
+        let floor: i32 = sv_blocks.block_get(srv, at[0], at[1] - 1, at[2])
+        if floor <= 0 || !bk_query.full_cube(&(*srv).rs, floor) || bk_query.is_named(&(*srv).rs, floor, "bedrock") { return }
+        sv_block_sync.sync_apply(srv, at[0], at[1], at[2], (*mob_rec.mob_of(e)).variant)
+        (*mob_rec.mob_of(e)).variant = 0
+        (*e).meta_dirty = true
+    }
+}
+
+// The goals act once: they never keep running.
+fn done(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return false }
+
+fn once(can_use: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) -> bool,
+    act: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal)) -> st.Goal {
+    var g: st.Goal = st.goal_new(0 as u32, can_use)
+    g.can_continue = done
+    g.start = act
+    return g
+}
+
+fn take_goal() -> st.Goal { return once(can_take, take) }
+
+fn place_goal() -> st.Goal { return once(can_place, place) }
