@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/assetfetch/meta.fi -- the two Mojang metadata documents: the version manifest and one version's JSON.
+
+import std.rt
+import std.json
+import std.str
+
+export { RemoteFile, remote_new, remote_free, VersionFiles, files_new, files_free, manifest_find, version_parse }
+
+// A file Mojang publishes: where it is and what it must hash to. size 0 = not announced.
+struct RemoteFile {
+    url: rt.Buf,
+    sha1: rt.Buf,
+    size: u64,
+}
+
+struct VersionFiles {
+    client: RemoteFile,
+    index: RemoteFile,
+    index_id: rt.Buf,
+}
+
+const SHA1_HEX_LEN: usize = 40
+
+fn remote_new() -> RemoteFile {
+    return RemoteFile { url: rt.buf_new(), sha1: rt.buf_new(), size: 0 as u64 }
+}
+
+fn remote_free(f: *mut RemoteFile) {
+    unsafe {
+        rt.buf_free(&(*f).url)
+        rt.buf_free(&(*f).sha1)
+    }
+}
+
+fn files_new() -> VersionFiles {
+    return VersionFiles { client: remote_new(), index: remote_new(), index_id: rt.buf_new() }
+}
+
+fn files_free(v: *mut VersionFiles) {
+    unsafe {
+        remote_free(&(*v).client)
+        remote_free(&(*v).index)
+        rt.buf_free(&(*v).index_id)
+    }
+}
+
+fn member(d: *mut json.Json, obj: u32, key: str) -> u32 {
+    if obj == json.JSON_NONE || json.json_kind(d, obj) != json.JSON_OBJECT { return json.JSON_NONE }
+    return json.json_get(d, obj, key.p as u64, key.n)
+}
+
+fn copy_string(d: *mut json.Json, obj: u32, key: str, out: *mut rt.Buf) -> bool {
+    let v: u32 = member(d, obj, key)
+    if v == json.JSON_NONE || json.json_kind(d, v) != json.JSON_STRING { return false }
+    let s: str.Span = json.json_string(d, v)
+    unsafe {
+        rt.buf_clear(out)
+        rt.buf_push_bytes(out, s.p as u64, s.n)
+    }
+    return s.n > 0
+}
+
+// url + sha1 are mandatory: a file without a digest is never accepted.
+fn read_remote(d: *mut json.Json, obj: u32, f: *mut RemoteFile) -> bool {
+    unsafe {
+        if !copy_string(d, obj, "url", &(*f).url) { return false }
+        if !copy_string(d, obj, "sha1", &(*f).sha1) || rt.buf_len(&(*f).sha1) != SHA1_HEX_LEN { return false }
+        let n: u32 = member(d, obj, "size")
+        if n != json.JSON_NONE && json.json_kind(d, n) == json.JSON_NUMBER { (*f).size = json.json_int(d, n) as u64 }
+        return true
+    }
+}
+
+fn span_is(s: str.Span, want: str) -> bool {
+    return s.n == want.n && rt.mem_eq(s.p as u64, want.p as u64, want.n)
+}
+
+fn find_in_list(d: *mut json.Json, version: str, f: *mut RemoteFile) -> bool {
+    let list: u32 = member(d, json.json_root(d), "versions")
+    if list == json.JSON_NONE || json.json_kind(d, list) != json.JSON_ARRAY { return false }
+    var e: u32 = json.json_child(d, list)
+    while e != json.JSON_NONE {
+        let id: u32 = member(d, e, "id")
+        if id != json.JSON_NONE && json.json_kind(d, id) == json.JSON_STRING && span_is(json.json_string(d, id), version) {
+            return read_remote(d, e, f)
+        }
+        e = json.json_next(d, e)
+    }
+    return false
+}
+
+// version_manifest_v2.json -> url + sha1 of the JSON of `version`.
+fn manifest_find(p: u64, n: usize, version: str, f: *mut RemoteFile) -> bool {
+    var d: json.Json = json.json_new()
+    let ok: bool = json.json_parse(&d, p, n) catch false
+    var found: bool = false
+    if ok { found = find_in_list(&d, version, f) }
+    json.json_free(&d)
+    return found
+}
+
+fn read_version(d: *mut json.Json, out: *mut VersionFiles) -> bool {
+    let root: u32 = json.json_root(d)
+    let idx: u32 = member(d, root, "assetIndex")
+    unsafe {
+        if !read_remote(d, member(d, member(d, root, "downloads"), "client"), &(*out).client) { return false }
+        if !read_remote(d, idx, &(*out).index) { return false }
+        return copy_string(d, idx, "id", &(*out).index_id) && plain_name(&(*out).index_id)
+    }
+}
+
+// The id becomes a file name below the asset folder: nothing that could leave it.
+fn plain_name(b: *mut rt.Buf) -> bool {
+    var i: usize = 0
+    unsafe {
+        if rt.buf_len(b) == 0 || rt.buf_at(b, 0) == 46 as u8 { return false }
+        while i < rt.buf_len(b) {
+            let c: u8 = rt.buf_at(b, i)
+            if c == 47 as u8 || c == 92 as u8 || c < 33 as u8 { return false }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+fn version_parse(p: u64, n: usize, out: *mut VersionFiles) -> bool {
+    var d: json.Json = json.json_new()
+    let ok: bool = json.json_parse(&d, p, n) catch false
+    var good: bool = false
+    if ok { good = read_version(&d, out) }
+    json.json_free(&d)
+    return good
+}

@@ -268,6 +268,12 @@ MAN=$BUILD/AndroidManifest.xml
     package="$PKG" android:versionCode="$VCODE" android:versionName="$VNAME">
     <uses-sdk android:minSdkVersion="$API" android:targetSdkVersion="34" />
 EOF
+    # lib/@android/net/dnsconf.fi reads the phone's name servers through ConnectivityManager: without this
+    # permission every app that has INTERNET silently resolves through public servers, which many networks block.
+    case " ${PERMS[*]-} " in
+        *" android.permission.ACCESS_NETWORK_STATE "*) ;;
+        *" android.permission.INTERNET "*) PERMS+=(android.permission.ACCESS_NETWORK_STATE) ;;
+    esac
     for p in ${PERMS[@]+"${PERMS[@]}"}; do
         echo "    <uses-permission android:name=\"$p\" />"
     done

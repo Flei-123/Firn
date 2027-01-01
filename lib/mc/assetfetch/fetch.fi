@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/assetfetch/fetch.fi -- downloads the client jar and the sounds of one version from Mojang into the launcher layout
+// (<root>/versions/<v>/<v>.jar|.json, <root>/assets/indexes|objects), so that mc_vanilla / mc_vanilla_snd find them unchanged.
+// Every file is checked against its sha1; what is already there and matches is not fetched again.
+
+import std.rt
+import std.fs
+import std.env
+import std.str
+import std.hashfile
+import std.io
+import net.download
+import mc.mc_assetindex
+import mc.mc_vanilla_snd
+import mc.assetfetch.meta
+
+export { Fetch, fetch_new, fetch_free, fetch_run, fetch_complete, fetch_root, Progress, FETCH_OK, FETCH_FAILED, FETCH_CANCELLED }
+
+const FETCH_OK: i32 = 0
+const FETCH_FAILED: i32 = 1
+const FETCH_CANCELLED: i32 = 2
+
+const MANIFEST_URL: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+const OBJECTS_URL: str = "https://resources.download.minecraft.net"
+const DONE_MARKER: str = "fetch.done"
+
+// Called on the downloading thread; returns false to stop.
+struct Progress {
+    call: fn(u64, u64, u64) -> bool, // user data, bytes done, bytes total
+    ud: u64,
+}
+
+struct Fetch {
+    root: rt.Buf,
+    version: str,
+    progress: Progress,
+    dl: download.Dl,
+    cancelled: bool,
+    earlier_bytes: u64, // of the batches before the running one
+}
+
+fn fetch_new(root: str, version: str, progress: Progress) -> Fetch {
+    var f: Fetch = Fetch { root: rt.buf_new(), version: version, progress: progress, dl: download.dl_new(1), cancelled: false, earlier_bytes: 0 as u64 }
+    unsafe { rt.buf_push_bytes(&f.root, root.p as u64, root.n) }
+    return f
+}
+
+fn fetch_free(f: *mut Fetch) {
+    unsafe {
+        rt.buf_free(&(*f).root)
+        download.dl_free(&(*f).dl)
+    }
+}
+
+// <HOME>/.minecraft, one of the places mc_vanilla searches.
+fn fetch_root(out: *mut rt.Buf) -> bool {
+    let home: str = env.get("HOME")
+    if home.n == 0 { return false }
+    join(out, home, ".minecraft", "")
+    return true
+}
+
+fn join(out: *mut rt.Buf, a: str, b: str, c: str) {
+    unsafe {
+        rt.buf_clear(out)
+        rt.buf_push_bytes(out, a.p as u64, a.n)
+        if b.n > 0 {
+            rt.buf_push(out, 47 as u8)
+            rt.buf_push_bytes(out, b.p as u64, b.n)
+        }
+        if c.n > 0 {
+            rt.buf_push(out, 47 as u8)
+            rt.buf_push_bytes(out, c.p as u64, c.n)
+        }
+    }
+}
+
+// <root>/versions/<version>/<name or "<version><ext>">
+fn version_path(root: str, version: str, name: str, ext: str, out: *mut rt.Buf) {
+    join(out, root, "versions", version)
+    unsafe {
+        rt.buf_push(out, 47 as u8)
+        let stem: str = if_named(name, version)
+        rt.buf_push_bytes(out, stem.p as u64, stem.n)
+        rt.buf_push_bytes(out, ext.p as u64, ext.n)
+    }
+}
+
+fn if_named(name: str, version: str) -> str {
+    if name.n > 0 { return name }
+    return version
+}
+
+// True once a whole fetch has finished below `root`.
+fn fetch_complete(root: str, version: str) -> bool {
+    var p: rt.Buf = rt.buf_new()
+    version_path(root, version, DONE_MARKER, "", &p)
+    let there: bool = fs.is_file(rt.buf_str(&p))
+    rt.buf_free(&p)
+    return there
+}
+
+fn setting(name: str, fallback: str) -> str {
+    let v: str = env.get(name)
+    if v.n > 0 { return v }
+    return fallback
+}
+
+fn on_event(ud: u64, ev: u32, idx: u64, a: u64, b: u64) {
+    unsafe {
+        let f: *mut Fetch = ud as *mut Fetch
+        if (*f).cancelled { return }
+        let base: u64 = (*f).earlier_bytes
+        let go: bool = (*f).progress.call((*f).progress.ud, base + download.dl_bytes_done(&(*f).dl), base + download.dl_bytes_total(&(*f).dl))
+        if !go {
+            (*f).cancelled = true
+            download.dl_cancel(&(*f).dl)
+        }
+    }
+}
+
+// A manager runs once: every step gets a fresh one.
+fn next_batch(f: *mut Fetch) {
+    unsafe {
+        (*f).earlier_bytes = (*f).earlier_bytes + download.dl_bytes_done(&(*f).dl)
+        download.dl_free(&(*f).dl)
+        (*f).dl = download.dl_new(1)
+        download.dl_set_progress(&(*f).dl, on_event, f as u64)
+    }
+}
+
+fn run_batch(f: *mut Fetch) -> i32 {
+    unsafe {
+        let failed: i64 = download.dl_run_inline(&(*f).dl)
+        if (*f).cancelled { return FETCH_CANCELLED }
+        if failed != 0 {
+            report_failure(f)
+            return FETCH_FAILED
+        }
+        return FETCH_OK
+    }
+}
+
+// The first failed file with the reason: the screen only says that it failed.
+fn report_failure(f: *mut Fetch) {
+    unsafe {
+        var i: usize = 0
+        while i < download.dl_count(&(*f).dl) {
+            if download.dl_item_state(&(*f).dl, i) == download.DL_FAILED {
+                let url: str = download.dl_item_url(&(*f).dl, i, 0)
+                let why: u32 = download.dl_item_error(&(*f).dl, i)
+                let http: u32 = download.dl_item_http(&(*f).dl, i)
+                let net: u32 = download.dl_item_net_error(&(*f).dl, i)
+                io.fmt_eprint_line(f"mcplay: download failed (error {why}, http {http}, net {net}): {url}")
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn add(f: *mut Fetch, url: str, dest: str, sha1: str, size: u64) -> bool {
+    var algo: u32 = hashfile.HASH_SHA1
+    if sha1.n == 0 { algo = hashfile.HASH_NONE }
+    unsafe { return download.dl_add(&(*f).dl, url, dest, algo, sha1, size) >= 0 as i64 }
+}
+
+fn add_remote(f: *mut Fetch, r: *mut meta.RemoteFile, dest: str) -> bool {
+    unsafe { return add(f, rt.buf_str(&(*r).url), dest, rt.buf_str(&(*r).sha1), (*r).size) }
+}
+
+fn read_into(path: str, out: *mut rt.Buf) -> bool {
+    let got: usize = fs.read_file(path, out) catch |e| (0)
+    return got > 0
+}
+
+// Steps 1 and 2: manifest, then the version JSON it names.
+fn fetch_metadata(f: *mut Fetch, out: *mut meta.VersionFiles) -> i32 {
+    var path: rt.Buf = rt.buf_new()
+    var body: rt.Buf = rt.buf_new()
+    var remote: meta.RemoteFile = meta.remote_new()
+    var rc: i32 = FETCH_FAILED
+    unsafe {
+        let root: str = rt.buf_str(&(*f).root)
+        join(&path, root, "version_manifest_v2.json", "")
+        next_batch(f)
+        download.dl_set_flags(&(*f).dl, download.DL_FORCE) // the manifest changes and has no digest
+        if add(f, setting("MCPLAY_FETCH_MANIFEST", MANIFEST_URL), rt.buf_str(&path), "", 0 as u64) { rc = run_batch(f) }
+        if rc == FETCH_OK {
+            if !read_into(rt.buf_str(&path), &body) || !meta.manifest_find(rt.buf_ptr(&body), rt.buf_len(&body), (*f).version, &remote) { rc = FETCH_FAILED }
+        }
+        if rc == FETCH_OK {
+            version_path(root, (*f).version, "", ".json", &path)
+            next_batch(f)
+            rc = FETCH_FAILED
+            if add_remote(f, &remote, rt.buf_str(&path)) { rc = run_batch(f) }
+        }
+        if rc == FETCH_OK {
+            rt.buf_clear(&body)
+            if !read_into(rt.buf_str(&path), &body) || !meta.version_parse(rt.buf_ptr(&body), rt.buf_len(&body), out) { rc = FETCH_FAILED }
+        }
+    }
+    meta.remote_free(&remote)
+    rt.buf_free(&body)
+    rt.buf_free(&path)
+    return rc
+}
+
+fn index_path(f: *mut Fetch, v: *mut meta.VersionFiles, out: *mut rt.Buf) {
+    unsafe {
+        join(out, rt.buf_str(&(*f).root), "assets/indexes", rt.buf_str(&(*v).index_id))
+        let ext: str = ".json"
+        rt.buf_push_bytes(out, ext.p as u64, ext.n)
+    }
+}
+
+// Step 3: the jar and the asset index.
+fn fetch_jar_and_index(f: *mut Fetch, v: *mut meta.VersionFiles) -> i32 {
+    var jar: rt.Buf = rt.buf_new()
+    var index: rt.Buf = rt.buf_new()
+    var rc: i32 = FETCH_FAILED
+    unsafe {
+        version_path(rt.buf_str(&(*f).root), (*f).version, "", ".jar", &jar)
+        index_path(f, v, &index)
+        next_batch(f)
+        if add_remote(f, &(*v).client, rt.buf_str(&jar)) && add_remote(f, &(*v).index, rt.buf_str(&index)) { rc = run_batch(f) }
+    }
+    rt.buf_free(&index)
+    rt.buf_free(&jar)
+    return rc
+}
+
+fn add_object(f: *mut Fetch, ix: *mut mc_assetindex.AssetIndex, e: u32, assets: str) -> bool {
+    var dest: rt.Buf = rt.buf_new()
+    var url: rt.Buf = rt.buf_new()
+    let hash: str.Span = mc_assetindex.aidx_hash(ix, e)
+    var ok: bool = false
+    if mc_assetindex.aidx_object_path(assets, hash, &dest) {
+        let h: str = str { p: hash.p, n: hash.n }
+        let two: str = str { p: hash.p, n: 2 }
+        join(&url, setting("MCPLAY_FETCH_OBJECTS", OBJECTS_URL), two, h)
+        ok = add(f, rt.buf_str(&url), rt.buf_str(&dest), h, mc_assetindex.aidx_size(ix, e))
+    }
+    rt.buf_free(&url)
+    rt.buf_free(&dest)
+    return ok
+}
+
+// Step 4: the asset objects the client plays (the same set mc_vanilla_snd packs).
+fn fetch_sounds(f: *mut Fetch, v: *mut meta.VersionFiles) -> i32 {
+    var path: rt.Buf = rt.buf_new()
+    var assets: rt.Buf = rt.buf_new()
+    var raw: rt.Buf = rt.buf_new()
+    var ix: mc_assetindex.AssetIndex = mc_assetindex.aidx_new()
+    var rc: i32 = FETCH_FAILED
+    unsafe {
+        index_path(f, v, &path)
+        join(&assets, rt.buf_str(&(*f).root), "assets", "")
+        if read_into(rt.buf_str(&path), &raw) && mc_assetindex.aidx_parse(&ix, rt.buf_ptr(&raw), rt.buf_len(&raw)) {
+            next_batch(f)
+            var ok: bool = true
+            var e: u32 = mc_assetindex.aidx_first(&ix)
+            var i: usize = 0
+            while i < mc_assetindex.aidx_count(&ix) && ok {
+                let name: str.Span = mc_assetindex.aidx_name(&ix, e)
+                if mc_vanilla_snd.vsnd_keep(name.p as u64, name.n) { ok = add_object(f, &ix, e, rt.buf_str(&assets)) }
+                e = mc_assetindex.aidx_next(&ix, e)
+                i = i + 1
+            }
+            if ok { rc = run_batch(f) }
+        }
+    }
+    mc_assetindex.aidx_free(&ix)
+    rt.buf_free(&raw)
+    rt.buf_free(&assets)
+    rt.buf_free(&path)
+    return rc
+}
+
+fn write_marker(f: *mut Fetch) -> bool {
+    var p: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    unsafe {
+        version_path(rt.buf_str(&(*f).root), (*f).version, DONE_MARKER, "", &p)
+        let text: str = "ok\n"
+        let n: usize = fs.write_file(rt.buf_str(&p), text.p as u64, text.n) catch |e| (0)
+        ok = n == text.n
+    }
+    rt.buf_free(&p)
+    return ok
+}
+
+// Blocks until everything is there, a step failed or the progress hook said stop. Repeating it resumes.
+fn fetch_run(f: *mut Fetch) -> i32 {
+    var files: meta.VersionFiles = meta.files_new()
+    var rc: i32 = fetch_metadata(f, &files)
+    if rc == FETCH_OK { rc = fetch_jar_and_index(f, &files) }
+    if rc == FETCH_OK { rc = fetch_sounds(f, &files) }
+    if rc == FETCH_OK && !write_marker(f) { rc = FETCH_FAILED }
+    meta.files_free(&files)
+    return rc
+}

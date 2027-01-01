@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/assetfetch/screen.fi -- asks the user before anything is fetched from Mojang and shows the progress.
+// Drawn with the built-in HUD font: it must work before any Minecraft file is on the device.
+
+import std.rt
+import std.env
+import input.raw
+import window.window
+import mc.mc_hud
+import mc.mc_raster
+import mc.mc_menu_surface
+import mc.mc_vanilla
+import mc.assetfetch.fetch
+
+export { fetch_needed, fetch_offer }
+
+const WIN_W: i32 = 640
+const WIN_H: i32 = 480
+const FRAME_MS: i64 = 16
+const DRAW_EVERY_MS: u64 = 100 as u64
+
+const ASK: i32 = 0
+const RUNNING: i32 = 1
+const FAILED: i32 = 2
+const DONE: i32 = 3
+
+const BG: u32 = 0xFF20160F
+const WHITE: u32 = 0xFFFFFFFF
+const GREY: u32 = 0xFFB0B0B0
+const RED: u32 = 0xFF5050FF
+const BUTTON: u32 = 0xFF606060
+const BAR: u32 = 0xFF30B040
+const SHADOW: u32 = 0xFF000000
+
+struct Screen {
+    win: window.Window,
+    rw: raw.Raw,
+    view: mc_menu_surface.Surface,
+    state: i32,
+    done: u64,
+    total: u64,
+    drawn_ms: u64,
+    accept: bool, // the button that starts or restarts the download
+    leave: bool, // "not now", "cancel", or the window closed
+}
+
+fn now_ms() -> u64 {
+    var ts: [i64; 2] = [0; 2]
+    unsafe { syscall(228, 1, (&ts[0]) as i64, 0, 0, 0, 0) }
+    return (ts[0] * 1000 + ts[1] / 1000000) as u64
+}
+
+// True when no jar is there for `protocol`, or an earlier download below our own root did not finish.
+fn fetch_needed(protocol: i32) -> bool {
+    var jar: rt.Buf = rt.buf_new()
+    var root: rt.Buf = rt.buf_new()
+    let found: i32 = mc_vanilla.vanilla_resolve(protocol, &jar)
+    var needed: bool = found == mc_vanilla.VANILLA_NO_JAR
+    if found == mc_vanilla.VANILLA_OK && fetch.fetch_root(&root) && starts_with(&jar, &root) {
+        needed = !fetch.fetch_complete(rt.buf_str(&root), mc_vanilla.vanilla_version_name(protocol))
+    }
+    rt.buf_free(&root)
+    rt.buf_free(&jar)
+    return needed
+}
+
+fn starts_with(s: *mut rt.Buf, prefix: *mut rt.Buf) -> bool {
+    unsafe { return rt.buf_len(s) >= rt.buf_len(prefix) && rt.mem_eq(rt.buf_ptr(s), rt.buf_ptr(prefix), rt.buf_len(prefix)) }
+}
+
+fn centered(r: *mut mc_raster.Raster, s: i32, y: i32, color: u32, text: str) {
+    unsafe { mc_hud.hud_text(r, (*r).w / 2 - mc_hud.hud_text_width(text.n, s) / 2, y, s, color, SHADOW, text) }
+}
+
+// A centred button; true when this frame's click was inside it.
+fn button(sc: *mut Screen, s: i32, y: i32, label: str, clicked: bool) -> bool {
+    unsafe {
+        let r: *mut mc_raster.Raster = &(*sc).view.r
+        let w: i32 = 200 * s
+        let h: i32 = 24 * s
+        let x: i32 = (*r).w / 2 - w / 2
+        mc_hud.hud_rect(r, x, y, w, h, BUTTON)
+        centered(r, s, y + 8 * s, WHITE, label)
+        let mx: i32 = raw.mouse_x(&(*sc).rw) as i32
+        let my: i32 = raw.mouse_y(&(*sc).rw) as i32
+        return clicked && mx >= x && mx < x + w && my >= y && my < y + h
+    }
+}
+
+fn draw_progress(sc: *mut Screen, s: i32, y: i32) {
+    unsafe {
+        let r: *mut mc_raster.Raster = &(*sc).view.r
+        let w: i32 = 240 * s
+        let x: i32 = (*r).w / 2 - w / 2
+        var fill: i32 = 0
+        if (*sc).total > 0 as u64 { fill = (((*sc).done * (w as u64)) / (*sc).total) as i32 }
+        if fill > w { fill = w }
+        mc_hud.hud_rect(r, x, y, w, 8 * s, BUTTON)
+        mc_hud.hud_rect(r, x, y, fill, 8 * s, BAR)
+        var line: rt.Buf = rt.buf_new()
+        rt.buf_push_dec_u64(&line, (*sc).done / (1048576 as u64))
+        let mb: str = " MB downloaded"
+        rt.buf_push_bytes(&line, mb.p as u64, mb.n)
+        centered(r, s, y + 14 * s, GREY, rt.buf_str(&line))
+        rt.buf_free(&line)
+    }
+}
+
+fn draw(sc: *mut Screen, clicked: bool) {
+    unsafe {
+        let r: *mut mc_raster.Raster = &(*sc).view.r
+        let s: i32 = mc_hud.hud_scale((*r).w, (*r).h)
+        let top: i32 = (*r).h / 2 - 90 * s
+        mc_hud.hud_rect(r, 0, 0, (*r).w, (*r).h, BG)
+        centered(r, s * 2, top, WHITE, "Minecraft files")
+        centered(r, s, top + 28 * s, GREY, "Textures, models and sounds are not part of this app.")
+        centered(r, s, top + 40 * s, GREY, "mcplay can download them from Mojang (piston-meta.mojang.com)")
+        centered(r, s, top + 52 * s, GREY, "about 140 MB. Only do this if you own Minecraft.")
+        if (*sc).state == RUNNING {
+            draw_progress(sc, s, top + 76 * s)
+            if button(sc, s, top + 120 * s, "Cancel", clicked) { (*sc).leave = true }
+            return
+        }
+        var label: str = "Download"
+        if (*sc).state == FAILED {
+            centered(r, s, top + 68 * s, RED, "Download failed. Check the network connection.")
+            label = "Try again"
+        }
+        if button(sc, s, top + 84 * s, label, clicked) { (*sc).accept = true }
+        if button(sc, s, top + 120 * s, "Not now", clicked) { (*sc).leave = true }
+    }
+}
+
+// One picture: window events in, buttons evaluated, frame out.
+fn frame(sc: *mut Screen) {
+    unsafe {
+        raw.raw_begin(&(*sc).rw)
+        var k: u32 = window.next_event(&(*sc).win)
+        var guard: i32 = 0
+        while k != window.EV_NONE && guard < 20000 {
+            guard = guard + 1
+            if k == window.EV_CLOSED {
+                (*sc).leave = true
+            } else if k != window.EV_CONFIGURE && k != window.EV_CHAR {
+                raw.raw_feed(&(*sc).rw, k, window.ev_a(&(*sc).win), window.ev_x(&(*sc).win), window.ev_y(&(*sc).win), window.ev_state(&(*sc).win))
+            }
+            k = window.next_event(&(*sc).win)
+        }
+        raw.raw_end(&(*sc).rw)
+        mc_menu_surface.surface_fit(&(*sc).view, &(*sc).win)
+        draw(sc, raw.mouse_pressed(&(*sc).rw, 0 as u32))
+        mc_menu_surface.surface_present(&(*sc).view, &(*sc).win)
+    }
+}
+
+// The download blocks this thread, so the progress hook keeps the window alive.
+fn on_progress(ud: u64, done: u64, total: u64) -> bool {
+    unsafe {
+        let sc: *mut Screen = ud as *mut Screen
+        (*sc).done = done
+        (*sc).total = total
+        let now: u64 = now_ms()
+        if now - (*sc).drawn_ms >= DRAW_EVERY_MS {
+            (*sc).drawn_ms = now
+            frame(sc)
+        }
+        return !(*sc).leave
+    }
+}
+
+// WHY allow_escape: the download manager keeps &f for its callback; fetch_free drops it before this frame ends.
+#[allow_escape]
+fn download(sc: *mut Screen, protocol: i32) {
+    var root: rt.Buf = rt.buf_new()
+    unsafe {
+        (*sc).state = RUNNING
+        (*sc).done = 0 as u64
+        (*sc).total = 0 as u64
+        frame(sc)
+        var rc: i32 = fetch.FETCH_FAILED
+        if fetch.fetch_root(&root) {
+            var f: fetch.Fetch = fetch.fetch_new(rt.buf_str(&root), mc_vanilla.vanilla_version_name(protocol), fetch.Progress { call: on_progress, ud: sc as u64 })
+            rc = fetch.fetch_run(&f)
+            fetch.fetch_free(&f)
+        }
+        (*sc).state = FAILED
+        if rc == fetch.FETCH_OK { (*sc).state = DONE }
+    }
+    rt.buf_free(&root)
+}
+
+fn run(sc: *mut Screen, protocol: i32) {
+    unsafe {
+        while (*sc).state != DONE && !(*sc).leave {
+            frame(sc)
+            if (*sc).accept {
+                (*sc).accept = false
+                download(sc, protocol)
+            }
+            window.wait_event(&(*sc).win, FRAME_MS)
+        }
+    }
+}
+
+fn wanted() -> bool {
+    let v: str = env.get("MCPLAY_ASSET_FETCH")
+    return v.n > 0 && v.chars(0) == 49 as u8
+}
+
+// Returns when the files are there or the user declined; without a display nothing is downloaded.
+fn fetch_offer(protocol: i32) {
+    if !wanted() || !fetch_needed(protocol) { return }
+    var sc: Screen = Screen { win: window.window_new(), rw: raw.raw_new(), view: mc_menu_surface.surface_new(WIN_W, WIN_H), state: ASK, done: 0 as u64, total: 0 as u64, drawn_ms: 0 as u64, accept: false, leave: false }
+    if !window.open_window(&sc.win, 0) { return }
+    window.full_input(&sc.win, true)
+    if window.make(&sc.win, WIN_W as usize, WIN_H as usize) {
+        window.raw_input(&sc.win, true)
+        let title: str = "mcplay"
+        window.title(&sc.win, title.p as u64, title.n)
+        window.show_window(&sc.win)
+        run(&sc, protocol)
+        mc_menu_surface.surface_close(&sc.view, &sc.win)
+    }
+    window.close_window(&sc.win)
+}
