@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/sign/sign_use.fi -- a right click on a sign: dye, glow ink, wax or the editor (vanilla SignBlock.use).
+
+import std.rt
+import mc.mc_bfamily
+import mc.server.be.be_access
+import mc.server.be.be_store
+import mc.server.be.be_sync
+import mc.server.be.sign.sign_data
+import mc.server.be.sign.sign_edit
+import mc.server.be.sign.sign_side
+import mc.server.block.bk_query
+import mc.server.block.use.bu_item
+import mc.server.mob.mob_items
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.use.use_hand
+
+export { sign_use }
+
+const DYE_SUFFIX: str = "_dye"
+const WAXED_EVENT: i32 = 3003
+
+const APPLY_NONE: i32 = 0
+const APPLY_DYE: i32 = 1
+const APPLY_GLOW: i32 = 2
+const APPLY_UNGLOW: i32 = 3
+const APPLY_WAX: i32 = 4
+
+struct Applicator {
+    what: i32,
+    color: i32,
+}
+
+fn applicator_of(item: str) -> Applicator {
+    if item == "glow_ink_sac" { return Applicator { what: APPLY_GLOW, color: 0 } }
+    if item == "ink_sac" { return Applicator { what: APPLY_UNGLOW, color: 0 } }
+    if item == "honeycomb" { return Applicator { what: APPLY_WAX, color: 0 } }
+    if mob_items.ends_with(item, DYE_SUFFIX) {
+        let color: i32 = sign_data.color_named(item.p as u64, item.n - DYE_SUFFIX.n)
+        if color >= 0 { return Applicator { what: APPLY_DYE, color: color } }
+    }
+    return Applicator { what: APPLY_NONE, color: 0 }
+}
+
+fn sound(srv: *mut sv_state.Server, r: *mut be_store.Record, name: str) {
+    unsafe { sv_effects.block_sound(srv, (*r).x, (*r).y, (*r).z, name, 1.0f, 1.0f) }
+}
+
+// False when the sign already is that way, which leaves the item in the hand.
+fn apply(srv: *mut sv_state.Server, r: *mut be_store.Record, a: Applicator, front: bool) -> bool {
+    unsafe {
+        let g: *mut sign_data.Sign = be_store.sign_of(r)
+        let side: *mut sign_data.Side = sign_data.side_of(g, front)
+        if a.what == APPLY_WAX {
+            (*g).waxed = true
+            sv_effects.effect_event(srv, WAXED_EVENT, (*r).x, (*r).y, (*r).z, 0)
+            return true
+        }
+        if !sign_data.has_message(side) { return false }
+        if a.what == APPLY_DYE {
+            if (*side).color == a.color { return false }
+            (*side).color = a.color
+            sound(srv, r, "minecraft:item.dye.use")
+            return true
+        }
+        let glow: bool = a.what == APPLY_GLOW
+        if (*side).glow == glow { return false }
+        (*side).glow = glow
+        if glow { sound(srv, r, "minecraft:item.glow_ink_sac.use") } else { sound(srv, r, "minecraft:item.ink_sac.use") }
+    }
+    return true
+}
+
+// Only plain text opens in the editor; translated or scripted lines stay as they are.
+fn editable(side: *mut sign_data.Side) -> bool {
+    let plain: str = "{\"text\":"
+    for i in 0..4 {
+        let line: *mut rt.Buf = sign_data.line_of(side, i as usize)
+        let n: usize = rt.buf_len(line)
+        if n > 0 && rt.ld8(rt.buf_ptr(line), 0) != 34 as u8 && (n < plain.n || !rt.mem_eq(rt.buf_ptr(line), plain.p as u64, plain.n)) { return false }
+    }
+    return true
+}
+
+// A hanging sign in the hand clicked on the underside or the end of another one is hung there instead.
+fn chains(srv: *mut sv_state.Server, item: str, x: i32, y: i32, z: i32, face: i32) -> bool {
+    if !mob_items.ends_with(item, "_hanging_sign") { return false }
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let state: i32 = bk_query.state_at(rs, x, y, z)
+        let family: i32 = bk_query.family(rs, state)
+        if family == mc_bfamily.FAM_CEILING_HANGING_SIGN { return face == rs_dir.DOWN }
+        if family != mc_bfamily.FAM_WALL_HANGING_SIGN { return false }
+        let facing: i32 = bk_query.facing_of(rs, state)
+        return face != facing && face != rs_dir.dir_opposite(facing)
+    }
+}
+
+// False lets the click go on to the item in the hand.
+fn sign_use(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32, face: i32) -> bool {
+    let r: *mut be_store.Record = sign_edit.sign_at(srv, x, y, z)
+    if r as u64 == 0 as u64 { return false }
+    var mode: i32 = 0
+    unsafe { mode = (*s).gamemode }
+    if mode == sv_ver.GM_SPECTATOR { return true }
+    let item: str = bu_item.held_name(srv, s)
+    if chains(srv, item, x, y, z, face) { return false }
+    unsafe {
+        if (*be_store.sign_of(r)).waxed {
+            sound(srv, r, "minecraft:block.sign.waxed_interact_fail")
+            return false
+        }
+    }
+    if mode == sv_ver.GM_ADVENTURE || sign_edit.held_by_other(srv, s, r) { return false }
+    let front: bool = sign_side.facing_front(srv, s, x, y, z)
+    let a: Applicator = applicator_of(item)
+    if a.what != APPLY_NONE && apply(srv, r, a, front) {
+        use_hand.hand_consume(srv, s, bu_item.held_slot(s), 1)
+        be_access.touch(r)
+        be_sync.broadcast(srv, r)
+        return true
+    }
+    unsafe { if !editable(sign_data.side_of(be_store.sign_of(r), front)) { return false } }
+    sign_edit.open(srv, s, r, front)
+    return true
+}

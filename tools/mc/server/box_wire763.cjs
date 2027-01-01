@@ -146,4 +146,4 @@ function wireOf(c) {
   }
 }
 
-module.exports = { startBot, stateName }
+module.exports = { startBot, stateName, plainNbt }

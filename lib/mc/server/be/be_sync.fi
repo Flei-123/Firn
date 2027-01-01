@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/be_sync.fi -- block entities a client draws from data (spawner, signs): their tag in chunk and update packets.
+
+import std.rt
+import std.bytes
+import std.nbt
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.be.be_import
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.sign.sign_nbt
+import mc.server.be.spawner_nbt
+import mc.server.sv_be
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.sv_world
+
+export { column_overlay, broadcast }
+
+// From this protocol on network NBT has no root name.
+const NAMELESS_ROOT: i32 = 764
+
+fn shown(kind: i32) -> bool {
+    return kind == be_kind.BE_SPAWNER || be_kind.is_sign(kind)
+}
+
+// The block entity type id of the protocol's table, -1 when it has none.
+fn type_id(srv: *mut sv_state.Server, kind: i32) -> i32 {
+    var mode: i32 = 0
+    let name: str = be_kind.id_of(kind)
+    unsafe { return sv_be.be_type_lookup((*sv_ver.adapter_of(srv)).be_table, name.p as u64, name.n, &mode) }
+}
+
+fn tag_of(srv: *mut sv_state.Server, r: *mut be_store.Record, out: *mut bytes.Bytes) {
+    bytes.put_u8(out, nbt.TAG_COMPOUND)
+    unsafe {
+        if (*srv).ver.protocol < NAMELESS_ROOT { bytes.put_u16(out, 0 as u16) }
+        if (*r).kind == be_kind.BE_SPAWNER { spawner_nbt.write_fields(out, r) }
+        else { sign_nbt.write_fields(out, be_store.sign_of(r)) }
+    }
+    nbt.nbt_end(out)
+}
+
+fn overlay(srv: *mut sv_state.Server, col: *mut sv_world.Column, r: *mut be_store.Record) {
+    var tag: bytes.Bytes = bytes.bytes_new()
+    var id: i32 = 0 - 1
+    unsafe { id = type_id(srv, (*r).kind) }
+    if id >= 0 {
+        tag_of(srv, r, &tag)
+        unsafe { sv_be.be_set(col, (*r).x, (*r).y, (*r).z, id as u32, &tag) }
+    }
+    bytes.bytes_free(&tag)
+}
+
+// Spawners a saved chunk carries have to tick without anybody touching them.
+fn import_spawners(srv: *mut sv_state.Server, col: *mut sv_world.Column) {
+    let kind: i32 = type_id(srv, be_kind.BE_SPAWNER)
+    if kind < 0 { return }
+    unsafe {
+        let base: u64 = bytes.bytes_ptr(&(*col).be)
+        var at: usize = 0
+        var i: u32 = 0
+        while i < (*col).be_count {
+            if sv_world.be_u32(base, at + 12) == kind as u32 {
+                be_import.import_at(srv, sv_world.be_i32(base, at), sv_world.be_i32(base, at + 4), sv_world.be_i32(base, at + 8))
+            }
+            at = at + sv_world.BE_HEADER + sv_world.be_u32(base, at + 16) as usize
+            i = i + 1
+        }
+    }
+}
+
+// Called on a column about to be sent: the live records replace what generation or the save put there.
+fn column_overlay(srv: *mut sv_state.Server, cx: i32, cz: i32, col: *mut sv_world.Column) {
+    import_spawners(srv, col)
+    unsafe {
+        var i: usize = 0
+        while i < be_store.count(&(*srv).bes) {
+            let r: *mut be_store.Record = be_store.at_index(&(*srv).bes, i)
+            if shown((*r).kind) && (*r).x >> 4 == cx && (*r).z >> 4 == cz { overlay(srv, col, r) }
+            i = i + 1
+        }
+    }
+}
+
+fn send_update(srv: *mut sv_state.Server, s: *mut sv_state.Session, r: *mut be_store.Record, id: i32, tag: *mut bytes.Bytes) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe {
+        mc_encode.vals_i64(&v, "location.x", (*r).x as i64)
+        mc_encode.vals_i64(&v, "location.y", (*r).y as i64)
+        mc_encode.vals_i64(&v, "location.z", (*r).z as i64)
+    }
+    mc_encode.vals_i64(&v, "action", id as i64)
+    mc_encode.vals_hex(&v, "nbtData", bytes.bytes_ptr(tag), bytes.bytes_len(tag))
+    sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_TILE_ENTITY_DATA, &v)
+    rt.buf_free(&v)
+}
+
+// Tells everyone in the dimension what the block entity shows now.
+fn broadcast(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    var id: i32 = 0 - 1
+    unsafe { id = type_id(srv, (*r).kind) }
+    if id < 0 { return }
+    var tag: bytes.Bytes = bytes.bytes_new()
+    tag_of(srv, r, &tag)
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        if sv_state.session_in(srv, s) { send_update(srv, s, r, id, &tag) }
+        i = i + 1
+    }
+    bytes.bytes_free(&tag)
+}
