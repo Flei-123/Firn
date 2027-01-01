@@ -22,7 +22,7 @@ def read(path):
 
 def resolve(app_dir, module):
     if module.startswith("fui."):
-        path = os.path.join(FUI, module[4:] + ".fi")
+        path = os.path.join(FUI, *module[4:].split(".")) + ".fi"
     elif "." not in module:
         path = os.path.join(app_dir, module + ".fi")
     else:
