@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/repaintarea_gate_main.fi -- THE GATE: a frame paints only what changed, and the picture stays the same.
+//
+//     firnc -o /tmp/areagate tools/fui/repaintarea_gate_main.fi && /tmp/areagate
+//
+// Headless and timeless: the clock is counted, areas are pixels. Every case of repaintarea_page.fi is painted the way a
+// window paints it; a second window, painted whole on every turn, must show byte for byte the same picture.
+import std.rt
+import font.metrics
+import paint.canvas
+import fui.painter
+import fui.app
+import fui.framearea
+import plat.fuiwirt
+import plat.sysfont
+import repaintarea_page
+
+const FRAMES_PER_CASE: usize = 12
+const FRAME_MS: i64 = 40
+const START_MS: i64 = 1000
+// damage is collected on a 4 px tile grid: thousandths of the window above the bound that rounding may add
+const SLACK_PM: usize = 8
+const FONT_BYTES: usize = 4096
+
+// One window with its own canvas. `whole` repaints everything every frame: the reference picture.
+struct View {
+    p: *mut repaintarea_page.Probe,
+    cv: canvas.Canvas,
+    z: painter.Painter,
+    whole: bool,
+}
+
+struct Gate {
+    part: View,
+    full: View,
+    now: i64,
+    frames: usize,
+    painted: usize,
+    presented: usize,
+    wrong_frames: usize,
+}
+
+static mut BAD: usize = 0
+
+fn say(s: str) {
+    unsafe { rt.write_everything(1, s.p as u64, s.n) }
+}
+
+fn say_field(key: str, value: usize) {
+    var b: rt.Buf = rt.buf_new()
+    unsafe { rt.buf_push_bytes(&b, key.p as u64, key.n) }
+    rt.buf_push_dec_i64(&b, value as i64)
+    rt.write_everything(1, rt.buf_ptr(&b), rt.buf_len(&b))
+    rt.buf_free(&b)
+}
+
+// What a host hands to the screen after this paint.
+fn presented_px(h: *mut fuiwirt.Host) -> usize {
+    unsafe {
+        var rs: [i64; 128] = [0; 128]
+        let w: usize = repaintarea_page.WIN_W
+        let m: usize = fuiwirt.host_damage_rects(h, w, repaintarea_page.WIN_H, &rs)
+        if m == 0 { return w * repaintarea_page.WIN_H }
+        var px: usize = 0
+        for k in 0..m {
+            px = px + ((rs[k * 4 + 2] - rs[k * 4]) * (rs[k * 4 + 3] - rs[k * 4 + 1])) as usize
+        }
+        return px
+    }
+}
+
+fn host_of(v: *mut View) -> *mut fuiwirt.Host {
+    unsafe { return app.app_host((*(*v).p).a) }
+}
+
+fn paint(v: *mut View) {
+    unsafe {
+        app.app_paint((*(*v).p).a as u64, repaintarea_page.WIN_W, repaintarea_page.WIN_H)
+    }
+}
+
+// One turn of the window loop: activations go to the program, then the timers. True = the host wants a frame.
+fn turn(v: *mut View, now: i64) -> bool {
+    unsafe {
+        let h: *mut fuiwirt.Host = host_of(v)
+        let acted: usize = fuiwirt.host_take_activated(h)
+        if acted != fuiwirt.KEINER { app.app_act((*(*v).p).a as u64, acted) }
+        fuiwirt.host_tick(h, now)
+        return fuiwirt.host_dirty(h)
+    }
+}
+
+fn frame(g: *mut Gate) {
+    unsafe {
+        let h: *mut fuiwirt.Host = host_of(&(*g).part)
+        framearea.reset()
+        paint(&(*g).part)
+        framearea.presented(presented_px(h))
+        fuiwirt.host_painted_at(h, (*g).now)
+        (*g).frames = (*g).frames + 1
+        if framearea.max_painted() > (*g).painted { (*g).painted = framearea.max_painted() }
+        if framearea.max_presented() > (*g).presented { (*g).presented = framearea.max_presented() }
+    }
+}
+
+// The window loop for one case, a frame time per turn; after every turn both pictures must be the same.
+fn run_case(g: *mut Gate, step: usize) {
+    unsafe {
+        (*g).frames = 0
+        (*g).painted = 0
+        (*g).presented = 0
+        (*g).wrong_frames = 0
+        repaintarea_page.act((*g).part.p, step)
+        repaintarea_page.act((*g).full.p, step)
+        let bytes: usize = repaintarea_page.WIN_W * repaintarea_page.WIN_H * 4
+        for i in 0..FRAMES_PER_CASE {
+            (*g).now = (*g).now + FRAME_MS
+            if turn(&(*g).part, (*g).now) { frame(g) }
+            let wanted: bool = turn(&(*g).full, (*g).now)
+            fuiwirt.host_touch(host_of(&(*g).full))
+            paint(&(*g).full)
+            fuiwirt.host_painted_at(host_of(&(*g).full), (*g).now)
+            let a: u64 = canvas.canvas_pixels(&(*g).part.cv) as u64
+            let b: u64 = canvas.canvas_pixels(&(*g).full.cv) as u64
+            if !rt.mem_eq(a, b, bytes) { (*g).wrong_frames = (*g).wrong_frames + 1 }
+        }
+    }
+}
+
+fn judge(g: *mut Gate, step: usize, name: str) {
+    unsafe {
+        let window: usize = repaintarea_page.window_px((*g).part.p)
+        let bound: usize = repaintarea_page.bound_px((*g).part.p, step) * 1000 / window
+        let painted: usize = (*g).painted * 1000 / window
+        let presented: usize = (*g).presented * 1000 / window
+        var limit: usize = 0
+        if bound > 0 { limit = bound + SLACK_PM }
+        // a case that changes something must produce a frame, or the gate measures nothing
+        let silent: bool = bound > 0 && (*g).frames == 0
+        let ok: bool = painted <= limit && presented <= limit && (*g).wrong_frames == 0 && !silent
+        if ok { say("  ok    ") } else {
+            say("  WRONG ")
+            BAD = BAD + 1
+        }
+        say(name)
+        say_field(" frames=", (*g).frames)
+        say_field(" painted_pm=", painted)
+        say_field(" presented_pm=", presented)
+        say_field(" bound_pm=", bound)
+        say_field(" pixel_differences=", (*g).wrong_frames)
+        say("\n")
+    }
+}
+
+fn open(v: *mut View, fs: *mut metrics.FontSet) -> bool {
+    unsafe {
+        (*v).p = repaintarea_page.probe_new("Repaint area gate")
+        if (*v).p as u64 == 0 { return false }
+        let w: usize = repaintarea_page.WIN_W
+        let h: usize = repaintarea_page.WIN_H
+        fuiwirt.host_bind(host_of(v))
+        (*v).cv = canvas.canvas_new()
+        (*v).z = painter.painter_new()
+        if !canvas.canvas_init(&(*v).cv, w, h) || !painter.painter_init(&(*v).z, &(*v).cv, w, h) { return false }
+        painter.painter_set_font(&(*v).z, fs as u64)
+        app.app_attach((*(*v).p).a as u64, &(*v).z)
+        paint(v)
+        fuiwirt.host_painted_at(host_of(v), START_MS)
+        return true
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        let g: *mut Gate = rt.heap_alloc(65536) as *mut Gate
+        let fs: *mut metrics.FontSet = rt.heap_alloc(FONT_BYTES) as *mut metrics.FontSet
+        if !sysfont.sysfont_load(fs) || !open(&(*g).part, fs) || !open(&(*g).full, fs) {
+            say("repaintarea: no font or window\n")
+            return 2
+        }
+        (*g).now = START_MS
+        var step: usize = repaintarea_page.CASE_FIRST
+        while step < repaintarea_page.CASE_END {
+            run_case(g, step)
+            let name: str = repaintarea_page.case_name(step)
+            if name.n > 0 { judge(g, step, name) }
+            step = step + 1
+        }
+        if BAD == 0 {
+            say("REPAINTAREA PASSED\n")
+            return 0
+        }
+        say("REPAINTAREA FAILED\n")
+        return 1
+    }
+}

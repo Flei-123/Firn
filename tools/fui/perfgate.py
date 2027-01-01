@@ -93,8 +93,11 @@ def main():
             b = ref.get(name)
             # painted-pixel rules do not need a baseline (hoveranim has none)
             if not update:
-                # hover/press must stay near the control area
-                if name in ("hover", "press") and v["painted_px"] > 20 * v["ctrl_px"]:
+                # a scenario that paints nothing measures nothing (the hover once did, and stayed green)
+                if name in ("hover", "hoveranim", "press", "scroll", "drag", "resize") and v["painted_px"] == 0:
+                    print("  %s painted no pixel: the bench no longer reaches the widget" % name); bad += 1
+                # hover/press must stay near the control area (two buttons and their rings)
+                if name in ("hover", "press") and v["painted_px"] > 4 * v["ctrl_px"]:
                     print("  painted %d px for a %d px control: dirty rect too big" % (v["painted_px"], v["ctrl_px"]))
                     bad += 1
                 # W6: a hover WITH its transition: every animation frame paints the two
