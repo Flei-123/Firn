@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ride/ride_table.fi -- the riding links of one dimension: (passenger, vehicle) by entity id, and by uuid for
+// those put away with their chunk. Link order is seat order.
+
+import std.rt
+import mc.server.ent.ent_table
+
+export { link_add, link_add_front, link_remove, link_count, link_rider, link_vehicle, link_of, seat_count, seat_rider, PendingLink, parked_of, pending_add, pending_count, pending_at, pending_remove }
+
+const LINK_BYTES: usize = 16
+
+struct PendingLink {
+    rider_hi: u64,
+    rider_lo: u64,
+    vehicle_hi: u64,
+    vehicle_lo: u64,
+}
+
+struct Rides {
+    links: rt.Buf,
+    pending: rt.Buf,
+    // Vehicles that left with their player (ride_logout.fi owns the layout).
+    parked: rt.Buf,
+}
+
+fn rides_drop(p: u64) {
+    unsafe {
+        rt.buf_free(&(*(p as *mut Rides)).links)
+        rt.buf_free(&(*(p as *mut Rides)).pending)
+        rt.buf_free(&(*(p as *mut Rides)).parked)
+    }
+    rt.heap_free(p, size_of[Rides]())
+}
+
+fn rides_of(t: *mut ent_table.Table) -> *mut Rides {
+    unsafe {
+        if (*t).rides == 0 as u64 {
+            let p: u64 = rt.heap_alloc(size_of[Rides]())
+            *(p as *mut Rides) = Rides { links: rt.buf_new(), pending: rt.buf_new(), parked: rt.buf_new() }
+            (*t).rides = p
+            (*t).rides_drop = rides_drop
+        }
+        return (*t).rides as *mut Rides
+    }
+}
+
+fn parked_of(t: *mut ent_table.Table) -> *mut rt.Buf {
+    unsafe { return &(*rides_of(t)).parked }
+}
+
+fn link_count(t: *mut ent_table.Table) -> usize {
+    unsafe {
+        if (*t).rides == 0 as u64 { return 0 }
+        return rt.buf_len(&(*((*t).rides as *mut Rides)).links) / LINK_BYTES
+    }
+}
+
+fn link_rider(t: *mut ent_table.Table, i: usize) -> i32 {
+    unsafe { return rt.ld64(rt.buf_ptr(&(*rides_of(t)).links), i * 2) as i64 as i32 }
+}
+
+fn link_vehicle(t: *mut ent_table.Table, i: usize) -> i32 {
+    unsafe { return rt.ld64(rt.buf_ptr(&(*rides_of(t)).links), i * 2 + 1) as i64 as i32 }
+}
+
+// The link of a passenger, link_count when it rides nothing.
+fn link_of(t: *mut ent_table.Table, rider: i32) -> usize {
+    let n: usize = link_count(t)
+    var i: usize = 0
+    while i < n {
+        if link_rider(t, i) == rider { return i }
+        i = i + 1
+    }
+    return n
+}
+
+fn link_add(t: *mut ent_table.Table, rider: i32, vehicle: i32) {
+    unsafe {
+        let b: *mut rt.Buf = &(*rides_of(t)).links
+        let old: usize = rt.buf_len(b)
+        rt.buf_reserve_or_die(b, old + LINK_BYTES)
+        rt.buf_set_len(b, old + LINK_BYTES)
+        rt.st64(rt.buf_ptr(b) + old as u64, 0, rider as i64 as u64)
+        rt.st64(rt.buf_ptr(b) + old as u64, 1, vehicle as i64 as u64)
+    }
+}
+
+// A player takes the first seat from whoever is no player (vanilla Entity.addPassenger).
+fn link_add_front(t: *mut ent_table.Table, rider: i32, vehicle: i32) {
+    link_add(t, rider, vehicle)
+    unsafe {
+        let base: u64 = rt.buf_ptr(&(*rides_of(t)).links)
+        var i: usize = link_count(t) - 1
+        while i > 0 {
+            rt.st64(base, i * 2, rt.ld64(base, i * 2 - 2))
+            rt.st64(base, i * 2 + 1, rt.ld64(base, i * 2 - 1))
+            i = i - 1
+        }
+        rt.st64(base, 0, rider as i64 as u64)
+        rt.st64(base, 1, vehicle as i64 as u64)
+    }
+}
+
+// Removes `bytes` at `at` and keeps the order of what follows.
+fn cut(b: *mut rt.Buf, at: usize, bytes: usize) {
+    let len: usize = rt.buf_len(b)
+    let base: u64 = rt.buf_ptr(b)
+    var i: usize = at
+    while i + bytes < len {
+        rt.st64(base + i as u64, 0, rt.ld64(base + (i + bytes) as u64, 0))
+        i = i + 8
+    }
+    rt.buf_set_len(b, len - bytes)
+}
+
+fn link_remove(t: *mut ent_table.Table, i: usize) {
+    if i >= link_count(t) { return }
+    unsafe { cut(&(*rides_of(t)).links, i * LINK_BYTES, LINK_BYTES) }
+}
+
+fn seat_count(t: *mut ent_table.Table, vehicle: i32) -> i32 {
+    var n: i32 = 0
+    var i: usize = 0
+    while i < link_count(t) {
+        if link_vehicle(t, i) == vehicle { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// Entity id of the passenger in seat `seat`, 0 when the seat is empty.
+fn seat_rider(t: *mut ent_table.Table, vehicle: i32, seat: i32) -> i32 {
+    var n: i32 = 0
+    var i: usize = 0
+    while i < link_count(t) {
+        if link_vehicle(t, i) == vehicle {
+            if n == seat { return link_rider(t, i) }
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn pending_count(t: *mut ent_table.Table) -> usize {
+    unsafe {
+        if (*t).rides == 0 as u64 { return 0 }
+        return rt.buf_len(&(*((*t).rides as *mut Rides)).pending) / size_of[PendingLink]()
+    }
+}
+
+fn pending_at(t: *mut ent_table.Table, i: usize) -> *mut PendingLink {
+    unsafe { return (rt.buf_ptr(&(*rides_of(t)).pending) + (i * size_of[PendingLink]()) as u64) as *mut PendingLink }
+}
+
+fn pending_add(t: *mut ent_table.Table, p: PendingLink) {
+    unsafe {
+        let b: *mut rt.Buf = &(*rides_of(t)).pending
+        let old: usize = rt.buf_len(b)
+        rt.buf_reserve_or_die(b, old + size_of[PendingLink]())
+        rt.buf_set_len(b, old + size_of[PendingLink]())
+        *pending_at(t, old / size_of[PendingLink]()) = p
+    }
+}
+
+fn pending_remove(t: *mut ent_table.Table, i: usize) {
+    if i >= pending_count(t) { return }
+    unsafe { cut(&(*rides_of(t)).pending, i * size_of[PendingLink](), size_of[PendingLink]()) }
+}

@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ride/ride_persist.fi -- the riding links of the entity file, by uuid, in a file next to it
+// (callers: ent/ent_persist.fi). The entities themselves are records of that file.
+
+import std.rt
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride_table
+import mc.server.sv_send
+import mc.server.sv_state
+
+export { links_save, links_load }
+
+const LINK_WORDS: usize = 4
+
+// `path` of the entity file, without its terminating zero.
+fn path_of(entities: *mut rt.Buf, suffix: str, out: *mut rt.Buf) {
+    var i: usize = 0
+    while i < rt.buf_len(entities) {
+        let c: u8 = rt.ld8(rt.buf_ptr(entities), i)
+        if c != 0 as u8 { rt.buf_push(out, c) }
+        i = i + 1
+    }
+    sv_send.push_str(out, suffix)
+    rt.buf_push(out, 0 as u8)
+}
+
+fn put(out: *mut rt.Buf, p: ride_table.PendingLink) {
+    let at: usize = rt.buf_len(out)
+    rt.buf_reserve_or_die(out, at + LINK_WORDS * 8)
+    rt.buf_set_len(out, at + LINK_WORDS * 8)
+    let w: u64 = rt.buf_ptr(out) + at as u64
+    rt.st64(w, 0, p.rider_hi)
+    rt.st64(w, 1, p.rider_lo)
+    rt.st64(w, 2, p.vehicle_hi)
+    rt.st64(w, 3, p.vehicle_lo)
+}
+
+fn put_live(t: *mut ent_table.Table, out: *mut rt.Buf) {
+    var i: usize = 0
+    while i < ride_table.link_count(t) {
+        let r: *mut ent_table.Entity = ent_table.table_find_eid(t, ride_table.link_rider(t, i))
+        let v: *mut ent_table.Entity = ent_table.table_find_eid(t, ride_table.link_vehicle(t, i))
+        unsafe {
+            if r as u64 != 0 as u64 && v as u64 != 0 as u64 && (*r).kind != ent_table.KIND_PLAYER {
+                put(out, ride_table.PendingLink { rider_hi: (*r).uuid_hi, rider_lo: (*r).uuid_lo, vehicle_hi: (*v).uuid_hi, vehicle_lo: (*v).uuid_lo })
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn links_save(srv: *mut sv_state.Server, entities: *mut rt.Buf) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var out: rt.Buf = rt.buf_new()
+        var i: usize = 0
+        while i < ride_table.pending_count(t) {
+            put(&out, *ride_table.pending_at(t, i))
+            i = i + 1
+        }
+        put_live(t, &out)
+        var path: rt.Buf = rt.buf_new()
+        path_of(entities, ".rides", &path)
+        rt.write_file(rt.buf_ptr(&path), rt.buf_ptr(&out), rt.buf_len(&out))
+        rt.buf_clear(&path)
+        path_of(entities, ".parked", &path)
+        let parked: *mut rt.Buf = ride_table.parked_of(t)
+        rt.write_file(rt.buf_ptr(&path), rt.buf_ptr(parked), rt.buf_len(parked))
+        rt.buf_free(&path)
+        rt.buf_free(&out)
+    }
+}
+
+fn links_load(srv: *mut sv_state.Server, entities: *mut rt.Buf) {
+    unsafe {
+        var path: rt.Buf = rt.buf_new()
+        var raw: rt.Buf = rt.buf_new()
+        path_of(entities, ".parked", &path)
+        rt.read_file(rt.buf_ptr(&path), ride_table.parked_of(&(*srv).ents))
+        rt.buf_clear(&path)
+        path_of(entities, ".rides", &path)
+        if rt.read_file(rt.buf_ptr(&path), &raw) {
+            var i: usize = 0
+            while (i + 1) * LINK_WORDS * 8 <= rt.buf_len(&raw) {
+                let w: u64 = rt.buf_ptr(&raw) + (i * LINK_WORDS * 8) as u64
+                ride_table.pending_add(&(*srv).ents, ride_table.PendingLink { rider_hi: rt.ld64(w, 0), rider_lo: rt.ld64(w, 1), vehicle_hi: rt.ld64(w, 2), vehicle_lo: rt.ld64(w, 3) })
+                i = i + 1
+            }
+        }
+        rt.buf_free(&raw)
+        rt.buf_free(&path)
+    }
+}

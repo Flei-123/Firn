@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/boat/boat_physics.fi -- a boat nobody steers: floating, sliding, the bubble column (vanilla
+// Boat.floatBoat). A boat a player drives is moved by his client instead.
+
+import std.math
+import mc.server.ent.ent_fluid
+import mc.server.ent.ent_physics
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride
+import mc.server.ent.vehicle.vehicle_rec
+import mc.server.rs.rs_core
+import mc.server.rs.rs_state
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { boat_move, boat_bubbles }
+
+const GRAVITY: f64 = 0.04
+const DRAG_WATER: f64 = 0.9
+const DRAG_UNDER: f64 = 0.45
+const DRAG_AIR: f64 = 0.9
+// Vanilla: gravity / 0.65, the share of the water depth that lifts the boat each tick.
+const LIFT: f64 = 0.06153846153846154
+const LIFT_DAMP: f64 = 0.75
+const SUBMERGED_LIFT: f64 = 0.01
+const BUBBLE_TICKS: i32 = 60
+const BUBBLE_SINK: f64 = 0.7
+const BUBBLE_LAUNCH: f64 = 2.7
+const BUBBLE_BOB: f64 = 0.6
+
+fn float_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var drag: f64 = DRAG_AIR
+        var lift: f64 = 0.0
+        if (*e).water_depth > (*e).height {
+            drag = DRAG_UNDER
+            lift = SUBMERGED_LIFT
+        } else if (*e).water_depth > 0.0 {
+            drag = DRAG_WATER
+            lift = (*e).water_depth / (*e).height
+        } else if (*e).on_ground {
+            drag = ent_physics.ground_friction(srv, e)
+        }
+        (*e).vx = (*e).vx * drag
+        (*e).vy = (*e).vy - GRAVITY
+        (*e).vz = (*e).vz * drag
+        if lift > 0.0 { (*e).vy = ((*e).vy + lift * LIFT) * LIFT_DAMP }
+    }
+}
+
+fn boat_move(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    ent_fluid.fluid_drift(srv, e)
+    float_step(srv, e)
+    ent_physics.entity_move(srv, e, 0.0)
+}
+
+// -1 no column here, 0 one that lifts, 1 one that pulls down (magma).
+fn column_at(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> i32 {
+    unsafe {
+        let x: i32 = math.floor((*e).x) as i32
+        let y: i32 = math.floor((*e).y) as i32
+        let z: i32 = math.floor((*e).z) as i32
+        var dy: i32 = 0
+        while dy >= 0 - 1 {
+            let state: i32 = sv_blocks.block_get(srv, x, y + dy, z)
+            if state > 0 && rs_core.rs_block_name_ends(&(*srv).rs, state, "bubble_column") {
+                if rs_state.sbool(&(*srv).rs.reg, state, "drag") { return 1 }
+                return 0
+            }
+            dy = dy - 1
+        }
+        return 0 - 1
+    }
+}
+
+// After shaking for a while on a column the boat is thrown up, or pulled under and emptied.
+fn boat_bubbles(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let column: i32 = column_at(srv, e)
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        if column < 0 {
+            if (*v).bubble_time != 0 {
+                (*v).bubble_time = 0
+                (*e).meta_dirty = true
+            }
+            return
+        }
+        if (*v).bubble_time == 0 {
+            (*v).bubble_time = BUBBLE_TICKS
+            (*v).bubble_down = column == 1
+            (*e).meta_dirty = true
+            return
+        }
+        (*v).bubble_time = (*v).bubble_time - 1
+        (*e).meta_dirty = true
+        if (*v).bubble_time > 0 { return }
+        if (*v).bubble_down {
+            (*e).vy = (*e).vy - BUBBLE_SINK
+            ride.eject(srv, e)
+        } else if ride.player_at_seat_zero(srv, e) {
+            (*e).vy = BUBBLE_LAUNCH
+            (*e).impulse = true
+        } else {
+            (*e).vy = BUBBLE_BOB
+        }
+    }
+}

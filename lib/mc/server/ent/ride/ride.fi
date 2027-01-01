@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ride/ride.fi -- getting on and off, and keeping passengers on their seats. Every vehicle goes through here;
+// what differs per kind (seats, where they are, who steers) is in its EntKind.
+
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride_table
+import mc.server.ent.ride.ride_packets
+import mc.server.sv_chunks
+import mc.server.sv_state
+import mc.server.sv_ver
+
+export { riding, vehicle_of, rider_in_seat, passenger_count, mount, dismount, eject, ride_phase, send_links, stored, player_at_seat_zero }
+
+// Pending links (their entities come back from the store) are retried this often.
+const RESOLVE_EVERY: i64 = 5
+
+fn find(srv: *mut sv_state.Server, eid: i32) -> *mut ent_table.Entity {
+    unsafe {
+        let e: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, eid)
+        if e as u64 == 0 as u64 || (*e).dead { return 0 as *mut ent_table.Entity }
+        return e
+    }
+}
+
+fn riding(srv: *mut sv_state.Server, eid: i32) -> bool {
+    unsafe { return ride_table.link_of(&(*srv).ents, eid) < ride_table.link_count(&(*srv).ents) }
+}
+
+// Null when `eid` rides nothing.
+fn vehicle_of(srv: *mut sv_state.Server, eid: i32) -> *mut ent_table.Entity {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let i: usize = ride_table.link_of(t, eid)
+        if i >= ride_table.link_count(t) { return 0 as *mut ent_table.Entity }
+        return find(srv, ride_table.link_vehicle(t, i))
+    }
+}
+
+fn passenger_count(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity) -> i32 {
+    unsafe { return ride_table.seat_count(&(*srv).ents, (*vehicle).eid) }
+}
+
+fn rider_in_seat(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity, seat: i32) -> *mut ent_table.Entity {
+    unsafe {
+        let eid: i32 = ride_table.seat_rider(&(*srv).ents, (*vehicle).eid, seat)
+        if eid == 0 { return 0 as *mut ent_table.Entity }
+        return find(srv, eid)
+    }
+}
+
+// The session of a player entity, null for everything else.
+fn session_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut sv_state.Session {
+    unsafe {
+        if (*e).kind != ent_table.KIND_PLAYER || (*e).owner < 0 { return 0 as *mut sv_state.Session }
+        return sv_state.session_at(srv, (*e).owner as usize)
+    }
+}
+
+fn player_at_seat_zero(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity) -> bool {
+    let first: *mut ent_table.Entity = rider_in_seat(srv, vehicle, 0)
+    unsafe { return first as u64 != 0 as u64 && (*first).kind == ent_table.KIND_PLAYER }
+}
+
+fn move_rider(srv: *mut sv_state.Server, e: *mut ent_table.Entity, at: *mut ent_kind.Seat) {
+    unsafe {
+        (*e).x = (*at).x
+        (*e).y = (*at).y
+        (*e).z = (*at).z
+        // Vanilla sends no positions for passengers: clients place them on the vehicle.
+        (*e).sent_x = (*at).x
+        (*e).sent_y = (*at).y
+        (*e).sent_z = (*at).z
+        (*e).vx = 0.0
+        (*e).vy = 0.0
+        (*e).vz = 0.0
+        let s: *mut sv_state.Session = session_of(srv, e)
+        if s as u64 == 0 as u64 { return }
+        sv_chunks.session_place(srv, s, (*at).x, (*at).y, (*at).z)
+        (*s).vit.fall_distance = 0.0
+    }
+}
+
+fn send_player_position(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let s: *mut sv_state.Session = session_of(srv, e)
+        if s as u64 == 0 as u64 { return }
+        let send: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, f32, f32, i64) -> bool = (*sv_ver.adapter_of(srv)).send_position_to
+        send(srv, s, (*e).x, (*e).y, (*e).z, (*s).yaw, (*s).pitch, 0)
+    }
+}
+
+fn seat_place(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity, rider: *mut ent_table.Entity, index: i32, count: i32) {
+    unsafe {
+        var at: ent_kind.Seat = ent_kind.Seat { x: 0.0, y: 0.0, z: 0.0 }
+        let seat: fn(*mut ent_table.Entity, i32, i32, *mut ent_kind.Seat) = (*ent_kind.kind_of(&(*srv).ents, vehicle)).seat
+        seat(vehicle, index, count, &at)
+        at.x = at.x + (*vehicle).x
+        at.y = at.y + (*vehicle).y + (*ent_kind.kind_of(&(*srv).ents, rider)).ride_offset
+        at.z = at.z + (*vehicle).z
+        move_rider(srv, rider, &at)
+    }
+}
+
+// True when `rider` sits somewhere below `top` already (no rings).
+fn carries(srv: *mut sv_state.Server, rider: *mut ent_table.Entity, top: *mut ent_table.Entity) -> bool {
+    var v: *mut ent_table.Entity = top
+    while v as u64 != 0 as u64 {
+        if v as u64 == rider as u64 { return true }
+        unsafe { v = vehicle_of(srv, (*v).eid) }
+    }
+    return false
+}
+
+fn mount(srv: *mut sv_state.Server, rider: *mut ent_table.Entity, vehicle: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let seats: i32 = (*ent_kind.kind_of(t, vehicle)).seats
+        let taken: i32 = ride_table.seat_count(t, (*vehicle).eid)
+        if taken >= seats || riding(srv, (*rider).eid) || carries(srv, rider, vehicle) { return false }
+        var index: i32 = taken
+        if (*rider).kind == ent_table.KIND_PLAYER && !player_at_seat_zero(srv, vehicle) {
+            ride_table.link_add_front(t, (*rider).eid, (*vehicle).eid)
+            index = 0
+        } else {
+            ride_table.link_add(t, (*rider).eid, (*vehicle).eid)
+        }
+        seat_place(srv, vehicle, rider, index, taken + 1)
+        ride_packets.announce(srv, vehicle, 0)
+        send_player_position(srv, rider)
+        return true
+    }
+}
+
+fn dismount(srv: *mut sv_state.Server, rider_eid: i32) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let i: usize = ride_table.link_of(t, rider_eid)
+        if i >= ride_table.link_count(t) { return }
+        let vehicle: *mut ent_table.Entity = ent_table.table_find_eid(t, ride_table.link_vehicle(t, i))
+        let rider: *mut ent_table.Entity = find(srv, rider_eid)
+        ride_table.link_remove(t, i)
+        if vehicle as u64 == 0 as u64 { return }
+        ride_packets.announce(srv, vehicle, rider_eid)
+        if rider as u64 == 0 as u64 { return }
+        var at: ent_kind.Seat = ent_kind.Seat { x: 0.0, y: 0.0, z: 0.0 }
+        let leave: fn(u64, *mut ent_table.Entity, *mut ent_kind.Seat) = (*ent_kind.kind_of(t, vehicle)).leave
+        leave(srv as u64, vehicle, &at)
+        move_rider(srv, rider, &at)
+        send_player_position(srv, rider)
+    }
+}
+
+fn eject(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity) {
+    unsafe {
+        var eid: i32 = ride_table.seat_rider(&(*srv).ents, (*vehicle).eid, 0)
+        while eid != 0 {
+            dismount(srv, eid)
+            eid = ride_table.seat_rider(&(*srv).ents, (*vehicle).eid, 0)
+        }
+    }
+}
+
+// False when the link has ended.
+fn hold(srv: *mut sv_state.Server, rider_eid: i32, vehicle_eid: i32) -> bool {
+    let rider: *mut ent_table.Entity = find(srv, rider_eid)
+    let vehicle: *mut ent_table.Entity = find(srv, vehicle_eid)
+    if rider as u64 == 0 as u64 || vehicle as u64 == 0 as u64 {
+        dismount(srv, rider_eid)
+        return false
+    }
+    unsafe {
+        let s: *mut sv_state.Session = session_of(srv, rider)
+        if s as u64 != 0 as u64 && (*s).sneaking {
+            dismount(srv, rider_eid)
+            return false
+        }
+        var index: i32 = 0
+        let count: i32 = ride_table.seat_count(&(*srv).ents, vehicle_eid)
+        while index < count && ride_table.seat_rider(&(*srv).ents, vehicle_eid, index) != rider_eid { index = index + 1 }
+        seat_place(srv, vehicle, rider, index, count)
+    }
+    return true
+}
+
+fn by_uuid(t: *mut ent_table.Table, hi: u64, lo: u64) -> *mut ent_table.Entity {
+    var i: usize = ent_table.table_next(t, 0)
+    while i < ent_table.TABLE_CAP {
+        let e: *mut ent_table.Entity = ent_table.table_at(t, i)
+        unsafe { if (*e).uuid_hi == hi && (*e).uuid_lo == lo && !(*e).dead { return e } }
+        i = ent_table.table_next(t, i + 1)
+    }
+    unsafe { return 0 as *mut ent_table.Entity }
+}
+
+fn resolve_pending(srv: *mut sv_state.Server) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = 0
+        while i < ride_table.pending_count(t) {
+            let p: *mut ride_table.PendingLink = ride_table.pending_at(t, i)
+            let rider: *mut ent_table.Entity = by_uuid(t, (*p).rider_hi, (*p).rider_lo)
+            let vehicle: *mut ent_table.Entity = by_uuid(t, (*p).vehicle_hi, (*p).vehicle_lo)
+            if rider as u64 != 0 as u64 && vehicle as u64 != 0 as u64 {
+                ride_table.pending_remove(t, i)
+                mount(srv, rider, vehicle)
+            } else {
+                i = i + 1
+            }
+        }
+    }
+}
+
+// After the kinds moved: passengers follow, broken links end.
+fn ride_phase(srv: *mut sv_state.Server) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        if ride_table.pending_count(t) > 0 && (*srv).game_time % RESOLVE_EVERY == 0 { resolve_pending(srv) }
+        var i: usize = 0
+        while i < ride_table.link_count(t) {
+            if hold(srv, ride_table.link_rider(t, i), ride_table.link_vehicle(t, i)) { i = i + 1 }
+        }
+    }
+}
+
+// A viewer that starts to see an entity learns who sits on it and what it sits on.
+fn send_links(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        if ride_table.seat_count(t, (*e).eid) > 0 { ride_packets.send_passengers(srv, s, (*e).eid) }
+        let i: usize = ride_table.link_of(t, (*e).eid)
+        if i < ride_table.link_count(t) { ride_packets.send_passengers(srv, s, ride_table.link_vehicle(t, i)) }
+    }
+}
+
+// `e` is being put away with its chunk: its links wait, by uuid, until both ends are back.
+fn stored(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = 0
+        while i < ride_table.link_count(t) {
+            let rider: *mut ent_table.Entity = ent_table.table_find_eid(t, ride_table.link_rider(t, i))
+            let vehicle: *mut ent_table.Entity = ent_table.table_find_eid(t, ride_table.link_vehicle(t, i))
+            if (rider as u64 == e as u64 || vehicle as u64 == e as u64) && rider as u64 != 0 as u64 && vehicle as u64 != 0 as u64 {
+                ride_table.pending_add(t, ride_table.PendingLink { rider_hi: (*rider).uuid_hi, rider_lo: (*rider).uuid_lo, vehicle_hi: (*vehicle).uuid_hi, vehicle_lo: (*vehicle).uuid_lo })
+                ride_table.link_remove(t, i)
+            } else {
+                i = i + 1
+            }
+        }
+    }
+}
