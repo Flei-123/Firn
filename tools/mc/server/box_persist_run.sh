@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/server/box_persist_run.sh -- inventory, chest contents, a written sign and a running brew of the Firn server (protocol 763) survive a restart of a generated world.
+# tools/mc/server/box_persist_run.sh -- inventory, chest contents, the recipe book, a written sign and a running brew of the Firn server (protocol 763) survive a restart of a generated world.
 # (Saved vanilla worlds: player_persist_run.sh.)
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -18,8 +18,8 @@ mkfifo "$W/in"; exec 3<>"$W/in"
 life() {
   local phase=$1 port
   port=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-  printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\nview-distance=3\nlevel-seed=5\nlevel-type=normal\ngenerate-structures=false\nworldgen-data=%s\n' \
-    "$port" "$REPO/tools/mcgen/worldgen/1.20.1" > "$W/server.properties"
+  printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\ngamemode=creative\nview-distance=3\nlevel-seed=5\nlevel-type=normal\ngenerate-structures=false\nworldgen-data=%s\ngame-jar=%s\n' \
+    "$port" "$REPO/tools/mcgen/worldgen/1.20.1" "${MC_JARS:-/root/.w5/jars}/server-1.20.1.jar" > "$W/server.properties"
   ( cd "$W" && exec ./fmc nogui --protocol 763 --port "$port" < in > "$phase.log" 2>&1 ) &
   FPID=$!
   for _ in $(seq 1 180); do grep -aq 'Done (' "$W/$phase.log" 2>/dev/null && break; sleep 1; done
@@ -39,7 +39,8 @@ assert not write["errors"] and not read["errors"], (write["errors"], read["error
 assert "chest" in write["block"] and "Damage" in write["slots"], write
 # The block itself arrives with the chunk after a restart; that the chest window opens proves it is there.
 assert "after restart" in write["sign"], write["sign"]
-bad = [k for k in ("window", "slots", "cursor", "sign") if write[k] != read[k]]
+assert len(write["book"]["known"]) > 3, write["book"]
+bad = [k for k in ("window", "slots", "cursor", "sign", "book") if write[k] != read[k]]
 # As in vanilla the ingredient of a running brew is not saved: the brew starts over and takes fuel again.
 # The restarted brew may already be through by the time the bot looks, so only the fuel is compared.
 assert write["brew"]["brewing"], write["brew"]

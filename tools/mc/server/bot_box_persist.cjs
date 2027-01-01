@@ -3,6 +3,7 @@
 'use strict'
 const { api } = require('./box_api.cjs')
 const { startBot, plainNbt } = require('./box_wire763.cjs')
+const { bookAfter, watchBook } = require('./recipes/book_watch.cjs')
 
 // Above the player's head: free in any terrain. A click on air puts the block right there, as in vanilla.
 const CHEST = [2, 3, 0]
@@ -68,12 +69,27 @@ async function sign(a, bot, phase, chunkSigns) {
   return shown
 }
 
+// The recipe book: what was unlocked, one recipe marked as seen and the crafting book left open.
+async function recipeBook(a, bot, phase, book) {
+  if (phase !== 'write') return bookAfter(book)
+  await a.ticks(5)
+  const known = [...book.added].sort()
+  bot.c.write('recipe_book', { bookId: 0, bookOpen: true, filterActive: false })
+  bot.c.write('displayed_recipe', { recipeId: known[0] })
+  await a.ticks(5)
+  return { known, fresh: known.slice(1), craftingOpen: true }
+}
+
 async function main() {
   const phase = process.argv[4]
   const chunkSigns = []
-  const listen = (c) => c.on('map_chunk', (d) => {
-    for (const e of d.blockEntities) if (e.type === SIGN_TYPE && e.nbtData) chunkSigns.push(plainNbt(e.nbtData))
-  })
+  let book
+  const listen = (c) => {
+    book = watchBook(c)
+    c.on('map_chunk', (d) => {
+      for (const e of d.blockEntities) if (e.type === SIGN_TYPE && e.nbtData) chunkSigns.push(plainNbt(e.nbtData))
+    })
+  }
   const bot = await startBot('KeepBot', listen)
   const a = api(bot)
   if (phase === 'write') await fill(a)
@@ -83,7 +99,7 @@ async function main() {
   }
   const chest = { window: a.window(), block: a.block(...CHEST), ...a.contents() }
   await a.close()
-  const out = { ...chest, ...(await stations(a, bot, phase)), sign: await sign(a, bot, phase, chunkSigns), errors: bot.w.errors }
+  const out = { ...chest, ...(await stations(a, bot, phase)), sign: await sign(a, bot, phase, chunkSigns), book: await recipeBook(a, bot, phase, book), errors: bot.w.errors }
   console.log(JSON.stringify(out))
   process.exit(0)
 }

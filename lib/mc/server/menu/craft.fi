@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/server/menu/craft.fi -- a crafting grid of a window: match the recipe table, take the result.
 
-import std.rt
-import mc.mc_craft
-import mc.mc_registry
+import std.vec
+import mc.server.recipebook.unlock
+import mc.recipebook.rb_data
 import mc.server.sv_state
-import mc.server.sv_ver
+import mc.server.recipes.book_data
+import mc.server.recipes.crafting
 import mc.server.inv.sv_inv
 import mc.server.inv.sv_inv_drop
 import mc.server.item.equip
@@ -36,59 +37,25 @@ fn set_slot(m: *mut menu.Menu, k: i32, st: stack.Stack) {
     unsafe { *(*m).slots[k as usize].at = st }
 }
 
-// True when the table has a recipe for the grid where every filled cell holds `item`.
-fn probe_uniform(rcp: *mut mc_craft.Recipes, g: u64, grid: Grid, item: u32, cnt: *mut i32) -> i32 {
-    var probe: [u32; 9] = [0 as u32; 9]
-    var h: u64 = 0
-    unsafe { h = (&probe[0]) as u64 }
-    var k: i32 = 0
-    while k < cells(grid) {
-        var v: u32 = 0 as u32
-        if rt.ld32(g, k as usize) != 0 as u32 { v = item }
-        rt.st32(h, k as usize, v)
-        k = k + 1
-    }
-    return mc_craft.craft_match(rcp, h, grid.width, cnt)
-}
-
-// The table lists one wood (or stone, or dye) per recipe: try every item of the grid as the one all filled cells stand for.
-fn match_uniform(rcp: *mut mc_craft.Recipes, g: u64, grid: Grid, cnt: *mut i32) -> i32 {
-    var res: i32 = 0 - 1
-    var made: i32 = 0
+fn cells_of(m: *mut menu.Menu, grid: Grid) -> crafting.Cells {
+    var c: crafting.Cells = crafting.cells_empty(grid.width)
     var i: i32 = 0
-    while i < cells(grid) {
-        let item: u32 = rt.ld32(g, i as usize)
-        if item != 0 as u32 {
-            var c: i32 = 0
-            let r: i32 = probe_uniform(rcp, g, grid, item, &c)
-            if r < 0 || (res >= 0 && (r != res || c != made)) { return 0 - 1 }
-            res = r
-            made = c
-        }
+    while i < cells(grid) && i < MAX_CELLS {
+        let item: i32 = menu.get(m, grid.first + i).item
+        if item > 0 { c.item[i as usize] = item }
         i = i + 1
     }
-    unsafe { *cnt = made }
-    return res
+    return c
 }
 
 fn result_of(srv: *mut sv_state.Server, m: *mut menu.Menu, grid: Grid) -> stack.Stack {
+    let c: crafting.Cells = cells_of(m, grid)
     unsafe {
-        let table: fn() -> mc_craft.Recipes = (*sv_ver.adapter_of(srv)).recipes
-        var rcp: mc_craft.Recipes = table()
-        if !mc_craft.craft_ok(&rcp) { return stack.none() }
-        var cell: [u32; 9] = [0 as u32; 9]
-        var i: i32 = 0
-        while i < cells(grid) {
-            let item: i32 = menu.get(m, grid.first + i).item
-            if item > 0 { cell[i as usize] = (item + 1) as u32 }
-            i = i + 1
-        }
-        let g: u64 = (&cell[0]) as u64
-        var cnt: i32 = 0
-        var res: i32 = mc_craft.craft_match(&rcp, g, grid.width, &cnt)
-        if res < 0 { res = match_uniform(&rcp, g, grid, &cnt) }
-        if res < 0 { return craft_special.result(srv, m, grid.first, cells(grid)) }
-        return stack.of(res, cnt)
+        let book: *mut book_data.Book = &(*sv_state.srv_root(srv)).book
+        let found: i32 = crafting.match_grid(book, &c)
+        if found < 0 { return craft_special.result(srv, m, grid.first, cells(grid)) }
+        let one: rb_data.Recipe = rb_data.recipe_of(&(*book).recipes, found as usize)
+        return stack.of(one.item, one.count)
     }
 }
 
@@ -118,8 +85,21 @@ fn leave(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu,
     }
 }
 
+fn learn_crafted(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, grid: Grid) {
+    let c: crafting.Cells = cells_of(m, grid)
+    unsafe {
+        let found: i32 = crafting.match_grid(&(*sv_state.srv_root(srv)).book, &c)
+        if found < 0 { return }
+        var list: vec.Vec[i32] = vec.vec_new[i32]()
+        vec.vec_push[i32](&list, found)
+        unlock.award(srv, s, &list)
+        vec.vec_free[i32](&list)
+    }
+}
+
 // The result was taken: every filled cell loses one item, buckets and bottles stay behind.
 fn consume(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, grid: Grid) {
+    learn_crafted(srv, s, m, grid)
     var rest: [i32; 9] = [0; 9]
     var i: i32 = 0
     while i < cells(grid) && i < MAX_CELLS {

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/recipes/smithing.fi -- the smithing table's two recipe families, both named by pattern: netherite upgrades and
-// armor trims (vanilla SmithingTransformRecipe / SmithingTrimRecipe).
+// lib/mc/server/recipes/smithing.fi -- the smithing table over the recipes of the recipe book (vanilla SmithingTransformRecipe
+// and SmithingTrimRecipe).
 
 import std.rt
 import std.bytes
 import std.nbt
 import mc.mc_nbt
+import mc.recipebook.rb_data
 import mc.server.sv_state
 import mc.server.item.equip
 import mc.server.item.stack
@@ -14,16 +15,14 @@ import mc.server.item.tag_edit
 export { is_template, is_base, is_addition, assemble }
 
 const PREFIX: str = "minecraft:"
-const UPGRADE: str = "netherite_upgrade_smithing_template"
 const TRIM_TAIL: str = "_armor_trim_smithing_template"
-const INGOT: str = "netherite_ingot"
-const DIAMOND: str = "diamond_"
-const NETHERITE: str = "netherite_"
 const TRIM: str = "Trim"
 // ingredient item and the trim material it stands for, in pairs
 const MATERIALS: str = "iron_ingot iron copper_ingot copper gold_ingot gold lapis_lazuli lapis emerald emerald diamond diamond netherite_ingot netherite redstone redstone amethyst_shard amethyst quartz quartz"
-const GEAR: str = "sword pickaxe axe shovel hoe helmet chestplate leggings boots"
-const ARMOR: str = "_helmet _chestplate _leggings _boots"
+// ingredient places of a smithing recipe
+const PART_TEMPLATE: u32 = 0
+const PART_BASE: u32 = 1
+const PART_ADDITION: u32 = 2
 
 struct Name {
     p: u64,
@@ -56,24 +55,6 @@ fn word(list: str, k: i32) -> str {
     return ""
 }
 
-fn is_armor(a: Name) -> bool {
-    for i in 0..4 {
-        let tail: str = word(ARMOR, i as i32)
-        if a.n > tail.n && has_at(a, a.n - tail.n, tail) { return true }
-    }
-    return false
-}
-
-// "diamond_<piece>" of a piece that has a netherite version.
-fn upgradable(a: Name) -> bool {
-    if !has_at(a, 0, DIAMOND) { return false }
-    for i in 0..9 {
-        let piece: str = word(GEAR, i as i32)
-        if a.n == DIAMOND.n + piece.n && has_at(a, DIAMOND.n, piece) { return true }
-    }
-    return false
-}
-
 fn material_of(srv: *mut sv_state.Server, item: i32) -> str {
     var k: i32 = 0
     while word(MATERIALS, k).n > 0 {
@@ -89,28 +70,53 @@ fn pattern_len(a: Name) -> usize {
     return a.n - TRIM_TAIL.n
 }
 
+fn smithing_kind(kind: i32) -> bool {
+    return kind == rb_data.KIND_SMITHING_TRANSFORM || kind == rb_data.KIND_SMITHING_TRIM
+}
+
+// True when some smithing recipe takes the item in that place.
+fn takes(srv: *mut sv_state.Server, part: u32, item: i32) -> bool {
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        var i: usize = 0
+        while i < rb_data.count_of(r) {
+            let one: rb_data.Recipe = rb_data.recipe_of(r, i)
+            if smithing_kind(one.kind) && rb_data.accepts(r, (one.ing_first + part) as usize, item) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+// The smithing recipe of the three items, kind -1 when there is none.
+fn recipe_for(srv: *mut sv_state.Server, template: i32, base: i32, addition: i32) -> rb_data.Recipe {
+    var none: rb_data.Recipe = rb_data.Recipe { kind: 0 - 1, category: 0, id_at: 0, id_n: 0, group_at: 0, group_n: 0, width: 0, height: 0, ing_first: 0,
+        ing_n: 0, item: 0 - 1, count: 0, ticks: 0, milli_xp: 0, silent: false }
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        var i: usize = 0
+        while i < rb_data.count_of(r) {
+            let one: rb_data.Recipe = rb_data.recipe_of(r, i)
+            if smithing_kind(one.kind) && rb_data.accepts(r, (one.ing_first + PART_TEMPLATE) as usize, template)
+            && rb_data.accepts(r, (one.ing_first + PART_BASE) as usize, base) && rb_data.accepts(r, (one.ing_first + PART_ADDITION) as usize, addition) {
+                return one
+            }
+            i += 1
+        }
+    }
+    return none
+}
+
 fn is_template(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
-    return pattern_len(name_of(srv, st.item)) > 0 || equip.item_is(srv, st.item, UPGRADE)
+    return takes(srv, PART_TEMPLATE, st.item)
 }
 
 fn is_base(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
-    let a: Name = name_of(srv, st.item)
-    return is_armor(a) || upgradable(a)
+    return takes(srv, PART_BASE, st.item)
 }
 
 fn is_addition(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
-    return material_of(srv, st.item).n > 0
-}
-
-fn netherite_of(srv: *mut sv_state.Server, base: stack.Stack) -> stack.Stack {
-    let a: Name = name_of(srv, base.item)
-    var full: rt.Buf = rt.buf_new()
-    rt.buf_push_bytes(&full, NETHERITE.p as u64, NETHERITE.n)
-    rt.buf_push_bytes(&full, a.p + DIAMOND.n as u64, a.n - DIAMOND.n)
-    var out: stack.Stack = stack.with_count(base, 1)
-    unsafe { out.item = equip.item_named(srv, str { p: full.ptr as *u8, n: full.len }) }
-    rt.buf_free(&full)
-    return out
+    return takes(srv, PART_ADDITION, st.item)
 }
 
 fn has_trim(srv: *mut sv_state.Server, st: stack.Stack, material: str, pattern: str) -> bool {
@@ -151,15 +157,16 @@ fn trimmed(srv: *mut sv_state.Server, base: stack.Stack, material: str, pattern:
 // The result of the three inputs, none when they are no recipe.
 fn assemble(srv: *mut sv_state.Server, template: stack.Stack, base: stack.Stack, addition: stack.Stack) -> stack.Stack {
     if stack.is_none(template) || stack.is_none(base) || stack.is_none(addition) { return stack.none() }
-    let b: Name = name_of(srv, base.item)
-    if equip.item_is(srv, template.item, UPGRADE) {
-        if upgradable(b) && equip.item_is(srv, addition.item, INGOT) { return netherite_of(srv, base) }
-        return stack.none()
+    let one: rb_data.Recipe = recipe_for(srv, template.item, base.item, addition.item)
+    if one.kind == rb_data.KIND_SMITHING_TRANSFORM {
+        var out: stack.Stack = stack.with_count(base, 1)
+        out.item = one.item
+        return out
     }
     let t: Name = name_of(srv, template.item)
     let len: usize = pattern_len(t)
     let material: str = material_of(srv, addition.item)
-    if len == 0 || material.n == 0 || !is_armor(b) { return stack.none() }
+    if one.kind != rb_data.KIND_SMITHING_TRIM || len == 0 || material.n == 0 { return stack.none() }
     unsafe {
         let pattern: str = PREFIX + str { p: t.p as *u8, n: len }
         let full: str = PREFIX + material

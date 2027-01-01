@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipebook/wire.fi -- the clientbound recipe packets of 1.20.1 (763): Update Recipes, Recipe Book and the
+// ghost recipe. Newer versions describe recipes differently and get none of them.
+
+import std.bytes
+import std.nbt
+import std.vec
+import mc.mc_sem
+import mc.mc_version
+import mc.recipebook.rb_data
+import mc.server.sv_send
+import mc.server.sv_state
+import mc.server.item.equip
+import mc.server.item.durability
+import mc.server.recipebook.knowledge
+
+export { speaks_book, send_recipes, send_init, send_added, send_ghost }
+
+const ACTION_INIT: i32 = 0
+const ACTION_ADD: i32 = 1
+
+fn speaks_book(srv: *mut sv_state.Server) -> bool {
+    unsafe { return (*srv).ver.protocol == 763 }
+}
+
+fn send_body(srv: *mut sv_state.Server, s: *mut sv_state.Session, sem: usize, b: *mut bytes.Bytes) {
+    sv_send.send_raw(srv, s, mc_version.ST_PLAY, sem, bytes.bytes_ptr(b), bytes.bytes_len(b))
+}
+
+#[allow_escape]
+fn put_text(b: *mut bytes.Bytes, r: *mut rb_data.Recipes, at: u32, n: u32) {
+    bytes.put_string(b, rb_data.text_ptr(r, at), n as usize)
+}
+
+// Like a new vanilla stack: tools and armour carry "Damage": 0, everything else no NBT.
+fn put_item(srv: *mut sv_state.Server, b: *mut bytes.Bytes, item: i32, count: i32) {
+    bytes.put_bool(b, item > 0)
+    if item <= 0 { return }
+    bytes.put_varint(b, item)
+    bytes.put_i8(b, count as i8)
+    var n: usize = 0
+    let name: u64 = equip.name_of(srv, item, &n)
+    if durability.max_damage(name, n) <= 0 {
+        bytes.put_u8(b, nbt.TAG_END)
+        return
+    }
+    bytes.put_u8(b, nbt.TAG_COMPOUND)
+    bytes.put_u16(b, 0 as u16) // root name
+    nbt.nbt_int(b, "Damage".p as u64, 6, 0)
+    nbt.nbt_end(b)
+}
+
+fn put_ingredient(srv: *mut sv_state.Server, b: *mut bytes.Bytes, r: *mut rb_data.Recipes, at: u32) {
+    let g: rb_data.Ingredient = rb_data.ingredient_of(r, at as usize)
+    bytes.put_varint(b, g.n as i32)
+    var k: u32 = 0
+    while k < g.n {
+        unsafe { put_item(srv, b, vec.vec_at[i32](&(*r).alts, (g.first + k) as usize), 1) }
+        k += 1
+    }
+}
+
+fn put_ingredients(srv: *mut sv_state.Server, b: *mut bytes.Bytes, r: *mut rb_data.Recipes, one: rb_data.Recipe) {
+    var k: u32 = 0
+    while k < one.ing_n {
+        put_ingredient(srv, b, r, one.ing_first + k)
+        k += 1
+    }
+}
+
+fn serializer(kind: i32) -> str {
+    if kind == rb_data.KIND_SHAPED { return "minecraft:crafting_shaped" }
+    if kind == rb_data.KIND_SHAPELESS { return "minecraft:crafting_shapeless" }
+    if kind == rb_data.KIND_SMELTING { return "minecraft:smelting" }
+    if kind == rb_data.KIND_BLASTING { return "minecraft:blasting" }
+    if kind == rb_data.KIND_SMOKING { return "minecraft:smoking" }
+    if kind == rb_data.KIND_CAMPFIRE { return "minecraft:campfire_cooking" }
+    if kind == rb_data.KIND_STONECUTTING { return "minecraft:stonecutting" }
+    if kind == rb_data.KIND_SMITHING_TRANSFORM { return "minecraft:smithing_transform" }
+    return "minecraft:smithing_trim"
+}
+
+fn is_cooking(kind: i32) -> bool {
+    return kind == rb_data.KIND_SMELTING || kind == rb_data.KIND_BLASTING || kind == rb_data.KIND_SMOKING || kind == rb_data.KIND_CAMPFIRE
+}
+
+#[allow_fp]
+fn put_experience(b: *mut bytes.Bytes, milli: i32) {
+    bytes.put_f32(b, milli as f32 / 1000.0f)
+}
+
+// The layout of the crafting and station serializers behind the serializer name and id.
+fn put_data(srv: *mut sv_state.Server, b: *mut bytes.Bytes, r: *mut rb_data.Recipes, one: rb_data.Recipe) {
+    let k: i32 = one.kind
+    if k == rb_data.KIND_SHAPED {
+        bytes.put_varint(b, one.width)
+        bytes.put_varint(b, one.height)
+    }
+    if k == rb_data.KIND_SPECIAL {
+        bytes.put_varint(b, one.category)
+        return
+    }
+    if k != rb_data.KIND_SMITHING_TRANSFORM && k != rb_data.KIND_SMITHING_TRIM { put_text(b, r, one.group_at, one.group_n) }
+    if k == rb_data.KIND_SHAPED || k == rb_data.KIND_SHAPELESS || is_cooking(k) { bytes.put_varint(b, one.category) }
+    if k == rb_data.KIND_SHAPELESS { bytes.put_varint(b, one.ing_n as i32) }
+    put_ingredients(srv, b, r, one)
+    if k == rb_data.KIND_SMITHING_TRIM { return }
+    put_item(srv, b, one.item, one.count)
+    if k == rb_data.KIND_SHAPED { bytes.put_bool(b, !one.silent) } // showNotification
+    if is_cooking(k) {
+        put_experience(b, one.milli_xp)
+        bytes.put_varint(b, one.ticks)
+    }
+}
+
+fn send_recipes(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    var b: bytes.Bytes = bytes.bytes_new()
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        bytes.put_varint(&b, rb_data.count_of(r) as i32)
+        var i: usize = 0
+        while i < rb_data.count_of(r) {
+            let one: rb_data.Recipe = rb_data.recipe_of(r, i)
+            if one.kind == rb_data.KIND_SPECIAL {
+                put_text(&b, r, one.group_at, one.group_n)
+            } else {
+                let name: str = serializer(one.kind)
+                bytes.put_string(&b, name.p as u64, name.n)
+            }
+            put_text(&b, r, one.id_at, one.id_n)
+            put_data(srv, &b, r, one)
+            i += 1
+        }
+    }
+    send_body(srv, s, mc_sem.SEM_PLAY_S2C_DECLARE_RECIPES, &b)
+    bytes.bytes_free(&b)
+}
+
+fn put_settings(b: *mut bytes.Bytes, k: *mut knowledge.Knowledge) {
+    var i: i32 = 0
+    while i < knowledge.SETTINGS {
+        bytes.put_bool(b, knowledge.setting(k, i))
+        i += 1
+    }
+}
+
+fn put_ids(srv: *mut sv_state.Server, b: *mut bytes.Bytes, list: *mut vec.Vec[i32]) {
+    bytes.put_varint(b, vec.vec_len[i32](list) as i32)
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        var i: usize = 0
+        while i < vec.vec_len[i32](list) {
+            let one: rb_data.Recipe = rb_data.recipe_of(r, vec.vec_at[i32](list, i) as usize)
+            put_text(b, r, one.id_at, one.id_n)
+            i += 1
+        }
+    }
+}
+
+fn send_init(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    var known: vec.Vec[i32] = vec.vec_new[i32]()
+    var fresh: vec.Vec[i32] = vec.vec_new[i32]()
+    var b: bytes.Bytes = bytes.bytes_new()
+    unsafe {
+        var i: i32 = 0
+        while i < knowledge.CAPACITY {
+            if knowledge.knows(&(*s).book, i) { vec.vec_push[i32](&known, i) }
+            if knowledge.highlighted(&(*s).book, i) { vec.vec_push[i32](&fresh, i) }
+            i += 1
+        }
+        bytes.put_varint(&b, ACTION_INIT)
+        put_settings(&b, &(*s).book)
+    }
+    put_ids(srv, &b, &known)
+    put_ids(srv, &b, &fresh)
+    send_body(srv, s, mc_sem.SEM_PLAY_S2C_UNLOCK_RECIPES, &b)
+    bytes.bytes_free(&b)
+    vec.vec_free[i32](&known)
+    vec.vec_free[i32](&fresh)
+}
+
+fn send_added(srv: *mut sv_state.Server, s: *mut sv_state.Session, added: *mut vec.Vec[i32]) {
+    var b: bytes.Bytes = bytes.bytes_new()
+    bytes.put_varint(&b, ACTION_ADD)
+    unsafe { put_settings(&b, &(*s).book) }
+    put_ids(srv, &b, added)
+    send_body(srv, s, mc_sem.SEM_PLAY_S2C_UNLOCK_RECIPES, &b)
+    bytes.bytes_free(&b)
+}
+
+// The recipe shown as transparent items in the open window when the player cannot craft it.
+fn send_ghost(srv: *mut sv_state.Server, s: *mut sv_state.Session, window: i32, recipe: i32) {
+    var b: bytes.Bytes = bytes.bytes_new()
+    bytes.put_i8(&b, window as i8)
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        let one: rb_data.Recipe = rb_data.recipe_of(r, recipe as usize)
+        put_text(&b, r, one.id_at, one.id_n)
+    }
+    send_body(srv, s, mc_sem.SEM_PLAY_S2C_CRAFT_RECIPE_RESPONSE, &b)
+    bytes.bytes_free(&b)
+}
