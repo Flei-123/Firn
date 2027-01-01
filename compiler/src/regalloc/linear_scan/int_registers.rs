@@ -5,7 +5,7 @@ use super::*;
 
 // Four pools, from the most restricted to the freest register. `fits`
 // checks whether a register tolerates the crossings of an interval.
-fn fits(iv: &Iv, r: &str) -> bool {
+pub(super) fn fits(iv: &Iv, r: &str) -> bool {
     let b = reg_bit(r);
     b != 0 && iv.killed & b == 0
 }
@@ -21,7 +21,7 @@ fn density(iv: &Iv) -> u64 {
 }
 
 impl Scan<'_> {
-    fn use_register(&mut self, v: Val, r: &'static str) {
+    pub(super) fn use_register(&mut self, v: Val, r: &'static str) {
         if CALLEE_SAVED.contains(&r) && !self.used_saved.contains(&r) {
             self.used_saved.push(r);
         }
@@ -80,6 +80,7 @@ impl Scan<'_> {
                 self.count_lost(&iv);
             }
         }
+        self.retry_unplaced(ivs, &pref);
     }
 
     /// The interval of a merged value belongs to its representative, so the hint goes there.
