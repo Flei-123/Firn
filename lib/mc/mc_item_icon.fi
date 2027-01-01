@@ -5,16 +5,18 @@ import mc.mc_item_model
 import mc.mc_item_raster
 import mc.quad.quad_list
 import mc.mc_item_name
+import mc.mc_item_look
 import mc.mc_model
 import mc.mc_assets
 import mc.mc_gui_tex
 import mc.mc_registry
 import mc.mc_raster
 
-export { IconCache, icons_src, icons_new, icons_free, icons_open, icons_ok, icons_draw, icons_get, icons_set_entity, icons_entity_quads, tint_of }
+export { IconCache, icons_src, icons_new, icons_free, icons_open, icons_ok, icons_draw, icons_draw_look, icons_get, icons_set_entity, icons_forget, icons_entity_quads, tint_of }
 
 const TEX_STRIDE: usize = 16
 const MAX_TEX: usize = 48
+const VARIANTS: i32 = 64 // slots behind the items for looks (banners, shields), reused in a ring
 const MAX_ENTITY_QUADS: usize = 64
 const WHITE: u32 = 0xFFFFFFFF
 
@@ -28,12 +30,15 @@ struct IconCache {
     // Builds the quads of items whose model is code (builtin/entity); set by whoever has their models.
     entity: fn(u64, u64, usize, *mut quad_list.QuadList, *mut mc_gui_tex.GuiTex) -> bool,
     entity_ctx: u64,
+    // (look << 32 | item) held by each variant slot, 0 = free
+    keys: [u64; 64],
+    next: i32,
 }
 
 fn no_entity(ctx: u64, p: u64, n: usize, quads: *mut quad_list.QuadList, pixels: *mut mc_gui_tex.GuiTex) -> bool { return false }
 
 fn icons_new() -> IconCache {
-    return IconCache { src: mc_item_src.isrc_new(), scale: 0, cap: 0, tex: 0 as u64, state: 0 as u64, grass: WHITE, entity: no_entity, entity_ctx: 0 as u64 }
+    return IconCache { src: mc_item_src.isrc_new(), scale: 0, cap: 0, tex: 0 as u64, state: 0 as u64, grass: WHITE, entity: no_entity, entity_ctx: 0 as u64, keys: [0 as u64; 64], next: 0 }
 }
 
 fn icons_ok(ic: *mut IconCache) -> bool { unsafe { return mc_item_src.isrc_ok(&(*ic).src) && (*ic).cap > 0 } }
@@ -50,6 +55,7 @@ fn reset_slots(ic: *mut IconCache) {
             rt.st8((*ic).state, k as usize, 0 as u8)
             k = k + 1
         }
+        (*ic).keys = [0 as u64; 64]
     }
 }
 
@@ -82,6 +88,9 @@ fn sample_grass(ic: *mut IconCache) {
     }
 }
 
+// Builds every icon again on next use (a picture a code model uses has changed).
+fn icons_forget(ic: *mut IconCache) { reset_slots(ic) }
+
 // Registers the builder of code models; slots built before are built again.
 fn icons_set_entity(ic: *mut IconCache, build: fn(u64, u64, usize, *mut quad_list.QuadList, *mut mc_gui_tex.GuiTex) -> bool, ctx: u64) {
     unsafe {
@@ -112,11 +121,11 @@ fn icons_open(ic: *mut IconCache, protocol: i32, items: i32) -> bool {
     unsafe {
         if icons_ok(ic) { return true }
         if items <= 0 || !mc_item_src.isrc_open(&(*ic).src, protocol) { return false }
-        (*ic).cap = items
-        (*ic).tex = rt.heap_alloc(items as usize * TEX_STRIDE)
-        (*ic).state = rt.heap_alloc(items as usize)
+        (*ic).cap = items + VARIANTS
+        (*ic).tex = rt.heap_alloc((*ic).cap as usize * TEX_STRIDE)
+        (*ic).state = rt.heap_alloc((*ic).cap as usize)
         var k: i32 = 0
-        while k < items {
+        while k < (*ic).cap {
             *slot_tex(ic, k) = mc_gui_tex.gtex_empty()
             rt.st8((*ic).state, k as usize, 0 as u8)
             k = k + 1
@@ -231,7 +240,7 @@ fn build_model(ic: *mut IconCache, p: u64, n: usize, size: i32, out: *mut mc_gui
     }
 }
 
-fn build_icon(ic: *mut IconCache, p: u64, n: usize, size: i32, out: *mut mc_gui_tex.GuiTex) -> bool {
+fn build_icon(ic: *mut IconCache, p: u64, n: usize, look: u32, size: i32, out: *mut mc_gui_tex.GuiTex) -> bool {
     var name: rt.Buf = rt.buf_new()
     rt.buf_push_bytes(&name, "item/".p as u64, 5)
     rt.buf_push_bytes(&name, p, n)
@@ -241,40 +250,73 @@ fn build_icon(ic: *mut IconCache, p: u64, n: usize, size: i32, out: *mut mc_gui_
     var ok: bool = false
     if m.kind == mc_item_model.KIND_FLAT { ok = build_flat(ic, p, n, &m.layer0, &m.layer1, size, out) }
     if m.kind == mc_item_model.KIND_MODEL { ok = build_model(ic, p, n, size, out) }
-    if m.kind == mc_item_model.KIND_ENTITY { ok = build_entity(ic, p, n, &m.gui, size, out) }
+    if m.kind == mc_item_model.KIND_ENTITY {
+        var looked: rt.Buf = rt.buf_new()
+        mc_item_look.look_named(p, n, look, &looked)
+        ok = build_entity(ic, rt.buf_ptr(&looked), rt.buf_len(&looked), &m.gui, size, out)
+        rt.buf_free(&looked)
+    }
     if !ok && m.kind != mc_item_model.KIND_MISSING && rt.buf_len(&m.particle) > 0 { ok = build_flat(ic, p, n, &m.particle, &m.layer1, size, out) }
     mc_item_model.item_model_free(&m)
     return ok
 }
 
-fn icons_get(ic: *mut IconCache, reg: *mut mc_registry.Registry, item: i32, s: i32) -> *mut mc_gui_tex.GuiTex {
+// The texture slot of `item` with `look`; a look takes over the oldest variant slot when it has none.
+fn slot_index(ic: *mut IconCache, item: i32, look: u32) -> i32 {
+    if look == 0 { return item }
     unsafe {
-        if !icons_ok(ic) || item < 0 || item >= (*ic).cap || s <= 0 { return 0 as u64 as *mut mc_gui_tex.GuiTex }
+        let key: u64 = ((look as u64) << 32) | item as u64
+        let first: i32 = (*ic).cap - VARIANTS
+        var v: i32 = 0
+        while v < VARIANTS {
+            if (*ic).keys[v as usize] == key { return first + v }
+            v = v + 1
+        }
+        let take: i32 = (*ic).next
+        (*ic).next = (take + 1) % VARIANTS
+        (*ic).keys[take as usize] = key
+        mc_gui_tex.gtex_free(slot_tex(ic, first + take))
+        rt.st8((*ic).state, (first + take) as usize, 0 as u8)
+        return first + take
+    }
+}
+
+fn get_look(ic: *mut IconCache, reg: *mut mc_registry.Registry, item: i32, look: u32, s: i32) -> *mut mc_gui_tex.GuiTex {
+    unsafe {
+        if !icons_ok(ic) || item < 0 || item >= (*ic).cap - VARIANTS || s <= 0 { return 0 as u64 as *mut mc_gui_tex.GuiTex }
         if s != (*ic).scale {
             reset_slots(ic)
             (*ic).scale = s
         }
-        let st: u8 = rt.ld8((*ic).state, item as usize)
-        if st == 1 as u8 { return slot_tex(ic, item) }
+        let k: i32 = slot_index(ic, item, look)
+        let st: u8 = rt.ld8((*ic).state, k as usize)
+        if st == 1 as u8 { return slot_tex(ic, k) }
         if st == 2 as u8 { return 0 as u64 as *mut mc_gui_tex.GuiTex }
         var nl: usize = 0
         let np: u64 = mc_registry.reg_item_name(reg, item, &nl)
         var ok: bool = false
-        if nl > 0 { ok = build_icon(ic, np, nl, 16 * s, slot_tex(ic, item)) }
+        if nl > 0 { ok = build_icon(ic, np, nl, look, 16 * s, slot_tex(ic, k)) }
         if ok {
-            rt.st8((*ic).state, item as usize, 1 as u8)
-            return slot_tex(ic, item)
+            rt.st8((*ic).state, k as usize, 1 as u8)
+            return slot_tex(ic, k)
         }
-        rt.st8((*ic).state, item as usize, 2 as u8)
+        rt.st8((*ic).state, k as usize, 2 as u8)
         return 0 as u64 as *mut mc_gui_tex.GuiTex
     }
 }
 
-fn icons_draw(ic: *mut IconCache, r: *mut mc_raster.Raster, reg: *mut mc_registry.Registry, item: i32, x: i32, y: i32, s: i32) -> bool {
-    let t: *mut mc_gui_tex.GuiTex = icons_get(ic, reg, item, s)
+fn icons_get(ic: *mut IconCache, reg: *mut mc_registry.Registry, item: i32, s: i32) -> *mut mc_gui_tex.GuiTex { return get_look(ic, reg, item, 0, s) }
+
+// `look` is a mc_item_look handle (0 = the plain item).
+fn icons_draw_look(ic: *mut IconCache, r: *mut mc_raster.Raster, reg: *mut mc_registry.Registry, item: i32, look: u32, x: i32, y: i32, s: i32) -> bool {
+    let t: *mut mc_gui_tex.GuiTex = get_look(ic, reg, item, look, s)
     unsafe { if (t as u64) == 0 as u64 { return false } }
     mc_gui_tex.gtex_draw(r, t, x, y, 16 * s, 16 * s, 0, 0, 16 * s, 16 * s, WHITE)
     return true
+}
+
+fn icons_draw(ic: *mut IconCache, r: *mut mc_raster.Raster, reg: *mut mc_registry.Registry, item: i32, x: i32, y: i32, s: i32) -> bool {
+    return icons_draw_look(ic, r, reg, item, 0, x, y, s)
 }
 
 fn icons_src(ic: *mut IconCache) -> *mut mc_item_src.ItemSrc { unsafe { return &(*ic).src } }

@@ -13,6 +13,11 @@ import mc.client.world_env
 import mc.client.hand.state
 import mc.client.hand.feature
 import mc.mc_hud_play
+import mc.client.maps.feature as maps
+import mc.mc_inv
+import mc.mc_item_meta
+import mc.mc_tip_util
+import mc.mc_item_look
 import mc.mc_backend
 import mc.mc_camera3p
 import mc.mc_player_draw
@@ -49,6 +54,7 @@ struct Held {
     item: i32,
     name: u64,
     n: usize,
+    look: u32, // mc_item_look handle of this stack
 }
 
 fn visible(c: *mut cl_ctx.Ctx) -> bool {
@@ -81,10 +87,21 @@ fn frame_of(c: *mut cl_ctx.Ctx) -> Frame {
     }
 }
 
-fn held_of(c: *mut cl_ctx.Ctx, item: i32) -> Held {
-    var h: Held = Held { item: item, name: 0 as u64, n: 0 }
+fn held_of(c: *mut cl_ctx.Ctx, item: i32, which: usize) -> Held {
+    var h: Held = Held { item: item, name: 0 as u64, n: 0, look: 0 }
     unsafe { if item >= 0 { h.name = mc_registry.reg_item_name(&(*c).reg, item, &h.n) } }
+    h.look = stack_num(c, which, mc_item_meta.TAG_LOOK, 0) as u32
     return h
+}
+
+// The number tagged `tag` in the meta lines of the stack in hand `which`.
+fn stack_num(c: *mut cl_ctx.Ctx, which: usize, tag: u8, missing: i64) -> i64 {
+    var p: u64 = 0
+    var n: usize = 0
+    unsafe {
+        if !mc_inv.inv_slot_meta(&(*c).inv, feature.hand_slot(c, which), &p, &n) { return missing }
+    }
+    return mc_tip_util.tag_num(p, n, tag, missing)
 }
 
 fn is_(h: *mut Held, s: str) -> bool { unsafe { return (*h).item >= 0 && mc_item_name.name_is((*h).name, (*h).n, s) } }
@@ -153,14 +170,18 @@ fn mesh_of(f: *mut Frame, which: usize, h: *mut Held, a: *mut pose.Action) -> *m
         var model: str = ""
         if (*a).anim != pose.ANIM_NONE { model = item_use.using_model((*h).name, (*h).n, (*a).used) }
         let tag: u64 = (model.p as u64) * (model.length() > 0) as u64
-        if (*s).mesh_item == (*h).item && (*s).mesh_model == tag { return &(*s).mesh }
+        if (*s).mesh_item == (*h).item && (*s).mesh_model == tag && (*s).mesh_look == (*h).look { return &(*s).mesh }
         var path: rt.Buf = rt.buf_new()
         rt.buf_push_bytes(&path, "item/".p as u64, 5)
         rt.buf_push_bytes(&path, (*h).name, (*h).n)
         if model.length() == 0 { model = rt.buf_str(&path) }
         var src: mesh.Source = mesh.Source { icons: &(*c).icons, pk: &(*c).st.quads.pk, sheet: &(*c).st.quads.sheet }
-        mesh.mesh_build(&(*s).mesh, &src, model, (*h).name, (*h).n)
+        var looked: rt.Buf = rt.buf_new()
+        mc_item_look.look_named((*h).name, (*h).n, (*h).look, &looked)
+        mesh.mesh_build(&(*s).mesh, &src, model, rt.buf_ptr(&looked), rt.buf_len(&looked))
+        rt.buf_free(&looked)
         rt.buf_free(&path)
+        (*s).mesh_look = (*h).look
         (*s).mesh_item = (*h).item
         (*s).mesh_model = tag
         return &(*s).mesh
@@ -182,27 +203,37 @@ fn item_hand(f: *mut Frame, which: usize, h: *mut Held, a: *mut pose.Action) {
     }
 }
 
-// The paper of a map (its pixels are not tracked by the client yet).
-fn map_page(f: *mut Frame, at: *mut xform.Xf) {
+fn paper_quad(out: *mut quad_list.QuadList, s: sheet.Sprite) {
+    var q: quad_list.Quad = quad_list.quad_new()
+    q.ox = 0.0 - MAP_EDGE
+    q.oy = 0.0 - MAP_EDGE
+    q.ux = MAP_SIZE + MAP_EDGE * 2.0
+    q.vy = MAP_SIZE + MAP_EDGE * 2.0
+    q.u0 = s.x as f64
+    q.v0 = s.y as f64
+    q.u1 = (s.x + s.w) as f64
+    q.v1 = (s.y + s.h) as f64
+    quad_list.list_add(out, &q)
+}
+
+// A map in the hand: the paper, then what the server sent of it (ItemInHandRenderer.renderMap).
+fn map_page(f: *mut Frame, at: *mut xform.Xf, which: usize) {
     unsafe {
         let c: *mut cl_ctx.Ctx = (*f).c
         let i: i32 = sheet.sheet_load(&(*c).st.quads.sheet, &(*c).st.quads.pk, "assets/minecraft/textures/map/map_background.png")
         if i < 0 { return }
-        let s: sheet.Sprite = sheet.sheet_get(&(*c).st.quads.sheet, i)
-        var q: quad_list.Quad = quad_list.quad_new()
-        q.ox = 0.0 - MAP_EDGE
-        q.oy = 0.0 - MAP_EDGE
-        q.ux = MAP_SIZE + MAP_EDGE * 2.0
-        q.vy = MAP_SIZE + MAP_EDGE * 2.0
-        q.u0 = s.x as f64
-        q.v0 = s.y as f64
-        q.u1 = (s.x + s.w) as f64
-        q.v1 = (s.y + s.h) as f64
-        emit.emit_quad(&(*c).st.hand.out, &(*f).view, at, q)
+        let cut: *mut quad_list.QuadList = &(*c).st.hand.map_cut
+        let blend: *mut quad_list.QuadList = &(*c).st.hand.map_blend
+        quad_list.list_clear(cut)
+        quad_list.list_clear(blend)
+        paper_quad(cut, sheet.sheet_get(&(*c).st.quads.sheet, i))
+        let _ = maps.map_page_emit(c, stack_num(c, which, mc_item_meta.TAG_MAP, 0 - 1) as i32, false, cut, blend)
+        emit.emit_flat(&(*c).st.hand.out, &(*f).view, at, cut)
+        emit.emit_flat(&(*c).st.hand.out_blend, &(*f).view, at, blend)
     }
 }
 
-fn two_handed_map(f: *mut Frame, a: *mut pose.Action) {
+fn two_handed_map(f: *mut Frame, a: *mut pose.Action, which: usize) {
     var x: xform.Xf = xform.xf_identity()
     unsafe {
         x = (*f).lag
@@ -217,10 +248,10 @@ fn two_handed_map(f: *mut Frame, a: *mut pose.Action) {
     pose.pose_map_hand(&left, 0.0 - 1.0)
     put_arm(f, &left, true)
     unsafe { pose.pose_map_two_page(&x, (*a).swing) }
-    map_page(f, &x)
+    map_page(f, &x, which)
 }
 
-fn one_handed_map(f: *mut Frame, a: *mut pose.Action) {
+fn one_handed_map(f: *mut Frame, a: *mut pose.Action, which: usize) {
     var x: xform.Xf = xform.xf_identity()
     var side: f64 = 1.0
     unsafe {
@@ -234,7 +265,7 @@ fn one_handed_map(f: *mut Frame, a: *mut pose.Action) {
     put_arm(f, &arm_at, side < 0.0)
     pose.pose_map_one(&x, a)
     pose.pose_map_page(&x)
-    map_page(f, &x)
+    map_page(f, &x, which)
 }
 
 fn one_hand(f: *mut Frame, which: usize, h: *mut Held, off_empty: bool) {
@@ -246,7 +277,7 @@ fn one_hand(f: *mut Frame, which: usize, h: *mut Held, off_empty: bool) {
         }
     }
     if is_(h, "filled_map") {
-        if which == state.MAIN && off_empty { two_handed_map(f, &a) } else { one_handed_map(f, &a) }
+        if which == state.MAIN && off_empty { two_handed_map(f, &a, which) } else { one_handed_map(f, &a, which) }
         return
     }
     item_hand(f, which, h, &a)
@@ -261,8 +292,8 @@ fn off_hidden(c: *mut cl_ctx.Ctx, main: *mut Held, off: *mut Held) -> bool {
 fn build(f: *mut Frame) {
     unsafe {
         let c: *mut cl_ctx.Ctx = (*f).c
-        var main: Held = held_of(c, (*c).st.hand.slot[state.MAIN].shown)
-        var off: Held = held_of(c, (*c).st.hand.slot[state.OFF].shown)
+        var main: Held = held_of(c, (*c).st.hand.slot[state.MAIN].shown, state.MAIN)
+        var off: Held = held_of(c, (*c).st.hand.slot[state.OFF].shown, state.OFF)
         one_hand(f, state.MAIN, &main, off.item < 0)
         if off.item >= 0 && !off_hidden(c, &main, &off) { one_hand(f, state.OFF, &off, false) }
     }
@@ -274,11 +305,15 @@ fn hand_draw_pass(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) -> bool {
     var f: Frame = frame_of(c)
     unsafe {
         quad_list.list_clear(&(*c).st.hand.out)
+        quad_list.list_clear(&(*c).st.hand.out_blend)
         build(&f)
         let n: usize = quad_list.list_count(&(*c).st.hand.out)
         if n == 0 { return false }
         cl_quads.sheet_sync(c, b)
         (*b).clear_depth((*b).ent_obj)
-        return (*b).draw_quads((*b).ent_obj, quad_list.list_ptr(&(*c).st.hand.out), n, mc_backend.QUADS_CUT) > 0 as u64
+        var drawn: u64 = (*b).draw_quads((*b).ent_obj, quad_list.list_ptr(&(*c).st.hand.out), n, mc_backend.QUADS_CUT)
+        let nb: usize = quad_list.list_count(&(*c).st.hand.out_blend)
+        if nb > 0 { drawn = drawn + (*b).draw_quads((*b).ent_obj, quad_list.list_ptr(&(*c).st.hand.out_blend), nb, mc_backend.QUADS_BLEND) }
+        return drawn > 0 as u64
     }
 }

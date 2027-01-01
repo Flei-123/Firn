@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/maps/feature.fi -- Map Data packet into the store; one sprite per map in the shared sheet, rebuilt only
+// when the pixels changed; the page of a map (picture and marks) for the hand and the item frames.
+
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.maps.map_marks
+import mc.maps.map_palette
+import mc.maps.map_store
+import mc.mc_client
+import mc.mc_codec
+import mc.mc_gui_tex
+import mc.mc_sem
+import mc.quad.quad_list
+import mc.quad.sheet
+
+export { MapsState, maps_state_new, install, map_page_emit }
+
+const PROTOCOL: i32 = 763
+const MAP_Z: f64 = 0.1
+const ICONS_PATH: str = "assets/minecraft/textures/map/map_icons.png"
+
+struct MapsState {
+    store: map_store.Store,
+    // sheet sprite of every store slot, -1 = none yet; a slot keeps its sprite when the map in it changes
+    sprites: [i32; 64],
+}
+
+fn maps_state_new() -> MapsState { return MapsState { store: map_store.store_new(), sprites: [0 - 1; 64] } }
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        // 1.20.5+ writes the marks differently
+        if cl.ver.protocol != PROTOCOL || !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_MAP) { return }
+        var body: bytes.Bytes = mc_codec.wire_view_rest(mc_client.client_body(cl))
+        let ok: bool = map_store.store_apply(inout c.st.maps.store, &body)
+        if cl_env.env_flag("MCPLAY_DEBUG", false) { cl_env.say(f"mcplay: map data ok={ok as i32}\n") }
+    }
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) { unsafe { map_store.store_clear(inout c.st.maps.store) } }
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        map_store.store_free(inout c.st.maps.store)
+        (*c).st.maps.sprites = [0 - 1; 64]
+    }
+}
+
+#[allow_escape]
+fn paint(t: *mut mc_gui_tex.GuiTex, m: &map_store.Map) {
+    let colors: u64 = rt.buf_ptr(&m.colors)
+    var i: i32 = 0
+    while i < map_store.SIDE * map_store.SIDE {
+        mc_gui_tex.gtex_set(t, i % map_store.SIDE, i / map_store.SIDE, map_palette.palette_rgba(rt.ld8(colors, i as usize)))
+        i = i + 1
+    }
+}
+
+// The sprite of store slot `k`, brought up to date; -1 when the sheet is full.
+fn sprite_of(c: *mut cl_ctx.Ctx, k: usize) -> i32 {
+    unsafe {
+        let s: *mut sheet.Sheet = &(*c).st.quads.sheet
+        let have: i32 = (*c).st.maps.sprites[k]
+        if have >= 0 && !(*c).st.maps.store.maps[k].dirty { return have }
+        var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+        if !mc_gui_tex.gtex_blank(&t, map_store.SIDE, map_store.SIDE) { return have }
+        paint(&t, &(*c).st.maps.store.maps[k])
+        var at: i32 = have
+        if at >= 0 {
+            sheet.sheet_replace(s, at, &t)
+        } else {
+            let slot: u8 = k as u8
+            at = sheet.sheet_add(s, f"map:{slot as i32}", &t)
+        }
+        mc_gui_tex.gtex_free(&t)
+        (*c).st.maps.sprites[k] = at
+        (*c).st.maps.store.maps[k].dirty = at < 0
+        return at
+    }
+}
+
+fn picture_quad(out: *mut quad_list.QuadList, sp: sheet.Sprite) {
+    var q: quad_list.Quad = quad_list.quad_new()
+    q.oz = 0.0 - MAP_Z
+    q.ux = map_store.SIDE as f64
+    q.vy = map_store.SIDE as f64
+    q.u0 = sp.x as f64
+    q.v0 = sp.y as f64
+    q.u1 = (sp.x + sp.w) as f64
+    q.v1 = (sp.y + sp.h) as f64
+    q.flags = quad_list.F_FOGLESS
+    quad_list.list_add(out, &q)
+}
+
+// Page quads of map `id` (0..128, y down, negative z towards the eye); false = the server has not sent it.
+fn map_page_emit(c: *mut cl_ctx.Ctx, id: i32, framed: bool, cut: *mut quad_list.QuadList, blend: *mut quad_list.QuadList) -> bool {
+    unsafe {
+        let i: i32 = map_store.store_find(&(*c).st.maps.store, id)
+        if i < 0 { return false }
+        let k: usize = i as usize
+        let sp: i32 = sprite_of(c, k)
+        if sp < 0 { return false }
+        let s: *mut sheet.Sheet = &(*c).st.quads.sheet
+        picture_quad(cut, sheet.sheet_get(s, sp))
+        let icons: i32 = sheet.sheet_load(s, &(*c).st.quads.pk, ICONS_PATH)
+        if icons >= 0 { map_marks.marks_emit(cut, blend, s, sheet.sheet_get(s, icons), &(*c).st.maps.store.maps[k], framed, (cl_env.now_ms() & 0xFFFFFFFF) as u32) }
+        return true
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.reset = on_reset
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

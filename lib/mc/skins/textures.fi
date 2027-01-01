@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/skins/textures.fi -- the "textures" property of a game profile (base64 of a JSON object).
+
+import std.base64
+import std.json
+import std.rt
+import std.str
+import mc.mc_nbt
+
+export { Textures, textures_new, textures_free, textures_parse, url_allowed, url_file_name, owner_value }
+
+struct Textures {
+    skin: rt.Buf,
+    cape: rt.Buf,
+    slim: bool,
+}
+
+fn textures_new() -> Textures { return Textures { skin: rt.buf_new(), cape: rt.buf_new(), slim: false } }
+
+fn textures_free(t: *mut Textures) {
+    unsafe {
+        rt.buf_free(&(*t).skin)
+        rt.buf_free(&(*t).cape)
+    }
+}
+
+fn span_is(sp: str.Span, lit: str) -> bool {
+    if sp.n != lit.length() { return false }
+    var i: usize = 0
+    while i < sp.n {
+        if sp.chars(i) != lit.chars(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn copy_url(d: *mut json.Json, node: u32, out: *mut rt.Buf) {
+    let u: u32 = json.json_get(d, node, "url".p as u64, 3)
+    if u == json.JSON_NONE { return }
+    let s: str.Span = json.json_string(d, u)
+    rt.buf_push_bytes(out, s.p as u64, s.n)
+}
+
+#[allow_escape]
+fn read_textures(d: *mut json.Json, out: *mut Textures) -> bool {
+    let all: u32 = json.json_get(d, json.json_root(d), "textures".p as u64, 8)
+    if all == json.JSON_NONE { return false }
+    let cape: u32 = json.json_get(d, all, "CAPE".p as u64, 4)
+    unsafe {
+        if cape != json.JSON_NONE { copy_url(d, cape, &(*out).cape) }
+        let skin: u32 = json.json_get(d, all, "SKIN".p as u64, 4)
+        if skin != json.JSON_NONE {
+            copy_url(d, skin, &(*out).skin)
+            let meta: u32 = json.json_get(d, skin, "metadata".p as u64, 8)
+            if meta != json.JSON_NONE {
+                let model: u32 = json.json_get(d, meta, "model".p as u64, 5)
+                if model != json.JSON_NONE { (*out).slim = span_is(json.json_string(d, model), "slim") }
+            }
+        }
+        return rt.buf_len(&(*out).skin) > 0 || rt.buf_len(&(*out).cape) > 0
+    }
+}
+
+// `value` is the property value as sent; false when it names neither a skin nor a cape.
+fn textures_parse(value: u64, n: usize, out: *mut Textures) -> bool {
+    var plain: rt.Buf = rt.buf_new()
+    var ok: bool = base64.decode(value, n, &plain)
+    if ok {
+        var d: json.Json = json.json_new()
+        ok = json.json_parse(&d, rt.buf_ptr(&plain), rt.buf_len(&plain)) catch false
+        if ok { ok = read_textures(&d, out) }
+        json.json_free(&d)
+    }
+    rt.buf_free(&plain)
+    return ok
+}
+
+// Start of the host and length of the URL's last path segment (the texture hash).
+fn url_file_name(p: u64, n: usize, len: *mut usize) -> u64 {
+    var i: usize = n
+    while i > 0 && rt.ld8(p, i - 1) != 47 as u8 { i = i - 1 }
+    unsafe { *len = n - i }
+    return p + i as u64
+}
+
+fn ends_with(p: u64, n: usize, s: str) -> bool { unsafe { return n >= s.n && rt.mem_eq(p + (n - s.n) as u64, s.p as u64, s.n) } }
+
+// YggdrasilMinecraftSessionService: only Mojang's hosts may serve textures; the file name is also our cache file name.
+fn url_allowed(p: u64, n: usize) -> bool {
+    var at: usize = 0
+    while at + 3 <= n && !(rt.ld8(p, at) == 58 as u8 && rt.ld8(p, at + 1) == 47 as u8 && rt.ld8(p, at + 2) == 47 as u8) { at = at + 1 }
+    if at + 3 > n { return false }
+    let host: usize = at + 3
+    var end: usize = host
+    while end < n && rt.ld8(p, end) != 47 as u8 { end = end + 1 }
+    let len: usize = end - host
+    if !ends_with(p + host as u64, len, ".minecraft.net") && !ends_with(p + host as u64, len, ".mojang.com") { return false }
+    var name: usize = 0
+    let file: u64 = url_file_name(p, n, &name)
+    if name < 16 || name > 128 { return false }
+    var i: usize = 0
+    while i < name {
+        let c: u8 = rt.ld8(file, i)
+        if !((c >= 48 as u8 && c <= 57 as u8) || (c >= 97 as u8 && c <= 102 as u8)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The textures value of a head's "SkullOwner" below `root` (item tag or block entity data); 0 = none.
+fn owner_value(d: *mut mc_nbt.Doc, root: u32, n: *mut usize) -> u64 {
+    unsafe { *n = 0 }
+    var at: u32 = mc_nbt.nbt_get(d, root, "SkullOwner".p as u64, 10)
+    if at != 0 as u32 { at = mc_nbt.nbt_get(d, at, "Properties".p as u64, 10) }
+    if at != 0 as u32 { at = mc_nbt.nbt_get(d, at, "textures".p as u64, 8) }
+    if at == 0 as u32 || mc_nbt.nbt_count(d, at) == 0 as u32 { return 0 }
+    let value: u32 = mc_nbt.nbt_get(d, mc_nbt.nbt_at(d, at, 0), "Value".p as u64, 5)
+    if value == 0 as u32 { return 0 }
+    return mc_nbt.nbt_str(d, value, n)
+}
