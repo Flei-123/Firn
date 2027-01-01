@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_fireball.fi -- the fireballs of ghast and blaze (vanilla 1.20.1 AbstractHurtingProjectile, LargeFireball,
+// SmallFireball): they speed up along their own heading instead of falling.
+
+import std.math
+import mc.server.block.fire.fr_use
+import mc.server.ent.ent_fluid
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_environment
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.rs.rs_state
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.env.fire
+import mc.server.vitals.explosion.explode
+import mc.server.vitals.gamerules
+
+export { throw_fireball, fireball_kind, small_fireball_kind }
+
+// Acceleration per tick, and also the speed a fireball starts with: the client derives its thrust from the spawn velocity.
+const THRUST: f64 = 0.1
+const DRAG: f64 = 0.95
+const WATER_DRAG: f64 = 0.8
+const LARGE_DAMAGE: f32 = 6.0f
+const SMALL_DAMAGE: f32 = 5.0f
+const SMALL_BURN_SECONDS: i32 = 5
+const BLAST_RADIUS: f32 = 1.0f
+// A ghast dies from its own fireball when a player sends it back.
+const REFLECTED_DAMAGE: f32 = 1000.0f
+
+fn owner_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*proj_rec.shot_of(e)).owner_eid) }
+}
+
+fn thrust_on(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    ent_fluid.fluid_drift(srv, e)
+    unsafe {
+        let speed: f64 = math.sqrt((*e).vx * (*e).vx + (*e).vy * (*e).vy + (*e).vz * (*e).vz)
+        (*e).x = (*e).x + (*e).vx
+        (*e).y = (*e).y + (*e).vy
+        (*e).z = (*e).z + (*e).vz
+        if speed <= 0.0 { return }
+        var drag: f64 = DRAG
+        if (*e).water_depth > 0.0 { drag = WATER_DRAG }
+        let grow: f64 = (speed + THRUST) * drag / speed
+        (*e).vx = (*e).vx * grow
+        (*e).vy = (*e).vy * grow
+        (*e).vz = (*e).vz * grow
+        proj_launch.face_motion(e)
+    }
+}
+
+fn returned_to_ghast(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) -> bool {
+    let owner: *mut ent_table.Entity = owner_of(srv, e)
+    if owner as u64 == 0 as u64 || !mob_rec.is_mob(victim) { return false }
+    unsafe {
+        return (*owner).kind == ent_table.KIND_PLAYER && ((*mob_world.species_of(victim)).flags & mob_species.SP_FLYING) != 0 as u32
+    }
+}
+
+fn strike_large(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+    var amount: f32 = LARGE_DAMAGE
+    if returned_to_ghast(srv, e, victim) { amount = REFLECTED_DAMAGE }
+    ent_hurt.hurt_entity(srv, victim, damage_kind.FIREBALL, amount, owner_of(srv, e))
+}
+
+fn burst(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let griefing: bool = gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING)
+        explode.explode(srv, explode.Blast { x: (*e).x, y: (*e).y, z: (*e).z, radius: BLAST_RADIUS, kind: damage_kind.EXPLOSION,
+                by: owner_of(srv, e), decay: true, fire: griefing, keep_blocks: !griefing })
+    }
+}
+
+fn ignite_victim(srv: *mut sv_state.Server, victim: *mut ent_table.Entity) {
+    if mob_rec.is_mob(victim) {
+        mob_environment.ignite(mob_rec.mob_of(victim), SMALL_BURN_SECONDS * 20)
+        return
+    }
+    let s: *mut sv_state.Session = sense.player_session(srv, victim)
+    if s as u64 != 0 as u64 { fire.ignite_for(s, SMALL_BURN_SECONDS) }
+}
+
+// A small one only sets fire to what it could hurt.
+fn strike_small(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+    if ent_hurt.hurt_entity(srv, victim, damage_kind.FIREBALL, SMALL_DAMAGE, owner_of(srv, e)) { ignite_victim(srv, victim) }
+}
+
+// Moves one tick; on a hit the ball stands where it struck and the hit is returned.
+fn fly(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> proj_flight.Hit {
+    unsafe { (*e).age = (*e).age + 1 }
+    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    if hit.kind == proj_flight.HIT_NONE {
+        thrust_on(srv, e)
+        unsafe { if proj_flight.strayed(srv, e) { (*e).dead = true } }
+        return hit
+    }
+    unsafe {
+        (*e).x = (*e).x + (*e).vx * hit.t
+        (*e).y = (*e).y + (*e).vy * hit.t
+        (*e).z = (*e).z + (*e).vz * hit.t
+        (*e).dead = true
+    }
+    return hit
+}
+
+fn large_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let hit: proj_flight.Hit = fly(srv, e)
+    if hit.kind == proj_flight.HIT_NONE { return }
+    if hit.kind == proj_flight.HIT_ENTITY { strike_large(srv, e, hit.victim) }
+    burst(srv, e)
+}
+
+fn small_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let hit: proj_flight.Hit = fly(srv, e)
+    if hit.kind == proj_flight.HIT_ENTITY { strike_small(srv, e, hit.victim) }
+    if hit.kind != proj_flight.HIT_BLOCK { return }
+    unsafe {
+        if gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING) {
+            fr_use.ignite(&(*srv).rs, hit.block.x, hit.block.y, hit.block.z, hit.block.face)
+        }
+    }
+}
+
+// `dir` need not be normalized.
+fn throw_fireball(srv: *mut sv_state.Server, kind: i32, owner: *mut ent_table.Entity, from: [f64; 3], dir: [f64; 3]) {
+    unsafe { proj_launch.launch(srv, kind, from, dir, THRUST, 0.0, proj_rec.shot_new((*owner).eid, 0.0)) }
+}
+
+// A player's blow sends the ball off where he looks, and it counts as his from then on.
+fn deflect(srv: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    if by as u64 == 0 as u64 { return false }
+    unsafe {
+        let yaw: f64 = (*by).yaw as f64 * math.PI() / 180.0
+        let pitch: f64 = (*by).pitch as f64 * math.PI() / 180.0
+        (*e).vx = (0.0 - math.sin(yaw)) * math.cos(pitch) * THRUST
+        (*e).vy = (0.0 - math.sin(pitch)) * THRUST
+        (*e).vz = math.cos(yaw) * math.cos(pitch) * THRUST
+        (*proj_rec.shot_of(e)).owner_eid = (*by).eid
+        (*e).age = 0
+        (*e).impulse = true
+    }
+    return true
+}
+
+fn fire_kind(type_id: i32, size: f64, tick: fn(u64, *mut ent_table.Entity)) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, size, size)
+    k.range_chunks = 4
+    k.interval = 10
+    k.tick = tick
+    k.released = proj_rec.shot_released
+    k.persist = false
+    k.blocks_building = false
+    return k
+}
+
+fn fireball_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = fire_kind(type_id, 1.0, large_tick)
+    k.attackable = true
+    k.hurt = deflect
+    return k
+}
+
+fn small_fireball_kind(type_id: i32) -> ent_kind.EntKind { return fire_kind(type_id, 0.3125, small_tick) }
