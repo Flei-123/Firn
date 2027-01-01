@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/profcheck.fi -- the rules of the profiles and of `#[interrupt]`, the twin of
+// `hook_check` in compiler/src/prof.rs and `check_interrupts` in compiler/src/core.rs.
+// Runs after the generics pass and before the type checker.
+
+import rt
+import intern
+import ast
+import vec
+import report
+import astwalk
+
+export { run }
+
+struct Check {
+    tree: *mut ast.Tree,
+    names: *mut intern.Interner,
+    pend: *mut report.Pend,
+    msg: rt.Buf,
+    kernel: bool,
+    owner: u32, // name of the declaration being looked at
+    fp_allowed: bool,
+}
+
+fn put(c: *mut Check, text: str) {
+    unsafe { rt.buf_push_bytes(&(*c).msg, text.p as u64, text.n) }
+}
+
+fn put_name(c: *mut Check, nr: u32) {
+    unsafe { rt.buf_push_bytes(&(*c).msg, intern.intern_ptr((*c).names, nr), intern.intern_length((*c).names, nr)) }
+}
+
+fn put_number(c: *mut Check, v: u64) {
+    if v >= 10 { put_number(c, v / 10) }
+    unsafe { rt.buf_push(&(*c).msg, (48 + v % 10) as u8) }
+}
+
+fn begin(c: *mut Check) {
+    unsafe { rt.buf_clear(&(*c).msg) }
+}
+
+fn report_at(c: *mut Check, pos: u64) {
+    unsafe { report.pend_add((*c).pend, pos, 1, &(*c).msg) }
+}
+
+// `head 'name' tail`
+fn say_name(c: *mut Check, pos: u64, head: str, name: u32, tail: str) {
+    begin(c)
+    put(c, head)
+    put(c, "'")
+    put_name(c, name)
+    put(c, "'")
+    put(c, tail)
+    report_at(c, pos)
+}
+
+fn check_profile_name(c: *mut Check) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        if ast.prof_pos(b) == 0 { return }
+        let n: u32 = ast.prof(b)
+        if intern.intern_equal((*c).names, n, "kernel".p as u64, 6)
+        || intern.intern_equal((*c).names, n, "app".p as u64, 3) {
+            return
+        }
+        say_name(c, ast.prof_pos(b), "unknown profile ", n, "")
+    }
+}
+
+// ------------------------------------------------------------ floating point
+
+fn say_float(c: *mut Check, pos: u64, what: str) {
+    unsafe {
+        if (*c).fp_allowed { return }
+        begin(c)
+        put(c, "floating point (")
+        put(c, what)
+        put(c, ") is allowed in profile 'kernel' only with #[allow_fp] — '")
+        put_name(c, (*c).owner)
+        put(c, "' does not have the attribute")
+        report_at(c, pos)
+    }
+}
+
+fn type_list(c: *mut Check, packed: u64) {
+    unsafe {
+        let off: u32 = (packed >> 32) as u32
+        var k: u32 = 0
+        while k < (packed & 4294967295) as u32 {
+            type_floats(c, ast.child_at((*c).tree, off + k))
+            k = k + 1
+        }
+    }
+}
+
+fn type_floats(c: *mut Check, t: u32) {
+    if t == ast.NOTHING { return }
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        let kind: u32 = ast.t_kind(b, t)
+        if kind == ast.T_PTR || kind == ast.T_ARR {
+            type_floats(c, ast.t_a(b, t))
+        } else if kind == ast.T_TUP {
+            type_list(c, ast.t_b(b, t))
+        } else if kind == ast.T_FN {
+            type_list(c, ast.t_b(b, t))
+            type_floats(c, ast.t_a(b, t))
+        } else if intern.intern_equal((*c).names, ast.t_a(b, t), "f64".p as u64, 3) {
+            say_float(c, ast.ty_pos(b, t), "the type f64")
+        } else if intern.intern_equal((*c).names, ast.t_a(b, t), "f32".p as u64, 3) {
+            say_float(c, ast.ty_pos(b, t), "the type f32")
+        }
+    }
+}
+
+fn expr_floats(c: *mut Check, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        let kind: u32 = ast.e_kind(b, e)
+        if kind == ast.E_FLOAT || kind == ast.E_FLOAT32 {
+            say_float(c, ast.expr_pos(b, e), "a floating point literal")
+        } else if kind == ast.E_AS {
+            type_floats(c, ast.e_b(b, e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- interrupts
+
+fn check_interrupt_shape(c: *mut Check, i: usize) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        let name: u32 = ast.fn_name(b, i)
+        let pos: u64 = ast.fn_pos(b, i)
+        if !(*c).kernel {
+            say_name(c, pos, "", name, " is marked with #[interrupt], which exists only in profile 'kernel'")
+        }
+        if ast.fn_plen(b, i) != 0 {
+            begin(c)
+            put(c, "an #[interrupt] function has no parameters, '")
+            put_name(c, name)
+            put(c, "' has ")
+            put_number(c, ast.fn_plen(b, i) as u64)
+            report_at(c, pos)
+        }
+        if ast.fn_ret(b, i) != ast.NOTHING {
+            say_name(c, pos, "an #[interrupt] function yields no value, ", name, " has a return type")
+        }
+    }
+}
+
+fn is_interrupt_name(c: *mut Check, name: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        var i: usize = 0
+        while i < ast.fn_count(b) {
+            if ast.fn_int(b, i) != 0 && ast.fn_name(b, i) == name { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// ----------------------------------------------------------------- functions
+
+fn check_signature_floats(c: *mut Check, i: usize) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        type_floats(c, ast.fn_ret(b, i))
+        var k: u32 = 0
+        while k < ast.fn_plen(b, i) {
+            type_floats(c, ast.param_ty(b, ast.fn_poff(b, i) + k))
+            k = k + 1
+        }
+    }
+}
+
+fn check_unwinds(c: *mut Check, i: usize) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        if (ast.fn_attrs(b, i) & ast.FN_UNWINDS) == 0 { return }
+        if (*c).kernel {
+            say_name(c, ast.fn_pos(b, i), "", ast.fn_name(b, i), " is marked with #[unwinds]; unwinding is forbidden in profile 'kernel'")
+        } else {
+            begin(c)
+            put(c, "attribute 'unwinds' is not implemented in stage 0")
+            report_at(c, ast.fn_pos(b, i))
+        }
+    }
+}
+
+fn check_function(c: *mut Check, i: usize, any_interrupt: bool) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        (*c).owner = ast.fn_name(b, i)
+        (*c).fp_allowed = !(*c).kernel || (ast.fn_attrs(b, i) & ast.FN_ALLOW_FP) != 0
+        check_unwinds(c, i)
+        if ast.fn_int(b, i) != 0 { check_interrupt_shape(c, i) }
+        check_signature_floats(c, i)
+        if !any_interrupt && (*c).fp_allowed { return }
+        var exprs: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&exprs)
+        astwalk.block_exprs(b, ast.fn_body(b, i), &exprs)
+        var k: usize = 0
+        while k < vec_len[u32](&exprs) {
+            let e: u32 = vec_at[u32](&exprs, k)
+            if ast.e_kind(b, e) == ast.E_CALL && any_interrupt && is_interrupt_name(c, ast.e_a(b, e)) {
+                say_name(c, ast.expr_pos(b, e), "", ast.e_a(b, e), " is an interrupt entry point and cannot be called")
+            }
+            expr_floats(c, e)
+            k = k + 1
+        }
+    }
+}
+
+// ------------------------------------------------------ constants and structs
+
+fn check_constants(c: *mut Check) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        var i: usize = 0
+        while i < ast.const_count(b) {
+            (*c).owner = ast.const_name(b, i)
+            (*c).fp_allowed = false
+            type_floats(c, ast.const_ty(b, i))
+            var exprs: Vec[u32] = vec_new[u32]()
+            astwalk.expr_exprs(b, ast.const_value(b, i), &exprs)
+            var k: usize = 0
+            while k < vec_len[u32](&exprs) {
+                expr_floats(c, vec_at[u32](&exprs, k))
+                k = k + 1
+            }
+            vec_free[u32](&exprs)
+            i = i + 1
+        }
+    }
+}
+
+fn check_structs(c: *mut Check) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        var i: usize = 0
+        while i < ast.structure_count(b) {
+            (*c).owner = ast.structure_name(b, i)
+            (*c).fp_allowed = (ast.structure_mc(b, i) & 4) != 0
+            var k: u32 = 0
+            while k < ast.structure_flen(b, i) {
+                type_floats(c, ast.field_ty(b, ast.structure_foff(b, i) + k))
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn run(tree: *mut ast.Tree, names: *mut intern.Interner, kernel: bool, pend: *mut report.Pend) {
+    var check: Check = Check {
+        tree: tree, names: names, pend: pend, msg: rt.buf_new(), kernel: kernel, owner: 0, fp_allowed: false,
+    }
+    let c: *mut Check = &check
+    check_profile_name(c)
+    var any_interrupt: bool = false
+    var i: usize = 0
+    while i < ast.fn_count(tree) {
+        if ast.fn_int(tree, i) != 0 { any_interrupt = true }
+        i = i + 1
+    }
+    i = 0
+    while i < ast.fn_count(tree) {
+        if !ast.fn_removed(tree, i) { check_function(c, i, any_interrupt) }
+        i = i + 1
+    }
+    if kernel {
+        check_constants(c)
+        check_structs(c)
+    }
+}
