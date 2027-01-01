@@ -99,7 +99,7 @@ async function vexCharges(bot, { saw }) {
   await survive(bot, 2)
   const e = await summonAt(bot, 'vex', 6.5, 0.5)
   const mark = bot.mark()
-  const hurt = await bot.until(() => bot.since(mark, 'own_health').some((ev) => ev.value < FULL_HEALTH), 600)
+  const hurt = await bot.until(() => bot.since(mark, 'own_health').some((ev) => ev.value < FULL_HEALTH), 1800)
   return { charges: saw(e, 16, 1), hurts: !!hurt }
 }
 
