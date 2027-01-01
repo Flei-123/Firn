@@ -46,7 +46,7 @@ handle the check call. The prover runs between them: `contractprove` (entry) -> 
 
 Vector and crypto intrinsics: `simdtable.fi` is the table (names, operand kinds, x86-64 text), `simd.fi` reads it;
 `sema.fi` checks a call, `lower.fi` makes `O_SIMD`, `codegen.fi` loads the operands. `v128` is a
-built-in struct (`types.fi::v128_ty`). Tests: `tests/1614_simd_ops.fi`, `tests/7992_simd_sums.fi`,
+built-in struct (`types.fi::v128_ty`). Tests: `tests/1614_simd_ops.fi`, `tests/7811_simd_sums.fi`,
 `tests/neg/simd_*.fi`.
 
 Effects (`needs` / `assumes`, twin of `compiler/src/effects/`): `parser.fi` reads

@@ -287,7 +287,7 @@ Firn is young and honest about it:
   ([docs/SAFETY.md](docs/SAFETY.md)). Libraries still contain `unsafe`.
 * **Platforms.** Linux x86-64 is the main one. Windows, Linux ARM64, Android and WebAssembly work. macOS
   binaries can be built but have never run on a real Mac.
-* **WebAssembly** programs cannot use files, sockets, threads, SIMD or inline assembly; the compiler says so.
+* **WebAssembly** programs cannot use files, sockets, threads or inline assembly; the compiler says so.
 
 Plans: [ROADMAP.md](ROADMAP.md).
 
