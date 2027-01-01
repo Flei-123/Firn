@@ -48,11 +48,6 @@ async function parrotTames(bot) {
     await bot.ticks(6)
   }
   const got = { tamed: !!tamed() }
-  // A second click by the owner lets it stand up again.
-  await bot.hold('stick')
-  await bot.stand(e.x - 1.2, bot.state.ground, e.z, -90)
-  bot.interact(e)
-  await bot.ticks(10)
   await bot.goto(-10, -10)
   got.follows = !!(await bot.until(() => distance(e, bot.state.pos) < 7, 600))
   return got
