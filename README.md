@@ -287,7 +287,8 @@ Firn is young and honest about it:
   ([docs/SAFETY.md](docs/SAFETY.md)). Libraries still contain `unsafe`.
 * **Platforms.** Linux x86-64 is the main one. Windows, Linux ARM64, Android and WebAssembly work. macOS
   binaries can be built but have never run on a real Mac.
-* **WebAssembly** programs cannot use files, sockets, threads or inline assembly; the compiler says so.
+* **In the browser** a program lives in the page's sandbox, like in every language: it loads data with `fetch` and
+  stores it in the browser instead of opening files and sockets. Threads are not there yet.
 
 Plans: [ROADMAP.md](ROADMAP.md).
 
