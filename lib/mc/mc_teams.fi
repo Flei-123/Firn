@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_teams.fi -- scoreboard teams (set_player_team): members, colour, prefix and suffix, and the decorated form of a
+// member's name as PlayerTeam.formatNameForTeam builds it. Raw body layout of protocols below 765 (JSON components).
+
+import std.bytes
+import std.rt
+import mc.mc_styled
+import mc.mc_text
+import mc.mc_text_nbt
+
+export { Teams, teams_new, teams_apply, teams_styled }
+
+const TEAMS: usize = 64
+const MEMBERS: usize = 256
+const NAME_MAX: usize = 48
+const PART_MAX: usize = 192
+const COLOR_RESET: i32 = 21
+const MODE_CREATE: u8 = 0
+const MODE_REMOVE: u8 = 1
+const MODE_UPDATE: u8 = 2
+const MODE_JOIN: u8 = 3
+const MODE_LEAVE: u8 = 4
+const NO_TEAM: i32 = 0 - 1
+const WHITE: u32 = 0xFFFFFFFF
+
+struct Text { b: [u8; 192], n: usize }
+struct Name { b: [u8; 48], n: usize }
+struct Team { used: bool, name: Name, color: i32, prefix: Text, suffix: Text }
+struct Member { team: i32, name: Name }
+struct Teams { list: [Team; 64], members: [Member; 256] }
+
+fn name_new() -> Name { return Name { b: [0 as u8; 48], n: 0 } }
+fn text_new() -> Text { return Text { b: [0 as u8; 192], n: 0 } }
+fn team_new() -> Team { return Team { used: false, name: name_new(), color: COLOR_RESET, prefix: text_new(), suffix: text_new() } }
+fn member_new() -> Member { return Member { team: NO_TEAM, name: name_new() } }
+fn teams_new() -> Teams { return Teams { list: [team_new(); 64], members: [member_new(); 256] } }
+
+#[allow_escape]
+fn name_is(a: &Name, p: u64, n: usize) -> bool { return a.n == n && rt.mem_eq((&a.b[0]) as u64, p, n) }
+
+fn set_name(a: *mut Name, p: u64, n: usize) {
+    var m: usize = n
+    if m > NAME_MAX { m = NAME_MAX }
+    unsafe {
+        rt.mem_copy((&(*a).b[0]) as u64, p, m)
+        (*a).n = m
+    }
+}
+
+fn find_team(t: *mut Teams, p: u64, n: usize) -> i32 {
+    var i: usize = 0
+    while i < TEAMS {
+        unsafe { if (*t).list[i].used && name_is(&(*t).list[i].name, p, n) { return i as i32 } }
+        i += 1
+    }
+    return NO_TEAM
+}
+
+fn free_team(t: *mut Teams) -> i32 {
+    var i: usize = 0
+    while i < TEAMS {
+        unsafe { if !(*t).list[i].used { return i as i32 } }
+        i += 1
+    }
+    return NO_TEAM
+}
+
+fn find_member(t: *mut Teams, p: u64, n: usize) -> i32 {
+    var i: usize = 0
+    while i < MEMBERS {
+        unsafe { if (*t).members[i].team != NO_TEAM && name_is(&(*t).members[i].name, p, n) { return i as i32 } }
+        i += 1
+    }
+    return 0 - 1
+}
+
+// A name belongs to one team at a time: joining moves it.
+fn join(t: *mut Teams, team: i32, p: u64, n: usize) {
+    var at: i32 = find_member(t, p, n)
+    var i: usize = 0
+    while at < 0 && i < MEMBERS {
+        unsafe { if (*t).members[i].team == NO_TEAM { at = i as i32 } }
+        i += 1
+    }
+    if at < 0 { return }
+    unsafe {
+        (*t).members[at as usize].team = team
+        set_name(&(*t).members[at as usize].name, p, n)
+    }
+}
+
+fn remove_team(t: *mut Teams, team: i32) {
+    var i: usize = 0
+    while i < MEMBERS {
+        unsafe { if (*t).members[i].team == team { (*t).members[i].team = NO_TEAM } }
+        i += 1
+    }
+    unsafe { (*t).list[team as usize].used = false }
+}
+
+fn read_text(b: *mut bytes.Bytes, out: *mut Text) -> bool {
+    var n: usize = 0
+    let p: u64 = bytes.get_string(b, &n) catch 0
+    if !bytes.bytes_ok(b) { return false }
+    // An oversize component would be cut inside its JSON: leave it out instead.
+    unsafe {
+        (*out).n = 0
+        if n <= PART_MAX {
+            rt.mem_copy((&(*out).b[0]) as u64, p, n)
+            (*out).n = n
+        }
+    }
+    return true
+}
+
+fn read_info(b: *mut bytes.Bytes, team: *mut Team) -> bool {
+    var skipped: Text = text_new()
+    if !read_text(b, &skipped) { return false } // display name
+    let _ = bytes.get_u8(b) catch 0 as u8 // friendly fire flags
+    if !read_text(b, &skipped) || !read_text(b, &skipped) { return false } // name tag visibility, collision rule
+    unsafe {
+        (*team).color = bytes.get_varint(b) catch COLOR_RESET
+        return read_text(b, &(*team).prefix) && read_text(b, &(*team).suffix)
+    }
+}
+
+fn read_members(t: *mut Teams, b: *mut bytes.Bytes, team: i32, mode: u8) {
+    let count: i32 = bytes.get_varint(b) catch 0
+    var i: i32 = 0
+    while i < count && bytes.bytes_ok(b) {
+        var n: usize = 0
+        let p: u64 = bytes.get_string(b, &n) catch 0
+        if !bytes.bytes_ok(b) { return }
+        if mode == MODE_LEAVE {
+            let at: i32 = find_member(t, p, n)
+            if at >= 0 { unsafe { if (*t).members[at as usize].team == team { (*t).members[at as usize].team = NO_TEAM } } }
+        } else {
+            join(t, team, p, n)
+        }
+        i += 1
+    }
+}
+
+// `body` is the packet behind the packet id; its cursor is not moved.
+fn teams_apply(t: *mut Teams, body: &bytes.Bytes) -> bool {
+    var b: bytes.Bytes = *body
+    var n: usize = 0
+    let p: u64 = bytes.get_string(&b, &n) catch 0
+    let mode: u8 = bytes.get_u8(&b) catch 255 as u8
+    if !bytes.bytes_ok(&b) || mode > MODE_LEAVE { return false }
+    var team: i32 = find_team(t, p, n)
+    if mode == MODE_CREATE && team == NO_TEAM { team = free_team(t) }
+    if team == NO_TEAM { return false }
+    if mode == MODE_REMOVE {
+        remove_team(t, team)
+        return true
+    }
+    unsafe {
+        if mode == MODE_CREATE {
+            (*t).list[team as usize] = team_new()
+            (*t).list[team as usize].used = true
+            set_name(&(*t).list[team as usize].name, p, n)
+        }
+        if (mode == MODE_CREATE || mode == MODE_UPDATE) && !read_info(&b, &(*t).list[team as usize]) { return false }
+    }
+    if mode != MODE_UPDATE { read_members(t, &b, team, mode) }
+    return bytes.bytes_ok(&b)
+}
+
+// ChatFormatting by ordinal.
+fn color_name(c: i32) -> str {
+    let names: [str; 16] = ["black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray",
+        "blue", "green", "aqua", "red", "light_purple", "yellow", "white"]
+    if c < 0 || c > 15 { return "" }
+    return names[c as usize]
+}
+
+fn lit(out: *mut rt.Buf, s: str) { rt.buf_push_bytes(out, s.p as u64, s.n) }
+
+#[allow_escape]
+fn component(out: *mut rt.Buf, team: &Team, p: u64, n: usize) {
+    lit(out, "{\"text\":\"\"")
+    let color: str = color_name(team.color)
+    if color.n > 0 {
+        lit(out, ",\"color\":\"")
+        lit(out, color)
+        lit(out, "\"")
+    }
+    lit(out, ",\"extra\":[")
+    if team.prefix.n > 0 {
+        rt.buf_push_bytes(out, (&team.prefix.b[0]) as u64, team.prefix.n)
+        lit(out, ",")
+    }
+    lit(out, "{\"text\":")
+    mc_text_nbt.json_string(out, p, n)
+    lit(out, "}")
+    if team.suffix.n > 0 {
+        lit(out, ",")
+        rt.buf_push_bytes(out, (&team.suffix.b[0]) as u64, team.suffix.n)
+    }
+    lit(out, "]}")
+}
+
+// The decorated name of `p`/`n` into `out` (cleared first). false when the name is in no team.
+fn teams_styled(t: *mut Teams, p: u64, n: usize, tr: *mut mc_text.Translations, out: *mut mc_styled.Styled) -> bool {
+    let at: i32 = find_member(t, p, n)
+    if at < 0 { return false }
+    var json: rt.Buf = rt.buf_new()
+    unsafe { component(&json, &(*t).list[(*t).members[at as usize].team as usize], p, n) }
+    var doc: mc_text.TextDoc = mc_text.text_new()
+    let ok: bool = mc_text.text_from_json(&doc, rt.buf_ptr(&json), rt.buf_len(&json), tr)
+    mc_styled.styled_clear(out)
+    if ok { mc_styled.styled_from_doc(out, &doc, WHITE) }
+    mc_text.text_free(&doc)
+    rt.buf_free(&json)
+    return ok
+}

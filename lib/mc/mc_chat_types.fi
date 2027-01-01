@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_chat_types.fi -- the server's chat types (registry codec `minecraft:chat_type`): how player and disguised chat are
+// decorated ("<name> message", "* name message", whispers ...).
+
+import std.bytes
+import std.rt
+import mc.mc_nbt
+import mc.mc_text_nbt
+
+export { ChatTypes, chat_types_new, chat_types_load, chat_types_json }
+
+const CAP: usize = 32
+const KEY_MAX: usize = 64
+const STYLE_MAX: usize = 32
+const PARAMS: usize = 3
+const P_SENDER: u8 = 1
+const P_TARGET: u8 = 2
+const P_CONTENT: u8 = 3
+
+struct Kind {
+    used: bool,
+    key: [u8; 64],
+    key_n: usize,
+    params: [u8; 3],
+    color: [u8; 32],
+    color_n: usize,
+    italic: bool,
+}
+
+struct ChatTypes { list: [Kind; 32] }
+
+fn kind_new() -> Kind {
+    return Kind { used: false, key: [0 as u8; 64], key_n: 0, params: [0 as u8; 3], color: [0 as u8; 32], color_n: 0, italic: false }
+}
+
+fn chat_types_new() -> ChatTypes { return ChatTypes { list: [kind_new(); 32] } }
+
+fn get(d: *mut mc_nbt.Doc, n: u32, name: str) -> u32 { return mc_nbt.nbt_get(d, n, name.p as u64, name.n) }
+
+fn copy_text(d: *mut mc_nbt.Doc, n: u32, dst: u64, cap: usize) -> usize {
+    if n == 0 as u32 { return 0 }
+    var len: usize = 0
+    let p: u64 = mc_nbt.nbt_str(d, n, &len)
+    if len > cap { return 0 }
+    rt.mem_copy(dst, p, len)
+    return len
+}
+
+fn param_code(d: *mut mc_nbt.Doc, n: u32) -> u8 {
+    var len: usize = 0
+    let p: u64 = mc_nbt.nbt_str(d, n, &len)
+    if len == 0 { return 0 }
+    let first: u8 = rt.ld8(p, 0)
+    if first == 's' as u8 { return P_SENDER }
+    if first == 't' as u8 { return P_TARGET }
+    return P_CONTENT
+}
+
+fn load_kind(d: *mut mc_nbt.Doc, entry: u32, types: *mut ChatTypes) {
+    let id_node: u32 = get(d, entry, "id")
+    if id_node == 0 as u32 { return }
+    let id: i64 = mc_nbt.nbt_i64(d, id_node)
+    if id < 0 || id >= CAP as i64 { return }
+    let chat: u32 = get(d, get(d, entry, "element"), "chat")
+    var k: Kind = kind_new()
+    unsafe {
+        k.key_n = copy_text(d, get(d, chat, "translation_key"), (&k.key[0]) as u64, KEY_MAX)
+        let params: u32 = get(d, chat, "parameters")
+        var i: u32 = 0 as u32
+        while i < PARAMS as u32 && params != 0 as u32 && i < mc_nbt.nbt_count(d, params) {
+            k.params[i as usize] = param_code(d, mc_nbt.nbt_at(d, params, i))
+            i += 1 as u32
+        }
+        let style: u32 = get(d, chat, "style")
+        if style != 0 as u32 {
+            k.color_n = copy_text(d, get(d, style, "color"), (&k.color[0]) as u64, STYLE_MAX)
+            let it: u32 = get(d, style, "italic")
+            k.italic = it != 0 as u32 && mc_nbt.nbt_i64(d, it) != 0
+        }
+        k.used = k.key_n > 0
+        (*types).list[id as usize] = k
+    }
+}
+
+// `codec` is a view of the Join Game field "dimensionCodec" (cursor on the root type octet).
+fn chat_types_load(types: *mut ChatTypes, codec: *mut bytes.Bytes) -> bool {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var ok: bool = mc_nbt.doc_parse(&d, codec, false, false) catch false
+    if ok {
+        let list: u32 = get(&d, get(&d, mc_nbt.doc_root(&d), "minecraft:chat_type"), "value")
+        ok = list != 0 as u32
+        var i: u32 = 0 as u32
+        while ok && i < mc_nbt.nbt_count(&d, list) {
+            load_kind(&d, mc_nbt.nbt_at(&d, list, i), types)
+            i += 1 as u32
+        }
+    }
+    mc_nbt.doc_free(&d)
+    return ok
+}
+
+fn lit(out: *mut rt.Buf, s: str) { rt.buf_push_bytes(out, s.p as u64, s.n) }
+
+// The decorated line as a JSON component; the arguments are JSON components themselves, so their colours survive.
+// false when the server never declared type `id`.
+fn chat_types_json(types: *mut ChatTypes, id: i32, sender: *mut rt.Buf, target: *mut rt.Buf, content: *mut rt.Buf, out: *mut rt.Buf) -> bool {
+    if id < 0 || id as usize >= CAP { return false }
+    unsafe {
+        let k: &Kind = &(*types).list[id as usize]
+        if !k.used { return false }
+        lit(out, "{\"translate\":")
+        mc_text_nbt.json_string(out, (&k.key[0]) as u64, k.key_n)
+        if k.color_n > 0 {
+            lit(out, ",\"color\":")
+            mc_text_nbt.json_string(out, (&k.color[0]) as u64, k.color_n)
+        }
+        if k.italic { lit(out, ",\"italic\":true") }
+        lit(out, ",\"with\":[")
+        var i: usize = 0
+        while i < PARAMS && k.params[i] != 0 as u8 {
+            if i > 0 { rt.buf_push(out, ',' as u8) }
+            var arg: *mut rt.Buf = content
+            if k.params[i] == P_SENDER { arg = sender }
+            if k.params[i] == P_TARGET { arg = target }
+            if rt.buf_len(arg) > 0 { rt.buf_push_bytes(out, rt.buf_ptr(arg), rt.buf_len(arg)) }
+            else { lit(out, "\"\"") }
+            i += 1
+        }
+        lit(out, "]}")
+    }
+    return true
+}
