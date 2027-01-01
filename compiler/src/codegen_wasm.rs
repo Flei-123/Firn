@@ -226,6 +226,7 @@ fn wasm_simd_kind(k: crate::simd::SimdKind) -> bool {
             | K::DivF32 | K::MinF32 | K::MaxF32 | K::SqrtF32 | K::ShufF32 | K::MoveMaskF32
             | K::MoveMask8 | K::UnpackLo8 | K::UnpackHi8 | K::MinU8 | K::MaxU8 | K::MulLo32
             | K::AddSatU8 | K::SubSatU8 | K::CmpEq8 | K::MinI32 | K::MaxI32
+            | K::Add16 | K::Sub16 | K::Srl16 | K::Packs32 | K::Packus16 | K::UnpackLo16 | K::UnpackHi16
     )
 }
 
@@ -2957,7 +2958,7 @@ impl<'a> Fx<'a> {
                 self.put(i, v);
             }
             K::DivF32 | K::MinU8 | K::MaxU8 | K::MulLo32 | K::AddSatU8 | K::SubSatU8 | K::CmpEq8
-            | K::MinI32 | K::MaxI32 => {
+            | K::MinI32 | K::MaxI32 | K::Add16 | K::Sub16 | K::Packs32 | K::Packus16 => {
                 self.get(arg(0)?, v);
                 self.get(arg(1)?, v);
                 let op = match kind {
@@ -2969,6 +2970,10 @@ impl<'a> Fx<'a> {
                     K::SubSatU8 => w::I8X16_SUB_SAT_U,
                     K::CmpEq8 => w::I8X16_EQ,
                     K::MinI32 => w::I32X4_MIN_S,
+                    K::Add16 => w::I16X8_ADD,
+                    K::Sub16 => w::I16X8_SUB,
+                    K::Packs32 => w::I16X8_NARROW_I32X4_S,
+                    K::Packus16 => w::I8X16_NARROW_I16X8_U,
                     _ => w::I32X4_MAX_S,
                 };
                 self.ins(Ins::SimdOp(op));
@@ -3004,12 +3009,13 @@ impl<'a> Fx<'a> {
                 shuf(self, idx);
                 self.put(i, v);
             }
-            K::UnpackLo8 | K::UnpackHi8 => {
-                let from: u8 = if kind == K::UnpackLo8 { 0 } else { 8 };
+            K::UnpackLo8 | K::UnpackHi8 | K::UnpackLo16 | K::UnpackHi16 => {
+                let from: usize = if matches!(kind, K::UnpackLo8 | K::UnpackLo16) { 0 } else { 8 };
+                let width: usize = if matches!(kind, K::UnpackLo8 | K::UnpackHi8) { 1 } else { 2 };
+                // Lanes of `width` octets, taken alternately from a (0..15) and b (16..31).
                 let mut idx = [0u8; 16];
-                for k in 0..8 {
-                    idx[2 * k] = from + k as u8;
-                    idx[2 * k + 1] = 16 + from + k as u8;
+                for (k, x) in idx.iter_mut().enumerate() {
+                    *x = (16 * (k / width % 2) + from + k / (2 * width) * width + k % width) as u8;
                 }
                 self.get(arg(0)?, v);
                 self.get(arg(1)?, v);
@@ -3112,7 +3118,7 @@ impl<'a> Fx<'a> {
                 shuf(self, idx);
                 self.put(i, v);
             }
-            K::Shl32 | K::Shr32 | K::Shl64 | K::Shr64 => {
+            K::Shl32 | K::Shr32 | K::Shl64 | K::Shr64 | K::Srl16 => {
                 // the counts are literals below the lane width (simd.rs), so
                 // WebAssembly's count modulo the width changes nothing
                 self.get(arg(0)?, v);
@@ -3120,6 +3126,7 @@ impl<'a> Fx<'a> {
                 let op = match kind {
                     K::Shl32 => w::I32X4_SHL,
                     K::Shr32 => w::I32X4_SHR_U,
+                    K::Srl16 => w::I16X8_SHR_U,
                     K::Shl64 => w::I64X2_SHL,
                     _ => w::I64X2_SHR_U,
                 };

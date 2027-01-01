@@ -4,7 +4,7 @@
 use super::*;
 
 /// Mnemonic of the vector instructions with two register operands
-/// (`shufps` additionally carries an immediate).
+/// (some of them additionally carry an immediate).
 fn binary_mnemonic(kind: crate::simd::SimdKind) -> Option<&'static str> {
     use crate::simd::SimdKind as K;
     Some(match kind {
@@ -64,6 +64,10 @@ fn binary_mnemonic(kind: crate::simd::SimdKind) -> Option<&'static str> {
         K::MaddUbs => "pmaddubsw",
         K::MaddWd => "pmaddwd",
         K::ShufF32 => "shufps",
+        K::ShuffleB => "pshufb",
+        K::AlignR => "palignr",
+        K::Blend16 => "pblendw",
+        K::Pclmul => "pclmulqdq",
         _ => return None,
     })
 }
@@ -80,7 +84,7 @@ pub(super) fn commutes(kind: crate::simd::SimdKind) -> bool {
 fn emit_vector_binary(e: &mut Emitter, ra: &Ra, i: &Inst, kind: crate::simd::SimdKind, args: &[Val], imm: Option<u8>) -> Result<(), String> {
     let m = binary_mnemonic(kind).ok_or("internal error: no vector instruction of two operands")?;
     let d = i.dst.ok_or("internal error: vector arithmetic without target")?;
-    // `shufps` carries an 8-bit immediate after the operands.
+    // The immediate, where there is one, follows the operands.
     let tail = imm.map_or(String::new(), |k| format!(", {}", k));
     let w = ra.v_work(d);
     if crate::target::avx() {
@@ -150,7 +154,7 @@ pub(super) fn emit_vector(
 ) -> Result<(), String> {
     use crate::simd::SimdKind as K;
     if binary_mnemonic(*kind).is_some() {
-        let tail = matches!(kind, K::ShufF32).then_some(*imm);
+        let tail = matches!(kind, K::ShufF32 | K::AlignR | K::Blend16 | K::Pclmul).then_some(*imm);
         return emit_vector_binary(e, ra, i, *kind, args, tail);
     }
     match kind {
@@ -337,10 +341,14 @@ pub(super) fn emit_vector_to_scalar(
                 ra.store_dst(e, d, "rax");
             }
         }
-        crate::simd::SimdKind::MoveMaskF32 | crate::simd::SimdKind::MoveMaskF64 => {
+        crate::simd::SimdKind::MoveMaskF32 | crate::simd::SimdKind::MoveMaskF64 | crate::simd::SimdKind::MoveMask8 => {
             let d = i.dst.ok_or("internal error: movemask without target")?;
             let q = ra.v_reg(e, args[0], "xmm0");
-            let m = if *kind == crate::simd::SimdKind::MoveMaskF32 { "movmskps" } else { "movmskpd" };
+            let m = match kind {
+                crate::simd::SimdKind::MoveMaskF32 => "movmskps",
+                crate::simd::SimdKind::MoveMaskF64 => "movmskpd",
+                _ => "pmovmskb",
+            };
             e.line(&format!("{} eax, {}", m, q));
             ra.store_dst(e, d, "rax");
         }

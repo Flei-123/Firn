@@ -14,6 +14,11 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 `parser` (and `async*` for `async fn`) -> `mono` -> `sema` -> `lower` -> `fir` ->
 `opt*` -> `codegen` -> `outstage` (`as`, `ld`).
 
+Diagnostics have to match firnc0 in code, text and place (gate `tools/neg_compare.sh`). Rules that
+sit between the generics pass and the checker: `profcheck` (profiles, `#[interrupt]`, floating point in
+the kernel), `inoutcheck` (one `inout` per call). `attrtable` lists the attributes, `hidden_members`
+holds the uses of names a module does not export.
+
 Token passes behind the lexer: `macro{tok,decl,splice}` (`macro`), `reflect` (`comptime for` over fields).
 `derive_readgen` writes `from_json`. Compile time: `construn` (statements, expressions), `construnplace` (arrays,
 structs, assignment), `constfloat`, `cvalue` (values), `cencode` (bytes of a `static`).

@@ -3183,10 +3183,31 @@ fn reference_args_check(s: *mut Sema, e: u32, f: usize, name: u32, first: u32) {
                 let lent: u32 = reference_param_in(s, arg)
                 if lent != NONE {
                     var plain: [u8; 82] = "the reference parameter '%n' cannot be handed to a plain pointer parameter of '%n'"
-                    say(s, ast.expr_pos(b, arg), elen(s, arg), (&plain[0]) as u64, 82, lent as u64, name as u64, 0, 0)
+                    say(s, ast.expr_pos(b, arg), elen(s, arg), (&plain[0]) as u64, 82, lent as u64, instance_display(s, name) as u64, 0, 0)
                 }
             }
         }
+    }
+}
+
+// A function instance `keep__i64` is written `keep.i64` in messages.
+fn instance_display(s: *mut Sema, name: u32) -> u32 {
+    unsafe {
+        let at: u64 = intern.intern_ptr(names(s), name)
+        let n: usize = intern.intern_length(names(s), name)
+        var i: usize = 1
+        while i + 2 < n {
+            if rt.ld8(at, i) == '_' && rt.ld8(at, i + 1) == '_' {
+                var text: rt.Buf = rt.buf_new()
+                defer rt.buf_free(&text)
+                rt.buf_push_bytes(&text, at, i)
+                rt.buf_push(&text, '.')
+                rt.buf_push_bytes(&text, at + i as u64 + 2, n - i - 2)
+                return intern.intern_number(names(s), rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+            }
+            i = i + 1
+        }
+        return name
     }
 }
 
@@ -3649,6 +3670,55 @@ fn sema_vec_sugar(s: *mut Sema, name: u32, bt: u32, cnt: u32) -> u32 {
         }
         return k
     }
+}
+
+// The right side of `v[a:b] = w` has to be a Vec of the same element type.
+fn slice_source(s: *mut Sema, e: u32, want: u32) {
+    unsafe {
+        var got: u32 = expr(s, e, want)
+        if is_error(s, got) {
+            return
+        }
+        if types.ty_kind(table(s), got) == types.K_PTR {
+            got = types.ty_a(table(s), got)
+        }
+        if types.ty_kind(table(s), got) == types.K_STRUCT && types.ty_a(table(s), got) == types.ty_a(table(s), want) {
+            return
+        }
+        var m: str = "the right side of a slice assignment must be a Vec of the same element type"
+        say(s, ast.expr_pos(tree(s), e), elen(s, e), m.p as u64, m.n, 0, 0, 0, 0)
+    }
+}
+
+// A step slice or slice assignment on a string: say what to use instead of
+// "has no method" (impls.rs, r738).
+fn say_str_slice(s: *mut Sema, e: u32, m: u32, receiver: u32) -> bool {
+    unsafe {
+        var t: u32 = receiver
+        if types.ty_kind(table(s), t) == types.K_PTR {
+            t = types.ty_a(table(s), t)
+        }
+        if types.ty_kind(table(s), t) != types.K_STRUCT || !types.str_like(table(s), t) {
+            return false
+        }
+        var w1: str = "slice_step"
+        var w2: str = "slice_assign"
+        if intern.intern_equal(names(s), m, w1.p as u64, w1.n) {
+            var a: str = "a step slice 's[a:b:c]' of a string needs 'import std.pystr' (it calls pystr.slice_step_flags)"
+            say(s, ast.expr_pos(tree(s), e), elen(s, e), a.p as u64, a.n, 0, 0, 0, 0)
+            return true
+        }
+        if intern.intern_equal(names(s), m, w2.p as u64, w2.n) {
+            var b: str = "a string is immutable: 's[a:b] = e' is only defined for Vec"
+            say(s, ast.expr_pos(tree(s), e), elen(s, e), b.p as u64, b.n, 0, 0, 0, 0)
+            return true
+        }
+        return false
+    }
+}
+
+fn is_u64_ptr(s: *mut Sema, t: u32) -> bool {
+    return types.is_ptr(table(s), t) && types.ty_kind(table(s), types.ty_a(table(s), t)) == types.K_U64
 }
 
 // The Vec type of a slice call: the struct itself, never the pointer.
@@ -5285,13 +5355,13 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
                 expr(s, ast.child_at(b, off + 4), (*s).t_i64)
             }
             if sg == 4 {
-                expr(s, ast.child_at(b, off + 5), vec_slice_ty(s, et))
+                slice_source(s, ast.child_at(b, off + 5), vec_slice_ty(s, et))
                 return (*s).t_void
             }
             if sg == 3 {
                 expr(s, ast.child_at(b, off + 1), (*s).t_i64)
                 expr(s, ast.child_at(b, off + 2), (*s).t_i64)
-                expr(s, ast.child_at(b, off + 3), vec_slice_ty(s, et))
+                slice_source(s, ast.child_at(b, off + 3), vec_slice_ty(s, et))
                 return (*s).t_void
             }
             return vec_slice_ty(s, et)
@@ -5334,6 +5404,9 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             }
             if membership.is_in(names(s), m) {
                 say_not_a_container(s, e, et)
+                return (*s).t_error
+            }
+            if say_str_slice(s, e, m, et) {
                 return (*s).t_error
             }
             var mq4008: [u8; 28] = "type '%n' has no method '%n'"
@@ -5425,8 +5498,8 @@ fn array_in(s: *mut Sema, e: u32, et: u32) {
         return
     }
     if !types.compatible(table(s), t, elem) && !(widen_ok(s, arg) && is_int(s, t) && is_int(s, elem) && types.bits_of(table(s), elem) >= types.bits_of(table(s), t)) {
-        var ma: [u8; 38] = "argument 1 of 'in' has type %t, not %t"
-        unsafe { say(s, ast.expr_pos(b, arg), elen(s, arg), (&ma[0]) as u64, 38, t as u64, elem as u64, 0, 0) }
+        var ma: [u8; 43] = "argument 1 of 'in' has type %t, expected %t"
+        unsafe { say(s, ast.expr_pos(b, arg), elen(s, arg), (&ma[0]) as u64, 43, t as u64, elem as u64, 0, 0) }
     }
     if !comparable(s, elem, 10, 0, e) {
         var mc: [u8; 94] = "'in' on an array compares with '==', which works for numbers, bool, str and tuples; found '%t'"
@@ -5520,8 +5593,8 @@ fn interfaces_call(s: *mut Sema, e: u32, ii: u32, m: u32, et: u32) -> u32 {
         }
         if types.is_ptr(table(s), et) {
             // a pointer to an interface value is not one
-            var mq4003: [u8; 49] = "'%n' expects the interface value itself, found %t"
-            say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq4003[0]) as u64, 49, (display_name(s, iface.if_name(ifp(s), ii as usize), m)) as u64, (et) as u64, 0, 0)
+            var mq4003: [u8; 53] = "'dyn %n' expects the interface value itself, found %t"
+            say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq4003[0]) as u64, 53, (display_name(s, iface.if_name(ifp(s), ii as usize), m)) as u64, (et) as u64, 0, 0)
         }
         let plen: u32 = iface.if_plen(ifp(s), ii as usize, mk)
         if cnt != plen + 1 {
@@ -5901,7 +5974,7 @@ fn contract_intrinsic(s: *mut Sema, e: u32, name: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         if contractnodes.message_of(names(s), name, contractnodes.CHECK) != ast.NOTHING {
-            cond(s, ast.child_at(b, ast.e_b(b, e)))
+            cond(s, ast.child_at(b, ast.e_b(b, e)), "if")
             return (*s).t_void
         }
         let impure: u32 = contractnodes.message_of(names(s), name, contractnodes.IMPURE)
@@ -6181,7 +6254,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                 let tp2: u32 = expr(s, ast.child_at(b, off), pu64t)
                 let te2: u32 = expr(s, ast.child_at(b, off + 1), u64t3)
                 let tn2: u32 = expr(s, ast.child_at(b, off + 2), u64t3)
-                if !is_error(s, tp2) && !types.is_ptr(table(s), tp2) {
+                if !is_error(s, tp2) && !is_u64_ptr(s, tp2) {
                     var mq3026: [u8; 51] = "'%n' expects a *mut u64 as first argument, found %t"
                     say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq3026[0]) as u64, 51, (name) as u64, (tp2) as u64, 0, 0)
                     return (*s).t_error
@@ -6373,7 +6446,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                 }
                 let tp: u32 = expr(s, ast.child_at(b, off), pu64)
                 let td: u32 = expr(s, ast.child_at(b, off + 1), u64t)
-                if !is_error(s, tp) && !types.is_ptr(table(s), tp) {
+                if !is_error(s, tp) && !is_u64_ptr(s, tp) {
                     var mq3013: [u8; 51] = "'%n' expects a *mut u64 as first argument, found %t"
                     say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq3013[0]) as u64, 51, (name) as u64, (tp) as u64, 0, 0)
                     return (*s).t_error
@@ -6975,6 +7048,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             // ROUND 70 -- THE DEFAULT TYPE. Nothing outside says anything, so
             // `i32` holds (sema.rs, the `None` branch at the integer literal).
             // The context keeps precedence: the branch above runs FIRST.
+            if !literal_fits(s, ast.e_number(b, e) as i64, (*s).t_i32) {
+                say(s, ast.expr_pos(tree(s), e), elen(s, e), (&EI_MM1035[0]) as u64, 48, (ast.e_number(b, e)) as u64, ((*s).t_i32) as u64, 0, 0)
+            }
             return (*s).t_i32
         }
         if a == ast.E_BOOL {
@@ -7027,7 +7103,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             if optsugar.opt_is_marked(s, e) {
                 return optsugar.opt_select(s, e)
             }
-            cond(s, ast.e_a(b, e))
+            cond(s, ast.e_a(b, e), "if")
             let leaves_a: bool = value_leaves(s, ast.e_b(b, e))
             let leaves_b: bool = value_leaves(s, ast.e_c(b, e))
             if leaves_a || leaves_b {
@@ -7750,12 +7826,20 @@ fn error_quiet_set(s: *mut Sema, e: u32) -> u32 {
     return NONE
 }
 
-fn cond(s: *mut Sema, e: u32) {
+// `keyword` is `if` or `while`.
+fn cond(s: *mut Sema, e: u32, keyword: str) {
     unsafe {
         let t: u32 = expr(s, e, (*s).t_bool)
         if !is_error(s, t) && !is_bool(s, t) {
-            var mm1026: [u8; 40] = "condition must be of type bool, found %t"
-            say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mm1026[0]) as u64, 40, (t) as u64, 0, 0, 0)
+            var of_if: [u8; 48] = "condition of 'if' must be of type bool, found %t"
+            var of_while: [u8; 51] = "condition of 'while' must be of type bool, found %t"
+            var text: u64 = (&of_if[0]) as u64
+            var length: usize = 48
+            if keyword.n == 5 {
+                text = (&of_while[0]) as u64
+                length = 51
+            }
+            say(s, ast.expr_pos(tree(s), e), elen(s, e), text, length, (t) as u64, 0, 0, 0)
         }
     }
 }
@@ -8038,7 +8122,7 @@ fn stmt(s: *mut Sema, i: u32) {
             return
         }
         if a == ast.S_IF {
-            cond(s, ast.s_a(b, i))
+            cond(s, ast.s_a(b, i), "if")
             block(s, ast.s_b(b, i), false)
             if ast.s_c(b, i) != ast.NOTHING {
                 stmt(s, ast.s_c(b, i))
@@ -8046,7 +8130,7 @@ fn stmt(s: *mut Sema, i: u32) {
             return
         }
         if a == ast.S_WHILE {
-            cond(s, ast.s_a(b, i))
+            cond(s, ast.s_a(b, i), "while")
             block(s, ast.s_b(b, i), false)
             return
         }
