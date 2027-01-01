@@ -38,6 +38,7 @@ import scopednames
 import asyncsig
 import pattern
 import patparse
+import parserefuse
 import patstmt
 import looplabel
 import valueblock
@@ -76,6 +77,8 @@ export {
     // what asyncfn.fi needs to read source the compiler writes
     par_fragment_enter, par_fragment_leave, par_item, par_complain_at, par_lex, Fragment,
     par_fragment_lexer, free_fragment_lexer,
+    // what parserefuse.fi builds on
+    complain_note, name_is,
     // what patparse.fi builds on
     mn, lx, near, actual, eat, expect, colon, complain, at_pos, at_end, next_bump, tok_nr,
     position, pattern_int, text_literal, renamed, qualify, loc_add, loc_on, loc_off,
@@ -1023,6 +1026,18 @@ fn complain_text(p: *mut Parser, pos: u64, span: u32, text: u64, n: usize) {
             rt.buf_clear(&(*p).dmsg)
             rt.buf_push_bytes(&(*p).dmsg, text, n)
             report.pend_add(&(*p).pend, pos, span, &(*p).dmsg)
+        }
+        (*p).err = (*p).err + 1
+    }
+}
+
+fn complain_note(p: *mut Parser, pos: u64, text: *mut rt.Buf, note: str) {
+    unsafe {
+        if (*p).err == 0 {
+            var tail: rt.Buf = rt.buf_new()
+            defer rt.buf_free(&tail)
+            rt.buf_push_bytes(&tail, note.p as u64, note.n)
+            report.pend_add_note(&(*p).pend, pos, 1, text, &tail)
         }
         (*p).err = (*p).err + 1
     }
@@ -2753,16 +2768,13 @@ fn ty_inner(p: *mut Parser) -> u32 {
                 return ast.NOTHING
             }
             // A `[` after a type name is a generic instantiation.
-            if actual(p, A_LBRACKET) {
-                var generic: bool = false
-                if has_gen(p) {
-                    generic = mono.gen_is_struct(gn(p), gnr)
-                }
-                if !generic {
-                    (*p).not_core = true
-                    complain(p)
-                    return ast.NOTHING
-                }
+            let bracket: bool = actual(p, A_LBRACKET)
+            let generic: bool = bracket && has_gen(p) && mono.gen_is_struct(gn(p), gnr)
+            if bracket && !generic && parserefuse.refuse_unbuilt_type(p, gnr, prev_pos(p)) {
+                return ast.NOTHING
+            }
+            // Any other name keeps the `[` for the statement around it to report.
+            if generic {
                 var targs: Vec[u32] = vec_new[u32]()
                 let ok: bool = ty_args(p, &targs)
                 if !ok {
@@ -3938,6 +3950,9 @@ fn postfix_from(p: *mut Parser, e0: u32, in_chain: bool) -> u32 {
                     if !ok {
                         vec_free[u32](&targs)
                         return e
+                    }
+                    if e == (*p).qual_tpl {
+                        mono.gen_use_at(gn(p), ast.expr_pos(par_tree(p), e))
                     }
                     let m: u32 = mono.gen_instance(gn(p), base, &targs, true)
                     vec_free[u32](&targs)
@@ -5942,6 +5957,34 @@ fn type_function_primary(p: *mut Parser, owner: u32) -> u32 {
     }
 }
 
+// The template name behind `mod.`; messages point at the module part, as in firnc0.
+fn qualified_template(p: *mut Parser, name: u32) -> u32 {
+    unsafe {
+        let at: u64 = prev_pos(p)
+        next_bump(p)
+        next_bump(p)
+        let e: u32 = ast.expr_new(par_tree(p), ast.E_ID, name, 0, 0, 0)
+        ast.expr_pos_set(par_tree(p), e, at)
+        (*p).qual_tpl = e
+        return e
+    }
+}
+
+// "module 'alias'" + `tail` [+ item + "'"]
+fn refuse_qualified(p: *mut Parser, alias: u32, tail: str, item: u32) {
+    var head: str = "module '"
+    var quote: str = "'"
+    var end: u64 = 0
+    var end_n: usize = 0
+    if item != NONE {
+        end = quote.p as u64
+        end_n = quote.n
+    }
+    unsafe {
+        complain_named(p, prev_pos(p), 1, head.p as u64, head.n, alias, tail.p as u64, tail.n, item, end, end_n)
+    }
+}
+
 #[no_inline]
 fn enum_path_primary(p: *mut Parser, nr: u32) -> u32 {
     unsafe {
@@ -6041,13 +6084,19 @@ fn ident_primary(p: *mut Parser) -> u32 {
         // sema_generic.rs::hook_generic_call).
         if has_gen(p) && is_module(p, nr) && actual(p, A_DOT) && near(p, 1) == A_IDENT && near(p, 2) == A_LBRACKET {
             let gm: u32 = tok_nr(p, 1)
-            if mono.gen_is_fn(gn(p), gm) || bracket_then_paren(p, 2) {
-                next_bump(p)
-                next_bump(p)
-                let ge: u32 = ast.expr_new(par_tree(p), ast.E_ID, gm, 0, 0, 0)
-                (*p).qual_tpl = ge
-                return ge
+            if mono.gen_is_fn(gn(p), gm) {
+                return qualified_template(p, gm)
             }
+            if bracket_then_paren(p, 2) {
+                refuse_qualified(p, nr, "' has no generic function '", gm)
+                return qualified_template(p, gm)
+            }
+        }
+        // `nomod.fn[T](..)` with a generic function name: nothing of that name is imported.
+        if has_gen(p) && !is_module(p, nr) && !is_local(p, nr) && actual(p, A_DOT) && near(p, 1) == A_IDENT
+        && near(p, 2) == A_LBRACKET && mono.gen_is_fn(gn(p), tok_nr(p, 1)) && bracket_then_paren(p, 2) {
+            refuse_qualified(p, nr, "' is not imported", NONE)
+            return qualified_template(p, tok_nr(p, 1))
         }
         // If a `(` follows, this is a CALLEE NAME -- a local variable does
         // not shadow it (`Renamer::resolve`, is_value = false). The `(` has
@@ -8617,6 +8666,7 @@ fn where_clause(p: *mut Parser, toff: u32, tlen: u32, what: str) -> bool {
 
 fn fn_template(p: *mut Parser, name: u32) {
     unsafe {
+        let name_at: u64 = prev_pos(p)
         let is_async: bool = async_take(p)
         let at: u64 = at_pos(p, 0)
         if !ty_param_list(p) {
@@ -8667,7 +8717,9 @@ fn fn_template(p: *mut Parser, name: u32) {
         (*p).cur_ret = saved_ret
         loc_off(p)
         mono.gen_depth_off(gn(p))
-        mono.gen_fn_template(gn(p), name, toff, tlen, poff, plen, ret, body)
+        if !mono.gen_fn_template(gn(p), name, toff, tlen, poff, plen, ret, body) {
+            refuse_name(p, name_at, "function '", name, "' is already declared")
+        }
         if is_async {
             mono.gen_fn_async(gn(p))
         }
@@ -8719,6 +8771,7 @@ fn note_private(p: *mut Parser, kind: u32, owner: u32, member: u32, at: u64) {
 
 fn struct_template(p: *mut Parser, name: u32) {
     unsafe {
+        let name_at: u64 = prev_pos(p)
         if !ty_param_list(p) {
             return
         }
@@ -8764,7 +8817,9 @@ fn struct_template(p: *mut Parser, name: u32) {
         expect(p, A_RBRACE)
         mono.gen_depth_off(gn(p))
         let flen: u32 = ast.field_start(par_tree(p)) - off
-        mono.gen_struct_template(gn(p), name, toff, tlen, off, flen)
+        if !mono.gen_struct_template(gn(p), name, toff, tlen, off, flen) {
+            refuse_name(p, name_at, "struct '", name, "' is already declared")
+        }
     }
 }
 
@@ -9194,6 +9249,7 @@ fn colon(p: *mut Parser, k: usize) -> bool {
 // `enum IDENT[T] { A(T), B }` -- a generic enum template (instances: mono.fi).
 fn enum_template(p: *mut Parser, name: u32) {
     unsafe {
+        let name_at: u64 = prev_pos(p)
         if !has_gen(p) {
             (*p).not_core = true
             complain(p)
@@ -9255,7 +9311,9 @@ fn enum_template(p: *mut Parser, name: u32) {
         expect(p, A_RBRACE)
         mono.gen_depth_off(gn(p))
         let vlen: u32 = mono.gen_enum_variants_start(gn(p)) - voff
-        mono.gen_enum_template(gn(p), name, toff, tlen, voff, vlen)
+        if !mono.gen_enum_template(gn(p), name, toff, tlen, voff, vlen) {
+            refuse_name(p, name_at, "enum '", name, "' is already declared")
+        }
     }
 }
 
@@ -10997,6 +11055,21 @@ fn complain_alignment(p: *mut Parser, hash_pos: u64) {
     }
 }
 
+// The work group size of `#[compute(N)]`; nothing here uses it.
+fn compute_size(p: *mut Parser) {
+    if !eat(p, A_LPAREN) {
+        var why: str = "attribute 'compute' expects 1 argument(s), found 0"
+        unsafe { complain_text(p, prev_pos(p), 1, why.p as u64, why.n) }
+        return
+    }
+    if !actual(p, A_INT) {
+        complain(p)
+        return
+    }
+    next_bump(p)
+    expect(p, A_RPAREN)
+}
+
 // One `#[...]` attribute: what it says is kept in the `*_pending` fields until
 // the declaration behind it is parsed.
 fn attr(p: *mut Parser) {
@@ -11057,8 +11130,14 @@ fn attr(p: *mut Parser) {
         let is_test: bool = intern.intern_equal(it, tok_nr(p, 0), (&tw[0]) as u64, 4)
         let is_arch: bool = intern.intern_equal(it, tok_nr(p, 0), (&arw[0]) as u64, 4)
         let contract_bit: u32 = contract_attr(it, tok_nr(p, 0))
+        let is_compute: bool = name_is(p, tok_nr(p, 0), "compute")
         next_bump(p)
-        if is_dep {
+        if is_compute {
+            compute_size(p)
+            if (*p).err > 0 {
+                return
+            }
+        } else if is_dep {
             (*p).dep_pending = deprecation.BARE
             if eat(p, A_LPAREN) {
                 if !actual(p, A_STR) {
@@ -11177,6 +11256,8 @@ fn attr(p: *mut Parser) {
             (*p).export_pending = 1
         } else if is_esc {
             (*p).esc_pending = 1
+        } else if is_compute {
+            // no effect on a native build
         } else if contract_bit != 0 {
             (*p).attrs_pending = (*p).attrs_pending | contract_bit
         } else {
@@ -11315,43 +11396,46 @@ fn par_run(p: *mut Parser) {
             }
             let before: usize = (*p).pos
             let a: u32 = near(p, 0)
+            // `unsafe fn` counts as a function for the attribute placement rules.
+            var head: u32 = a
+            if a == A_IDENT && near(p, 1) == A_KWFN && at_unsafe(p) { head = A_KWFN }
             // `#[no_gc]` belongs in front of a FUNCTION (attrs.rs, Target::Func),
             // `#[must_consume]` in front of either (attrs.rs, Target::Both), round 36.
-            if (*p).nogc_pending == 1 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+            if (*p).nogc_pending == 1 && head != A_KWFN && head != A_KWEXTERN && head != A_HASH {
                 complain(p)
                 (*p).nogc_pending = 0
             }
             // `#[allow_fp] unsafe fn` is fine; only the contract attributes insist on a plain `fn`.
-            if ((*p).attrs_pending & (ast.FN_NO_PANIC | ast.FN_UNCHECKED)) != 0 && a != A_KWFN && a != A_HASH {
+            if ((*p).attrs_pending & (ast.FN_NO_PANIC | ast.FN_UNCHECKED)) != 0 && head != A_KWFN && head != A_HASH {
                 complain(p)
                 (*p).attrs_pending = 0
             }
-            if (*p).lay_pending != 0 && a != A_KWSTRUCT && a != A_HASH {
+            if (*p).lay_pending != 0 && head != A_KWSTRUCT && head != A_HASH {
                 complain(p)
                 (*p).lay_pending = 0
             }
-            if (*p).mc_pending == 1 && a != A_KWFN && a != A_KWEXTERN && a != A_KWSTRUCT && a != A_HASH {
+            if (*p).mc_pending == 1 && head != A_KWFN && head != A_KWEXTERN && head != A_KWSTRUCT && head != A_HASH {
                 complain(p)
                 (*p).mc_pending = 0
             }
             // ROUND 75: `#[link_name(...)]` and `#[export_c]` belong in front
             // of a function (or another attribute) exactly like `#[no_gc]`.
-            if (*p).dep_pending != 0 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+            if (*p).dep_pending != 0 && head != A_KWFN && head != A_KWEXTERN && head != A_HASH {
                 complain(p)
                 return
             }
-            if (*p).link_pending_set && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+            if (*p).link_pending_set && head != A_KWFN && head != A_KWEXTERN && head != A_HASH {
                 complain(p)
                 (*p).link_pending = 0
                 (*p).link_pending_set = false
             }
-            if (*p).export_pending == 1 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+            if (*p).export_pending == 1 && head != A_KWFN && head != A_KWEXTERN && head != A_HASH {
                 complain(p)
                 (*p).export_pending = 0
             }
             // ROUND ARM-FREESTANDING: `#[arch(...)]` belongs in front of a
             // function, exactly like `#[no_gc]` (attrs.rs: Target::Func).
-            if (*p).arch_pending > 0 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+            if (*p).arch_pending > 0 && head != A_KWFN && head != A_KWEXTERN && head != A_HASH {
                 complain(p)
                 (*p).arch_pending = 0
             }
