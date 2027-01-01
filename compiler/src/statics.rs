@@ -302,8 +302,10 @@ pub fn data_asm() -> String {
         texts.sort_by(|a, b| a.name.cmp(&b.name));
         for s in t.iter().filter(|s| !s.text).chain(texts) {
             let zero = s.bytes.iter().all(|b| *b == 0) && s.relocs.is_empty();
-            let section = if !s.mutable {
+            let section = if !s.mutable && s.relocs.is_empty() {
                 crate::target::rodata()
+            } else if !s.mutable {
+                crate::target::reloc_rodata()
             } else if zero {
                 crate::target::bss()
             } else {
@@ -347,6 +349,20 @@ mod tests {
         let s = data_asm();
         assert!(s.contains(".section .data"), "{}", s);
         assert!(s.contains(".byte 7, 0, 0, 0"), "{}", s);
+        reset();
+    }
+
+    #[test]
+    fn immutable_with_addresses_is_relocated_in_a_library() {
+        reset();
+        register("NAMES", false, vec![0; 8], 8);
+        relocate("NAMES", vec![(0, "label".to_string())]);
+        assert!(data_asm().contains(".section .rodata"));
+        crate::target::pic_set(true);
+        let s = data_asm();
+        crate::target::pic_set(false);
+        assert!(s.contains(".section .data.rel.ro"), "{}", s);
+        assert!(!s.contains(".section .rodata"), "{}", s);
         reset();
     }
 
