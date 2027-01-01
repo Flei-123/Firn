@@ -128,8 +128,9 @@ async function fenceGone () {
 async function death () {
   const e = await start()
   await lead(e)
+  const before = leadsSeen()
   await command('/kill @e[type=pig]', 1500)
-  say('death', { gone: !e.alive, lead: drops().includes('lead') })
+  say('death', { gone: !e.alive, lead: leadsSeen() > before })
 }
 
 async function main () {
