@@ -19,11 +19,11 @@ cmd "difficulty easy"
 if [ "$MODE" = off ]; then
     cmd "summon minecraft:zombie -2.5 -60 4.5 {$STILL}"
     cmd "summon minecraft:zombie 0.5 -60 4.5 {$STILL}"
-    cmd "summon minecraft:cow 2.5 -60 4.5 {$STILL}"
+    cmd "summon minecraft:skeleton 2.5 -60 4.5 {$STILL}"
 else
     cmd "summon minecraft:zombie -2.5 -60 4.5 {$STILL,Glowing:1b,$GEAR}"
     cmd "summon minecraft:zombie 0.5 -60 4.5 {$STILL,Fire:2000s,$GEAR,ActiveEffects:[{Id:14,Duration:100000}]}"
-    cmd "summon minecraft:cow 2.5 -60 4.5 {$STILL,CustomName:'\"Bessie the cow\"',CustomNameVisible:1b}"
+    cmd "summon minecraft:skeleton 2.5 -60 4.5 {$STILL,CustomName:'\"Bessie the bones\"',CustomNameVisible:1b}"
 fi
 sleep 10
 shot decor
