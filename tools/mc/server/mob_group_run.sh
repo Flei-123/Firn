@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/mc/server/mob_group_run.sh <bot.cjs> [difficulty] [scenario,...] -- one group scenario against vanilla 1.20.1 and Firn at once, every fact
 #   compared, with a falsified negative control. Groups: bot_mobhostile.cjs, bot_mobpets.cjs,
-#   bot_mobnether.cjs, bot_mobpiglin.cjs, bot_mobwater.cjs, bot_mobsea.cjs.
+#   bot_mobnether.cjs, bot_mobpiglin.cjs, bot_mobwater.cjs, bot_mobsea.cjs, bot_mobair.cjs.
 set -uo pipefail
 BOT=${1:?usage: mob_group_run.sh <bot.cjs> [difficulty]}
 DIFFICULTY=${2:-hard}
