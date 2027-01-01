@@ -119,6 +119,7 @@ import compress.adler32
 import compress.crc32_slice
 import compress.flate.flate_bitwriter
 import compress.flate.flate_input
+import compress.flate.flate_matcher
 import compress.flate.flate_stream
 import compress.flate.flate_symbols
 
@@ -143,13 +144,8 @@ error DeflateError {
     TooLarge, // more output than the caller allowed (inflate_limited)
 }
 
-const WSIZE: usize = 32768
-const WMASK: usize = 32767
-const HASHSIZE: usize = 32768
-const HASHMASK: u32 = 32767
 const MINMATCH: usize = 3
 const MAXMATCH: usize = 258
-const NIL: u32 = 4294967295
 const MAXTOK: usize = 16384
 const MAXBITS: usize = 15
 const ENDBLOCK: usize = 256
@@ -446,11 +442,33 @@ fn gzip_decompress_limited(src: u64, n: usize, max: usize, out: *mut rt.Buf) -> 
 // THE COMPRESSOR
 // ====================================================================
 
+// What a compression level means for the walk over the input.
+struct Level {
+    depth: usize, // how many chain links one search follows
+    nice: usize, // a match this long is taken at once
+    lazy: bool, // look one octet further before taking a match
+}
+
+fn level_of(level: usize) -> Level {
+    if level <= 2 {
+        return Level { depth: 8, nice: 32, lazy: false }
+    }
+    if level <= 4 {
+        return Level { depth: 32, nice: 128, lazy: false }
+    }
+    if level <= 6 {
+        return Level { depth: 128, nice: 128, lazy: true }
+    }
+    if level <= 8 {
+        return Level { depth: 1024, nice: 258, lazy: true }
+    }
+    return Level { depth: 4096, nice: 258, lazy: true }
+}
+
 struct Deflater {
     src: u64,
     n: usize,
-    head: u64, // u32[HASHSIZE]
-    prev: u64, // u32[WSIZE]
+    matcher: flate_matcher.Matcher,
     tlit: u64, // u16[MAXTOK] -- literal octet or (length - 3)
     tdist: u64, // u16[MAXTOK] -- 0 = literal, else the distance
     ntok: usize,
@@ -458,8 +476,7 @@ struct Deflater {
     dfreq: u64, // u32[30]
     bits: flate_bitwriter.BitWriter,
     bad: bool,
-    chain: usize, // how far the hash chain is walked
-    lazy: bool,
+    level: Level,
     blk_start: usize, // where the current block's data starts in `src`
 }
 
@@ -677,129 +694,6 @@ fn build_codes(lens: u64, nsym: usize, codes: u64 /* u32[] */) {
             rt.st32(codes, i, 0 as u32)
         }
         i = i + 1
-    }
-}
-
-// ------------------------------------------------------------ the LZ77 part
-
-fn hash3(d: *mut Deflater, pos: usize) -> usize {
-    unsafe {
-        let a: u32 = rt.ld8((*d).src, pos) as u32
-        let b: u32 = rt.ld8((*d).src, pos + 1) as u32
-        let c: u32 = rt.ld8((*d).src, pos + 2) as u32
-        return (((a << 10) ^ (b << 5) ^ c) & HASHMASK) as usize
-    }
-}
-
-// An UNALIGNED 64 bit read at an octet offset. `rt.ld64` counts in units of
-// eight, which is exactly what is not wanted here: the two positions being
-// compared have any offset at all against each other.
-fn ldu64(p: u64, off: usize) -> u64 {
-    unsafe {
-        return *((p + off as u64) as *mut u64)
-    }
-}
-
-// ROUND 87 -- EIGHT OCTETS PER COMPARISON INSTEAD OF ONE.
-//
-// This loop is the hot spot of the whole compressor: for every position the
-// hash chain is walked, and for every link in it this function runs. Octet
-// by octet that is one load, one comparison and one branch per octet, and
-// the branch is unpredictable by nature -- it is data.
-//
-// Eight at a time is one load, one comparison and one branch per EIGHT
-// octets, and the tail is at most seven single octets. Deliberately NOT
-// with `bsf` on the exclusive or: after the wide loop breaks, the octet loop
-// simply carries on from `k` and finds the same place. That costs at most
-// seven comparisons ONCE per call, needs no instruction the language does
-// not have, and stays correct on a big endian machine, where the lowest
-// differing octet would not be the first one.
-//
-// The reads never leave the buffer: `limit` is at most `n - b`, and `a < b`,
-// so `a + k + 8 <= a + limit < n` and `b + k + 8 <= n`.
-fn match_len(d: *mut Deflater, a: usize, b: usize, limit: usize) -> usize {
-    unsafe {
-        let src: u64 = (*d).src
-        var k: usize = 0
-        while k + 8 <= limit {
-            let differ: u64 = ldu64(src, a + k) ^ ldu64(src, b + k)
-            if differ != 0 {
-                return k + (__ctz64(differ) >> 3) as usize
-            }
-            k = k + 8
-        }
-        while k < limit && rt.ld8(src, a + k) == rt.ld8(src, b + k) {
-            k = k + 1
-        }
-        return k
-    }
-}
-
-// The best match for `pos`, or length 0. `*out_dist` gets the distance.
-fn find_match(d: *mut Deflater, pos: usize, out_dist: *mut usize) -> usize {
-    unsafe {
-        *out_dist = 0
-        if pos + MINMATCH > (*d).n {
-            return 0
-        }
-        var limit: usize = (*d).n - pos
-        if limit > MAXMATCH {
-            limit = MAXMATCH
-        }
-        if limit < MINMATCH {
-            return 0
-        }
-        let h: usize = hash3(d, pos)
-        var cur: u32 = rt.ld32((*d).head, h)
-        var left: usize = (*d).chain
-        var best: usize = 0
-        var bestd: usize = 0
-        let src: u64 = (*d).src
-        while cur != NIL && left > 0 {
-            let cp: usize = cur as usize
-            if cp >= pos {
-                break
-            }
-            let dist: usize = pos - cp
-            if dist > WSIZE {
-                break
-            }
-            // Only compare when the octet behind the current best differs --
-            // that one test throws out most candidates before the loop starts.
-            // ROUND 87: and the one BEFORE it as well, exactly as zlib does. A
-            // candidate has to beat the current best, so both of those octets
-            // have to fit; two comparisons here save a whole call.
-            if best == 0
-            || (rt.ld8(src, cp + best) == rt.ld8(src, pos + best)
-                && rt.ld8(src, cp + best - 1) == rt.ld8(src, pos + best - 1)) {
-                let l: usize = match_len(d, cp, pos, limit)
-                if l > best {
-                    best = l
-                    bestd = dist
-                    if l >= limit {
-                        break
-                    }
-                }
-            }
-            cur = rt.ld32((*d).prev, cp & WMASK)
-            left = left - 1
-        }
-        if best < MINMATCH {
-            return 0
-        }
-        *out_dist = bestd
-        return best
-    }
-}
-
-fn insert_pos(d: *mut Deflater, pos: usize) {
-    unsafe {
-        if pos + MINMATCH > (*d).n {
-            return
-        }
-        let h: usize = hash3(d, pos)
-        rt.st32((*d).prev, pos & WMASK, rt.ld32((*d).head, h))
-        rt.st32((*d).head, h, pos as u32)
     }
 }
 
@@ -1159,9 +1053,10 @@ fn push_match(d: *mut Deflater, c: *mut Codes, len: usize, dist: usize) {
 fn deflate(src: u64, n: usize, level: usize, out: *mut rt.Buf) -> DeflateError!usize {
     unsafe {
         let before: usize = (*out).len
-        var d: Deflater = Deflater { src: src, n: n, head: 0, prev: 0, tlit: 0,
+        let idle: flate_matcher.Matcher = flate_matcher.Matcher { src: src, n: n, head4: 0, head3: 0, prev: 0, nice: 0 }
+        var d: Deflater = Deflater { src: src, n: n, matcher: idle, tlit: 0,
             tdist: 0, ntok: 0, lfreq: 0, dfreq: 0, bits: flate_bitwriter.bit_writer(out),
-            bad: false, chain: 32, lazy: true, blk_start: 0 }
+            bad: false, level: level_of(level), blk_start: 0 }
         var c: Codes = codes_new()
 
         if level == 0 {
@@ -1172,57 +1067,15 @@ fn deflate(src: u64, n: usize, level: usize, out: *mut rt.Buf) -> DeflateError!u
             return (*out).len - before
         }
 
-        // The chain limit per level -- measured in tools/stdlib81/run.sh.
-        // The chain limit per level -- measured in tools/stdlib81/run.sh.
-        //
-        // ROUND 87 TRIED zlib's other two limits here and THREW THEM OUT again;
-        // the numbers are in docs/ROUND87.md 2. `nice_length` (stop the walk at
-        // a match of 128) bought 4.5 % of speed at level 6 and cost 0.15
-        // percentage points of ratio; `good_length` (walk only a quarter of the
-        // chain once a match of 8 has been found) bought 26 % and cost 1.4
-        // points -- and at level 1, where the chain is 8 links long anyway,
-        // quartering it made the output 168,715 -> 185,005 octets, nearly ten
-        // percent worse. The mandate for the round was that the ratio must NOT
-        // get worse, so neither of them is in here. What made the compressor
-        // faster is in `match_len` and in the pre-check of `find_match`, and
-        // both of those produce bit-identical output.
-        if level <= 2 {
-            d.chain = 8
-            d.lazy = false
-        } else if level <= 4 {
-            d.chain = 32
-            d.lazy = false
-        } else if level <= 6 {
-            d.chain = 128
-            d.lazy = true
-        } else if level <= 8 {
-            d.chain = 1024
-            d.lazy = true
-        } else {
-            d.chain = 4096
-            d.lazy = true
-        }
-
-        d.head = rt.heap_alloc(HASHSIZE * 4)
-        d.prev = rt.heap_alloc(WSIZE * 4)
+        d.matcher = flate_matcher.matcher_new(src, n, d.level.nice)
         d.tlit = rt.heap_alloc(MAXTOK * 2)
         d.tdist = rt.heap_alloc(MAXTOK * 2)
         d.lfreq = rt.heap_alloc(288 * 4)
         d.dfreq = rt.heap_alloc(30 * 4)
-        if d.head == 0 || d.prev == 0 || d.tlit == 0 || d.tdist == 0
+        if d.matcher.head4 == 0 || d.tlit == 0 || d.tdist == 0
         || d.lfreq == 0 || d.dfreq == 0 {
             deflater_free(&d)
             return DeflateError::OutOfMemory
-        }
-        var i: usize = 0
-        while i < HASHSIZE {
-            rt.st32(d.head, i, NIL)
-            i = i + 1
-        }
-        i = 0
-        while i < WSIZE {
-            rt.st32(d.prev, i, NIL)
-            i = i + 1
         }
         tokens_clear(&d)
 
@@ -1235,54 +1088,37 @@ fn deflate(src: u64, n: usize, level: usize, out: *mut rt.Buf) -> DeflateError!u
         // again.
         var pos: usize = 0
         d.blk_start = 0
-        var cached: bool = false // the match for `pos` is already known
-        var c_len: usize = 0
-        var c_dist: usize = 0
+        var len: usize = 0 // the match at `pos`
+        var dist: usize = 0
+        var cached: bool = false // it is already known (and `pos` entered)
 
         while pos < n {
-            var dist: usize = 0
-            var len: usize = 0
-            if cached {
-                len = c_len
-                dist = c_dist
-                cached = false
-            } else {
-                len = find_match(&d, pos, &dist)
+            if !cached {
+                len = flate_matcher.matcher_find(&d.matcher, pos, 0, d.level.depth, &dist)
             }
-
-            if len >= MINMATCH && d.lazy && pos + 1 < n {
-                // LAZY: enter `pos` into the chain (so the search one octet
-                // further can see it) and look whether it gets better there.
-                insert_pos(&d, pos)
+            cached = false
+            if len == 0 {
+                push_literal(&d, rt.ld8(src, pos))
+                pos = pos + 1
+            } else if d.level.lazy && len < d.level.nice && pos + 1 < n {
+                // LAZY: a longer match one octet further beats this one.
                 var d2: usize = 0
-                let len2: usize = find_match(&d, pos + 1, &d2)
-                if len2 > len {
+                let len2: usize = flate_matcher.matcher_find(&d.matcher, pos + 1, len, d.level.depth / 4, &d2)
+                if len2 > 0 {
                     push_literal(&d, rt.ld8(src, pos))
                     pos = pos + 1
                     cached = true
-                    c_len = len2
-                    c_dist = d2
+                    len = len2
+                    dist = d2
                 } else {
                     push_match(&d, &c, len, dist)
-                    var k: usize = 1
-                    while k < len {
-                        insert_pos(&d, pos + k)
-                        k = k + 1
-                    }
+                    flate_matcher.matcher_insert(&d.matcher, pos + 2, len - 2)
                     pos = pos + len
                 }
-            } else if len >= MINMATCH {
-                push_match(&d, &c, len, dist)
-                var k: usize = 0
-                while k < len {
-                    insert_pos(&d, pos + k)
-                    k = k + 1
-                }
-                pos = pos + len
             } else {
-                push_literal(&d, rt.ld8(src, pos))
-                insert_pos(&d, pos)
-                pos = pos + 1
+                push_match(&d, &c, len, dist)
+                flate_matcher.matcher_insert(&d.matcher, pos + 1, len - 1)
+                pos = pos + len
             }
 
             if d.ntok >= MAXTOK - 2 {
@@ -1308,14 +1144,11 @@ fn deflate(src: u64, n: usize, level: usize, out: *mut rt.Buf) -> DeflateError!u
 
 fn deflater_free(d: *mut Deflater) {
     unsafe {
-        if (*d).head != 0 { rt.heap_free((*d).head, HASHSIZE * 4) }
-        if (*d).prev != 0 { rt.heap_free((*d).prev, WSIZE * 4) }
+        flate_matcher.matcher_free(&(*d).matcher)
         if (*d).tlit != 0 { rt.heap_free((*d).tlit, MAXTOK * 2) }
         if (*d).tdist != 0 { rt.heap_free((*d).tdist, MAXTOK * 2) }
         if (*d).lfreq != 0 { rt.heap_free((*d).lfreq, 288 * 4) }
         if (*d).dfreq != 0 { rt.heap_free((*d).dfreq, 30 * 4) }
-        (*d).head = 0
-        (*d).prev = 0
         (*d).tlit = 0
         (*d).tdist = 0
         (*d).lfreq = 0

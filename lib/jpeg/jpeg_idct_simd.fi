@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/jpeg/jpeg_idct_simd.fi -- the inverse DCT of jpeg_idct.fi on eight columns or rows at once (SSE2/NEON/wasm).
+//
+// Same sums, same rounding. Block, transpose and odd half are shared with the forward transform. The factors of one butterfly are paired so that each output is a few `maddwd`
+// (16 x 16 -> 32 bits). That is exact only while the inputs of a pass fit 15 bits: a block that does not
+// (only damaged files) is left to the scalar code.
+
+import jpeg.jpeg_dct_lanes
+
+export { idct_wide }
+
+// Pairs of signed 16-bit factors, low lane first.
+const SUM: u64 = 0x2000200020002000 // (8192, 8192)
+const DIFF: u64 = 0xE0002000E0002000 // (8192, -8192)
+
+// WHY a bias: there is no arithmetic 32-bit shift; with 2^30 added the sum is never negative, so the logical
+// shift is exact and the shifted bias is taken off again. Each word holds bias + half of the divisor.
+const BIASED_HALF_11: u64 = 0x4000040040000400
+const BIAS_11: u64 = 0x0008000000080000
+const BIASED_HALF_18: u64 = 0x4002000040020000
+const BIAS_18: u64 = 0x0000100000001000
+
+const LIMIT_WORDS: u64 = 0x4000400040004000 // 16384 in every 16-bit lane
+const SIGN_OCTETS: u32 = 0xAAAA // movemask8 bits of the high octet of every 16-bit lane
+const LEVEL_WORDS: u64 = 0x0080008000800080
+
+// All lanes within -16384 .. 16383.
+fn in_range(b: *mut jpeg_dct_lanes.Block) -> bool {
+    unsafe {
+        var seen: v128 = __v128_zero()
+        var r: usize = 0
+        while r < 8 {
+            seen = __v128_or(seen, __v128_add16(jpeg_dct_lanes.row(b, r), jpeg_dct_lanes.twice(LIMIT_WORDS)))
+            r = r + 1
+        }
+        return (__v128_movemask8(seen) & SIGN_OCTETS) == 0 as u32
+    }
+}
+
+// Coefficients times quantizer steps. `maddwd` against (value, 0) pairs gives the full 32-bit product and
+// the saturating pack sends anything too large out of range. Steps above 32767 would read as negative.
+fn dequantize(blk: u64, q: u64, out: *mut jpeg_dct_lanes.Block) -> bool {
+    unsafe {
+        let zero: v128 = __v128_zero()
+        var high_steps: v128 = zero
+        var r: usize = 0
+        while r < 8 {
+            let c: v128 = jpeg_dct_lanes.load(blk +% (r * 16) as u64)
+            let s: v128 = jpeg_dct_lanes.load(q +% (r * 16) as u64)
+            high_steps = __v128_or(high_steps, __v128_srl16(s, 15))
+            let low: v128 = __v128_maddwd(__v128_unpacklo16(c, zero), __v128_unpacklo16(s, zero))
+            let high: v128 = __v128_maddwd(__v128_unpackhi16(c, zero), __v128_unpackhi16(s, zero))
+            jpeg_dct_lanes.set_row(out, r, __v128_packs32(low, high))
+            r = r + 1
+        }
+        let none: v128 = __v128_cmpeq8(high_steps, zero)
+        return __v128_movemask8(none) == 0xFFFF as u32 && in_range(out)
+    }
+}
+
+#[inline]
+fn descaled(x: v128, last: bool) -> v128 {
+    unsafe {
+        if last {
+            return __v128_sub32(__v128_shr32(__v128_add32(x, jpeg_dct_lanes.twice(BIASED_HALF_18)), 18), jpeg_dct_lanes.twice(BIAS_18))
+        }
+        return __v128_sub32(__v128_shr32(__v128_add32(x, jpeg_dct_lanes.twice(BIASED_HALF_11)), 11), jpeg_dct_lanes.twice(BIAS_11))
+    }
+}
+
+#[inline]
+fn even_part(i04: v128, i26: v128, out: *mut jpeg_dct_lanes.Four) {
+    unsafe {
+        let t0: v128 = __v128_maddwd(i04, jpeg_dct_lanes.twice(SUM))
+        let t1: v128 = __v128_maddwd(i04, jpeg_dct_lanes.twice(DIFF))
+        let t3: v128 = __v128_maddwd(i26, jpeg_dct_lanes.twice(jpeg_dct_lanes.EVEN_ADD))
+        let t2: v128 = __v128_maddwd(i26, jpeg_dct_lanes.twice(jpeg_dct_lanes.EVEN_SUB))
+        (*out).e0 = __v128_add32(t0, t3)
+        (*out).e1 = __v128_add32(t1, t2)
+        (*out).e2 = __v128_sub32(t1, t2)
+        (*out).e3 = __v128_sub32(t0, t3)
+    }
+}
+
+// Outputs `k` and `7 - k` of the eight-point pass, from the even and odd halves of four lanes each.
+#[inline]
+fn store_pair(to: *mut jpeg_dct_lanes.Block, k: usize, even_low: v128, even_high: v128, odd_low: v128, odd_high: v128, last: bool) {
+    unsafe {
+        jpeg_dct_lanes.set_row(to, k, __v128_packs32(descaled(__v128_add32(even_low, odd_low), last),
+                descaled(__v128_add32(even_high, odd_high), last)))
+        jpeg_dct_lanes.set_row(to, 7 - k, __v128_packs32(descaled(__v128_sub32(even_low, odd_low), last),
+                descaled(__v128_sub32(even_high, odd_high), last)))
+    }
+}
+
+// One eight-point pass over all eight columns of `from`; the results are the rows of `to`.
+fn pass(from: *mut jpeg_dct_lanes.Block, to: *mut jpeg_dct_lanes.Block, last: bool) {
+    unsafe {
+        let i0: v128 = jpeg_dct_lanes.row(from, 0)
+        let i1: v128 = jpeg_dct_lanes.row(from, 1)
+        let i2: v128 = jpeg_dct_lanes.row(from, 2)
+        let i3: v128 = jpeg_dct_lanes.row(from, 3)
+        let i4: v128 = jpeg_dct_lanes.row(from, 4)
+        let i5: v128 = jpeg_dct_lanes.row(from, 5)
+        let i6: v128 = jpeg_dct_lanes.row(from, 6)
+        let i7: v128 = jpeg_dct_lanes.row(from, 7)
+        let z3: v128 = __v128_add16(i7, i3)
+        let z4: v128 = __v128_add16(i5, i1)
+        var el: jpeg_dct_lanes.Four = jpeg_dct_lanes.Four { e0: __v128_zero(), e1: __v128_zero(), e2: __v128_zero(), e3: __v128_zero() }
+        var eh: jpeg_dct_lanes.Four = el
+        var ol: jpeg_dct_lanes.Four = el
+        var oh: jpeg_dct_lanes.Four = el
+        even_part(__v128_unpacklo16(i0, i4), __v128_unpacklo16(i2, i6), &el)
+        even_part(__v128_unpackhi16(i0, i4), __v128_unpackhi16(i2, i6), &eh)
+        jpeg_dct_lanes.odd_part(__v128_unpacklo16(i7, i1), __v128_unpacklo16(i5, i3), __v128_unpacklo16(z3, z4), &ol)
+        jpeg_dct_lanes.odd_part(__v128_unpackhi16(i7, i1), __v128_unpackhi16(i5, i3), __v128_unpackhi16(z3, z4), &oh)
+        store_pair(to, 0, el.e0, eh.e0, ol.e0, oh.e0, last)
+        store_pair(to, 1, el.e1, eh.e1, ol.e1, oh.e1, last)
+        store_pair(to, 2, el.e2, eh.e2, ol.e2, oh.e2, last)
+        store_pair(to, 3, el.e3, eh.e3, ol.e3, oh.e3, last)
+    }
+}
+
+// Level shift, clamp and store: two rows of eight samples per step.
+fn store_samples(b: *mut jpeg_dct_lanes.Block, out: u64, stride: usize) {
+    unsafe {
+        var r: usize = 0
+        while r < 8 {
+            let level: v128 = jpeg_dct_lanes.twice(LEVEL_WORDS)
+            let two: v128 = __v128_packus16(__v128_add16(jpeg_dct_lanes.row(b, r), level), __v128_add16(jpeg_dct_lanes.row(b, r + 1), level))
+            *((out +% (r * stride) as u64) as *mut u64) = __v128_get_u64(two, 0)
+            *((out +% ((r + 1) * stride) as u64) as *mut u64) = __v128_get_u64(two, 1)
+            r = r + 2
+        }
+    }
+}
+
+// Transforms the block at `blk` with the 64 steps at `q` into `out`. False: the values are too large for
+// the 16-bit butterflies and nothing was written.
+fn idct_wide(blk: u64, q: u64, out: u64, stride: usize) -> bool {
+    unsafe {
+        var a: jpeg_dct_lanes.Block = jpeg_dct_lanes.Block { rows: [0; 16] }
+        var b: jpeg_dct_lanes.Block = jpeg_dct_lanes.Block { rows: [0; 16] }
+        if !dequantize(blk, q, &a) {
+            return false
+        }
+        pass(&a, &b, false)
+        if !in_range(&b) {
+            return false
+        }
+        jpeg_dct_lanes.transpose(&b, &a)
+        pass(&a, &b, true)
+        jpeg_dct_lanes.transpose(&b, &a)
+        store_samples(&a, out, stride)
+        return true
+    }
+}

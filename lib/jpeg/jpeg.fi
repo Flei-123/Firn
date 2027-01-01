@@ -32,6 +32,7 @@
 
 import std.rt
 import jpeg.jpeg_color
+import jpeg.jpeg_huff
 import jpeg.jpeg_idct
 import jpeg.jpeg_upsample
 
@@ -80,18 +81,6 @@ fn zz(k: u32) -> u32 {
 
 // ------------------------------------------------------------ Structures
 
-struct Huff {
-    // canonical code: for each length 1..16 the largest code and the index
-    // of its first value
-    maxcode: [i32; 18],
-    valptr: [i32; 17],
-    mincode: [i32; 17],
-    vals: [u8; 256],
-    // 9-bit lookahead: length << 8 | value, 0 = longer code
-    fast: [u16; 512],
-    ok: bool,
-}
-
 struct Comp {
     id: u32,
     h: u32,
@@ -108,9 +97,7 @@ struct Comp {
 }
 
 struct Dec {
-    p: u64,
-    n: usize,
-    pos: usize, // read position in the segment stream
+    s: jpeg_huff.Stream, // the file, the read position and the bit buffer
     // the frame
     w: u32,
     h: u32,
@@ -123,31 +110,26 @@ struct Dec {
     progressive: bool,
     qt: [u16; 256], // 4 tables of 64, in natural (row major) order
     qt_ok: [bool; 4],
-    dc: [Huff; 4],
-    ac: [Huff; 4],
+    dc: [jpeg_huff.Huff; 4],
+    ac: [jpeg_huff.Huff; 4],
     restart: u32,
-    // bit reader
-    bits: u64,
-    nbits: u32,
-    marker: u32, // a marker met in the entropy-coded data (0 = none)
     eobrun: u32,
     // colour
     adobe: i32, // -1 none, else the transform flag
     jfif: bool,
     orientation: u32,
     frame_seen: bool,
-    bad: bool,
 }
 
 // ------------------------------------------------------------ Octets
 
 fn u8at(d: *mut Dec, i: usize) -> u32 {
     unsafe {
-        if i >= (*d).n {
-            (*d).bad = true
+        if i >= (*d).s.n {
+            (*d).s.bad = true
             return 0 as u32
         }
-        return rt.ld8((*d).p, i) as u32
+        return rt.ld8((*d).s.p, i) as u32
     }
 }
 
@@ -155,174 +137,23 @@ fn u16at(d: *mut Dec, i: usize) -> u32 {
     return (u8at(d, i) << 8) | u8at(d, i + 1)
 }
 
-// ------------------------------------------------------------ Huffman
-
-fn huff_build(hf: *mut Huff, counts: u64, vals: u64, total: usize) -> bool {
-    unsafe {
-        var code: i32 = 0
-        var k: i32 = 0
-        var len: usize = 1
-        var i: usize = 0
-        while i < 512 {
-            (*hf).fast[i] = 0
-            i = i + 1
-        }
-        i = 0
-        while i < total {
-            (*hf).vals[i] = rt.ld8(vals, i)
-            i = i + 1
-        }
-        while len <= 16 {
-            let c: i32 = rt.ld8(counts, len - 1) as i32
-            (*hf).valptr[len] = k
-            (*hf).mincode[len] = code
-            if c > 0 {
-                // fast table for codes up to 9 bits
-                if len <= 9 {
-                    var j: i32 = 0
-                    while j < c {
-                        let cd: i32 = code + j
-                        let shift: usize = 9 - len
-                        var f: i32 = 0
-                        let entry: u16 = ((len << 8) as u32 | (*hf).vals[(k + j) as usize] as u32) as u16
-                        while f < (1 << shift as u32) as i32 {
-                            (*hf).fast[((cd << shift as u32) + f) as usize] = entry
-                            f = f + 1
-                        }
-                        j = j + 1
-                    }
-                }
-                code = code + c
-                k = k + c
-                (*hf).maxcode[len] = code - 1
-            } else {
-                (*hf).maxcode[len] = -1
-            }
-            if code > (1 << len as u32) as i32 {
-                return false // more codes than the length allows
-            }
-            code = code << 1
-            len = len + 1
-        }
-        (*hf).maxcode[17] = 2147483647
-        (*hf).ok = true
-        return true
-    }
-}
-
-// ------------------------------------------------------------ Bits
-
-fn fill(d: *mut Dec) {
-    unsafe {
-        while (*d).nbits <= 56 {
-            var b: u32 = 0
-            if (*d).marker != 0 || (*d).pos >= (*d).n {
-                b = 0 // past a marker or the end: zeros (T.81 F.2.2.5)
-            } else {
-                b = rt.ld8((*d).p, (*d).pos) as u32
-                if b == 255 {
-                    var nx: u32 = 0
-                    if (*d).pos + 1 < (*d).n {
-                        nx = rt.ld8((*d).p, (*d).pos + 1) as u32
-                    }
-                    if nx == 0 {
-                        (*d).pos = (*d).pos + 2
-                    } else if nx == 255 {
-                        (*d).pos = (*d).pos + 1 // fill octet
-                        continue
-                    } else {
-                        (*d).marker = nx
-                        b = 0
-                    }
-                } else {
-                    (*d).pos = (*d).pos + 1
-                }
-            }
-            (*d).bits = (*d).bits | ((b as u64) << (56 - (*d).nbits) as u64)
-            (*d).nbits = (*d).nbits + 8
-        }
-    }
-}
-
-fn getbits(d: *mut Dec, n: u32) -> u32 {
-    unsafe {
-        if n == 0 {
-            return 0 as u32
-        }
-        if (*d).nbits < n {
-            fill(d)
-        }
-        let v: u32 = ((*d).bits >> (64 - n) as u64) as u32
-        (*d).bits = (*d).bits << n as u64
-        (*d).nbits = (*d).nbits - n
-        return v
-    }
-}
-
-fn getbit(d: *mut Dec) -> u32 {
-    return getbits(d, 1 as u32)
-}
-
-// T.81 F.12: the value of `s` bits
-fn extend(v: u32, s: u32) -> i32 {
-    if s == 0 {
-        return 0 as i32
-    }
-    if v < (1 << (s - 1)) {
-        return v as i32 - (1 << s) as i32 + 1
-    }
-    return v as i32
-}
-
-fn decode(d: *mut Dec, hf: *mut Huff) -> i32 {
-    unsafe {
-        if (*d).nbits < 16 {
-            fill(d)
-        }
-        let look: u32 = ((*d).bits >> 55) as u32
-        let e: u32 = (*hf).fast[look as usize] as u32
-        if e != 0 {
-            let len: u32 = e >> 8
-            (*d).bits = (*d).bits << len as u64
-            (*d).nbits = (*d).nbits - len
-            return (e & 255) as i32
-        }
-        var code: i32 = 0
-        var len: usize = 1
-        while len <= 16 {
-            code = (code << 1) | getbit(d) as i32
-            if code <= (*hf).maxcode[len] && (*hf).maxcode[len] >= 0 {
-                let idx: i32 = (*hf).valptr[len] + code - (*hf).mincode[len]
-                if idx < 0 || idx > 255 {
-                    (*d).bad = true
-                    return 0 as i32
-                }
-                return (*hf).vals[idx as usize] as i32
-            }
-            len = len + 1
-        }
-        (*d).bad = true
-        return 0 as i32
-    }
-}
-
 // the restart marker: align, expect RSTn, reset the predictors
 fn restart(d: *mut Dec) {
     unsafe {
-        (*d).bits = 0
-        (*d).nbits = 0
-        if (*d).marker == 0 {
+        (*d).s.bits = 0
+        (*d).s.nbits = 0
+        if (*d).s.marker == 0 {
             // not met yet: look for it (skipping fill octets)
-            while (*d).pos + 1 < (*d).n && !(rt.ld8((*d).p, (*d).pos) == 255 as u8 && rt.ld8((*d).p, (*d).pos + 1) != 0 as u8 && rt.ld8((*d).p, (*d).pos + 1) != 255 as u8) {
-                (*d).pos = (*d).pos + 1
+            while (*d).s.pos + 1 < (*d).s.n && !(rt.ld8((*d).s.p, (*d).s.pos) == 255 as u8 && rt.ld8((*d).s.p, (*d).s.pos + 1) != 0 as u8 && rt.ld8((*d).s.p, (*d).s.pos + 1) != 255 as u8) {
+                (*d).s.pos = (*d).s.pos + 1
             }
-            if (*d).pos + 1 < (*d).n {
-                (*d).marker = rt.ld8((*d).p, (*d).pos + 1) as u32
+            if (*d).s.pos + 1 < (*d).s.n {
+                (*d).s.marker = rt.ld8((*d).s.p, (*d).s.pos + 1) as u32
             }
         }
-        if (*d).marker >= 208 && (*d).marker <= 215 {
-            (*d).pos = (*d).pos + 2
-            (*d).marker = 0
+        if (*d).s.marker >= 208 && (*d).s.marker <= 215 {
+            (*d).s.pos = (*d).s.pos + 2
+            (*d).s.marker = 0
         }
         // a missing restart marker is tolerated like libjpeg does: go on
         var c: usize = 0
@@ -364,28 +195,38 @@ fn st16s(p: u64, i: u32, v: i32) {
 // one block of a sequential scan: all coefficients (in natural order)
 fn block_seq(d: *mut Dec, c: *mut Comp, blk: u64) {
     unsafe {
-        let t: i32 = decode(d, &(*d).dc[(*c).dc_tab as usize])
-        let diff: i32 = extend(getbits(d, t as u32), t as u32)
-        (*c).pred = (*c).pred + diff
+        (*c).pred = (*c).pred +% jpeg_huff.dc_diff(&(*d).s, &(*d).dc[(*c).dc_tab as usize])
         st16s(blk, 0 as u32, (*c).pred)
+        let ac: *mut jpeg_huff.Huff = &(*d).ac[(*c).ac_tab as usize]
         var k: u32 = 1
         while k < 64 {
-            let rs: i32 = decode(d, &(*d).ac[(*c).ac_tab as usize])
-            let r: u32 = (rs >> 4) as u32
-            let s: u32 = (rs & 15) as u32
-            if s == 0 {
-                if r != 15 {
-                    return
-                }
-                k = k + 16
-            } else {
-                k = k + r
+            let short: i32 = jpeg_huff.short_ac(&(*d).s, ac)
+            if short != 0 {
+                k = k + ((short >> 4) & 15) as u32
                 if k > 63 {
-                    (*d).bad = true
+                    (*d).s.bad = true
                     return
                 }
-                st16s(blk, zz(k), extend(getbits(d, s), s))
+                st16s(blk, zz(k), short >> 8)
                 k = k + 1
+            } else {
+                let rs: i32 = jpeg_huff.decode(&(*d).s, ac)
+                let r: u32 = (rs >> 4) as u32
+                let s: u32 = (rs & 15) as u32
+                if s == 0 {
+                    if r != 15 {
+                        return
+                    }
+                    k = k + 16
+                } else {
+                    k = k + r
+                    if k > 63 {
+                        (*d).s.bad = true
+                        return
+                    }
+                    st16s(blk, zz(k), jpeg_huff.extend(jpeg_huff.getbits(&(*d).s, s), s))
+                    k = k + 1
+                }
             }
         }
     }
@@ -393,15 +234,13 @@ fn block_seq(d: *mut Dec, c: *mut Comp, blk: u64) {
 
 fn block_dc_first(d: *mut Dec, c: *mut Comp, blk: u64, al: u32) {
     unsafe {
-        let t: i32 = decode(d, &(*d).dc[(*c).dc_tab as usize])
-        let diff: i32 = extend(getbits(d, t as u32), t as u32)
-        (*c).pred = (*c).pred + diff
-        st16s(blk, 0 as u32, (*c).pred * (1 << al) as i32)
+        (*c).pred = (*c).pred +% jpeg_huff.dc_diff(&(*d).s, &(*d).dc[(*c).dc_tab as usize])
+        st16s(blk, 0 as u32, (*c).pred *% (1 << al) as i32)
     }
 }
 
 fn block_dc_refine(d: *mut Dec, blk: u64, al: u32) {
-    if getbit(d) != 0 {
+    if jpeg_huff.getbit(&(*d).s) != 0 {
         st16s(blk, 0 as u32, ld16s(blk, 0 as u32) | (1 << al) as i32)
     }
 }
@@ -414,21 +253,21 @@ fn block_ac_first(d: *mut Dec, c: *mut Comp, blk: u64, ss: u32, se: u32, al: u32
         }
         var k: u32 = ss
         while k <= se {
-            let rs: i32 = decode(d, &(*d).ac[(*c).ac_tab as usize])
+            let rs: i32 = jpeg_huff.decode(&(*d).s, &(*d).ac[(*c).ac_tab as usize])
             let r: u32 = (rs >> 4) as u32
             let s: u32 = (rs & 15) as u32
             if s != 0 {
                 k = k + r
                 if k > 63 {
-                    (*d).bad = true
+                    (*d).s.bad = true
                     return
                 }
-                st16s(blk, zz(k), extend(getbits(d, s), s) * (1 << al) as i32)
+                st16s(blk, zz(k), jpeg_huff.extend(jpeg_huff.getbits(&(*d).s, s), s) * (1 << al) as i32)
             } else {
                 if r < 15 {
                     (*d).eobrun = (1 << r) as u32
                     if r > 0 {
-                        (*d).eobrun = (*d).eobrun + getbits(d, r)
+                        (*d).eobrun = (*d).eobrun + jpeg_huff.getbits(&(*d).s, r)
                     }
                     (*d).eobrun = (*d).eobrun - 1
                     return
@@ -448,15 +287,15 @@ fn block_ac_refine(d: *mut Dec, c: *mut Comp, blk: u64, ss: u32, se: u32, al: u3
         var k: u32 = ss
         if (*d).eobrun == 0 {
             while k <= se {
-                let rs: i32 = decode(d, &(*d).ac[(*c).ac_tab as usize])
+                let rs: i32 = jpeg_huff.decode(&(*d).s, &(*d).ac[(*c).ac_tab as usize])
                 var r: i32 = rs >> 4
                 let s0: i32 = rs & 15
                 var s: i32 = 0
                 if s0 != 0 {
                     if s0 != 1 {
-                        (*d).bad = true
+                        (*d).s.bad = true
                     }
-                    if getbit(d) != 0 {
+                    if jpeg_huff.getbit(&(*d).s) != 0 {
                         s = p1
                     } else {
                         s = m1
@@ -464,7 +303,7 @@ fn block_ac_refine(d: *mut Dec, c: *mut Comp, blk: u64, ss: u32, se: u32, al: u3
                 } else if r != 15 {
                     (*d).eobrun = (1 << r as u32) as u32
                     if r > 0 {
-                        (*d).eobrun = (*d).eobrun + getbits(d, r as u32)
+                        (*d).eobrun = (*d).eobrun + jpeg_huff.getbits(&(*d).s, r as u32)
                     }
                     break
                 }
@@ -474,7 +313,7 @@ fn block_ac_refine(d: *mut Dec, c: *mut Comp, blk: u64, ss: u32, se: u32, al: u3
                     let at: u32 = zz(k)
                     let cur: i32 = ld16s(blk, at)
                     if cur != 0 {
-                        if getbit(d) != 0 {
+                        if jpeg_huff.getbit(&(*d).s) != 0 {
                             if (cur & p1) == 0 {
                                 if cur >= 0 {
                                     st16s(blk, at, cur + p1)
@@ -502,7 +341,7 @@ fn block_ac_refine(d: *mut Dec, c: *mut Comp, blk: u64, ss: u32, se: u32, al: u3
                 let at: u32 = zz(k)
                 let cur: i32 = ld16s(blk, at)
                 if cur != 0 {
-                    if getbit(d) != 0 {
+                    if jpeg_huff.getbit(&(*d).s) != 0 {
                         if (cur & p1) == 0 {
                             if cur >= 0 {
                                 st16s(blk, at, cur + p1)
@@ -528,18 +367,18 @@ fn scan(d: *mut Dec, ns: u32, sel: *mut [u32; 4], ss: u32, se: u32, ah: u32, al:
             i = i + 1
         }
         (*d).eobrun = 0
-        (*d).bits = 0
-        (*d).nbits = 0
-        (*d).marker = 0
+        (*d).s.bits = 0
+        (*d).s.nbits = 0
+        (*d).s.marker = 0
         let prog: bool = (*d).progressive
         var todo: u32 = (*d).restart
         if ns == 1 {
             // non-interleaved: the component's own blocks, in raster order
             let c: *mut Comp = &(*d).comps[(*sel)[0] as usize]
             var by: u32 = 0
-            while by < (*c).bh_real && !(*d).bad {
+            while by < (*c).bh_real && !(*d).s.bad {
                 var bx: u32 = 0
-                while bx < (*c).bw_real && !(*d).bad {
+                while bx < (*c).bw_real && !(*d).s.bad {
                     if (*d).restart > 0 {
                         if todo == 0 {
                             restart(d)
@@ -568,9 +407,9 @@ fn scan(d: *mut Dec, ns: u32, sel: *mut [u32; 4], ss: u32, se: u32, ah: u32, al:
             return
         }
         var my: u32 = 0
-        while my < (*d).mcuy && !(*d).bad {
+        while my < (*d).mcuy && !(*d).s.bad {
             var mx: u32 = 0
-            while mx < (*d).mcux && !(*d).bad {
+            while mx < (*d).mcux && !(*d).s.bad {
                 if (*d).restart > 0 {
                     if todo == 0 {
                         restart(d)
@@ -634,7 +473,7 @@ fn read_dqt(d: *mut Dec, at: usize, len: usize) -> bool {
             }
             (*d).qt_ok[tq as usize] = true
         }
-        return i == end && !(*d).bad
+        return i == end && !(*d).s.bad
     }
 }
 
@@ -657,13 +496,13 @@ fn read_dht(d: *mut Dec, at: usize, len: usize) -> bool {
             if total > 256 || i + 17 + total > end {
                 return false
             }
-            let counts: u64 = (*d).p + (i + 1) as u64
-            let vals: u64 = (*d).p + (i + 17) as u64
+            let counts: u64 = (*d).s.p + (i + 1) as u64
+            let vals: u64 = (*d).s.p + (i + 17) as u64
             var ok: bool = false
             if tc == 0 {
-                ok = huff_build(&(*d).dc[th as usize], counts, vals, total)
+                ok = jpeg_huff.huff_build(&(*d).dc[th as usize], counts, vals, total)
             } else {
-                ok = huff_build(&(*d).ac[th as usize], counts, vals, total)
+                ok = jpeg_huff.huff_build(&(*d).ac[th as usize], counts, vals, total)
             }
             if !ok {
                 return false
@@ -848,19 +687,19 @@ fn read_sos(d: *mut Dec, at: usize, len: usize) -> bool {
             }
             k = k + 1
         }
-        (*d).pos = at + len
+        (*d).s.pos = at + len
         scan(d, ns, &sel, ss, se, ah, al)
-        if (*d).bad {
+        if (*d).s.bad {
             return false
         }
         // continue after the entropy-coded data: at the marker it ended with
-        if (*d).marker != 0 {
+        if (*d).s.marker != 0 {
             // pos points at the 0xFF of that marker
             return true
         }
         // find the next marker
-        while (*d).pos + 1 < (*d).n && !(rt.ld8((*d).p, (*d).pos) == 255 as u8 && rt.ld8((*d).p, (*d).pos + 1) != 0 as u8 && (rt.ld8((*d).p, (*d).pos + 1) < 208 as u8 || rt.ld8((*d).p, (*d).pos + 1) > 215 as u8)) {
-            (*d).pos = (*d).pos + 1
+        while (*d).s.pos + 1 < (*d).s.n && !(rt.ld8((*d).s.p, (*d).s.pos) == 255 as u8 && rt.ld8((*d).s.p, (*d).s.pos + 1) != 0 as u8 && (rt.ld8((*d).s.p, (*d).s.pos + 1) < 208 as u8 || rt.ld8((*d).s.p, (*d).s.pos + 1) > 215 as u8)) {
+            (*d).s.pos = (*d).s.pos + 1
         }
         return true
     }
@@ -1008,11 +847,12 @@ fn orient(im: *mut JpegImage, o: u32) -> bool {
 
 fn dec_new(p: u64, n: usize) -> Dec {
     let c: Comp = Comp { id: 0, h: 1, v: 1, tq: 0, bw: 0, bh: 0, bw_real: 0, bh_real: 0, coefs: 0, dc_tab: 0, ac_tab: 0, pred: 0 }
-    let hf: Huff = Huff { maxcode: [0; 18], valptr: [0; 17], mincode: [0; 17], vals: [0 as u8; 256], fast: [0 as u16; 512], ok: false }
-    return Dec { p: p, n: n, pos: 2, w: 0, h: 0, ncomp: 0, comps: [c, c, c, c], hmax: 1, vmax: 1, mcux: 0, mcuy: 0,
+    let hf: jpeg_huff.Huff = jpeg_huff.huff_new()
+    let s: jpeg_huff.Stream = jpeg_huff.Stream { p: p, n: n, pos: 2, bits: 0, nbits: 0, marker: 0, bad: false }
+    return Dec { s: s, w: 0, h: 0, ncomp: 0, comps: [c, c, c, c], hmax: 1, vmax: 1, mcux: 0, mcuy: 0,
         progressive: false, qt: [0 as u16; 256], qt_ok: [false; 4], dc: [hf, hf, hf, hf], ac: [hf, hf, hf, hf],
-        restart: 0, bits: 0, nbits: 0, marker: 0, eobrun: 0, adobe: -1, jfif: false, orientation: 1,
-        frame_seen: false, bad: false }
+        restart: 0, eobrun: 0, adobe: -1, jfif: false, orientation: 1,
+        frame_seen: false }
 }
 
 // Width and height from the frame header, without decoding.
@@ -1059,18 +899,18 @@ fn jpeg_decode_limited(p: u64, n: usize, max_pixels: u64, im: *mut JpegImage) ->
         var scans: u32 = 0
         while !done && err == 0 {
             // the next marker
-            while d.pos < n && rt.ld8(p, d.pos) != 255 as u8 {
-                d.pos = d.pos + 1 // garbage between segments: skip, as libjpeg does
+            while d.s.pos < n && rt.ld8(p, d.s.pos) != 255 as u8 {
+                d.s.pos = d.s.pos + 1 // garbage between segments: skip, as libjpeg does
             }
-            while d.pos < n && rt.ld8(p, d.pos) == 255 as u8 {
-                d.pos = d.pos + 1
+            while d.s.pos < n && rt.ld8(p, d.s.pos) == 255 as u8 {
+                d.s.pos = d.s.pos + 1
             }
-            if d.pos >= n {
+            if d.s.pos >= n {
                 // no EOI: take what was decoded (a truncated file shows grey)
                 break
             }
-            let m: u32 = rt.ld8(p, d.pos) as u32
-            d.pos = d.pos + 1
+            let m: u32 = rt.ld8(p, d.s.pos) as u32
+            d.s.pos = d.s.pos + 1
             if m == 217 { // EOI
                 done = true
                 break
@@ -1078,18 +918,18 @@ fn jpeg_decode_limited(p: u64, n: usize, max_pixels: u64, im: *mut JpegImage) ->
             if m >= 208 && m <= 215 {
                 continue // a stray RST
             }
-            if d.pos + 2 > n {
+            if d.s.pos + 2 > n {
                 err = 1
                 break
             }
-            let len: usize = (rt.ld8(p, d.pos) as usize << 8) | rt.ld8(p, d.pos + 1) as usize
-            if len < 2 || d.pos + len > n {
+            let len: usize = (rt.ld8(p, d.s.pos) as usize << 8) | rt.ld8(p, d.s.pos + 1) as usize
+            if len < 2 || d.s.pos + len > n {
                 err = 1
                 break
             }
-            let at: usize = d.pos + 2
+            let at: usize = d.s.pos + 2
             let body: usize = len - 2
-            d.pos = d.pos + len
+            d.s.pos = d.s.pos + len
             if m == 192 || m == 193 || m == 194 { // SOF0, SOF1, SOF2
                 d.progressive = m == 194
                 err = read_sof(&d, at, body, max_pixels)

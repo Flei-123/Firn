@@ -8,7 +8,8 @@
 //     let d: f32 = simd.dot4(a, r)
 //
 // A register is a `v128` (four f32, four i32, eight i16 or sixteen u8 -- the name of the function says which).
-// Targets: x86-64 (SSE2..SSE4.1) and aarch64 (NEON). wasm32 refuses every intrinsic by name.
+// Targets: x86-64 (every helper works on plain SSE2, `mul_i32` uses SSE4.1 when the processor has it) and aarch64
+// (NEON). wasm32 refuses every intrinsic by name.
 //
 // Exactness: add/sub/mul/div/sqrt/min/max are IEEE per lane (same bits as the scalar operation). `rcp_f32` and
 // `rsqrt_f32` are ESTIMATES (x86 ~12 bit, NEON ~8 bit) and differ between targets; `rcp_nr` / `rsqrt_nr` add one
@@ -16,13 +17,15 @@
 // The shuffle immediates must be literals, so the common shuffles are fixed helpers here; use `__v128_shuf_f32`
 // directly for any other pattern.
 
+import std.cpu
+
 export {
-    ld, st, splat_f32, splat_u32, lane0_f32,
+    ld, st, splat_f32, splat_u32, from_u32x4, lane0_f32,
     add_f32, sub_f32, mul_f32, div_f32, min_f32, max_f32, sqrt_f32, rcp_f32, rsqrt_f32, rcp_nr, rsqrt_nr, clamp_f32,
     swap_pairs_f32, swap_halves_f32, hsum_f32, dot4,
     mask_f32, mask8, any_f32,
     pack_i32_i16, pack_i32_u16, pack_i16_i8, pack_i16_u8, unpack_lo_16, unpack_hi_16,
-    min_i16, max_i16, min_i32, max_i32, cmpeq_8, cmpeq_16, mulhi_16,
+    min_i16, max_i16, min_i32, max_i32, mul_i32, cmpeq_8, cmpeq_16, mulhi_16,
 }
 
 fn ld(p: u64) -> v128 {
@@ -45,6 +48,11 @@ fn splat_f32(x: f32) -> v128 {
 fn splat_u32(x: u32) -> v128 {
     let w: u64 = (x as u64) | ((x as u64) << 32)
     return __v128_from_u64(w, w)
+}
+
+// Built from two 64-bit halves because `__v128_set_u32` is SSE4.1.
+fn from_u32x4(a: u32, b: u32, c: u32, d: u32) -> v128 {
+    return __v128_from_u64((a as u64) | ((b as u64) << 32), (c as u64) | ((d as u64) << 32))
 }
 
 #[allow_fp]
@@ -112,7 +120,14 @@ fn any_f32(a: v128) -> bool { return __v128_movemask_f32(a) != 0 as u32 }
 
 // Saturating packs: a in the low half, b in the high half.
 fn pack_i32_i16(a: v128, b: v128) -> v128 { return __v128_packs32(a, b) }
-fn pack_i32_u16(a: v128, b: v128) -> v128 { return __v128_packus32(a, b) }
+// SSE2 has only the signed pack: clamp negatives to zero, shift the range down by 32768 and back up afterwards.
+// (`packusdw` would be SSE4.1.)
+fn pack_i32_u16(a: v128, b: v128) -> v128 {
+    let bias: v128 = splat_u32(32768 as u32)
+    let low: v128 = __v128_sub32(__v128_andnot(__v128_cmpgt_i32(__v128_zero(), a), a), bias)
+    let high: v128 = __v128_sub32(__v128_andnot(__v128_cmpgt_i32(__v128_zero(), b), b), bias)
+    return __v128_xor(__v128_packs32(low, high), splat_u32(0x80008000 as u32))
+}
 fn pack_i16_i8(a: v128, b: v128) -> v128 { return __v128_packs16(a, b) }
 fn pack_i16_u8(a: v128, b: v128) -> v128 { return __v128_packus16(a, b) }
 fn unpack_lo_16(a: v128, b: v128) -> v128 { return __v128_unpacklo16(a, b) }
@@ -120,8 +135,35 @@ fn unpack_hi_16(a: v128, b: v128) -> v128 { return __v128_unpackhi16(a, b) }
 
 fn min_i16(a: v128, b: v128) -> v128 { return __v128_mini16(a, b) }
 fn max_i16(a: v128, b: v128) -> v128 { return __v128_maxi16(a, b) }
-fn min_i32(a: v128, b: v128) -> v128 { return __v128_mini32(a, b) }
-fn max_i32(a: v128, b: v128) -> v128 { return __v128_maxi32(a, b) }
+
+// Compare-and-select keeps these on SSE2 (`pminsd`/`pmaxsd` are SSE4.1).
+fn pick(mask: v128, yes: v128, no: v128) -> v128 {
+    return __v128_or(__v128_and(mask, yes), __v128_andnot(mask, no))
+}
+
+fn min_i32(a: v128, b: v128) -> v128 { return pick(__v128_cmpgt_i32(a, b), b, a) }
+fn max_i32(a: v128, b: v128) -> v128 { return pick(__v128_cmpgt_i32(a, b), a, b) }
+
+fn mul_lane(a: v128, b: v128, lane: u8) -> u32 {
+    if lane == 0 {
+        return __v128_get_u32(a, 0) *% __v128_get_u32(b, 0)
+    }
+    if lane == 1 {
+        return __v128_get_u32(a, 1) *% __v128_get_u32(b, 1)
+    }
+    if lane == 2 {
+        return __v128_get_u32(a, 2) *% __v128_get_u32(b, 2)
+    }
+    return __v128_get_u32(a, 3) *% __v128_get_u32(b, 3)
+}
+
+// Low 32 bits of each product. `pmulld` is SSE4.1, older processors multiply lane by lane.
+fn mul_i32(a: v128, b: v128) -> v128 {
+    if cpu.has_cached(cpu.FEAT_SSE41) {
+        return __v128_mullo32(a, b)
+    }
+    return from_u32x4(mul_lane(a, b, 0), mul_lane(a, b, 1), mul_lane(a, b, 2), mul_lane(a, b, 3))
+}
 fn cmpeq_8(a: v128, b: v128) -> v128 { return __v128_cmpeq8(a, b) }
 fn cmpeq_16(a: v128, b: v128) -> v128 { return __v128_cmpeq16(a, b) }
 fn mulhi_16(a: v128, b: v128) -> v128 { return __v128_mulhi16(a, b) }

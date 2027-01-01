@@ -99,6 +99,14 @@ for f in outside uses_library; do
     FIRNLIB="$D/fixture_lib" "$FIRNC1" "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning\[' >"$WORK/w1"
     check "twin default $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
 done
+# A library file reached through a link from the program's folder is still a library.
+mkdir "$WORK/linked"
+ln -s "$D/fixture_lib/rawlib.fi" "$WORK/linked/rawlib.fi"
+cp "$D/uses_library.fi" "$WORK/linked/"
+for compiler in "$FIRNC" "$FIRNC1"; do
+    FIRNLIB="$D/fixture_lib" "$compiler" "$WORK/linked/uses_library.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "linked library not checked ($(basename "$compiler"))" 0 "$?"
+done
 # The GC runtime is embedded in the compiler, so the lib/ audit cannot see all
 # of it: every runtime variant must build with its own sites as errors.
 for variant in "" --gc-runtime=certus --gc-cards --ownership=strict; do
