@@ -1,6 +1,9 @@
-# lib/mc/touch — on-screen controls, platform neutral
+# lib/mc/touch — on-screen controls and keyboard, platform neutral
 
 `layout` (where the controls are, from picture size and dpi), `controls` (fingers to actions: game and panel mode),
-`actions` (the queue). No window and no client in here. Caller: `lib/mc/client/touch/`.
+`actions` (the queue). No client in here. Caller: `lib/mc/client/touch/`.
 
-Test: `tests/8160_mc_touch.fi`.
+`softkeyboard` is the one on-screen keyboard for every text field (`softkb_request` from the field, `softkb_frame` from
+each window loop: `cl_window`, `mc_menu_run`, `mc_startscreen_run`); `softtext` turns its edits into key strokes.
+
+Tests: `tests/8160_mc_touch.fi`, `tests/8161_mc_softtext.fi`.

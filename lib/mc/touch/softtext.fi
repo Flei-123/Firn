@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/touch/softtext.fi -- what an on-screen keyboard did to its text, as the key strokes every text field already understands.
+
+export { SOFT_BACKSPACE, SOFT_ENTER, Strokes, Batch, strokes_new, strokes_push, strokes_diff, strokes_batch }
+
+// Above the Unicode range, so they never collide with a typed character.
+const SOFT_BACKSPACE: u32 = 0x80000001
+const SOFT_ENTER: u32 = 0x80000002
+const CAP: usize = 512
+const BATCH_CAP: usize = 64
+
+struct Strokes { items: [u32; 512], head: usize, tail: usize }
+
+// One frame's worth: either a run of characters or a single key.
+struct Batch { chars: [u32; 64], n: usize, key: u32 }
+
+fn strokes_new() -> Strokes { return Strokes { items: [0 as u32; 512], head: 0, tail: 0 } }
+
+fn strokes_push(s: *mut Strokes, code: u32) {
+    unsafe {
+        let next: usize = ((*s).head + 1) % CAP
+        if next == (*s).tail { return }
+        (*s).items[(*s).head] = code
+        (*s).head = next
+    }
+}
+
+fn byte_at(p: u64, i: usize) -> u32 { unsafe { return (*((p + i as u64) as *mut u8)) as u32 } }
+
+fn continuation(b: u32) -> bool { return (b & 0xC0) == 0x80 }
+
+fn utf8_next(p: u64, n: usize, i: *mut usize) -> u32 {
+    unsafe {
+        let first: u32 = byte_at(p, *i)
+        *i = *i + 1
+        var cp: u32 = first
+        if first >= 0xF0 { cp = first & 7 } else if first >= 0xE0 { cp = first & 15 } else if first >= 0xC0 { cp = first & 31 }
+        while *i < n && continuation(byte_at(p, *i)) {
+            cp = (cp << 6) | (byte_at(p, *i) & 63)
+            *i = *i + 1
+        }
+        return cp
+    }
+}
+
+// The fields only append and delete at the end, so an edit in the middle is replayed as "delete back to it, type the rest".
+fn strokes_diff(s: *mut Strokes, old: u64, old_n: usize, new: u64, new_n: usize) {
+    var same: usize = 0
+    while same < old_n && same < new_n && byte_at(old, same) == byte_at(new, same) { same += 1 }
+    while same > 0 && same < old_n && continuation(byte_at(old, same)) { same -= 1 }
+    var i: usize = same
+    while i < old_n {
+        if !continuation(byte_at(old, i)) { strokes_push(s, SOFT_BACKSPACE) }
+        i += 1
+    }
+    i = same
+    while i < new_n {
+        let cp: u32 = utf8_next(new, new_n, &i)
+        strokes_push(s, cp)
+    }
+}
+
+// A key is taken alone: the client sees a key at most once per frame, and characters must not overtake it.
+fn strokes_batch(s: *mut Strokes, out: *mut Batch) {
+    unsafe {
+        (*out).n = 0
+        (*out).key = 0 as u32
+        while (*s).tail != (*s).head && (*out).n < BATCH_CAP {
+            let code: u32 = (*s).items[(*s).tail]
+            let is_key: bool = code == SOFT_BACKSPACE || code == SOFT_ENTER
+            if is_key && (*out).n > 0 { return }
+            (*s).tail = ((*s).tail + 1) % CAP
+            if is_key {
+                (*out).key = code
+                return
+            }
+            (*out).chars[(*out).n] = code
+            (*out).n = (*out).n + 1
+        }
+    }
+}
