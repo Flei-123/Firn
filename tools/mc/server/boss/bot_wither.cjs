@@ -32,12 +32,14 @@ async function arrival(bot, bars) {
     for (const m of d.metadata) if (m.key === META_INVULNERABLE && typeof m.value === 'number' && m.value > 0) invulnerable = Math.max(invulnerable || 0, m.value)
   })
   await build(bot)
+  // asked at once: a lagging server catches up in bursts, so a fixed wait says little about the bar
+  const low = await bot.until(() => bars.first() && bars.first().health > 0 && bars.first().health < 0.5, 40)
   await bot.ticks(40)
   const bar = bars.first() || {}
   const w = alive(bot, 'wither')[0]
   const got = {
     withers: alive(bot, 'wither').length, title: JSON.parse(bar.title || '{}').translate, color: bar.color, flags: bar.flags,
-    rising: bar.health > 0 && bar.health < 0.5, longArrival: invulnerable > 150, y: w && round(w.y - FLOOR),
+    rising: !!low, longArrival: invulnerable > 150, y: w && round(w.y - FLOOR),
   }
   await hurt(bot, 50)
   got.untouchableWhileArriving = bars.first().health >= bar.health
