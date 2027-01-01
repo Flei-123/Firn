@@ -40,10 +40,15 @@ switch_to() {
     start_app "$1" android.app.NativeActivity "report $1 | grep >/dev/null -c READY"
 }
 
+# the app logs places below the status bar, `input tap` counts from the top of the screen
+status_bar() {
+    $ADB shell dumpsys window displays | sed -n 's/.*type=statusBars frame=\[0,0\]\[[0-9]*,\([0-9]*\)\].*/\1/p' | head -n 1
+}
+
 tap_field() {
-    local at
-    at=$(report "$1" | sed -n "s/.*CLIP *: BOX $2 //p" | tail -n 1)
-    $ADB shell input tap $at
+    local x y
+    read -r x y <<<"$(report "$1" | sed -n "s/.*CLIP *: BOX $2 //p" | tail -n 1)"
+    $ADB shell input tap "$x" $((y + $(status_bar)))
     sleep 1
 }
 
