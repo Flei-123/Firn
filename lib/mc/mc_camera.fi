@@ -23,7 +23,7 @@ import std.math
 import mc.mc_math
 
 export {
-    Camera, camera_new, camera_set_pos, camera_set_angles, camera_set_lens, camera_resize,
+    Camera, camera_new, camera_set_pos, camera_set_angles, camera_set_lens, camera_set_warp, camera_view_axes, camera_resize,
     camera_look_at, camera_update, camera_forward, camera_to_view, camera_rel, camera_project,
     camera_pick_ray, camera_pick_block, camera_box_visible, camera_section_visible,
 }
@@ -36,6 +36,8 @@ struct Camera {
     near: f64, far: f64,
     width: i32, height: i32,
     zero_to_one: bool,
+    warp: f64, // view space stretch along an axis turned by warp_deg; 1 = none (nausea)
+    warp_deg: f64,
     // derived (camera_update)
     fx: f64, fy: f64, fz: f64,
     rx: f64, ry: f64, rz: f64,
@@ -53,7 +55,7 @@ struct Camera {
 fn camera_new(w: i32, h: i32) -> Camera {
     var c: Camera = Camera {
         x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 70.0, near: 0.05, far: 512.0,
-        width: w, height: h, zero_to_one: false,
+        width: w, height: h, zero_to_one: false, warp: 1.0, warp_deg: 0.0,
         fx: 0.0, fy: 0.0, fz: 1.0, rx: -1.0, ry: 0.0, rz: 0.0, ux: 0.0, uy: 1.0, uz: 0.0,
         tan_y: 1.0, tan_x: 1.0,
         view: mc_math.Mat4 { m: [0.0; 16] }, proj: mc_math.Mat4 { m: [0.0; 16] },
@@ -63,6 +65,37 @@ fn camera_new(w: i32, h: i32) -> Camera {
     }
     camera_update(&c)
     return c
+}
+
+// The next camera_update applies it once; placing the camera again clears it.
+fn camera_set_warp(c: *mut Camera, warp: f64, deg: f64) {
+    unsafe { (*c).warp = warp }
+    unsafe { (*c).warp_deg = deg }
+}
+
+// Nausea as the official client does it: R(axis) * scale(warp, 1, 1) * R(-axis) on view coordinates,
+// axis (0, h, h). That equals I + (warp - 1) * v v^T with v = the turned x axis.
+fn apply_warp(c: *mut Camera) {
+    unsafe {
+        let a: f64 = mc_math.deg_to_rad((*c).warp_deg)
+        let vx: f64 = math.cos(a)
+        let vy: f64 = math.sin(a) * 0.7071067811865476
+        let vz: f64 = 0.0 - vy // view z points backwards (-forward)
+        let k: f64 = (*c).warp - 1.0
+        let wx: f64 = vx * (*c).rx + vy * (*c).ux - vz * (*c).fx
+        let wy: f64 = vx * (*c).ry + vy * (*c).uy - vz * (*c).fy
+        let wz: f64 = vx * (*c).rz + vy * (*c).uz - vz * (*c).fz
+        (*c).rx = (*c).rx + k * vx * wx
+        (*c).ry = (*c).ry + k * vx * wy
+        (*c).rz = (*c).rz + k * vx * wz
+        (*c).ux = (*c).ux + k * vy * wx
+        (*c).uy = (*c).uy + k * vy * wy
+        (*c).uz = (*c).uz + k * vy * wz
+        (*c).fx = (*c).fx - k * vz * wx
+        (*c).fy = (*c).fy - k * vz * wy
+        (*c).fz = (*c).fz - k * vz * wz
+        (*c).warp = 1.0
+    }
 }
 
 fn camera_set_pos(c: *mut Camera, x: f64, y: f64, z: f64) {
@@ -165,6 +198,7 @@ fn camera_update(c: *mut Camera) {
         (*c).uy = (*c).rz * (*c).fx - (*c).rx * (*c).fz
         (*c).uz = (*c).rx * (*c).fy - (*c).ry * (*c).fx
         if (*c).roll != 0.0 { apply_roll(c) }
+        if (*c).warp != 1.0 { apply_warp(c) }
         let aspect: f64 = ((*c).width as f64) / ((*c).height as f64)
         (*c).tan_y = math.tan(mc_math.deg_to_rad((*c).fov) * 0.5)
         (*c).tan_x = (*c).tan_y * aspect
@@ -190,6 +224,20 @@ fn camera_update(c: *mut Camera) {
         }
         mc_math.frustum_from_matrix(&(*c).frustum, &(*c).vp, (*c).zero_to_one)
         mc_math.section_frustum_prepare(&(*c).frustum, &(*c).sfr)
+    }
+}
+
+// World directions that land on the view's right, up and forward axis: what something fixed to the screen is built from.
+// The inverse of the basis, which differs from the basis itself only while the view is warped.
+fn camera_view_axes(c: *mut Camera, right: *mut [f64; 3], up: *mut [f64; 3], ahead: *mut [f64; 3]) {
+    unsafe {
+        let r: mc_math.Vec3 = mc_math.v3((*c).rx, (*c).ry, (*c).rz)
+        let u: mc_math.Vec3 = mc_math.v3((*c).ux, (*c).uy, (*c).uz)
+        let f: mc_math.Vec3 = mc_math.v3((*c).fx, (*c).fy, (*c).fz)
+        let det: f64 = r.x * (u.y * f.z - u.z * f.y) - r.y * (u.x * f.z - u.z * f.x) + r.z * (u.x * f.y - u.y * f.x)
+        (*right) = [(u.y * f.z - u.z * f.y) / det, (u.z * f.x - u.x * f.z) / det, (u.x * f.y - u.y * f.x) / det]
+        (*up) = [(f.y * r.z - f.z * r.y) / det, (f.z * r.x - f.x * r.z) / det, (f.x * r.y - f.y * r.x) / det]
+        (*ahead) = [(r.y * u.z - r.z * u.y) / det, (r.z * u.x - r.x * u.z) / det, (r.x * u.y - r.y * u.x) / det]
     }
 }
 
