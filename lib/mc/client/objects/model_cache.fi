@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/objects/model_cache.fi -- the baked quads of items and block states drawn in the world (reading the model
+// files costs milliseconds, so each is built once).
+
+import std.rt
+import mc.client.cl_ctx
+import mc.mc_item_model
+import mc.mc_model_mesh
+import mc.mc_registry
+import mc.hand.mesh
+import mc.hand.pose
+import mc.quad.quad_list
+import mc.quad.xform
+import mc.client.objects.scene
+
+export { Cache, cache_new, cache_free, item_mesh, item_id, emit_item, emit_block, emit_named_block }
+
+const SLOTS: usize = 64
+const NONE: u64 = 0 as u64
+const BLOCK_KEY: u64 = 4294967296 // keys above it are block states, below it item ids + 1
+const NAMED_KEY: u64 = 9223372036854775808 // top bit: hashed block model names
+
+struct Cache {
+    keys: [u64; 64],
+    at: [mesh.Mesh; 64],
+    next: usize, // ring: the oldest entry is rebuilt first
+}
+
+fn cache_new() -> Cache { return Cache { keys: [NONE; 64], at: [mesh.mesh_new(); 64], next: 0 } }
+
+fn cache_free(k: *mut Cache) {
+    var i: usize = 0
+    unsafe {
+        while i < SLOTS {
+            mesh.mesh_free(&(*k).at[i])
+            i = i + 1
+        }
+    }
+}
+
+fn find(k: *mut Cache, key: u64) -> *mut mesh.Mesh {
+    var i: usize = 0
+    unsafe {
+        while i < SLOTS {
+            if (*k).keys[i] == key { return &(*k).at[i] }
+            i = i + 1
+        }
+    }
+    return 0 as u64 as *mut mesh.Mesh
+}
+
+fn claim(k: *mut Cache, key: u64) -> *mut mesh.Mesh {
+    unsafe {
+        let i: usize = (*k).next
+        (*k).next = (i + 1) % SLOTS
+        (*k).keys[i] = key
+        return &(*k).at[i]
+    }
+}
+
+fn source(c: *mut cl_ctx.Ctx) -> mesh.Source {
+    unsafe { return mesh.Source { icons: &(*c).icons, pk: &(*c).st.quads.pk, sheet: &(*c).st.quads.sheet } }
+}
+
+// The registry id of the item called `name`, -1 when this version has none.
+fn item_id(c: *mut cl_ctx.Ctx, name: str) -> i32 {
+    unsafe { return mc_registry.reg_item_by_name(&(*c).reg, name.p as u64, name.n) }
+}
+
+fn item_mesh(k: *mut Cache, c: *mut cl_ctx.Ctx, item: i32) -> *mut mesh.Mesh {
+    if item < 0 { return 0 as u64 as *mut mesh.Mesh }
+    let key: u64 = (item as u64) + 1 as u64
+    let have: *mut mesh.Mesh = find(k, key)
+    if have as u64 != 0 as u64 { return have }
+    var n: usize = 0
+    var name: u64 = 0
+    unsafe { name = mc_registry.reg_item_name(&(*c).reg, item, &n) }
+    if name == 0 as u64 { return 0 as u64 as *mut mesh.Mesh }
+    var path: rt.Buf = rt.buf_new()
+    let prefix: str = "item/"
+    unsafe { rt.buf_push_bytes(&path, prefix.p as u64, prefix.n) }
+    rt.buf_push_bytes(&path, name, n)
+    let m: *mut mesh.Mesh = claim(k, key)
+    var src: mesh.Source = source(c)
+    mesh.mesh_build(m, &src, rt.buf_str(&path), name, n)
+    rt.buf_free(&path)
+    return m
+}
+
+fn block_mesh(k: *mut Cache, c: *mut cl_ctx.Ctx, state: i32) -> *mut mesh.Mesh {
+    let key: u64 = BLOCK_KEY + state as u64
+    let have: *mut mesh.Mesh = find(k, key)
+    if have as u64 != 0 as u64 { return have }
+    var name: rt.Buf = rt.buf_new()
+    var props: rt.Buf = rt.buf_new()
+    var m: *mut mesh.Mesh = 0 as u64 as *mut mesh.Mesh
+    unsafe {
+        if state > 0 && mc_model_mesh.ms_state_parts(&(*c).reg, state, &name, &props) {
+            m = claim(k, key)
+            var src: mesh.Source = source(c)
+            mesh.mesh_block(m, &src, rt.buf_str(&name), rt.buf_str(&props))
+        }
+    }
+    rt.buf_free(&name)
+    rt.buf_free(&props)
+    return m
+}
+
+// A block model of the pack that no block state names (the item frame plates).
+fn emit_named_block(k: *mut Cache, s: scene.Scene, name: str, base: &xform.Xf) {
+    var h: u64 = 14695981039346656037
+    var i: usize = 0
+    while i < name.n {
+        unsafe { h = (h ^ (*((name.p as u64 + i as u64) as *mut u8)) as u64) *% 1099511628211 }
+        i = i + 1
+    }
+    let key: u64 = h | NAMED_KEY
+    var m: *mut mesh.Mesh = find(k, key)
+    if m as u64 == 0 as u64 {
+        m = claim(k, key)
+        var src: mesh.Source = source(s.c)
+        mesh.mesh_model(m, &src, name)
+    }
+    unsafe { scene.emit_list(scene.quads(s), &(*m).quads, base) }
+}
+
+// The item with its model's display transform `view` (mc_item_model.WORLD_*), centred on the origin of `base`.
+fn emit_item(k: *mut Cache, s: scene.Scene, item: i32, view: usize, base: &xform.Xf) {
+    let m: *mut mesh.Mesh = item_mesh(k, s.c, item)
+    if m as u64 == 0 as u64 { return }
+    var f: xform.Xf = *base
+    unsafe {
+        var d: mc_item_model.Display = (*m).world[view]
+        pose.pose_display(&f, &d, false)
+        scene.emit_list(scene.quads(s), &(*m).quads, &f)
+    }
+}
+
+// A block state filling the unit cube at the origin of `base`.
+fn emit_block(k: *mut Cache, s: scene.Scene, state: i32, base: &xform.Xf) {
+    let m: *mut mesh.Mesh = block_mesh(k, s.c, state)
+    if m as u64 == 0 as u64 { return }
+    unsafe { scene.emit_list(scene.quads(s), &(*m).quads, base) }
+}
