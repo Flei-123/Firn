@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gc/ext/chunkcache.fi -- keeps released chunks of LARGE objects mapped and hands them out again.
+//
+// WHY: a large object is its own chunk. A program that builds and drops big arrays paid one mmap, one munmap and a
+// page fault per page for each of them (JS array churn with this cache: minor faults 32k -> 10k, CPU -7 to -20 %).
+// Small-object chunks are NOT kept: the 2 MiB arena of certus.fi covers them, a pool for them measured no gain.
+//
+// Only the program thread releases and creates chunks (sweep.fi hands finished chunks back to it), so no lock.
+// Exact size only: array sizes repeat (they grow by doubling), and an exact hit leaves no tail to give back.
+
+const S_CCACHE_TAB: u64 = 2688      // address of the slot table, mapped on first use
+const S_CCACHE_HELD: u64 = 2696     // bytes in the cache
+const S_CCACHE_REUSED: u64 = 2704
+// The slots bound the gain, not the bytes: with 32 an array churn kept 30k of its 32k page faults, with 512 only 9k.
+const CCACHE_SLOTS: u64 = 512
+const CCACHE_ENTRY: u64 = 24        // chunk address (0 = free slot), size, GC cycle at which it came in
+const CCACHE_TAB_BYTES: u64 = 12288   // CCACHE_SLOTS * CCACHE_ENTRY
+const CCACHE_HELD_MAX: u64 = 16777216
+// A chunk nobody asked for during this many cycles goes back to the kernel, an idle heap must not stay large.
+const CCACHE_MAX_AGE: u64 = 2
+
+fn gc_large_reuse_count() -> u64 {
+    return __gc_ld64(__gc_state() as u64 +% S_CCACHE_REUSED)
+}
+
+fn __gc_ccache_tab(st: u64) -> u64 {
+    var tab: u64 = __gc_ld64(st +% S_CCACHE_TAB)
+    if tab == 0 {
+        tab = __gc_mmap(CCACHE_TAB_BYTES)
+        __gc_st64(st +% S_CCACHE_TAB, tab)
+    }
+    return tab
+}
+
+fn __gc_chunk_unmap(st: u64, c: u64, bytes: u64) {
+    if __gc_ld64(c +% 40) < CLASSES || __gc_ld64(st +% S_CCACHE_HELD) +% bytes > CCACHE_HELD_MAX {
+        __gc_munmap(c, bytes)
+        return
+    }
+    let tab: u64 = __gc_ccache_tab(st)
+    var i: u64 = 0
+    while tab != 0 && i < CCACHE_SLOTS {
+        let e: u64 = tab +% i *% CCACHE_ENTRY
+        if __gc_ld64(e) == 0 {
+            __gc_st64(e, c)
+            __gc_st64(e +% 8, bytes)
+            __gc_st64(e +% 16, __gc_ld64(st +% S_RUNS))
+            __gc_st64(st +% S_CCACHE_HELD, __gc_ld64(st +% S_CCACHE_HELD) +% bytes)
+            return
+        }
+        i = i + 1
+    }
+    __gc_munmap(c, bytes)
+}
+
+// Takes the entry at `e` out of the table and returns the chunk.
+fn __gc_ccache_remove(st: u64, e: u64) -> u64 {
+    let c: u64 = __gc_ld64(e)
+    __gc_st64(e, 0)
+    __gc_st64(st +% S_CCACHE_HELD, __gc_ld64(st +% S_CCACHE_HELD) -% __gc_ld64(e +% 8))
+    return c
+}
+
+// A kept chunk of exactly `bytes` for one block of `block` bytes, or 0. A fresh mapping is all zero; of a reused one
+// the allocator clears only the requested payload, so the block header and the padding behind the payload are
+// cleared here, and the whole chunk header (word 48 is the empty hysteresis).
+fn __gc_chunk_cache_take(st: u64, bytes: u64, block: u64) -> u64 {
+    let tab: u64 = __gc_ld64(st +% S_CCACHE_TAB)
+    var i: u64 = 0
+    while tab != 0 && __gc_ld64(st +% S_CCACHE_HELD) >= bytes && i < CCACHE_SLOTS {
+        let e: u64 = tab +% i *% CCACHE_ENTRY
+        if __gc_ld64(e) != 0 && __gc_ld64(e +% 8) == bytes {
+            let c: u64 = __gc_ccache_remove(st, e)
+            var k: u64 = 0
+            while k < CHUNK_HEADER {
+                __gc_st64(c +% k, 0)
+                k = k + 8
+            }
+            let b: u64 = c +% CHUNK_HEADER
+            __gc_st64(b, 0)
+            __gc_st64(b +% 8, 0)
+            __gc_st64(b +% block -% 16, 0)
+            __gc_st64(b +% block -% 8, 0)
+            __gc_st64(st +% S_CCACHE_REUSED, __gc_ld64(st +% S_CCACHE_REUSED) + 1)
+            return c
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn __gc_chunk_cache_age(st: u64) {
+    let tab: u64 = __gc_ld64(st +% S_CCACHE_TAB)
+    var i: u64 = 0
+    while tab != 0 && i < CCACHE_SLOTS {
+        let e: u64 = tab +% i *% CCACHE_ENTRY
+        if __gc_ld64(e) != 0 && __gc_ld64(st +% S_RUNS) -% __gc_ld64(e +% 16) >= CCACHE_MAX_AGE {
+            let bytes: u64 = __gc_ld64(e +% 8)
+            __gc_munmap(__gc_ccache_remove(st, e), bytes)
+        }
+        i = i + 1
+    }
+}
