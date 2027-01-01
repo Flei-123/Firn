@@ -1,13 +1,68 @@
+<div align="center">
+
 # Firn
 
-Firn is a systems programming language with its own compiler. `firnc` turns
-`.fi` source files into native executables without libc, without LLVM and
-without a C backend: it writes the machine code itself and uses only an
-assembler and a linker (or, for WebAssembly, nothing at all).
+**Code that reads like a script, runs like C and tells you about the bug before you do.**
 
-The compiler (`compiler/`, Rust, no external crates) is the production
-compiler. A second compiler written in Firn (`bin/firnc1.fi`, `lib/firnc1/`)
-compiles itself. The language is described in [SPEC.md](SPEC.md).
+Firn is a systems programming language with its own compiler, its own standard library and its own
+UI toolkit. No LLVM, no libc, no package jungle: one install, one small executable.
+
+[Try it in the browser](https://playground.fleitec.com) ·
+[Install](#install) ·
+[The Firn Book](docs/BOOK/README.md) ·
+[Language reference](SPEC.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/ridgeline-dark.png">
+  <img alt="Ridgeline, a trail guide app with a contour map, a list of walks and a height profile" src="docs/readme/ridgeline-light.png" width="860">
+</picture>
+
+<sub>A desktop app written in Firn, down to the last pixel: [examples/fui_apps/ridgeline](examples/fui_apps/ridgeline)</sub>
+
+</div>
+
+## What it looks like
+
+```rust firn
+error Order { UnknownItem(str), SoldOut }
+
+struct Item { price: i32, left: i32 }
+
+fn total(shop: &Map[str, Item], basket: str) -> Order!i32 {
+    var sum = 0
+    for name in basket.split_whitespace() {
+        let Some(item) = shop.get_opt(name) else { return Order::UnknownItem(name) }
+        if item.left == 0 { return Order::SoldOut }
+        sum += item.price
+    }
+    return sum
+}
+
+fn main() {
+    var shop: Map[str, Item] = {}
+    shop["tea"] = Item { price: 4, left: 10 }
+    shop["cake"] = Item { price: 6, left: 2 }
+    shop["soup"] = Item { price: 5, left: 0 }
+
+    for basket in ["tea cake", "tea pizza", "soup"] {
+        let answer = match total(&shop, basket) {
+            Ok(sum) => f"{sum} euro",
+            Err(Order::UnknownItem(name)) => f"we have no {name}",
+            Err(Order::SoldOut) => "sold out",
+        }
+        println(f"{basket}: {answer}")
+    }
+}
+```
+
+```output
+tea cake: 10 euro
+tea pizza: we have no pizza
+soup: sold out
+```
+
+No semicolons, no null, no exceptions, no lifetimes to write. Leave out one of the `Err` lines and it does
+not compile.
 
 ## Install
 
@@ -24,52 +79,217 @@ irm https://playground.fleitec.com/firn/install.ps1 | iex
 ```
 
 Linux needs the system linker: `sudo apt-get install -y binutils` (the installer stops and tells you if it
-is missing). Windows needs nothing else.
-
-## Five minutes to a running app
-
-Open a new terminal, then pick one:
+is missing). Windows needs nothing else. Then open a new terminal and pick a start:
 
 ```sh
-firn new hello                  # console program
-cd hello
-firn run
-firn test
+firn new hello                && cd hello   && firn run    # console program
+firn new web-api api          && cd api     && firn run    # http://localhost:8080/hello/firn
+firn new desktop-app counter  && cd counter && firn run    # a window (Linux: X11 or XWayland)
 ```
 
-```sh
-firn new web-api api            # HTTP API
-cd api
-firn run                        # serves http://localhost:8080/hello/firn
+`firn test` runs the tests, `firn build . -o NAME` writes the executable, `firn run file.fi` runs a single
+file, `firn update` fetches the newest build and `firn uninstall` removes everything.
+Pinning versions: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
+
+## Why Firn
+
+### It finds the bug while you are still typing
+
+Most memory mistakes are compile errors, and the message says what happened, where, and what to do. No garbage
+collector is needed for this and there is nothing to annotate.
+
+```rust firn-error
+fn main() {
+    var names = Vec[str].new()
+    names.push("Ada")
+    let first = names[0..1]
+    names.push("Grace")
+    println(f"{first[0]}")
+}
 ```
 
-```sh
-firn new desktop-app counter    # window with fUi (Linux: X11 or XWayland)
-cd counter
-firn run
+```output
+error[F0492]: the view 'first' is used after 'names' could grow
+  --> main.fi:6:16
+   |
+ 6 |     println(f"{first[0]}")
+   |                ^^^^^ here
+   = note: 'first' points into 'names' (taken at 4:17); line 5:5 can move the buffer to a new address
+   = help: finish with 'first' first, take it again afterwards, or copy the data
 ```
 
-`firn new --list` shows all templates. `firn build . -o NAME` (Windows: `NAME.exe`) writes the
-executable. A single file works too: `firn run hello.fi`.
+A function can state what it expects. Where the compiler can prove a call wrong, the program does not build;
+where it cannot decide, the check runs:
 
-## Keep it current
+```rust firn-error
+fn percent(part: i32, whole: i32) -> i32
+    requires whole > 0
+{
+    return part * 100 / whole
+}
 
-```sh
-firn update        # newest tested compiler, like `pip install -U` (alias: firn upgrade)
-firn doctor        # what is installed, and what is wrong with it
-firn uninstall
+fn main() {
+    println(percent(3, 0))
+}
 ```
 
-`firn update --pin 0.1.5123` holds a version, `--unpin` releases it, `firn list` shows what is
-installed. A project can ask for a version with a `firn.toolchain` file (`firn >=0.1.5000`).
-Details: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
+```output
+error[F0591]: this call breaks 'requires whole > 0' of 'percent' (declared at 2:14); known here: whole = 0
+```
 
-## Learn Firn
+A function can also promise what it stays away from: files, network, clock, randomness. The compiler follows
+every call it makes:
 
-* [The Firn Book](docs/BOOK/README.md): tutorial (Hello to errors, libraries, building, "Coming from C#") and cookbook (JSON, files, HTTP server, threads). Every example is compiled by the test suite.
-* [SPEC.md](SPEC.md): the language reference.
-* [lib/guide/language.md](lib/guide/language.md): a compact reference for AI assistants, every example checked by the compiler.
-* `docs/LIBS.md`: index of every library module (generate with `bash tools/gen_libs_index.sh`).
+```rust firn-error
+fn discount(price: i64) -> i64 needs nothing {
+    let hour = time.millis() / 3600000 % 24
+    return if hour == 9 { price / 2 } else { price }
+}
+
+fn main() {
+    println(discount(100))
+}
+```
+
+```output
+error[F0606]: `discount` declares `needs nothing` but also touches `clock`
+```
+
+Overflow, out-of-range indexes and lossy conversions stop the program with the exact place in every build
+level except `release-fast`. What is guaranteed, and what is not: [docs/SAFETY.md](docs/SAFETY.md).
+
+### Tests that come up with the cases themselves
+
+Give a test parameters, and Firn makes up the inputs and shrinks a failure to the smallest one. This
+innocent average has been wrong in many a textbook:
+
+```rust firn-test
+import std.testkit
+
+fn average(a: i32, b: i32) -> i32 { return (a + b) / 2 }
+
+#[test]
+fn average_is_between(a: i32, b: i32) {
+    let low = if a < b { a } else { b }
+    testkit.assert_true(average(a, b) >= low, "average is too small")
+}
+```
+
+```output
+property failed: a = 1, b = 2147483647
+panic: integer overflow in 'i32 + i32'
+```
+
+Tests can also set the clock, fix the random numbers and work in an empty file system of their own:
+[docs/TEST-SUBSTITUTES.md](docs/TEST-SUBSTITUTES.md).
+
+### As fast as Rust, with the checks left on
+
+On average Firn executes slightly fewer instructions than `rustc -O`, and that is Firn checking every
+addition for overflow while Rust in this setting does not.
+
+<img alt="Bar chart: instructions executed by 37 programs in Firn with all checks, relative to rustc -O" src="docs/readme/rust.svg" width="860">
+
+Instructions are counted, not timed, because they do not depend on what else the machine is doing. Both sides
+use the same vector width. Rebuild it yourself: [bench/rust_suite.py](bench/rust_suite.py). Where Firn is
+slower stays in the chart; so do the losses in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+Builds are quick too: in a 35,000 line program, checking after a changed line took 0.05 s (Rust 0.45 s)
+and the release build 0.54 s (Rust 1.5 s). On a program of a million lines Rust's development build is
+still ahead. Method and all numbers: [docs/compare/LANGUAGES.md](docs/compare/LANGUAGES.md).
+
+### Small, and nothing underneath
+
+`hello` is a 4 KB executable with no libc and no runtime to install. The window below is about 3 MB with
+fonts, layout and drawing inside. The compiler writes the machine code itself, and a second compiler,
+[written in Firn](lib/firnc1), compiles itself.
+
+### One source, every platform
+
+```rust firn-build
+import fui.app
+
+fn close(a: *mut app.App) {
+    app.quit(a)
+}
+
+fn main() -> i32 {
+    let a: *mut app.App = app.window("Test Window", 400, 250)
+    app.label(a, "Hello, this is a test window!", 16)
+    app.button(a, "Close", close)
+    return app.run(a)
+}
+```
+
+These lines are a Linux program, a Windows `.exe`, an Android app and a web page, without an `#ifdef`. For
+more than a button there are themes, animation, charts, tables, text fields with IME, accessibility data and
+GPU drawing: [docs/fui-quickstart.md](docs/fui-quickstart.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/dashboard-dark.png">
+  <img alt="A dashboard with key figures, a line chart, a donut chart and bars" src="docs/readme/dashboard-light.png" width="860">
+</picture>
+
+<sub>[examples/fui_apps/dash](examples/fui_apps/dash), one file</sub>
+
+### The libraries are already there
+
+HTTP client and server, WebSocket, TLS 1.3, an SQL database that reads and writes SQLite files, JSON, zip,
+zstd, PDF, JPEG, PNG, WebP, audio, regular expressions, QR codes, threads, GPU compute: written in Firn,
+in this repository, without a single external dependency.
+
+<details>
+<summary><b>All areas and modules</b></summary>
+
+| area | modules |
+|---|---|
+| core | `std.io`, `std.str`, `std.text`, `std.mem`, `std.vec`, `std.map`, `std.rc`, `std.math`, `std.num`, `std.bytes`, `std.base64`, `std.json`, `std.hash`, `std.md5`, `std.cpu` |
+| system | `std.fs` (create, rename, remove, stat, atomic write), `std.dir`, `std.time` (clocks, `sleep_ms`, calendar, ISO 8601, time zones), threads and mutexes (`thread_start`/`thread_wait` in `lib/gc`, real threads on Linux and Windows), `std.process` (spawn, pipes, wait, kill, process groups; [docs/ROUND-PROCESS.md](docs/ROUND-PROCESS.md)), `std.shell` (open URL/path, known folders, find java), `std.pool` (worker threads), `std.secret` (keyring: Credential Manager / encrypted file; [docs/STD_ARCHIVES.md](docs/STD_ARCHIVES.md)) |
+| network | `std.net` (TCP), `net.http` (HTTP/1.1 client: chunked, gzip, redirects, cookies, cache), `http.server` (HTTP/1.1 server: routes, GET/POST, headers, body, keep-alive, WebSocket, Server-Sent Events, optional TLS, pairing token), `ws.ws` (WebSocket client, `ws://` and `wss://`), `net.dns` (resolver: A/AAAA, CNAME, UDP+TCP, cache; [docs/DNS.md](docs/DNS.md)), `net.download` (parallel downloads, resume, ETag, mirrors, SHA check; [docs/DOWNLOAD.md](docs/DOWNLOAD.md)), `async.*` (event loop, non-blocking TCP/TLS, async HTTP, WebSocket client with reconnect; [docs/ASYNC.md](docs/ASYNC.md)), `net.dbus` (D-Bus client/service) |
+| security | `tls.tls` (TLS 1.2 and 1.3 client with X.509 validation, [docs/TLS12.md](docs/TLS12.md)), `tls.tls_server` (TLS 1.3 server, P-256 certificates), `std.crypto.*` (SHA-1/256/512, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256 ECDSA sign/verify, RSA verify, system randomness), `auth.oauth` / `auth.msa` (OAuth2/OIDC device code + PKCE, Microsoft/Xbox/Minecraft login chain; [docs/OAUTH.md](docs/OAUTH.md)) |
+| data and documents | `std.deflate` (DEFLATE, zlib, gzip), `zip.zip` (read/write, ZIP64), `std.tar` / `std.extract` / `std.hashfile` (tar, tar.gz/zst/xz/bz2, one-call archive extraction, streaming hashes; [docs/STD_ARCHIVES.md](docs/STD_ARCHIVES.md)), `compress.*` (zstd, xz/LZMA2, brotli, bzip2, lz4, auto-detect; [docs/COMPRESSION.md](docs/COMPRESSION.md)), `db.*` (embedded SQL database, SQLite 3 file format; [docs/DB.md](docs/DB.md)), `markdown.*` (CommonMark + GFM; [docs/MARKDOWN.md](docs/MARKDOWN.md)), `qr.*` (QR encoder and decoder), `pdf.pdf` (PDF writer with embedded TrueType), `regex.regex` (linear time), `i18n.i18n` (catalogs, plural rules, number/date formats), `print.print` (IPP printing) |
+| images and fonts | `jpeg.jpeg` (baseline + progressive), `webp.*` and `gif.*` (incl. animation; [docs/IMAGE_DECODERS.md](docs/IMAGE_DECODERS.md)), `paint.png` (PNG in and out, palette/16-bit/Adam7), `svg.*` (SVG painter), `font.*` (TrueType reader and rasteriser) |
+| input | `input.input`: mouse, buttons, wheel, keys, text, volume and media keys; `/dev/uinput` on Linux, `SendInput` on Windows, one interface |
+| UI | `window.window` (X11, Win32, Android), `fui.*` (incl. `fui.kit`: toast, sidebar, tiles, modal, search; `markdownview`, `richtext`, animated images, touch; [docs/fui-kit.md](docs/fui-kit.md), [docs/UI_EXTRAS.md](docs/UI_EXTRAS.md)), `plat.*`, `fuishell.*` |
+| desktop | `desktop.*` (tray, notifications, file drop, watcher, autostart), `audio.*` (PCM, PulseAudio/waveOut, MP3 player); [docs/DESKTOP.md](docs/DESKTOP.md) |
+| app framework | `appkit.*` (signed auto-update against store.fleitec.com, config, log, crash report, single instance, FleiTec-ID login), `tools/newapp.sh` (new app from template), `tools/pack/all.sh` (installers and packages for Windows, Linux, macOS, Android, OrientOS); [docs/APPKIT.md](docs/APPKIT.md), [docs/PACKAGING.md](docs/PACKAGING.md) |
+| web page | `web.dom`: the page's DOM from `wasm32-browser` code -- query, create, text, attributes, styles, classes, events, `eval`; through one fixed JS file (`lib/web/dom.js`), no generator |
+| web engine | `html`, `css`, `dom`, `layout`, `js`, `paint` -- the parts of a browser engine (HTML tokenizer and tree builder, CSS cascade, layout, painting, a JavaScript interpreter) |
+
+`bash tools/gen_libs_index.sh` writes `docs/LIBS.md`, the index of every module with its API. For writing an
+application: [docs/APPLICATION_LIBS.md](docs/APPLICATION_LIBS.md).
+
+</details>
+
+### Made to be written with an AI, too
+
+`firn guide` prints a compact language reference that matches the installed version, every example in it
+checked by the compiler. Point your assistant at [llms.txt](llms.txt) and it writes Firn instead of guessing.
+
+## Learn it
+
+* [The Firn Book](docs/BOOK/README.md): tutorial and cookbook, including "Coming from C#".
+* [Compact reference](lib/guide/language.md): the whole language on one page, with the usual mistakes.
+* [SPEC.md](SPEC.md): every rule.
+* [Editor support](docs/IDE.md): VS Code extension with live errors, completion and debugging; `firnc --lsp` for others.
+* Examples: [a phone as touchpad for your PC](examples/phone_remote) in 36 lines,
+  [a web page whose logic is Firn](examples/dom), [a window without a toolkit](examples/window/main.fi),
+  [all of them](examples).
+
+## Where it stands
+
+Firn is young and honest about it:
+
+* **Before 1.0.** The language and the libraries can still change; what is frozen already is in
+  [docs/STABILITY.md](docs/STABILITY.md). `firn update` installs the newest tested build, there is no stable
+  channel yet.
+* **The borrow check is not a proof.** It covers code outside `unsafe` and has listed gaps
+  ([docs/SAFETY.md](docs/SAFETY.md)). Libraries still contain `unsafe`.
+* **Platforms.** Linux x86-64 is the main one. Windows, Linux ARM64, Android and WebAssembly work. macOS
+  binaries can be built but have never run on a real Mac.
+* **WebAssembly** programs cannot use files, sockets, threads, SIMD or inline assembly; the compiler says so.
+
+Plans: [ROADMAP.md](ROADMAP.md).
 
 ## Targets
 
@@ -106,122 +326,9 @@ $FIRNC --target=x86_64-windows -o tour.exe examples/tour.fi
 $FIRNC --target=wasm32-browser -o tour.wasm examples/tour.fi && node tools/wasm/run.mjs tour.wasm
 ```
 
-`FIRNLIB` points the compiler at the standard library. `ld` warns about a
-`LOAD segment with RWX permissions`; the binary is freestanding and the
-warning is harmless.
-
-Hello world:
-
-```firn
-import std.io
-
-fn main() {
-    io.print_line("Hello, Firn")
-}
-```
-
-A window ([examples/window/main.fi](examples/window/main.fi)) -- X11 on
-Linux, Win32 on Windows, from the same source:
-
-```sh
-$FIRNC -o /tmp/window examples/window/main.fi && /tmp/window
-$FIRNC --target=x86_64-windows --win-subsystem=windows -o window.exe examples/window/main.fi
-```
-
-`bash test.sh` runs the full acceptance suite (it takes a while); `bash tools/teststages/run.sh` runs it in stages (see RUN.md 4d).
-
-## The language
-
-Structs, arrays, `enum` + `match` with exhaustiveness checking, generics,
-interfaces, closures and function values, error unions (`E!T`, `try`,
-`catch`), `defer`/`errdefer`, reference parameters (`x: &T`, `x: inout T`, also
-`&self` / `inout self`), `for x in array` and `for i in a..=b`, destructors
-(`fn drop(inout self)`, run at the end of the block, with a move checker),
-`comptime`, `f32`/`f64`, `str` with f-strings
-(`f"x = {x}"`), checked integer arithmetic and bounds checks, `import a.b as c`,
-`__include_str("file")` to embed a file at build time, `extern fn` and
-`#[export_c]` for the C ABI, inline assembly, `profile kernel` for
-freestanding code, and an optional incremental garbage collector
-(`gc_init()`, weak references, finalizers).
-
-## Libraries
-
-Everything lives under `lib/` and is written in Firn. **Before writing a new library or helper, run `bash tools/gen_libs_index.sh` and read `docs/LIBS.md` (generated index of every module: purpose, API, platforms, tests) or `rg` in `lib/` -- do not rebuild what exists.** The index is generated locally and not committed. For writing an application (what exists, where, what proves it) see [docs/APPLICATION_LIBS.md](docs/APPLICATION_LIBS.md); start a new one with `tools/newapp.sh`.
-
-| area | modules |
-|---|---|
-| core | `std.io`, `std.str`, `std.text`, `std.mem`, `std.vec`, `std.map`, `std.rc`, `std.math`, `std.num`, `std.bytes`, `std.base64`, `std.json`, `std.hash`, `std.md5`, `std.cpu` |
-| system | `std.fs` (create, rename, remove, stat, atomic write), `std.dir`, `std.time` (clocks, `sleep_ms`, calendar, ISO 8601, time zones), threads and mutexes (`thread_start`/`thread_wait` in `lib/gc`, real threads on Linux and Windows), `std.process` (spawn, pipes, wait, kill, process groups; [docs/ROUND-PROCESS.md](docs/ROUND-PROCESS.md)), `std.shell` (open URL/path, known folders, find java), `std.pool` (worker threads), `std.secret` (keyring: Credential Manager / encrypted file; [docs/STD_ARCHIVES.md](docs/STD_ARCHIVES.md)) |
-| network | `std.net` (TCP), `net.http` (HTTP/1.1 client: chunked, gzip, redirects, cookies, cache), `http.server` (HTTP/1.1 server: routes, GET/POST, headers, body, keep-alive, WebSocket, Server-Sent Events, optional TLS, pairing token), `ws.ws` (WebSocket client, `ws://` and `wss://`), `net.dns` (resolver: A/AAAA, CNAME, UDP+TCP, cache; [docs/DNS.md](docs/DNS.md)), `net.download` (parallel downloads, resume, ETag, mirrors, SHA check; [docs/DOWNLOAD.md](docs/DOWNLOAD.md)), `async.*` (event loop, non-blocking TCP/TLS, async HTTP, WebSocket client with reconnect; [docs/ASYNC.md](docs/ASYNC.md)), `net.dbus` (D-Bus client/service) |
-| security | `tls.tls` (TLS 1.2 and 1.3 client with X.509 validation, [docs/TLS12.md](docs/TLS12.md)), `tls.tls_server` (TLS 1.3 server, P-256 certificates), `std.crypto.*` (SHA-1/256/512, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519, P-256 ECDSA sign/verify, RSA verify, system randomness), `auth.oauth` / `auth.msa` (OAuth2/OIDC device code + PKCE, Microsoft/Xbox/Minecraft login chain; [docs/OAUTH.md](docs/OAUTH.md)) |
-| data and documents | `std.deflate` (DEFLATE, zlib, gzip), `zip.zip` (read/write, ZIP64), `std.tar` / `std.extract` / `std.hashfile` (tar, tar.gz/zst/xz/bz2, one-call archive extraction, streaming hashes; [docs/STD_ARCHIVES.md](docs/STD_ARCHIVES.md)), `compress.*` (zstd, xz/LZMA2, brotli, bzip2, lz4, auto-detect; [docs/COMPRESSION.md](docs/COMPRESSION.md)), `db.*` (embedded SQL database, SQLite 3 file format; [docs/DB.md](docs/DB.md)), `markdown.*` (CommonMark + GFM; [docs/MARKDOWN.md](docs/MARKDOWN.md)), `qr.*` (QR encoder and decoder), `pdf.pdf` (PDF writer with embedded TrueType), `regex.regex` (linear time), `i18n.i18n` (catalogs, plural rules, number/date formats), `print.print` (IPP printing) |
-| images and fonts | `jpeg.jpeg` (baseline + progressive), `webp.*` and `gif.*` (incl. animation; [docs/IMAGE_DECODERS.md](docs/IMAGE_DECODERS.md)), `paint.png` (PNG in and out, palette/16-bit/Adam7), `svg.*` (SVG painter), `font.*` (TrueType reader and rasteriser) |
-| input | `input.input`: mouse, buttons, wheel, keys, text, volume and media keys; `/dev/uinput` on Linux, `SendInput` on Windows, one interface |
-| UI | `window.window` (X11, Win32, Android), `fui.*` (incl. `fui.kit`: toast, sidebar, tiles, modal, search; `markdownview`, `richtext`, animated images, touch; [docs/fui-kit.md](docs/fui-kit.md), [docs/UI_EXTRAS.md](docs/UI_EXTRAS.md)), `plat.*`, `fuishell.*` |
-| desktop | `desktop.*` (tray, notifications, file drop, watcher, autostart), `audio.*` (PCM, PulseAudio/waveOut, MP3 player); [docs/DESKTOP.md](docs/DESKTOP.md) |
-| app framework | `appkit.*` (signed auto-update against store.fleitec.com, config, log, crash report, single instance, FleiTec-ID login), `tools/newapp.sh` (new app from template), `tools/pack/all.sh` (installers and packages for Windows, Linux, macOS, Android, OrientOS); [docs/APPKIT.md](docs/APPKIT.md), [docs/PACKAGING.md](docs/PACKAGING.md) |
-| web page | `web.dom`: the page's DOM from `wasm32-browser` code -- query, create, text, attributes, styles, classes, events, `eval`; through one fixed JS file (`lib/web/dom.js`), no generator |
-| web engine | `html`, `css`, `dom`, `layout`, `js`, `paint` -- the parts of a browser engine (HTML tokenizer and tree builder, CSS cascade, layout, painting, a JavaScript interpreter) |
-
-## fUi
-
-fUi (`lib/fui/`) is Firn's UI toolkit: a scene tree with flex layout, style
-sheets and themes, widgets (buttons, text fields with IME, lists, sliders,
-switches, file chooser), vector shapes with anti-aliasing, SVG and
-Lucide icons, animation, and accessibility data. It paints with its own
-software rasteriser or on the GPU (OpenGL ES on Android, WebGL in the
-browser). The core builds without a memory allocator, so the same widgets
-can run inside a kernel.
-
-Platforms: Linux (X11, spoken directly without Xlib), Windows (Win32),
-Android (NativeActivity + EGL/GLES), and the browser (`wasm32-browser`,
-canvas or WebGL). `lib/plat/fuiwin.fi` connects fUi to a window.
-
-The quickest way in is `fui.app` ([docs/fui-quickstart.md](docs/fui-quickstart.md)):
-a window with a label and a button is ten lines, and the same file builds as
-an X11 program and as a browser page (`--target=wasm32-browser`). `fui.app`
-has no Windows or Android host yet; there, use `lib/plat/fuiwin.fi` directly.
-
-```firn
-import fui.app
-
-fn close(a: *mut app.App) {
-    app.quit(a)
-}
-
-fn main() -> i32 {
-    let a: *mut app.App = app.window("Test Window", 400, 250)
-    app.label(a, "Hello, this is a test window!", 16)
-    app.button(a, "Close", close)
-    return app.run(a)
-}
-```
-
-## Example: phone remote
-
-[examples/phone_remote](examples/phone_remote) turns a phone into a touchpad
-and remote for the computer it runs on: an HTTP server with a WebSocket, a
-page embedded with `__include_str`, and `lib/input`. The program is 36 lines.
-
-```sh
-$FIRNC -o /tmp/remote examples/phone_remote/main.fi && /tmp/remote
-# Open on the phone: http://192.168.1.54:8080/?t=<token>
-```
-
-Only the browser that opened the printed URL (with its one-time token) is let
-in. The same source builds as a Windows `.exe`.
-
-## Example: DOM from WebAssembly
-
-[examples/dom](examples/dom) builds a small list app whose whole logic is Firn:
-it creates the elements, handles clicks and reads input fields. No browser
-lets WebAssembly touch the DOM directly, so `lib/web/dom.js` passes node
-handles and UTF-8 text across; texts are always set as text, never as HTML.
-
-```sh
-$FIRNC --target=wasm32-browser -o app.wasm examples/dom/main.fi
-cp lib/web/dom.js examples/dom/index.html . && python3 -m http.server
-```
+The compiler in `compiler/` is written in Rust without external crates. `bash tools/gate/quick.sh` runs the
+checks every change has to pass, `bash test.sh` the full suite (it takes hours). Before adding a library,
+look whether it exists: `bash tools/gen_libs_index.sh`, then `docs/LIBS.md`.
 
 ## Licence
 
@@ -239,31 +346,3 @@ Exceptions, each with its own permissive licence: the icon path data in
 fonts and test fonts listed in [THIRD_PARTY.md](THIRD_PARTY.md) with their
 licence texts in `LICENSES/`. [LICENSING.md](LICENSING.md) records where
 files came from.
-
-## Known limits
-
-* Pre-1.0: the language and the library interfaces may still change.
-* Ownership is checked conservatively, not by a full borrow checker: moves of
-  values with a `drop` and the "one `inout` per call" rule are enforced; a
-  reference can still be copied into a raw pointer, and `drop` does not apply
-  to `gc class` / `Rc[T]` yet. The self-hosted compiler `firnc1` does not know
-  `drop` (it reports such files as not ported).
-* Windows: no debug information in `.exe` files. Creating symbolic links needs
-  Windows developer mode or administrator rights.
-* WebAssembly: programs that use files, sockets, threads, SIMD or inline
-  assembly are refused at compile time, with the reason.
-* WebP images are decoded only on Android (through the system); Firn has its
-  own JPEG and PNG decoders.
-* `input.type_text` assumes a US keyboard layout. Linux needs write access to
-  `/dev/uinput`; on Windows, `SendInput` cannot reach windows of elevated
-  programs.
-* No conditional compilation: platform code is chosen by module files
-  (`backend.fi` / `backend.windows.fi`, or a `window/backend.fi` next to the
-  program).
-
-## What is coming
-
-* A stable language and library interface (1.0); until then see
-  [ROADMAP.md](ROADMAP.md).
-* Stricter ownership checking (see Known limits).
-* WebAssembly threads, and a Windows and Android host for `fui.app`.
