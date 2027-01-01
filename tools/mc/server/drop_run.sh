@@ -3,5 +3,5 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 BOT=drop_bot.cjs
-EXPECT=4
+EXPECT=5
 . tools/mc/server/vehicle_env.sh

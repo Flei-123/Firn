@@ -1,5 +1,5 @@
 'use strict'
-// The drop key, /summon boats and a dispenser with a boat; one fact line each. usage: drop_bot.cjs <host> <port>
+// The drop and swap keys, /summon boats and a dispenser with a boat; one fact line each. usage: drop_bot.cjs <host> <port>
 const k = require('./vehicle_kit.cjs')
 
 const [host, port] = process.argv.slice(2)
@@ -7,6 +7,8 @@ const actor = k.connect(host, port, 'Boater')
 const watcher = k.connect(host, port, 'Watcher')
 const DROP_STACK = 3
 const DROP_ONE = 4
+const SWAP_HANDS = 6
+const OFF_HAND_SLOT = 45
 
 const say = (name, facts) => console.log(name + ' ' + Object.entries(facts).map(([key, v]) => key + '=' + v).join(' '))
 const command = async (text) => { actor.c.chat(text); await k.sleep(300) }
@@ -36,6 +38,21 @@ async function dropKey () {
   await k.until(() => items() !== 'none')
   await k.sleep(300)
   say('drop_stack', { items: items() })
+  await clear()
+}
+
+// F trades the hands: what lay in the off hand is what the drop key throws afterwards.
+async function swapKey () {
+  await command('/gamemode creative Boater')
+  slot(36, 'cobblestone', 5)
+  slot(OFF_HAND_SLOT, 'stick', 2)
+  await command('/gamemode survival Boater')
+  press(SWAP_HANDS)
+  await k.sleep(500)
+  press(DROP_STACK)
+  await k.until(() => items() !== 'none')
+  await k.sleep(300)
+  say('swap_hands', { items: items() })
   await clear()
 }
 
@@ -80,6 +97,7 @@ async function main () {
   await command('/tp Watcher ' + (actor.pos.x + 4) + ' ' + actor.pos.y + ' ' + actor.pos.z)
   await clear()
   await dropKey()
+  await swapKey()
   await summoned()
   await dispenser()
   process.exit(0)
