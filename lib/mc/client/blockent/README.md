@@ -11,6 +11,7 @@ block models: bell, books of lectern and enchanting table, campfire food, beacon
 - `scan.fi` finds them around the player; `place.fi` dispatches to `*_place.fi`, which use `draw_*.fi`.
 - `cache.fi` keeps the quads of still models between frames; `moving.fi`, `beams.fi` and open lids are posed per frame.
 - `pictures.fi`, `banner_picture.fi` load and compose textures from the user's jar.
-- Gates: `tools/mc/play/run_{block_models,sign_models,entity_models,screen_sign_chunk}.sh`; `tests/2678_mc_box_model.fi`.
+- `item_icon.fi` inventory icons of the same models (hook of `mc_item_icon`).
+- Gates: `tools/mc/play/run_{block_models,sign_models,entity_models,screen_sign_chunk,item_icons}.sh`; `tests/2678_mc_box_model.fi`.
 - Missing: owner skins on player heads, spawner contents, moving piston, conduit cage, the portal's star field layers,
-  models as items in hand and inventory.
+  the models on items in hand or on the ground, banner and shield patterns of an item.
