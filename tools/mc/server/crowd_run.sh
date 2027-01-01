@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# tools/mc/server/crowd_run.sh -- many walking players at once: everybody gets in and stays and the server holds 20 ticks per
-# second (a client that stops reading: tests/8082). CPU and memory are printed, the same crowd can run on vanilla.
-# Env: FIRNC, PERF_SRV (ready release-safe mcsrv), CROWD_N (200), CROWD_VIEW (5), CROWD_VANILLA=1, CROWD_PROFILE=<ticks> (print
+# tools/mc/server/crowd_run.sh -- many walking players at once: everybody gets in and stays, the server holds 20 ticks per
+# second and a tick costs at most CROWD_CPU_LIMIT_MS of CPU (a client that stops reading: tests/8082). The CPU limit is the
+# verdict that a loaded machine does not sway: it goes red when packets are encoded per viewer again.
+# Env: FIRNC, PERF_SRV (ready release-safe mcsrv), CROWD_N (200), CROWD_VIEW (5), CROWD_CPU_LIMIT_MS (25), CROWD_VANILLA=1, CROWD_PROFILE=<ticks> (print
 # the server's CPU time per tick phase), MC_JARS, JAVA.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -12,6 +13,8 @@ VIEW=${CROWD_VIEW:-5}
 PER_PROCESS=50
 WINDOW_S=40
 MIN_TPS=19.5
+# Half a tick of one core; per-viewer encoding needed more than 90 ms for 200 players.
+CPU_LIMIT_MS=${CROWD_CPU_LIMIT_MS:-25}
 JARS=${MC_JARS:-/root/.w5/jars}
 JAVA=${JAVA:-/root/tools/jdk25/bin/java}
 
@@ -30,7 +33,7 @@ rss_mb() { awk '/VmRSS/ { print int($2 / 1024) }' "/proc/$1/status"; }
 
 # crowd <label> <port> <server pid> <cpu function>
 crowd() {
-    local label=$1 port=$2 pid=$3 cpu=$4 first=0 join_s before after
+    local label=$1 port=$2 pid=$3 cpu=$4 first=0 join_s before after per_tick
     join_s=$((N * 150 / 1000 + 15))
     while [ "$first" -lt "$N" ]; do
         node tools/mc/server/crowd_bot.cjs 127.0.0.1 "$port" "$first" $((N - first < PER_PROCESS ? N - first : PER_PROCESS)) \
@@ -50,9 +53,12 @@ crowd() {
         lost=$((lost + $(echo "$line" | sed -n 's/.*"lost":\([0-9]*\).*/\1/p;t;s/.*/0/p')))
         tps=$(echo "$line" | sed -n 's/.*"tps":\([0-9.]*\).*/\1/p' | awk -v m="$tps" '{ print ($1 < m) ? $1 : m }')
     done
-    echo "  $label: players=$live lost=$lost tps=${tps} rss_mb=$(rss_mb "$pid") cpu_ms_per_tick=$(awk -v a="$after" -v b="$before" -v t=$((WINDOW_S * 20)) 'BEGIN { printf "%.2f", (a - b) / t }') load=$(cut -d' ' -f1 /proc/loadavg)"
+    # CPU over the ticks that really ran: a slow server runs fewer than 20 a second.
+    per_tick=$(awk -v a="$after" -v b="$before" -v r="$tps" -v w="$WINDOW_S" 'BEGIN { printf "%.2f", (r > 0 && r < 99) ? (a - b) / (r * w) : 0 }')
+    echo "  $label: players=$live lost=$lost tps=${tps} rss_mb=$(rss_mb "$pid") cpu_ms_per_tick=$per_tick load=$(cut -d' ' -f1 /proc/loadavg)"
     if [ "$live" -eq "$N" ] && [ "$lost" -eq 0 ]; then pass "$label: all $N players in"; else fail "$label: $live of $N players, $lost lost"; fi
     if awk -v v="$tps" -v l="$MIN_TPS" 'BEGIN { exit !(v >= l && v < 99) }'; then pass "$label: tick rate $tps"; else fail "$label: tick rate $tps below $MIN_TPS"; fi
+    [ "$label" != firn ] || check "$label: CPU ms per tick" "$per_tick" "$CPU_LIMIT_MS"
 }
 
 build_server "$W/mcsrv"

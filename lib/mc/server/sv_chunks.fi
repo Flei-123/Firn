@@ -18,7 +18,7 @@ import mc.server.ent.ent_worldgen
 import mc.server.session.relay
 import mc.server.column_cache
 
-export { chunks_init, chunks_stream, chunks_send_center, chunks_sent_count, chunk_of }
+export { chunks_init, chunks_stream, chunks_send_center, chunks_sent_count, chunks_forget, chunk_of }
 
 const COORD_LIMIT: f64 = 30000000.0
 
@@ -59,6 +59,17 @@ fn chunks_init(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
         (*s).chunks = rt.heap_alloc(n * 8)
         rt.mem_set((*s).chunks, 0 as u8, n * 8)
         (*s).sent_chunks = 0
+    }
+}
+
+// The client dropped its world (respawn, other dimension): everything around it has to be sent again.
+fn chunks_forget(s: *mut sv_state.Session) {
+    unsafe {
+        if (*s).chunks != 0 {
+            rt.mem_set((*s).chunks, 0 as u8, ((*s).chunks_w * (*s).chunks_w) as usize * 8)
+        }
+        (*s).sent_chunks = 0
+        (*s).window_full = false
     }
 }
 
@@ -176,10 +187,12 @@ fn chunks_stream(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
     unsafe {
         // A client that does not read gets no more columns until its backlog has drained.
         if !(*s).joined || (*s).chunks == 0 || mc_codec.wire_backlog(&(*s).wire) > CHUNK_BACKLOG { return }
+        if (*s).window_full && (*s).full_cx == (*s).cx && (*s).full_cz == (*s).cz { return }
         unload_outside(srv, s)
         let batches: bool = mc_version.version_has(&(*srv).ver, mc_version.FLAG_CHUNK_BATCHES)
         let sent_before: u64 = (*s).sent_chunks
         var batch_open: bool = false
+        var failed: bool = false
         var budget: i32 = (*srv).cfg.chunks_per_tick
         var d: i32 = 0
         while d <= (*s).view && budget > 0 {
@@ -203,6 +216,8 @@ fn chunks_stream(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
                             if send_column(srv, s, cx, cz) {
                                 rt.st64((*s).chunks, slot, key_of(cx, cz))
                                 (*s).sent_chunks = (*s).sent_chunks + 1
+                            } else {
+                                failed = true
                             }
                             budget = budget - 1
                         }
@@ -214,5 +229,9 @@ fn chunks_stream(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
             d = d + 1
         }
         if batch_open { send_batch_finished(srv, s, (*s).sent_chunks - sent_before) }
+        // Budget left over: the pass saw every column of the window.
+        (*s).window_full = budget > 0 && !failed
+        (*s).full_cx = (*s).cx
+        (*s).full_cz = (*s).cz
     }
 }
