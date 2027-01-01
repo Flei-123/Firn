@@ -1,7 +1,7 @@
 # lib/gpu -- GL and Vulkan bindings, windows, GPU back ends
 
 Bindings and windows: `gl33.fi`, `gl_ext.fi`, `glctx*.fi`, `glwindow*.fi`, `vk*.fi`, `spirv.fi`.
-2D / scene layer: `gl_quad.fi`, `gl_scene.fi` (sky, entities, HUD, present), `gl_tex.fi`, `gl_skin.fi`, `glweb*.fi` (WebGL2).
+2D / scene layer: `gl_quad.fi`, `gl_scene.fi` (sky, entities, HUD, present), `gl_tex.fi`, `glweb*.fi` (WebGL2).
 Shaders: `*.glsl`; Vulkan versions in `vk_glsl/`, compiled SPIR-V in `spv/` (`bash tools/gpu/mkspv.sh`).
 
 ## Voxel back end (mc_backend for mcplay)

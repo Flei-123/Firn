@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_models/place.fi -- one synced entity as a posed model: its part records, the limbs other features hang
+// things on, and one run per entity for the per-entity light.
+
+import std.rt
+import std.math
+import mc.mc_entity
+import mc.entity_data.state
+import mc.entity_data.baby
+import mc.quad.limb
+import mc.entity_models.table
+import mc.entity_models.pose
+
+export { ModelRun, RUN_BYTES, place, run_at }
+
+const RUN_BYTES: usize = 40
+const BABY_SCALE: f64 = 0.5
+const IDX_SIZE: i32 = 16 // slimes, magma cubes, phantoms
+const MAX_SIZE: i32 = 16
+
+// The records [from, to) (indices) belong to one entity standing at x y z.
+struct ModelRun {
+    entity: i32,
+    from: i32,
+    to: i32,
+    unused: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+fn run_at(runs: *mut rt.Buf, i: usize) -> ModelRun {
+    unsafe { return *((rt.buf_ptr(runs) + (i * RUN_BYTES) as u64) as *mut ModelRun) }
+}
+
+fn f(p: u64, i: usize) -> f64 { unsafe { return (*((p + (i * 4) as u64) as *mut f32)) as f64 } }
+
+// Only humanoids wear armour; every mob may hold something in its arms.
+fn limb_role(role: i32, x: f64, humanoid: bool) -> i32 {
+    if role == pose.ROLE_ARM_R || role == pose.ROLE_ZARM_R { return limb.LIMB_RIGHT_ARM }
+    if role == pose.ROLE_ARM_L || role == pose.ROLE_ZARM_L { return limb.LIMB_LEFT_ARM }
+    if !humanoid { return limb.LIMB_OTHER }
+    if role == pose.ROLE_HEAD { return limb.LIMB_HEAD }
+    if role == pose.ROLE_BODY { return limb.LIMB_BODY }
+    if role == pose.ROLE_LEG_A || role == pose.ROLE_LEG_B {
+        if x < 0.0 { return limb.LIMB_RIGHT_LEG }
+        return limb.LIMB_LEFT_LEG
+    }
+    return limb.LIMB_OTHER
+}
+
+// The side of a leg: left legs lie towards the mob's +x, which is (cos yaw, sin yaw) in the world.
+fn side(rec: u64, at: [f64; 3], yaw_deg: f64) -> f64 {
+    let yr: f64 = yaw_deg * 0.017453292519943295
+    return (f(rec, pose.P_CX) - at[0]) * math.cos(yr) + (f(rec, pose.P_CX + 2) - at[2]) * math.sin(yr)
+}
+
+fn record_limbs(parts: *mut rt.Buf, limbs: *mut rt.Buf, e: *mut mc_entity.Entity, from: usize, humanoid: bool, at: [f64; 3], yaw_deg: f64) {
+    var off: usize = from
+    while off + pose.PART_BYTES <= rt.buf_len(parts) {
+        let p: u64 = rt.buf_ptr(parts) + off as u64
+        var one: limb.Limb = limb.Limb { entity: 0, role: 0, c: [0.0; 3], ax: [0.0; 3], ay: [0.0; 3], az: [0.0; 3], size: [0.0; 3] }
+        let unit: f64 = f(p, pose.P_UNIT)
+        var i: usize = 0
+        while i < 3 {
+            one.c[i] = f(p, pose.P_CX + i)
+            one.ax[i] = f(p, pose.P_R + i * 3) * unit
+            one.ay[i] = f(p, pose.P_R + i * 3 + 1) * unit
+            one.az[i] = f(p, pose.P_R + i * 3 + 2) * unit
+            one.size[i] = f(p, pose.P_W + i)
+            i = i + 1
+        }
+        unsafe { one.entity = (*e).id }
+        // overlay layers repeat the parts of the first one: armour must not be worn twice
+        if (f(p, pose.P_FLAGS) as i32) == 0 { one.role = limb_role(f(p, pose.P_ROLE) as i32, side(p, at, yaw_deg), humanoid) }
+        limb.limb_push(limbs, &one)
+        off = off + pose.PART_BYTES
+    }
+}
+
+// Appends the model of `e` (type name at p, n) to `parts`; false when the type has none. An invisible mob keeps its limbs
+// (armour and items stay visible) but not its skin.
+fn place(m: *mut table.EModels, name: u64, n: usize, e: *mut mc_entity.Entity, p: *mut pose.Pose, at: [f64; 3], yaw_deg: f64,
+    parts: *mut rt.Buf, limbs: *mut rt.Buf, runs: *mut rt.Buf) -> bool {
+    let mob: i32 = table.emodel_find(m, name, n)
+    if mob < 0 { return false }
+    unsafe {
+        let model: table.MobModel = (*m).mobs[mob as usize]
+        (*p).scale = (*p).scale * model.scale
+        if baby.is_baby(name, n, &(*e).data) { (*p).scale = (*p).scale * BABY_SCALE }
+        if (model.flags & table.SIZE_SCALE) != 0 {
+            let size: i32 = state.num(&(*e).data, IDX_SIZE, 1)
+            if size > 1 && size <= MAX_SIZE { (*p).scale = (*p).scale * (size as f64) }
+        }
+        let texture: i32 = table.variant_texture(m, mob, &(*e).data.values, model.layers[0].texture)
+        let from: usize = rt.buf_len(parts)
+        pose.emit(m, mob, p, texture, at, yaw_deg, parts)
+        record_limbs(parts, limbs, e, from, (model.flags & table.HUMANOID) != 0, at, yaw_deg)
+        if state.invisible(&(*e).data) {
+            (*parts).len = from
+            return true
+        }
+        var run: ModelRun = ModelRun { entity: (*e).id, from: (from / pose.PART_BYTES) as i32,
+            to: (rt.buf_len(parts) / pose.PART_BYTES) as i32, unused: 0, x: at[0], y: at[1], z: at[2] }
+        rt.buf_push_bytes(runs, (&run) as u64, RUN_BYTES)
+    }
+    return true
+}

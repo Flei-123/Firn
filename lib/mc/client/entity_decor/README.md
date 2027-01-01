@@ -6,5 +6,5 @@ What hangs on entities besides their body: armour, held items, enchantment glint
 - Inputs: `mc.entity_data` (what the server said) and `mc.quad.limb` (where the drawn body parts are; recorded by
   `mc_entity_draw` for skinned mobs and `mc_player_model` for other players).
 - Gate: `tools/mc/play/run_entity_decor.sh [off|gl|vk]`.
-- Missing: mobs without a skinned model have no limbs (no armour, items or outline on them), the outline does not show
+- Limbs: every mob of `lib/mc/entity_models`; armour only on the humanoid ones. The outline does not show
   through walls, no leash knot model, no riptide swirl.

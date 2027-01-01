@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tools/mc/play/world_env.sh -- shared by the gates of the world picture (particles, block entities, entities): a flat 1.20.1
 # server, Xvfb, one mcplay client, server commands over fd 3, screenshots. Source it, then call world_up.
-# Env: FIRNC, JAVA, MC_VIEW, MCPLAY_KEEP_DIR, WORLD_BIN (use a built client instead of building one).
+# Env: FIRNC, JAVA, MC_VIEW, MCPLAY_KEEP_DIR, WORLD_BIN (use a built client instead of building one), WORLD_PROPS (extra
+# server.properties lines).
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 . tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib" MCPLAY_PROTOCOL=763
@@ -43,6 +44,8 @@ world_up() {
     PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
     printf '%s\n' server-ip=127.0.0.1 "server-port=$PORT" online-mode=false gamemode=creative force-gamemode=true level-seed=4242 'level-type=minecraft\:flat' \
         "view-distance=${MC_VIEW:-3}" "simulation-distance=${MC_VIEW:-3}" spawn-protection=0 difficulty=peaceful spawn-monsters=false spawn-animals=false spawn-npcs=false > "$W/srv/server.properties"
+    # later keys win: a gate that summons animals or villagers must allow them
+    [ -n "${WORLD_PROPS:-}" ] && printf '%s\n' $WORLD_PROPS >> "$W/srv/server.properties"
     mkfifo "$W/in"; exec 3<>"$W/in"
     ( cd "$W/srv" && exec "$JAVA" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) & SRV_PID=$!
     for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break; kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done

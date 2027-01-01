@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/mob_models/feature.fi -- mobs with the textures of the user's pack: turns the part records mc_entity_draw
+// posed this frame into quads. Without a pack (or with MCPLAY_ENTITY_SKINS=0) mobs stay placeholder boxes.
+
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.world_env
+import mc.mc_backend
+import mc.mc_entity_draw
+import mc.quad.quad_list
+import mc.quad.sheet
+import mc.entity_models.table
+import mc.entity_models.pose
+import mc.entity_models.place
+import mc.entity_models.data_textures
+import mc.client.mob_models.draw
+
+export { MobModelsState, mob_models_state_new, install }
+
+struct MobModelsState {
+    // sheet sprite + 1 of each texture, 0 = not asked for yet
+    sprites: [i32; 160],
+    most: usize, // most mobs drawn in one frame so far (the gate reads the log line)
+}
+
+fn mob_models_state_new() -> MobModelsState { return MobModelsState { sprites: [0; 160], most: 0 } }
+
+fn on_open(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).st.quads.ready || !cl_env.env_flag("MCPLAY_ENTITY_SKINS", true) { return }
+        mc_entity_draw.entlist_enable_models(&(*c).entl)
+    }
+}
+
+// A texture the pack lacks draws white (sprite 0), so the mob stays visible.
+fn sprite_of(c: *mut cl_ctx.Ctx, texture: usize) -> sheet.Sprite {
+    unsafe {
+        let st: *mut MobModelsState = &(*c).st.mob_models
+        if (*st).sprites[texture] == 0 {
+            var i: i32 = sheet.sheet_load(&(*c).st.quads.sheet, &(*c).st.quads.pk, data_textures.path(texture))
+            if i < 0 {
+                cl_env.say(f"mcplay: mob texture missing id={texture as i64}\n")
+                i = 0
+            }
+            (*st).sprites[texture] = i + 1
+        }
+        return sheet.sheet_get(&(*c).st.quads.sheet, (*st).sprites[texture] - 1)
+    }
+}
+
+fn run_quads(c: *mut cl_ctx.Ctx, run: &place.ModelRun, light: f64) {
+    unsafe {
+        var i: usize = run.from as usize
+        while i < (run.to as usize) {
+            let rec: u64 = rt.buf_ptr(&(*c).entl.sk) + (i * pose.PART_BYTES) as u64
+            i = i + 1
+            let texture: usize = draw.field(rec, pose.P_TEXTURE) as usize
+            let flags: i32 = draw.field(rec, pose.P_FLAGS) as i32
+            var out: *mut quad_list.QuadList = &(*c).st.quads.cut
+            if (flags & table.F_TRANSLUCENT) != 0 { out = &(*c).st.quads.blend }
+            var lit: f64 = light
+            if (flags & table.F_EMISSIVE) != 0 { lit = 1.0 }
+            draw.part_quads(out, sprite_of(c, texture), data_textures.width(texture), data_textures.height(texture), rec, lit)
+        }
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
+    unsafe {
+        if !(*c).ents_on || !(*c).entl.models_on { return }
+        var env: world_env.Env = world_env.env_new(c, 0 - 1)
+        let n: usize = rt.buf_len(&(*c).entl.runs) / place.RUN_BYTES
+        var i: usize = 0
+        while i < n {
+            var run: place.ModelRun = place.run_at(&(*c).entl.runs, i)
+            run_quads(c, &run, world_env.env_brightness(&env, run.x, run.y + 0.25, run.z))
+            i = i + 1
+        }
+        if n > (*c).st.mob_models.most {
+            (*c).st.mob_models.most = n
+            cl_env.say(f"mcplay: mob models drawn={n as i64}\n")
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_open
+    f.world = on_world
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}
