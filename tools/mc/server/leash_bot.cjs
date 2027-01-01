@@ -11,6 +11,11 @@ const links = new Map()
 watcher.c.on('attach_entity', (d) => links.set(d.entityId, d.vehicleId))
 
 const first = (type) => k.of(watcher, type)[0]
+// Every lead item that ever appeared: a player close by picks one up before it could be counted on the ground.
+const leadsSeen = () => [...watcher.entities.values()].filter((e) => e.type === 'item' && e.meta[8] && k.itemName(e.meta[8]).startsWith('lead')).length
+// Only the knot's own sounds: the pig's random calls are noise. The wire id is one below the table id.
+const knotSounds = ['entity.leash_knot.place', 'entity.leash_knot.break'].map((name) => `"soundId":${k.data.soundsByName[name].id - 1}}`)
+const knotHeard = () => heard().split('+').filter((s) => knotSounds.some((id) => s.includes(id))).join('+') || 'none'
 const spawned = async (type) => {
   await k.until(() => first(type), 2500)
   await k.sleep(300)
@@ -47,9 +52,10 @@ async function tying () {
   await lead(e)
   say('tie', { holder: holder(e) })
   await give(null)
+  const before = leadsSeen()
   k.interact(actor, e.eid, false)
   await k.sleep(800)
-  say('untie', { holder: holder(e), drops: drops() })
+  say('untie', { holder: holder(e), dropped: leadsSeen() - before })
   await command('/kill @e[type=item]', 300)
 }
 
@@ -86,7 +92,7 @@ async function knots () {
   click(2, Y, 6, NORTH)
   const knot = await spawned('leash_knot')
   await k.sleep(400)
-  say('knot', { at: knot ? `${knot.x},${knot.y},${knot.z}` : 'none', holder: holder(e), sound: heard() })
+  say('knot', { at: knot ? `${knot.x},${knot.y},${knot.z}` : 'none', holder: holder(e), sound: knotHeard() })
   // Standing back, so that a lead that drops is not picked up at once.
   await command(`/tp Boater 2.5 ${Y} 2.2`, 300)
   k.interact(actor, knot.eid, false)
