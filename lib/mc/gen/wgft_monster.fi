@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/wgft_monster.fi -- the monster_room feature (dungeon): a mossy cobblestone room with up to two chests
+// and a spawner (vanilla MonsterRoomFeature).
+import mc.gen.mg_random
+import mc.gen.wgsr_def
+import mc.gen.wgft_def
+import mc.gen.wgft_ctx
+import mc.gen.wgft_ldctx
+import mc.gen.wgft_region
+import mc.gen.structure.st_contents
+
+export { load_monster, place }
+
+// Slots of Feat.p: the codes of the blocks the room places; the chests follow in the order north, east, south, west.
+const P_AIR: usize = 0
+const P_COBBLE: usize = 1
+const P_MOSSY: usize = 2
+const P_SPAWNER: usize = 3
+const P_CHEST: usize = 4
+
+struct Room {
+    x: i32,
+    y: i32,
+    z: i32,
+    rx: i32,
+    rz: i32,
+}
+
+// Interning copies the text.
+fn register(l: *mut wgft_ldctx.Ld, f: *mut wgft_def.Feat, slot: usize, name: str) {
+    unsafe { (*f).p[slot] = wgft_ldctx.reg_code(l, name) as i32 }
+}
+
+fn load_monster(l: *mut wgft_ldctx.Ld, f: *mut wgft_def.Feat) {
+    unsafe {
+        (*f).kind = wgft_def.FK_MONSTER
+        register(l, f, P_AIR, "cave_air")
+        register(l, f, P_COBBLE, "cobblestone")
+        register(l, f, P_MOSSY, "mossy_cobblestone")
+        register(l, f, P_SPAWNER, "spawner")
+        register(l, f, P_CHEST, "chest[facing=north,type=single,waterlogged=false]")
+        register(l, f, P_CHEST + 1, "chest[facing=east,type=single,waterlogged=false]")
+        register(l, f, P_CHEST + 2, "chest[facing=south,type=single,waterlogged=false]")
+        register(l, f, P_CHEST + 3, "chest[facing=west,type=single,waterlogged=false]")
+        // Feat.surv names the mask of blocks the room never replaces (tag features_cannot_replace).
+        (*f).surv = wgft_ldctx.alloc_mask(l)
+        wgft_ldctx.defer_tag_mask(l, "features_cannot_replace", (*f).surv)
+    }
+}
+
+fn block(c: *wgft_ctx.PlaceCtx, x: i32, y: i32, z: i32) -> u16 {
+    unsafe { return wgft_region.block_at((*c).r, x, y, z) }
+}
+
+fn solid(c: *wgft_ctx.PlaceCtx, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return (*(*(*c).r).ft).is_solid[block(c, x, y, z) as usize] }
+}
+
+fn empty(c: *wgft_ctx.PlaceCtx, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return (*(*(*c).r).ft).air[block(c, x, y, z) as usize] }
+}
+
+fn is_chest(f: *wgft_def.Feat, code: u16) -> bool {
+    unsafe {
+        for i in 0..4 {
+            if (*f).p[P_CHEST + (i as usize)] == code as i32 { return true }
+        }
+        return false
+    }
+}
+
+// Feature.safeSetBlock.
+fn safe_set(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32, slot: usize) {
+    unsafe {
+        let keep: *[bool; wgsr_def.CODE_SPACE] = &(*(*(*c).r).ft).masks[(*f).surv as usize]
+        if !(*keep)[block(c, x, y, z) as usize] { wgft_region.set_block((*c).r, x, y, z, (*f).p[slot] as u16) }
+    }
+}
+
+// Floor and ceiling must be solid, and the walls need between one and five doorway-high holes.
+fn fits(c: *wgft_ctx.PlaceCtx, a: *Room) -> bool {
+    unsafe {
+        var holes: i32 = 0
+        var dx: i32 = 0 - (*a).rx - 1
+        while dx <= (*a).rx + 1 {
+            var dz: i32 = 0 - (*a).rz - 1
+            while dz <= (*a).rz + 1 {
+                let x: i32 = (*a).x + dx
+                let z: i32 = (*a).z + dz
+                if !solid(c, x, (*a).y - 1, z) || !solid(c, x, (*a).y + 4, z) { return false }
+                let wall: bool = dx == 0 - (*a).rx - 1 || dx == (*a).rx + 1 || dz == 0 - (*a).rz - 1 || dz == (*a).rz + 1
+                if wall && empty(c, x, (*a).y, z) && empty(c, x, (*a).y + 1, z) { holes = holes + 1 }
+                dz = dz + 1
+            }
+            dx = dx + 1
+        }
+        return holes >= 1 && holes <= 5
+    }
+}
+
+// One position of the room's shell or inside.
+fn carve_one(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32, dy: i32, shell: bool) {
+    unsafe {
+        let code: u16 = block(c, x, y, z)
+        if !shell {
+            if !is_chest(f, code) && (*f).p[P_SPAWNER] != code as i32 { safe_set(c, f, x, y, z, P_AIR) }
+        } else if y >= (*(*c).r).min_y && !solid(c, x, y - 1, z) {
+            wgft_region.set_block((*c).r, x, y, z, (*f).p[P_AIR] as u16)
+        } else if solid(c, x, y, z) && !is_chest(f, code) {
+            if dy == 0 - 1 && mg_random.rng_next_int_bound((*c).rng, 4) != 0 { safe_set(c, f, x, y, z, P_MOSSY) }
+            else { safe_set(c, f, x, y, z, P_COBBLE) }
+        }
+    }
+}
+
+fn carve(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, a: *Room) {
+    unsafe {
+        var dx: i32 = 0 - (*a).rx - 1
+        while dx <= (*a).rx + 1 {
+            var dy: i32 = 3
+            while dy >= 0 - 1 {
+                var dz: i32 = 0 - (*a).rz - 1
+                while dz <= (*a).rz + 1 {
+                    let shell: bool = dx == 0 - (*a).rx - 1 || dx == (*a).rx + 1 || dz == 0 - (*a).rz - 1 || dz == (*a).rz + 1 || dy == 0 - 1
+                    carve_one(c, f, (*a).x + dx, (*a).y + dy, (*a).z + dz, dy, shell)
+                    dz = dz + 1
+                }
+                dy = dy - 1
+            }
+            dx = dx + 1
+        }
+    }
+}
+
+fn step_x(d: i32) -> i32 {
+    if d == 1 { return 1 }
+    if d == 3 { return 0 - 1 }
+    return 0
+}
+
+fn step_z(d: i32) -> i32 {
+    if d == 0 { return 0 - 1 }
+    if d == 2 { return 1 }
+    return 0
+}
+
+fn opaque_towards(c: *wgft_ctx.PlaceCtx, x: i32, y: i32, z: i32, d: i32) -> bool {
+    unsafe { return (*(*(*c).r).ft).opaque[block(c, x + step_x(d), y, z + step_z(d)) as usize] }
+}
+
+// StructurePiece.reorient: directions count north, east, south, west.
+fn chest_facing(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32) -> i32 {
+    var wall: i32 = 0 - 1
+    var walls: i32 = 0
+    for i in 0..4 {
+        let d: i32 = i as i32
+        if is_chest(f, block(c, x + step_x(d), y, z + step_z(d))) { return 0 }
+        if opaque_towards(c, x, y, z, d) {
+            wall = d
+            walls = walls + 1
+        }
+    }
+    if walls == 1 { return (wall + 2) % 4 }
+    var facing: i32 = 0
+    if opaque_towards(c, x, y, z, facing) { facing = (facing + 2) % 4 }
+    if opaque_towards(c, x, y, z, facing) { facing = (facing + 1) % 4 }
+    if opaque_towards(c, x, y, z, facing) { facing = (facing + 2) % 4 }
+    return facing
+}
+
+// Contents are reported only for the chunk being generated, whichever neighbour's room reaches into it.
+fn reported(c: *wgft_ctx.PlaceCtx, x: i32, z: i32) -> *mut st_contents.Contents {
+    unsafe {
+        if (x >> 4) != (*(*c).r).cx || (z >> 4) != (*(*c).r).cz { return 0 as *mut st_contents.Contents }
+        return (*c).out
+    }
+}
+
+// Three tries for a spot against exactly one wall.
+fn place_chest(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, a: *Room) {
+    unsafe {
+        for attempt in 0..3 {
+            let x: i32 = (*a).x + mg_random.rng_next_int_bound((*c).rng, (*a).rx * 2 + 1) - (*a).rx
+            let z: i32 = (*a).z + mg_random.rng_next_int_bound((*c).rng, (*a).rz * 2 + 1) - (*a).rz
+            if !empty(c, x, (*a).y, z) { continue }
+            var walls: i32 = 0
+            for d in 0..4 {
+                if solid(c, x + step_x(d as i32), (*a).y, z + step_z(d as i32)) { walls = walls + 1 }
+            }
+            if walls != 1 { continue }
+            safe_set(c, f, x, (*a).y, z, P_CHEST + (chest_facing(c, f, x, (*a).y, z) as usize))
+            let seed: i64 = mg_random.rng_next_long((*c).rng)
+            st_contents.add_loot(reported(c, x, z), st_contents.Loot { x: x, y: (*a).y, z: z, table: st_contents.NAME_DUNGEON_LOOT, seed: seed })
+            return
+        }
+    }
+}
+
+fn place_spawner(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, a: *Room) {
+    unsafe {
+        safe_set(c, f, (*a).x, (*a).y, (*a).z, P_SPAWNER)
+        // Vanilla's mob list: skeleton, zombie, zombie, spider.
+        let pick: i32 = mg_random.rng_next_int_bound((*c).rng, 4)
+        var kind: i32 = st_contents.NAME_ZOMBIE
+        if pick == 0 { kind = st_contents.NAME_SKELETON }
+        if pick == 3 { kind = st_contents.NAME_SPIDER }
+        st_contents.add_spawner(reported(c, (*a).x, (*a).z), st_contents.Spawner { x: (*a).x, y: (*a).y, z: (*a).z, kind: kind })
+    }
+}
+
+// Half the inner width, 2 or 3.
+fn half_size(c: *wgft_ctx.PlaceCtx) -> i32 {
+    unsafe { return mg_random.rng_next_int_bound((*c).rng, 2) + 2 }
+}
+
+fn place(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32) -> bool {
+    let rx: i32 = half_size(c)
+    let rz: i32 = half_size(c)
+    var room: Room = Room { x: x, y: y, z: z, rx: rx, rz: rz }
+    if !fits(c, &room) { return false }
+    carve(c, f, &room)
+    place_chest(c, f, &room)
+    place_chest(c, f, &room)
+    place_spawner(c, f, &room)
+    return true
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/gen/structure/st_proc.fi -- processor lists (rule, block_rot, protected_blocks) and their loading.
+// lib/mc/gen/structure/st_proc.fi -- processor lists (rule, block_rot, protected_blocks, capped) and their loading.
 import std.rt
 import mc.gen.wgdf_graph
 import mc.gen.wgtag
@@ -12,7 +12,7 @@ import mc.gen.structure.st_text
 export {
     Pred, Rule, Proc, ProcList, ProcSet, proc_set_new, proc_set_free, proc_load, proc_inline, proc_at, rule_at,
     PRED_ALWAYS, PRED_BLOCK, PRED_STATE, PRED_RANDOM_BLOCK, PRED_RANDOM_STATE, PRED_TAG,
-    PROC_RULE, PROC_ROT, PROC_PROTECTED, NO_LIST, NO_AXIS, AxisTest,
+    PROC_RULE, PROC_ROT, PROC_PROTECTED, PROC_CAPPED, NO_LIST, NO_AXIS, AxisTest,
 }
 
 const MAX_LISTS: usize = 64
@@ -28,6 +28,7 @@ const PRED_TAG: u8 = 5
 const PROC_RULE: u8 = 1
 const PROC_ROT: u8 = 2
 const PROC_PROTECTED: u8 = 3
+const PROC_CAPPED: u8 = 4
 
 struct Pred {
     kind: u8,
@@ -42,6 +43,8 @@ struct Rule {
     loc: Pred,
     out: i32,
     pos: AxisTest,
+    // Loot table of append_loot, NO_NAME without one.
+    loot: i32,
 }
 
 // axis_aligned_linear_pos; `axis` is NO_AXIS for a rule without a position predicate.
@@ -59,6 +62,8 @@ struct Proc {
     rules: u64,
     integrity: f32,
     tag: u64,
+    // Capped: how many blocks of the template its rules may change.
+    limit: i32,
 }
 
 struct ProcList {
@@ -175,6 +180,17 @@ fn pred_load(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.State
     }
 }
 
+// append_loot gives the block a loot table; no other block entity modifier is used by a ported structure.
+fn modifier_load(doc: *mut st_json.Doc, obj: u32, names: *mut st_names.Names, out: *mut i32) -> bool {
+    *out = st_names.NO_NAME
+    if obj == st_json.NONE { return true }
+    let kind: str = st_json.bare_field(doc, obj, "type")
+    if kind == "passthrough" { return true }
+    if kind != "append_loot" { return false }
+    *out = st_names.intern(names, st_json.bare_field(doc, obj, "loot_table"))
+    return true
+}
+
 // Interning copies the text, so the local buffer does not escape.
 #[allow_escape]
 fn rules_load(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.States, names: *mut st_names.Names, p: *mut Proc) -> bool {
@@ -187,9 +203,8 @@ fn rules_load(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.Stat
         var i: usize = 0
         while i < (*p).nrules {
             let r: u32 = st_json.item(doc, list, i)
-            // Block entity modifiers belong to structures that are not ported yet.
-            if st_json.field(doc, r, "block_entity_modifier") != st_json.NONE { return false }
             let out: *mut Rule = rule_at(p, i)
+            if !modifier_load(doc, st_json.field(doc, r, "block_entity_modifier"), names, &(*out).loot) { return false }
             if !axis_load(doc, st_json.field(doc, r, "position_predicate"), &(*out).pos) { return false }
             if !pred_load(doc, st_json.field(doc, r, "input_predicate"), root, st, names, &(*out).input) { return false }
             if !pred_load(doc, st_json.field(doc, r, "location_predicate"), root, st, names, &(*out).loc) { return false }
@@ -222,6 +237,13 @@ fn proc_read(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.State
             (*p).kind = PROC_PROTECTED
             (*p).tag = tag_load(root, st_json.text_field(doc, obj, "value"))
             return true
+        }
+        if kind == "capped" {
+            let delegate: u32 = st_json.field(doc, obj, "delegate")
+            if st_json.bare_field(doc, delegate, "processor_type") != "rule" { return false }
+            (*p).kind = PROC_CAPPED
+            (*p).limit = st_json.int_field(doc, obj, "limit", 0 - 1)
+            return (*p).limit >= 0 && rules_load(doc, delegate, root, st, names, p)
         }
         return false
     }

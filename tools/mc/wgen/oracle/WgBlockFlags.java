@@ -36,6 +36,7 @@ public class WgBlockFlags {
     private static final Map<String, Predicate<BlockState>> FLAGS = new LinkedHashMap<>();
     static {
         FLAGS.put("solid", s -> s.isSolid());
+        FLAGS.put("full_cube", s -> !s.getBlock().hasDynamicShape() && s.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
         FLAGS.put("sturdy_up", s -> sturdy(s, Direction.UP));
         FLAGS.put("sturdy_down", s -> sturdy(s, Direction.DOWN));
         FLAGS.put("sturdy_side", s -> sturdy(s, Direction.NORTH) && sturdy(s, Direction.EAST)

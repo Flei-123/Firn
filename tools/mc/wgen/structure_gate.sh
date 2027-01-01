@@ -10,6 +10,7 @@ JDK25=${JDK25:-/root/tools/jdk25}
 MOJ="$JARS/server-1.20.1-mojang.jar"
 RANGE=${STRUCT_RANGE:-400}
 SEEDS=${STRUCT_SEEDS:-"5 11 42 -7 123456789012 -9223372036854775807"}
+. tools/mc/wgen/oracle_java.sh
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 
@@ -20,7 +21,7 @@ bash tools/mc/wgen/extract_struct_data.sh "$JARS/server-1.20.1.jar" "$W/data" ||
 unzip -qo "$JARS/server-1.20.1.jar" 'META-INF/libraries/*' -d "$W/j"
 CP="$MOJ:$(find "$W/j/META-INF/libraries" -name '*.jar' | tr '\n' ':')"
 "$JDK25/bin/javac" --release 17 -nowarn -cp "$CP" -d "$W/c" tools/mc/wgen/oracle/WgStructureOracle.java || { echo "  FAIL  compile oracle"; exit 1; }
-"$JDK25/bin/java" -cp "$W/c:$CP" WgStructureOracle "$W/ref.txt" "$RANGE" $SEEDS >"$W/jlog" 2>&1
+oracle_java -cp "$W/c:$CP" WgStructureOracle "$W/ref.txt" "$RANGE" $SEEDS >"$W/jlog" 2>&1
 [ -s "$W/ref.txt" ] || { echo "  FAIL  oracle produced nothing"; tail -5 "$W/jlog"; exit 1; }
 
 "$W/probe" "$W/data" "$RANGE" $SEEDS >"$W/got.txt" || { echo "  FAIL  run structure_probe"; head -3 "$W/got.txt"; exit 1; }

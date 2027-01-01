@@ -8,6 +8,7 @@ JARS=${MC_JARS:-/root/.w5/jars}
 JDK25=${JDK25:-/root/tools/jdk25}
 WG=tools/mc/wgen
 DATA=tools/mcgen/worldgen
+. tools/mc/wgen/oracle_java.sh
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 ERR=0
@@ -41,12 +42,12 @@ run_oracle() {
         mkdir -p "$W/g120" "$W/c120"
         python3 -I tools/mc/gen/oracle/mkapi.py $WG/oracle/v1_20_1/WApi.java.tmpl "$map" "$W/g120/WApi.java" || return 1
         "$JDK25/bin/javac" --release 17 -nowarn -cp "$CP" -d "$W/c120" $WG/oracle/WgOracle.java "$W/g120/WApi.java" 2>&1 | grep -v '^Note'
-        "$JDK25/bin/java" $STRICT -cp "$W/c120:$CP" WgOracle "$out" "$dim" >/dev/null 2>"$W/jerr_$ver"
+        oracle_java $STRICT -cp "$W/c120:$CP" WgOracle "$out" "$dim" >/dev/null 2>"$W/jerr_$ver"
     else
         version_jar_cp "$ver" "$W/j$ver"
         mkdir -p "$W/c$ver"
         "$JDK25/bin/javac" -nowarn -cp "$CP" -d "$W/c$ver" $WG/oracle/WgOracle.java $WG/oracle/v$(echo "$ver" | tr . _)/WApi.java 2>&1 | grep -v '^Note'
-        "$JDK25/bin/java" $STRICT -cp "$W/c$ver:$CP" WgOracle "$out" "$dim" >/dev/null 2>"$W/jerr_$ver"
+        oracle_java $STRICT -cp "$W/c$ver:$CP" WgOracle "$out" "$dim" >/dev/null 2>"$W/jerr_$ver"
     fi
     [ -s "$out" ] || { echo "  FAIL  oracle $ver produced nothing"; head -5 "$W/jerr_$ver"; return 1; }
 }

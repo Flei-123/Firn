@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_capped.fi -- the capped processor: its rules change at most `limit` blocks of the whole
+// template, picked by a shuffle of the piece's processed block list (vanilla CappedProcessor.finalizeProcessing).
+// Every chunk of the piece computes the same picks.
+import std.vec
+import mc.gen.mg_random
+import mc.gen.wgft_region
+import mc.gen.structure.st_state
+import mc.gen.structure.st_tpl
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_proc
+import mc.gen.structure.st_process
+import mc.gen.structure.st_cell
+
+export { Override, Overrides, overrides_empty, override_of, capped_apply }
+
+const MAX_OVERRIDES: usize = 32
+
+struct Override {
+    block: usize,
+    state: i32,
+    table: i32,
+    seed: i64,
+}
+
+struct Overrides {
+    n: usize,
+    o: [Override; 32],
+}
+
+fn overrides_empty() -> Overrides {
+    return Overrides { n: 0, o: [Override { block: 0, state: 0, table: 0, seed: 0 as i64 }; 32] }
+}
+
+// The change for template block `block`, 0 if it kept its state.
+fn override_of(s: *Overrides, block: usize) -> *Override {
+    unsafe {
+        var i: usize = 0
+        while i < (*s).n {
+            if (*s).o[i].block == block { return &(*s).o[i] }
+            i = i + 1
+        }
+        return 0 as *Override
+    }
+}
+
+// Vanilla loads a palette as full cubes, then other blocks, then those with block entity data, each by y, x, z.
+fn list_group(l: *st_pool.Lib, r: *wgft_region.Region, b: *st_tpl.TBlock) -> i32 {
+    unsafe {
+        if (*b).has_nbt { return 2 }
+        if (*(*r).ft).full_cube[st_state.state_code((*l).states, (*b).state) as usize] { return 0 }
+        return 1
+    }
+}
+
+// The template blocks that survive the processors, in vanilla's order.
+fn processed_list(l: *st_pool.Lib, r: *wgft_region.Region, e: *st_pool.Element, t: *st_tpl.Tpl, p: *st_piece.Piece, pivot: *i32, out: *mut vec.Vec[u32]) {
+    unsafe {
+        var group: i32 = 0
+        while group < 3 {
+            var i: usize = 0
+            while i < (*t).nblocks {
+                let b: *st_tpl.TBlock = st_tpl.tpl_block(t, i)
+                var c: st_process.Cell = st_process.Cell { x: 0, y: 0, z: 0, state: st_state.NO_STATE, original: 0 }
+                if list_group(l, r, b) == group && st_cell.processed_cell(l, r, e, t, b, p, pivot, &c) { vec.vec_push[u32](out, i as u32) }
+                i = i + 1
+            }
+            group = group + 1
+        }
+    }
+}
+
+// Util.shuffle over the indices 0..n.
+fn shuffle(order: *mut vec.Vec[u32], rng: *mut mg_random.Rng) {
+    var j: usize = vec.vec_len[u32](order)
+    while j > 1 {
+        let k: usize = mg_random.rng_next_int_bound(rng, j as i32) as usize
+        let a: u32 = vec.vec_at[u32](order, k)
+        vec.vec_set[u32](order, k, vec.vec_at[u32](order, j - 1))
+        vec.vec_set[u32](order, j - 1, a)
+        j = j - 1
+    }
+}
+
+fn run_one(l: *st_pool.Lib, r: *wgft_region.Region, e: *st_pool.Element, t: *st_tpl.Tpl, p: *st_piece.Piece, pivot: *i32, proc: *st_proc.Proc, list: *vec.Vec[u32], seed: i64, out: *mut Overrides) {
+    unsafe {
+        var world: mg_random.Rng = mg_random.rng_legacy(seed)
+        let places: mg_random.PosFactory = mg_random.rng_fork_positional(&world)
+        var rng: mg_random.Rng = mg_random.pos_at(&places, (*p).x, (*p).y, (*p).z)
+        var order: vec.Vec[u32] = vec.vec_new[u32]()
+        for i in 0..vec.vec_len[u32](list) { vec.vec_push[u32](&order, i as u32) }
+        shuffle(&order, &rng)
+        var left: i32 = (*proc).limit
+        var k: usize = 0
+        while left > 0 && k < vec.vec_len[u32](&order) && (*out).n < MAX_OVERRIDES {
+            let block: usize = vec.vec_at[u32](list, vec.vec_at[u32](&order, k) as usize) as usize
+            k = k + 1
+            if try_block(l, r, e, t, p, pivot, proc, block, out) { left = left - 1 }
+        }
+        vec.vec_free[u32](&order)
+    }
+}
+
+fn try_block(l: *st_pool.Lib, r: *wgft_region.Region, e: *st_pool.Element, t: *st_tpl.Tpl, p: *st_piece.Piece, pivot: *i32, proc: *st_proc.Proc, block: usize, out: *mut Overrides) -> bool {
+    unsafe {
+        var c: st_process.Cell = st_process.Cell { x: 0, y: 0, z: 0, state: st_state.NO_STATE, original: 0 }
+        st_cell.processed_cell(l, r, e, t, st_tpl.tpl_block(t, block), p, pivot, &c)
+        let prior: *Override = override_of(out, block)
+        if prior != (0 as *Override) { c.state = (*prior).state }
+        var rng: mg_random.Rng = st_process.block_random(&c)
+        let rule: *st_proc.Rule = st_process.matching_rule(l, proc, r, pivot, &c, &rng)
+        if rule == (0 as *st_proc.Rule) { return false }
+        // Vanilla counts only rules that really changed the block.
+        if (*rule).loot < 0 && (*rule).out == c.state { return false }
+        var seed: i64 = 0 as i64
+        if (*rule).loot >= 0 { seed = mg_random.rng_next_long(&rng) }
+        let change: Override = Override { block: block, state: (*rule).out, table: (*rule).loot, seed: seed }
+        if prior != (0 as *Override) {
+            *(prior as *mut Override) = change
+        } else {
+            (*out).o[(*out).n] = change
+            (*out).n = (*out).n + 1
+        }
+        return true
+    }
+}
+
+fn capped_apply(l: *st_pool.Lib, r: *wgft_region.Region, e: *st_pool.Element, t: *st_tpl.Tpl, p: *st_piece.Piece, pivot: *i32, seed: i64, out: *mut Overrides) {
+    unsafe {
+        if (*e).proc == st_proc.NO_LIST { return }
+        let procs: *st_proc.ProcList = st_proc.proc_at((*l).procs, (*e).proc)
+        var list: vec.Vec[u32] = vec.vec_new[u32]()
+        var i: usize = 0
+        while i < (*procs).n {
+            let proc: *st_proc.Proc = &(*procs).p[i]
+            if (*proc).kind == st_proc.PROC_CAPPED {
+                if vec.vec_len[u32](&list) == 0 { processed_list(l, r, e, t, p, pivot, &list) }
+                run_one(l, r, e, t, p, pivot, proc, &list, seed, out)
+            }
+            i = i + 1
+        }
+        vec.vec_free[u32](&list)
+    }
+}

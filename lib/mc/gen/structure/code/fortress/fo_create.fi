@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/code/fortress/fo_create.fi -- the weighted choice of the piece behind a doorway.
+import mc.gen.mg_random
+import mc.gen.structure.st_kinds
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_rot
+import mc.gen.structure.code.sc_growth
+import mc.gen.structure.code.fortress.fo_types
+
+export { Doorway, add_start, grow_at }
+
+const MAX_DEPTH: i32 = 30
+const LOWEST_Y: i32 = 10
+// How far from the start's corner a doorway may lie.
+const REACH: i32 = 112
+const PICKS: i32 = 5
+const START_Y: i32 = 64
+
+struct Doorway {
+    x: i32,
+    y: i32,
+    z: i32,
+    dir: i32,
+    depth: i32,
+}
+
+fn push_piece(g: *mut fo_types.Gen, type: i32, dir: i32, depth: i32, flags: i32, box: *st_rot.Box) {
+    unsafe {
+        var p: st_piece.Piece = st_piece.piece_blank()
+        p.kind = st_kinds.FORTRESS
+        p.element = type
+        p.dir = dir
+        p.box = *box
+        p.x = flags
+        p.y = depth
+        st_piece.pieces_push((*g).pieces, &p)
+    }
+}
+
+fn add_start(g: *mut fo_types.Gen, dir: i32) {
+    unsafe {
+        let x: i32 = (*g).start_x
+        let z: i32 = (*g).start_z
+        var box: st_rot.Box = st_rot.Box { x0: x, y0: START_Y, z0: z, x1: x + 18, y1: START_Y + 9, z1: z + 18 }
+        push_piece(g, fo_types.START, dir, 0, 0, &box)
+    }
+}
+
+// Appends the piece if its box is free and high enough. Only a piece that fits draws from the random.
+fn create_piece(g: *mut fo_types.Gen, type: i32, at: *Doorway, rng: *mut mg_random.Rng) -> bool {
+    unsafe {
+        let s: fo_types.Shape = fo_types.shape_of(type)
+        var box: st_rot.Box = sc_growth.orient_box((*at).x, (*at).y, (*at).z, s.ox, s.oy, 0, s.w, s.h, s.d, (*at).dir)
+        if box.y0 <= LOWEST_Y || sc_growth.collision((*g).pieces, &box) != sc_growth.NONE { return false }
+        var flags: i32 = 0
+        if type == fo_types.FILLER { flags = mg_random.rng_next_int(rng) }
+        if type == fo_types.LEFT_TURN || type == fo_types.RIGHT_TURN {
+            if mg_random.rng_next_int_bound(rng, 3) == 0 { flags = 1 }
+        }
+        push_piece(g, type, (*at).dir, (*at).depth, flags, &box)
+        return true
+    }
+}
+
+// The sum of the listed weights, -1 once no limited type of the list is left.
+fn total_weight(g: *fo_types.Gen, first: i32, last: i32) -> i32 {
+    unsafe {
+        var limited: bool = false
+        var total: i32 = 0
+        var i: i32 = first
+        while i < last {
+            if (*g).listed[i as usize] {
+                let w: fo_types.Weight = fo_types.weight_of(i)
+                if w.max > 0 && (*g).placed[i as usize] < w.max { limited = true }
+                total = total + w.weight
+            }
+            i = i + 1
+        }
+        if !limited { return 0 - 1 }
+        return total
+    }
+}
+
+fn count_placed(g: *mut fo_types.Gen, type: i32) {
+    unsafe {
+        let i: usize = type as usize
+        let max: i32 = fo_types.weight_of(type).max
+        (*g).placed[i] = (*g).placed[i] + 1
+        (*g).previous = type
+        if max > 0 && (*g).placed[i] >= max { (*g).listed[i] = false }
+    }
+}
+
+// One weighted pick. A type whose box is taken passes the draw on to the next one in the list.
+fn pick(g: *mut fo_types.Gen, at: *Doorway, rng: *mut mg_random.Rng, first: i32, last: i32, total: i32) -> bool {
+    unsafe {
+        var draw: i32 = mg_random.rng_next_int_bound(rng, total)
+        var i: i32 = first
+        while i < last {
+            if (*g).listed[i as usize] {
+                let w: fo_types.Weight = fo_types.weight_of(i)
+                draw = draw - w.weight
+                if draw < 0 {
+                    if (*g).previous == i && !w.in_row { return false }
+                    if create_piece(g, i, at, rng) {
+                        count_placed(g, i)
+                        return true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// A weighted piece of the bridge or castle list, else the broken end of a bridge.
+fn place_next(g: *mut fo_types.Gen, at: *Doorway, castle: bool, rng: *mut mg_random.Rng) -> bool {
+    var first: i32 = 0
+    var last: i32 = fo_types.BRIDGE_TYPES
+    if castle {
+        first = fo_types.BRIDGE_TYPES
+        last = fo_types.WEIGHTED
+    }
+    let total: i32 = total_weight(g, first, last)
+    if total > 0 && (*at).depth <= MAX_DEPTH {
+        var tries: i32 = 0
+        while tries < PICKS {
+            if pick(g, at, rng, first, last, total) { return true }
+            tries = tries + 1
+        }
+    }
+    return create_piece(g, fo_types.FILLER, at, rng)
+}
+
+// Adds a piece behind the doorway and queues it for its own children.
+fn grow_at(g: *mut fo_types.Gen, at: Doorway, castle: bool, rng: *mut mg_random.Rng) {
+    unsafe {
+        var door: Doorway = at
+        let dx: i32 = door.x - (*g).start_x
+        let dz: i32 = door.z - (*g).start_z
+        if dx > REACH || dx < 0 - REACH || dz > REACH || dz < 0 - REACH {
+            // Vanilla builds the filler out of reach but never adds it; only its seed draw remains.
+            if create_piece(g, fo_types.FILLER, &door, rng) { (*(*g).pieces).n = (*(*g).pieces).n - 1 }
+            return
+        }
+        door.depth = door.depth + 1
+        if !place_next(g, &door, castle, rng) { return }
+        sc_growth.pending_push(&(*g).queue, (*(*g).pieces).n - 1)
+    }
+}

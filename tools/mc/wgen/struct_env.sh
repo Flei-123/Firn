@@ -1,6 +1,7 @@
 # Shared setup of the structure gates (source it from the repository root): compiler, work dir, data, oracle.
 ROOT=$(pwd)
 . "$ROOT/tools/testkit/firnc.sh"
+. "$ROOT/tools/mc/wgen/oracle_java.sh"
 export FIRNLIB="$ROOT/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 JDK25=${JDK25:-/root/tools/jdk25}
@@ -44,7 +45,7 @@ struct_block_oracle() {
 # work dir, where vanilla may write its logs.
 oracle_blocks() {(
     cd "$W"
-    "$JDK25/bin/java" -XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic \
+    oracle_java -XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic \
         -Dwg.ftdir="$W/data/placed_feature" -Dwg.tags="$W/data/tags/blocks" -Dwg.features=dir \
         -cp "$CP" net.minecraft.world.level.levelgen.WgStructureBlockOracle "$1" "$2" "${WG_DIM:-overworld}" 2>"$W/jerr" | grep -v WARN
     exit ${PIPESTATUS[0]}
