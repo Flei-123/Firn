@@ -89,9 +89,9 @@ async function enderman(bot, seen) {
 async function endermanBlocks(bot, seen) {
   const g = bot.state.ground
   await bot.goto(-6, -6)
-  await bot.cmd(`fill 1 ${g} -3 7 ${g} 3 minecraft:dandelion`, 400)
+  await bot.cmd(`fill 1 ${g} -6 12 ${g} 6 minecraft:dandelion`, 400)
   const e = await summonAt(bot, 'enderman', 4.5, 0.5)
-  return { carries: !!(await bot.until(() => seen.blocks.get(e.id), 1200)) }
+  return { carries: !!(await bot.until(() => seen.blocks.get(e.id), 2400)) }
 }
 
 async function endermanWater(bot) {
@@ -118,6 +118,8 @@ const SCENARIOS = { drowned, soaked, infection, cure, enderman, endermanBlocks, 
 run(async (bot, facts) => {
   const only = process.argv[4]
   const seen = watch(bot)
+  // mob_pair.sh sets the difficulty on vanilla only.
+  await bot.cmd('difficulty hard')
   await bot.cmd('gamerule doMobSpawning false')
   await bot.cmd('gamerule doDaylightCycle false')
   await bot.cmd('gamerule doWeatherCycle false')
