@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/piglin/barter.fi -- gold for goods (vanilla 1.20.1 PiglinAi): the piglin holds the ingot in its off hand, admires
+// it for six seconds and throws back one roll of the bartering table. `state` counts the ticks left.
+
+import std.math
+import std.text
+import mc.server.enchant.attach
+import mc.server.enchant.registry
+import mc.server.ent.ent_item
+import mc.server.ent.ent_table
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.mob.piglin.barter_table
+import mc.server.mob.piglin.gold
+import mc.server.recipes.brewing
+import mc.server.inv.sv_inv
+import mc.server.sv_state
+import mc.server.use.use_hand
+
+export { admiring, offer, admire_tick, take_dropped, interrupt }
+
+const ADMIRE_TICKS: i32 = 120
+const SOUL_SPEED_LEVELS: i32 = 3
+const TOSS_SPEED: f64 = 0.3
+const TOSS_LIFT: f64 = 0.2
+const PICK_REACH: f64 = 1.0
+const NEWLINE: u8 = 10 as u8
+
+fn admiring(e: *mut ent_table.Entity) -> bool { unsafe { return (*mob_rec.mob_of(e)).state > 0 } }
+
+fn adult(e: *mut ent_table.Entity) -> bool { unsafe { return (*mob_rec.mob_of(e)).grow_age >= 0 } }
+
+fn hold(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    gear.wear_named(srv, e, gear.SLOT_OFFHAND, "gold_ingot")
+    unsafe {
+        (*mob_rec.mob_of(e)).state = ADMIRE_TICKS
+        (*mob_rec.mob_of(e)).target_eid = 0
+    }
+}
+
+// A right click with gold; true when the piglin took it.
+fn offer(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, slot: i32) -> bool {
+    if admiring(e) || !adult(e) || !gold.is_currency(mob_items.item_name(srv, sv_inv.slot_item(s, slot))) { return false }
+    hold(srv, e)
+    use_hand.hand_consume(srv, s, slot, 1)
+    return true
+}
+
+fn within(e: *mut ent_table.Entity, item: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let dx: f64 = (*item).x - (*e).x
+        let dy: f64 = (*item).y - (*e).y
+        let dz: f64 = (*item).z - (*e).z
+        return dx * dx + dz * dz <= PICK_REACH * PICK_REACH && dy > 0.0 - PICK_REACH && dy < (*e).height
+    }
+}
+
+// Takes one ingot from a pile lying at its feet.
+fn take_dropped(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    if admiring(e) || !adult(e) { return }
+    unsafe {
+        var i: usize = ent_table.table_next(&(*srv).ents, 0)
+        while i < ent_table.TABLE_CAP {
+            let item: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if (*item).used && !(*item).dead && (*item).kind == ent_table.KIND_ITEM && (*item).pickup_delay <= 0 && within(e, item)
+            && gold.is_currency(mob_items.item_name(srv, (*item).stack.item)) {
+                hold(srv, e)
+                (*item).stack.count = (*item).stack.count - 1
+                (*item).meta_dirty = true
+                if (*item).stack.count <= 0 { (*item).dead = true }
+                return
+            }
+            i = ent_table.table_next(&(*srv).ents, i + 1)
+        }
+    }
+}
+
+// The n-th row of the table, "weight min max item extra".
+fn row(n: i32) -> str {
+    let all: str = barter_table.BARTER
+    var line: i32 = 0
+    var from: usize = 0
+    var i: usize = 0
+    while i <= all.n {
+        if i == all.n || all[i] == NEWLINE {
+            if line == n { return all[from..i] }
+            line = line + 1
+            from = i + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn number(line: str, column: usize) -> i32 { return text.int32(text.field(line, " ", column)) }
+
+fn pick_row(srv: *mut sv_state.Server) -> str {
+    var total: i32 = 0
+    var n: i32 = 0
+    while row(n).n > 0 {
+        total = total + number(row(n), 0)
+        n = n + 1
+    }
+    var left: i32 = sense.roll(srv, total)
+    for i in 0..n {
+        left = left - number(row(i), 0)
+        if left < 0 { return row(i) }
+    }
+    return row(0)
+}
+
+fn dressed(srv: *mut sv_state.Server, it: stack.Stack, extra: str) -> stack.Stack {
+    if extra == "ench:soul_speed" {
+        return attach.enchanted(srv, it, registry.find("soul_speed"), 1 + sense.roll(srv, SOUL_SPEED_LEVELS))
+    }
+    if extra == "potion:fire_resistance" { return brewing.with_potion(srv, it, "fire_resistance") }
+    if extra == "potion:water" { return brewing.with_potion(srv, it, "water") }
+    return it
+}
+
+fn goods(srv: *mut sv_state.Server) -> stack.Stack {
+    let line: str = pick_row(srv)
+    let low: i32 = number(line, 1)
+    let high: i32 = number(line, 2)
+    let count: i32 = low + sense.roll(srv, high - low + 1)
+    return dressed(srv, stack.of(equip.item_named(srv, text.field(line, " ", 3)), count), text.field(line, " ", 4))
+}
+
+fn toss(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let item: *mut ent_table.Entity = ent_item.item_spawn(srv, (*e).x, (*e).y + (*e).height * 0.85, (*e).z, goods(srv))
+        if item as u64 == 0 as u64 { return }
+        let yaw: f64 = (*e).head_yaw as f64 * math.PI() / 180.0
+        (*item).vx = (0.0 - math.sin(yaw)) * TOSS_SPEED
+        (*item).vy = TOSS_LIFT
+        (*item).vz = math.cos(yaw) * TOSS_SPEED
+        (*item).impulse = true
+    }
+}
+
+fn empty_hand(e: *mut ent_table.Entity) {
+    gear.put(e, gear.SLOT_OFFHAND, stack.of(0, 0))
+    unsafe { (*mob_rec.mob_of(e)).state = 0 }
+}
+
+fn admire_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    if !admiring(e) { return }
+    unsafe {
+        (*mob_rec.mob_of(e)).state = (*mob_rec.mob_of(e)).state - 1
+        (*mob_rec.mob_of(e)).target_eid = 0
+    }
+    if admiring(e) { return }
+    empty_hand(e)
+    toss(srv, e)
+}
+
+// Hurt while admiring: the ingot falls and nothing is paid.
+fn interrupt(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    if !admiring(e) { return }
+    let held: stack.Stack = gear.get(e, gear.SLOT_OFFHAND)
+    empty_hand(e)
+    unsafe { ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, held) }
+}
