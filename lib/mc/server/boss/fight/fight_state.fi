@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/fight/fight_state.fi -- the dragon fight of the End (vanilla EndDragonFight): what it remembers, and its
+// file. Vanilla keeps this in level.dat; we keep dragonfight.dat beside the End's chunks.
+
+import std.rt
+import std.fs
+import mc.mc_registry
+import mc.gen.mg_random
+import mc.server.boss.boss_bar
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export {
+    Fight, fight_of, fight_save, podium_top, podium_top_at, crystals_alive, block_state, GATEWAYS,
+    RS_NONE, RS_START, RS_PREPARE, RS_PILLARS, RS_DRAGON,
+}
+
+const GATEWAYS: usize = 20
+const RS_NONE: i32 = 0
+const RS_START: i32 = 1
+const RS_PREPARE: i32 = 2
+const RS_PILLARS: i32 = 3
+const RS_DRAGON: i32 = 4
+const MAGIC: u64 = 7234017283807667300
+const WORDS: usize = 32
+const UNSET_Y: i32 = 0 - 10000
+
+struct Fight {
+    scanned: bool,
+    dragon_killed: bool,
+    previously_killed: bool,
+    // The death animation runs: the dragon is not saved then, so a restart finishes the kill.
+    dying: bool,
+    // A dragon exists (saved with it), so a restart waits for its record instead of making a second one.
+    alive: bool,
+    // Height of the exit podium's floor, UNSET_Y until placed.
+    portal_y: i32,
+    // Gateways still to open, taken from the end.
+    gateways: [i32; 20],
+    gateways_left: usize,
+    respawn_stage: i32,
+    respawn_time: i32,
+    respawn_crystals: [i32; 4],
+    // Crystals on the pillars at the last count.
+    crystals: i32,
+    crystal_age: i32,
+    unseen: i32,
+    dragon_eid: i32,
+    // Someone was in the arena at the last scan.
+    arena: bool,
+    bar: boss_bar.BossBar,
+}
+
+fn path_of(srv: *mut sv_state.Server) -> rt.Buf {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&b, (*srv).world_dir.ptr, (*srv).world_dir.len)
+        let name: str = "/dragonfight.dat"
+        rt.buf_push_bytes(&b, name.p as u64, name.n)
+        return b
+    }
+}
+
+// A fresh order of the twenty gateway places, the same vanilla draws from the world seed (Util.shuffle).
+fn shuffle(f: *mut Fight, seed: i64) {
+    unsafe {
+        var rng: mg_random.Rng = mg_random.rng_legacy(seed)
+        var i: i32 = 0
+        while i < GATEWAYS as i32 {
+            (*f).gateways[i as usize] = i
+            i = i + 1
+        }
+        while i > 1 {
+            let j: usize = mg_random.rng_next_int_bound(&rng, i) as usize
+            let held: i32 = (*f).gateways[(i - 1) as usize]
+            (*f).gateways[(i - 1) as usize] = (*f).gateways[j]
+            (*f).gateways[j] = held
+            i = i - 1
+        }
+        (*f).gateways_left = GATEWAYS
+    }
+}
+
+fn load(srv: *mut sv_state.Server, f: *mut Fight) {
+    var path: rt.Buf = path_of(srv)
+    var data: rt.Buf = rt.buf_new()
+    fs.read_file(str { p: path.ptr as *mut u8, n: path.len }, &data) catch 0
+    rt.buf_free(&path)
+    unsafe {
+        if data.len == WORDS * 8 && rt.ld64(data.ptr, 0) == MAGIC {
+            let p: u64 = data.ptr
+            (*f).scanned = rt.ld64(p, 1) != 0 as u64
+            (*f).dragon_killed = rt.ld64(p, 2) != 0 as u64
+            (*f).previously_killed = rt.ld64(p, 3) != 0 as u64
+            (*f).dying = rt.ld64(p, 4) != 0 as u64
+            (*f).portal_y = (rt.ld64(p, 5) as i64) as i32
+            (*f).gateways_left = rt.ld64(p, 6) as usize
+            (*f).respawn_stage = (rt.ld64(p, 7) as i64) as i32
+            (*f).alive = rt.ld64(p, 28) != 0 as u64
+            var i: usize = 0
+            while i < GATEWAYS {
+                (*f).gateways[i] = (rt.ld64(p, 8 + i) as i64) as i32
+                i = i + 1
+            }
+        }
+    }
+    rt.buf_free(&data)
+}
+
+fn fight_save(srv: *mut sv_state.Server) {
+    unsafe {
+        let f: *mut Fight = (*srv).fight as *mut Fight
+        if f as u64 == 0 as u64 || (*srv).world_dir.len == 0 { return }
+        var words: [u64; 32] = [0 as u64; 32]
+        words[0] = MAGIC
+        if (*f).scanned { words[1] = 1 }
+        if (*f).dragon_killed { words[2] = 1 }
+        if (*f).previously_killed { words[3] = 1 }
+        if (*f).dying { words[4] = 1 }
+        words[5] = ((*f).portal_y as i64) as u64
+        words[6] = (*f).gateways_left as u64
+        words[7] = ((*f).respawn_stage as i64) as u64
+        var i: usize = 0
+        while i < GATEWAYS {
+            words[8 + i] = ((*f).gateways[i] as i64) as u64
+            i = i + 1
+        }
+        if (*f).alive { words[28] = 1 }
+        var path: rt.Buf = path_of(srv)
+        fs.write_file(str { p: path.ptr as *mut u8, n: path.len }, (&words[0]) as u64, WORDS * 8) catch 0
+        rt.buf_free(&path)
+    }
+}
+
+// The fight of this End, created and read from disk on first use.
+fn fight_of(srv: *mut sv_state.Server) -> *mut Fight {
+    unsafe {
+        if (*srv).fight != 0 as u64 { return (*srv).fight as *mut Fight }
+        let p: u64 = rt.heap_alloc(size_of[Fight]())
+        rt.mem_set(p, 0 as u8, size_of[Fight]())
+        let f: *mut Fight = p as *mut Fight
+        (*f).portal_y = UNSET_Y
+        (*f).bar = boss_bar.bar_new((*srv).cfg.seed as u64, 1 as u64, "{\"translate\":\"entity.minecraft.ender_dragon\"}", boss_bar.COLOR_PINK,
+            boss_bar.FLAG_MUSIC | boss_bar.FLAG_FOG)
+        shuffle(f, (*srv).cfg.seed)
+        load(srv, f)
+        (*srv).fight = p
+        return f
+    }
+}
+
+// The first free block above a column.
+fn podium_top_at(srv: *mut sv_state.Server, x: i32, z: i32) -> i32 { return sv_blocks.top_block_y(srv, x, z) + 1 }
+
+// Above the podium's middle pillar.
+fn podium_top(srv: *mut sv_state.Server) -> i32 { return podium_top_at(srv, 0, 0) }
+
+fn crystals_alive(srv: *mut sv_state.Server) -> i32 { unsafe { return (*fight_of(srv)).crystals } }
+
+// Default state of a block by name.
+fn block_state(srv: *mut sv_state.Server, name: str) -> i32 {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        let b: i32 = mc_registry.reg_block_by_name(&reg, name.p as u64, name.n)
+        if b < 0 { return 0 }
+        return mc_registry.reg_block_default_state(&reg, b)
+    }
+}

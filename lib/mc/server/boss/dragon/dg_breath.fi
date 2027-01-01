@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/dragon/dg_breath.fi -- the dragon's fireball (vanilla DragonFireball) and the clouds of its breath.
+
+import std.rt
+import std.math
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+import mc.server.vitals.damage
+import mc.server.vitals.damage_kind
+
+export { breath_kinds_bind, shoot_fireball, breath_cloud, KIND_DRAGON_FIREBALL, KIND_BREATH_CLOUD }
+
+const KIND_DRAGON_FIREBALL: i32 = 32
+const KIND_BREATH_CLOUD: i32 = 33
+const THRUST: f64 = 0.1
+const DRAG: f64 = 0.95
+const META_RADIUS: i32 = 8
+const CLOUD_HEIGHT: f64 = 0.5
+const WAIT_TICKS: i32 = 10
+const EVERY: i32 = 5
+const AGAIN_AFTER: i32 = 20
+// Instant damage I through a cloud reaches a victim with half strength.
+const BREATH_DAMAGE: f32 = 3.0f
+const BALL_RADIUS: f64 = 3.0
+const BALL_RADIUS_END: f64 = 7.0
+const BALL_LIFE: i32 = 600
+const VICTIMS: usize = 32
+
+struct Cloud {
+    radius: f64,
+    growth: f64,
+    life: i32,
+    again: [i32; 32],
+}
+
+fn cloud_of(e: *mut ent_table.Entity) -> *mut Cloud { unsafe { return (*e).data as *mut Cloud } }
+
+fn cloud_released(e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).data == 0 as u64 { return }
+        rt.heap_free((*e).data, size_of[Cloud]())
+        (*e).data = 0
+    }
+}
+
+fn cloud_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    unsafe { ent_meta.meta_float(m, META_RADIUS, (*cloud_of(e)).radius as f32) }
+}
+
+fn soak(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let c: *mut Cloud = cloud_of(e)
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) && i < VICTIMS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            let slot: usize = i
+            i = i + 1
+            if !sv_state.session_in(srv, s) || (*e).age < (*c).again[slot] { continue }
+            let dx: f64 = (*s).x - (*e).x
+            let dz: f64 = (*s).z - (*e).z
+            if math.sqrt(dx * dx + dz * dz) > (*c).radius || (*s).y > (*e).y + CLOUD_HEIGHT || (*s).y + 1.8 < (*e).y { continue }
+            if damage.hurt_player(srv, s, damage_kind.DRAGON_BREATH, BREATH_DAMAGE, 0 as *mut ent_table.Entity) {
+                (*c).again[slot] = (*e).age + AGAIN_AFTER
+            }
+        }
+    }
+}
+
+fn cloud_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        let c: *mut Cloud = cloud_of(e)
+        (*e).age = (*e).age + 1
+        if (*e).age >= WAIT_TICKS + (*c).life {
+            (*e).dead = true
+            return
+        }
+        if (*e).age < WAIT_TICKS { return }
+        if (*c).growth != 0.0 {
+            (*c).radius = (*c).radius + (*c).growth
+            (*e).meta_dirty = true
+        }
+        if (*e).age % EVERY == 0 { soak(srv, e) }
+    }
+}
+
+// Returns the cloud's entity id, 0 when none could be made.
+fn breath_cloud(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, radius: f64, growth: f64, life: i32) -> i32 {
+    let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, KIND_BREATH_CLOUD, x, y, z, 0.0f)
+    if e as u64 == 0 as u64 { return 0 }
+    let p: u64 = rt.heap_alloc(size_of[Cloud]())
+    rt.mem_set(p, 0 as u8, size_of[Cloud]())
+    unsafe {
+        (*(p as *mut Cloud)).radius = radius
+        (*(p as *mut Cloud)).growth = growth
+        (*(p as *mut Cloud)).life = life
+        (*e).data = p
+        (*e).meta_dirty = true
+        return (*e).eid
+    }
+}
+
+fn thrust(e: *mut ent_table.Entity) {
+    unsafe {
+        let speed: f64 = math.sqrt((*e).vx * (*e).vx + (*e).vy * (*e).vy + (*e).vz * (*e).vz)
+        (*e).x = (*e).x + (*e).vx
+        (*e).y = (*e).y + (*e).vy
+        (*e).z = (*e).z + (*e).vz
+        if speed <= 0.0 { return }
+        let grow: f64 = (speed + THRUST) * DRAG / speed
+        (*e).vx = (*e).vx * grow
+        (*e).vy = (*e).vy * grow
+        (*e).vz = (*e).vz * grow
+        proj_launch.face_motion(e)
+    }
+}
+
+fn ball_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe { (*e).age = (*e).age + 1 }
+    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    if hit.kind == proj_flight.HIT_NONE {
+        thrust(e)
+        unsafe { if proj_flight.strayed(srv, e) { (*e).dead = true } }
+        return
+    }
+    unsafe {
+        // it passes through the dragon that spat it
+        if hit.kind == proj_flight.HIT_ENTITY && (*hit.victim).eid == (*proj_rec.shot_of(e)).owner_eid {
+            thrust(e)
+            return
+        }
+        (*e).dead = true
+        breath_cloud(srv, (*e).x + (*e).vx * hit.t, (*e).y + (*e).vy * hit.t, (*e).z + (*e).vz * hit.t, BALL_RADIUS,
+            (BALL_RADIUS_END - BALL_RADIUS) / BALL_LIFE as f64, BALL_LIFE)
+    }
+}
+
+fn shoot_fireball(srv: *mut sv_state.Server, owner: *mut ent_table.Entity, from: [f64; 3], dir: [f64; 3]) {
+    unsafe { proj_launch.launch(srv, KIND_DRAGON_FIREBALL, from, dir, THRUST, 0.0, proj_rec.shot_new((*owner).eid, 0.0)) }
+}
+
+fn breath_kinds_bind(t: *mut ent_table.Table) {
+    var ball: ent_kind.EntKind = ent_kind.kind_default(ent_kind.kind_type_id(t, "dragon_fireball"), 1.0, 1.0)
+    ball.range_chunks = 4
+    ball.interval = 10
+    ball.tick = ball_tick
+    ball.released = proj_rec.shot_released
+    ball.persist = false
+    ball.blocks_building = false
+    ent_kind.kind_register(t, KIND_DRAGON_FIREBALL, ball)
+    var cloud: ent_kind.EntKind = ent_kind.kind_default(ent_kind.kind_type_id(t, "area_effect_cloud"), BALL_RADIUS * 2.0, CLOUD_HEIGHT)
+    cloud.range_chunks = 10
+    cloud.interval = 2147483647
+    cloud.sends_velocity = false
+    cloud.tick = cloud_tick
+    cloud.meta = cloud_meta
+    cloud.released = cloud_released
+    cloud.persist = false
+    cloud.blocks_building = false
+    ent_kind.kind_register(t, KIND_BREATH_CLOUD, cloud)
+}
