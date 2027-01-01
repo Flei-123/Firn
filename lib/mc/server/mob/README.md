@@ -35,7 +35,7 @@ Shared pieces: `convert.fi` (one mob into another; `submerge.fi` drowning), `tam
 | water and air | - | squid, glow squid, cod, salmon, pufferfish, tropical fish, dolphin, guardian, elder guardian, bat, allay, phantom |
 | overworld monsters | zombie, husk, drowned, zombie villager, skeleton, stray, creeper, spider, cave spider, slime, silverfish, enderman, witch | warden, vex |
 | nether and end | magma cube, wither skeleton, zombified piglin, endermite | ghast, blaze, piglin, piglin brute, hoglin, zoglin, strider, shulker, wither, ender dragon |
-| villagers and raids | villager (no professions or trading), iron golem, snow golem | wandering trader, pillager, vindicator, evoker, illusioner, ravager, zombie horse riders |
+| villagers and raids | villager (professions and trading, see villager/), wandering trader, iron golem, snow golem | pillager, vindicator, evoker, illusioner, ravager, zombie horse riders |
 
 Also not simulated: swimming and flying path finding, mob sounds, swing animation, attribute packets, leads, riding,
 villager trading, professions and beds, enchantments on spawned equipment.

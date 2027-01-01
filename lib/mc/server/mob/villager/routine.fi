@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/villager/routine.fi -- the day of a villager: claim a job site and a bed, work and restock, sleep, level up and
+// pass on gossip.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.sv_state
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.nav
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.villager.state
+import mc.server.mob.villager.jobs
+import mc.server.mob.villager.trading
+import mc.server.mob.villager.deal
+import mc.server.mob.villager.gossip
+
+export { tick, work_goal, sleep_goal }
+
+const DAY_TICKS: i64 = 24000
+const WORK_FROM: i64 = 2000
+const WORK_UNTIL: i64 = 9000
+const SLEEP_FROM: i64 = 12000
+const ARRIVED_SQ: f64 = 4.0
+const REPATH: i32 = 40
+// How often the slow checks run; villagers are spread over the period by entity id.
+const JOB_PERIOD: i32 = 40
+const BED_PERIOD: i32 = 100
+const GOSSIP_GAP: i64 = 1200
+const GOSSIP_RANGE_SQ: f64 = 9.0
+const BED_SURFACE: f64 = 0.6875
+
+fn game_time(srv: *mut sv_state.Server) -> i64 { unsafe { return (*sv_state.srv_root(srv)).game_time } }
+
+fn day_time(srv: *mut sv_state.Server) -> i64 { unsafe { return (*sv_state.srv_root(srv)).day_time } }
+
+fn adult(e: *mut ent_table.Entity) -> bool { unsafe { return (*mob_rec.mob_of(e)).grow_age >= 0 } }
+
+fn dist_sq(e: *mut ent_table.Entity, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        let dx: f64 = x as f64 + 0.5 - (*e).x
+        let dy: f64 = y as f64 - (*e).y
+        let dz: f64 = z as f64 + 0.5 - (*e).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+// A job block that is gone takes the claim with it; a villager that never traded also forgets the profession.
+fn check_job(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        if (*v).has_job {
+            let here: i32 = jobs.profession_of_block(srv, (*v).job_x, (*v).job_y, (*v).job_z)
+            if here != state.NONE && ((*v).profession == state.NONE || here == (*v).profession) { return }
+            (*v).has_job = false
+        }
+        if (*v).profession != state.NONE && (*v).xp == 0 && (*v).level == 1 && (*v).customer == 0 {
+            trading.set_profession(srv, v, state.NONE)
+            (*e).meta_dirty = true
+        }
+        if !adult(e) || (*v).profession == state.NITWIT { return }
+        let spot: jobs.Spot = jobs.find_job_site(srv, e, (*v).profession)
+        if !spot.found { return }
+        (*v).has_job = true
+        (*v).job_x = spot.x
+        (*v).job_y = spot.y
+        (*v).job_z = spot.z
+    }
+}
+
+fn check_bed(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        if (*v).has_bed && jobs.is_bed_head(srv, (*v).bed_x, (*v).bed_y, (*v).bed_z) { return }
+        (*v).has_bed = false
+        let spot: jobs.Spot = jobs.find_bed(srv, e)
+        if !spot.found { return }
+        (*v).has_bed = true
+        (*v).bed_x = spot.x
+        (*v).bed_y = spot.y
+        (*v).bed_z = spot.z
+    }
+}
+
+// Two villagers standing together tell each other what they know, at most once a minute each.
+fn share_gossip(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        let now: i64 = game_time(srv)
+        if now < (*v).last_gossip + GOSSIP_GAP && (*v).last_gossip != 0 { return }
+        var i: usize = ent_table.table_next(&(*srv).ents, 0)
+        while i < ent_table.TABLE_CAP {
+            let o: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if o as u64 != e as u64 && mob_rec.is_mob(o) && (*mob_world.species_of(o)).name == "villager"
+                && dist_sq(e, math.floor((*o).x) as i32, math.floor((*o).y) as i32, math.floor((*o).z) as i32) <= GOSSIP_RANGE_SQ {
+                let other: *mut state.Villager = state.villager_of(o)
+                var mine: gossip.GossipBook = (*v).gossips
+                var theirs: gossip.GossipBook = (*other).gossips
+                gossip.hear(inout mine, &(*other).gossips)
+                gossip.hear(inout theirs, &(*v).gossips)
+                (*v).gossips = mine
+                (*other).gossips = theirs
+                (*v).last_gossip = now
+                (*other).last_gossip = now
+                return
+            }
+            i = ent_table.table_next(&(*srv).ents, i + 1)
+        }
+    }
+}
+
+fn fade_gossip(srv: *mut sv_state.Server, v: *mut state.Villager) {
+    unsafe {
+        let now: i64 = game_time(srv)
+        if (*v).last_decay == 0 {
+            (*v).last_decay = now
+        } else if now >= (*v).last_decay + DAY_TICKS {
+            var book: gossip.GossipBook = (*v).gossips
+            gossip.decay(inout book)
+            (*v).gossips = book
+            (*v).last_decay = now
+        }
+    }
+}
+
+fn level_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        if (*v).level_timer <= 0 || (*v).customer != 0 { return }
+        (*v).level_timer = (*v).level_timer - 1
+        if (*v).level_timer > 0 || !trading.level_due(v) { return }
+        trading.level_up(srv, v)
+        (*e).meta_dirty = true
+    }
+}
+
+fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let v: *mut state.Villager = state.villager_of(e)
+    level_step(srv, e, v)
+    var age: i32 = 0
+    unsafe { age = (game_time(srv) % BED_PERIOD as i64) as i32 + (*e).eid }
+    if age % JOB_PERIOD == 0 {
+        check_job(srv, e, v)
+        share_gossip(srv, e, v)
+        fade_gossip(srv, v)
+    }
+    if age % BED_PERIOD == 0 { check_bed(srv, e, v) }
+}
+
+fn walk_to(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, x: i32, y: i32, z: i32) {
+    unsafe {
+        if (*g).timer > 0 {
+            (*g).timer = (*g).timer - 1
+            return
+        }
+        (*g).timer = REPATH
+        nav.nav_to(srv, e, x as f64 + 0.5, y as f64, z as f64 + 0.5, 1, (*g).speed)
+    }
+}
+
+// Unemployed villagers head for a claimed block at any hour of the day, the others during working hours.
+fn can_work(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    let v: *mut state.Villager = state.villager_of(e)
+    let now: i64 = day_time(srv) % DAY_TICKS
+    unsafe {
+        if !(*v).has_job { return false }
+        if (*v).profession == state.NONE { return now < SLEEP_FROM }
+        return now >= WORK_FROM && now < WORK_UNTIL
+    }
+}
+
+fn arrive_at_job(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        if (*v).profession == state.NONE {
+            trading.set_profession(srv, v, jobs.profession_of_block(srv, (*v).job_x, (*v).job_y, (*v).job_z))
+            (*e).meta_dirty = true
+            return
+        }
+        if !trading.should_restock(v, game_time(srv), day_time(srv)) { return }
+        trading.restock(v, game_time(srv))
+        if (*v).customer == 0 { return }
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if s as u64 != 0 as u64 && (*s).eid == (*v).customer { deal.send_list(srv, s, e) }
+            i = i + 1
+        }
+    }
+}
+
+fn work(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        if (*v).customer != 0 { return }
+        if dist_sq(e, (*v).job_x, (*v).job_y, (*v).job_z) <= ARRIVED_SQ {
+            nav.nav_stop(st.ai_of(e))
+            arrive_at_job(srv, e, v)
+            return
+        }
+        walk_to(srv, e, g, (*v).job_x, (*v).job_y, (*v).job_z)
+    }
+}
+
+fn halt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { nav.nav_stop(st.ai_of(e)) }
+
+fn work_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_work)
+    g.tick = work
+    g.stop = halt
+    g.speed = speed
+    return g
+}
+
+fn is_bedtime(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return day_time(srv) % DAY_TICKS >= SLEEP_FROM }
+
+// To the bed and into it; without one, back to where the villager appeared.
+fn rest(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        if (*v).sleeping { return }
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if !(*v).has_bed {
+            if dist_sq(e, (*m).home_x, (*m).home_y, (*m).home_z) > ARRIVED_SQ { walk_to(srv, e, g, (*m).home_x, (*m).home_y, (*m).home_z) }
+            return
+        }
+        if dist_sq(e, (*v).bed_x, (*v).bed_y, (*v).bed_z) > ARRIVED_SQ {
+            walk_to(srv, e, g, (*v).bed_x, (*v).bed_y, (*v).bed_z)
+            return
+        }
+        nav.nav_stop(st.ai_of(e))
+        (*v).sleeping = true
+        (*e).x = (*v).bed_x as f64 + 0.5
+        (*e).y = (*v).bed_y as f64 + BED_SURFACE
+        (*e).z = (*v).bed_z as f64 + 0.5
+        (*e).meta_dirty = true
+    }
+}
+
+fn wake(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    nav.nav_stop(st.ai_of(e))
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        if !(*v).sleeping { return }
+        (*v).sleeping = false
+        (*e).meta_dirty = true
+    }
+}
+
+fn sleep_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, is_bedtime)
+    g.tick = rest
+    g.stop = wake
+    g.speed = speed
+    return g
+}

@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/types/merchant_menu.fi -- the trading window: two payment slots, the result, the player inventory (vanilla
+// MerchantMenu). The window's x holds the merchant's entity id.
+
+import mc.server.ent.ent_table
+import mc.server.sv_state
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.menu.menu
+import mc.server.menu.give_back
+import mc.server.menu.sync
+import mc.server.menu.types.combiner
+import mc.server.mob.villager.deal
+import mc.server.mob.villager.state
+
+export { build, select, MERCHANT_WINDOW }
+
+// Marker in OpenMenu.block, next to entity_box.ENTITY_WINDOW.
+const MERCHANT_WINDOW: i32 = 0 - 3
+const RESULT: i32 = 2
+const FIRST_OWN: i32 = 3
+
+fn current(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu) -> deal.Match {
+    let e: *mut ent_table.Entity = deal.merchant_of(srv, s)
+    if e as u64 == 0 as u64 { return deal.no_match() }
+    unsafe { return deal.find_match(srv, state.villager_of(e), menu.get(m, 0), menu.get(m, 1), (*s).win.choice) }
+}
+
+fn refresh(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu) {
+    let found: deal.Match = current(srv, s, m)
+    var result: stack.Stack = stack.none()
+    if found.index >= 0 {
+        unsafe { result = (*state.villager_of(deal.merchant_of(srv, s))).offers.at[found.index as usize].result }
+    }
+    menu.put(srv, s, m, RESULT, result)
+}
+
+fn changed(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32) {
+    if k < RESULT { refresh(srv, s, m) }
+}
+
+fn pay_slot(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32, n: i32) {
+    if n <= 0 { return }
+    let have: stack.Stack = menu.get(m, k)
+    menu.put(srv, s, m, k, stack.with_count(have, have.count - n))
+}
+
+fn took(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32) {
+    if k != RESULT { return }
+    let found: deal.Match = current(srv, s, m)
+    if found.index < 0 { return }
+    deal.pay(srv, s, deal.merchant_of(srv, s), found.index)
+    pay_slot(srv, s, m, 0, found.take_a)
+    pay_slot(srv, s, m, 1, found.take_b)
+    refresh(srv, s, m)
+}
+
+fn quick_move(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32) -> bool {
+    return combiner.quick_move(srv, s, m, k, RESULT, 0 - 1)
+}
+
+fn closed(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu) {
+    give_back.give_back_slots(srv, s, m, 0, 2)
+    let e: *mut ent_table.Entity = deal.merchant_of(srv, s)
+    unsafe { if e as u64 != 0 as u64 { (*state.villager_of(e)).customer = 0 } }
+}
+
+fn build(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu) {
+    unsafe {
+        menu.add_slot(m, &(*s).win.work[0], menu.RULE_STORE, 0)
+        menu.add_slot(m, &(*s).win.work[1], menu.RULE_STORE, 0)
+        menu.add_slot(m, &(*s).win.work[2], menu.RULE_RESULT, 0)
+        menu.add_player_slots(m, s)
+        (*m).kind = menu.type_of(quick_move, changed, took, closed)
+    }
+}
+
+// Moves as much of `want` from the player's inventory into payment slot k as one stack holds.
+fn gather(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, k: i32, want: stack.Stack) {
+    if stack.is_none(want) { return }
+    let cap: i32 = sv_inv.stack_max(srv, want.item)
+    var count: i32 = 0
+    var n: i32 = 0
+    unsafe { n = (*m).n }
+    for i in FIRST_OWN..n {
+        let have: stack.Stack = menu.get(m, i)
+        if count < cap && !stack.is_none(have) && have.item == want.item {
+            var take: i32 = cap - count
+            if have.count < take { take = have.count }
+            count = count + take
+            menu.put(srv, s, m, i, stack.with_count(have, have.count - take))
+            menu.put(srv, s, m, k, stack.with_count(have, count))
+        }
+    }
+}
+
+// The customer picked a trade in the list: give the payment slots back and fill them for that offer.
+fn select(srv: *mut sv_state.Server, s: *mut sv_state.Session, m: *mut menu.Menu, index: i32) {
+    let e: *mut ent_table.Entity = deal.merchant_of(srv, s)
+    if e as u64 == 0 as u64 { return }
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        if index < 0 || index >= (*v).offers.n { return }
+        (*s).win.choice = index
+    }
+    give_back.give_back_slots(srv, s, m, 0, 2)
+    unsafe {
+        gather(srv, s, m, 0, (*v).offers.at[index as usize].first)
+        gather(srv, s, m, 1, (*v).offers.at[index as usize].second)
+    }
+    refresh(srv, s, m)
+    sync.push_all(srv, s)
+}

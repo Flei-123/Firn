@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/villager/jobs.fi -- job sites and beds: which block belongs to which profession and which are still free.
+
+import std.math
+import std.text
+import mc.mc_registry
+import mc.server.ent.ent_table
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_world
+import mc.server.mob.villager.state
+import mc.server.rs.rs_state
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { Spot, profession_of_block, block_at, find_job_site, find_bed, is_bed_head }
+
+// Block of each profession id (vanilla PoiTypes); "-" for none and nitwit.
+const JOB_BLOCKS: str = "- blast_furnace smoker cartography_table brewing_stand composter barrel fletching_table cauldron lectern stonecutter - loom smithing_table grindstone"
+const JOB_COUNT: usize = 15
+// Vanilla searches 48 blocks; a narrower box keeps the walk over the blocks cheap.
+const REACH: i32 = 16
+const REACH_Y: i32 = 4
+
+fn name_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> str {
+    if !sv_blocks.block_in_height(srv, y) { return "" }
+    let s: i32 = sv_blocks.block_get(srv, x, y, z)
+    if s < 0 { return "" }
+    unsafe {
+        let block: i32 = mc_registry.reg_block_of_state(&(*srv).rs.reg, s)
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_block_name(&(*srv).rs.reg, block, &n)
+        return str { p: p as *mut u8, n: n }
+    }
+}
+
+fn profession_named(name: str) -> i32 {
+    for i in 1..JOB_COUNT {
+        if text.field(JOB_BLOCKS, " ", i) == name && name != "-" { return i as i32 }
+    }
+    return state.NONE
+}
+
+fn profession_of_block(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 { return profession_named(name_at(srv, x, y, z)) }
+
+fn block_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> str { return name_at(srv, x, y, z) }
+
+fn is_bed_head(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    if !mob_items.ends_with(name_at(srv, x, y, z), "_bed") { return false }
+    unsafe { return rs_state.stext_is(&(*srv).rs.reg, sv_blocks.block_get(srv, x, y, z), "part", "head") }
+}
+
+// Another living villager already owns this block.
+fn claimed(srv: *mut sv_state.Server, me: *mut ent_table.Entity, x: i32, y: i32, z: i32, bed: bool) -> bool {
+    unsafe {
+        var i: usize = ent_table.table_next(&(*srv).ents, 0)
+        while i < ent_table.TABLE_CAP {
+            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if e as u64 != me as u64 && mob_rec.is_mob(e) && (*mob_world.species_of(e)).name == "villager" {
+                let v: *mut state.Villager = state.villager_of(e)
+                if bed && (*v).has_bed && (*v).bed_x == x && (*v).bed_y == y && (*v).bed_z == z { return true }
+                if !bed && (*v).has_job && (*v).job_x == x && (*v).job_y == y && (*v).job_z == z { return true }
+            }
+            i = ent_table.table_next(&(*srv).ents, i + 1)
+        }
+        return false
+    }
+}
+
+struct Spot {
+    found: bool,
+    x: i32,
+    y: i32,
+    z: i32,
+    dist: i32,
+}
+
+fn consider(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: i32, y: i32, z: i32, dist: i32, profession: i32, bed: bool, best: inout Spot) {
+    if best.found && dist >= best.dist { return }
+    if bed {
+        if !is_bed_head(srv, x, y, z) { return }
+    } else {
+        let here: i32 = profession_of_block(srv, x, y, z)
+        if here == state.NONE || (profession != state.NONE && here != profession) { return }
+    }
+    if claimed(srv, e, x, y, z, bed) { return }
+    *best = Spot { found: true, x: x, y: y, z: z, dist: dist }
+}
+
+fn search(srv: *mut sv_state.Server, e: *mut ent_table.Entity, profession: i32, bed: bool) -> Spot {
+    var best: Spot = Spot { found: false, x: 0, y: 0, z: 0, dist: 0 }
+    var cx: i32 = 0
+    var cy: i32 = 0
+    var cz: i32 = 0
+    unsafe {
+        cx = math.floor((*e).x) as i32
+        cy = math.floor((*e).y) as i32
+        cz = math.floor((*e).z) as i32
+    }
+    for dy in 0 - REACH_Y..REACH_Y + 1 {
+        for dz in 0 - REACH..REACH + 1 {
+            for dx in 0 - REACH..REACH + 1 {
+                consider(srv, e, cx + dx, cy + dy, cz + dz, dx * dx + dy * dy + dz * dz, profession, bed, inout best)
+            }
+        }
+    }
+    return best
+}
+
+// Nearest free job block; `profession` NONE takes any kind.
+fn find_job_site(srv: *mut sv_state.Server, e: *mut ent_table.Entity, profession: i32) -> Spot { return search(srv, e, profession, false) }
+
+fn find_bed(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> Spot { return search(srv, e, state.NONE, true) }

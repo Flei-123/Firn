@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/villager/deal.fi -- the trade itself: which offer two payment stacks satisfy, what taking the result does, and
+// the offer list sent to the customer (vanilla MerchantContainer, MerchantResultSlot).
+
+import mc.server.ent.ent_table
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.trade.offer
+import mc.server.mob.villager.state
+import mc.server.mob.villager.trading
+import mc.server.mob.villager.gossip
+import mc.server.vitals.xp.orb
+
+export { Match, no_match, find_match, pay, merchant_of, send_list }
+
+const LEVEL_DELAY: i32 = 40
+const ORB_BASE: i32 = 3
+const ORB_SPREAD: i32 = 4
+const ORB_LEVEL_BONUS: i32 = 5
+const TRADE_GOSSIP: i32 = 2
+const ORB_HEIGHT: f64 = 0.5
+
+struct Match {
+    index: i32,
+    // what is taken from the first and the second payment slot
+    take_a: i32,
+    take_b: i32,
+}
+
+fn no_match() -> Match { return Match { index: 0 - 1, take_a: 0, take_b: 0 } }
+
+// The villager behind the session's merchant window, null when it is gone.
+fn merchant_of(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> *mut ent_table.Entity {
+    unsafe {
+        let e: *mut ent_table.Entity = sense.entity_by_eid(srv, (*s).win.x)
+        if e as u64 == 0 as u64 || !mob_rec.is_mob(e) || (*mob_rec.mob_of(e)).ext == 0 as u64 { return 0 as *mut ent_table.Entity }
+        return e
+    }
+}
+
+fn pays(srv: *mut sv_state.Server, o: &offer.Offer, a: stack.Stack, b: stack.Stack) -> bool {
+    let price: i32 = offer.price_of(o, sv_inv.stack_max(srv, o.first.item))
+    if stack.is_none(a) || a.item != o.first.item || a.count < price { return false }
+    if stack.is_none(o.second) { return stack.is_none(b) }
+    return !stack.is_none(b) && b.item == o.second.item && b.count >= o.second.count
+}
+
+fn amounts(srv: *mut sv_state.Server, o: &offer.Offer, index: i32, swapped: bool) -> Match {
+    let price: i32 = offer.price_of(o, sv_inv.stack_max(srv, o.first.item))
+    if swapped { return Match { index: index, take_a: o.second.count, take_b: price } }
+    return Match { index: index, take_a: price, take_b: o.second.count }
+}
+
+fn try_offer(srv: *mut sv_state.Server, o: &offer.Offer, index: i32, a: stack.Stack, b: stack.Stack) -> Match {
+    if offer.sold_out(o) { return no_match() }
+    if pays(srv, o, a, b) { return amounts(srv, o, index, false) }
+    if pays(srv, o, b, a) { return amounts(srv, o, index, true) }
+    return no_match()
+}
+
+// The offer the customer selected wins when the payment fits it, else the first that fits.
+fn find_match(srv: *mut sv_state.Server, v: *mut state.Villager, a: stack.Stack, b: stack.Stack, hint: i32) -> Match {
+    unsafe {
+        if hint > 0 && hint < (*v).offers.n {
+            let chosen: Match = try_offer(srv, &(*v).offers.at[hint as usize], hint, a, b)
+            if chosen.index >= 0 { return chosen }
+        }
+        for i in 0..(*v).offers.n as usize {
+            let found: Match = try_offer(srv, &(*v).offers.at[i], i as i32, a, b)
+            if found.index >= 0 { return found }
+        }
+        return no_match()
+    }
+}
+
+// Books one sale: use counter, villager experience, the customer's orb and standing.
+fn pay(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, index: i32) {
+    unsafe {
+        let v: *mut state.Villager = state.villager_of(e)
+        (*v).offers.at[index as usize].uses += 1
+        (*v).xp = (*v).xp + (*v).offers.at[index as usize].xp
+        var bonus: i32 = ORB_BASE + sense.roll(srv, ORB_SPREAD)
+        if trading.level_due(v) && (*v).level_timer == 0 {
+            (*v).level_timer = LEVEL_DELAY
+            bonus = bonus + ORB_LEVEL_BONUS
+        }
+        var book: gossip.GossipBook = (*v).gossips
+        gossip.add(inout book, (*s).uuid_hi, (*s).uuid_lo, gossip.TRADING, TRADE_GOSSIP)
+        (*v).gossips = book
+        orb.award(srv, (*e).x, (*e).y + ORB_HEIGHT, (*e).z, bonus)
+    }
+}
+
+fn send_list(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
+    unsafe {
+        let v: *mut state.Villager = state.villager_of(e)
+        let send: fn(u64, u64, i32, u64, i32, i32) = (*sv_ver.adapter_of(srv)).menus.trades
+        send(srv as u64, s as u64, (*s).win.id, v as u64, (*v).level, (*v).xp)
+    }
+}

@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/villager/state.fi -- what one villager keeps besides the shared mob record, and its words in the saved record.
+
+import std.rt
+import mc.server.ent.ent_codec as codec
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.trade.roll
+import mc.server.mob.villager.gossip
+
+export { Villager, villager_new, villager_of, villager_free, words_write, words_read, NONE, NITWIT, OFFER_AT }
+
+// Profession ids of the 1.20.1 registry that behave specially.
+const NONE: i32 = 0
+const NITWIT: i32 = 11
+
+struct Villager {
+    // biome type (desert 0 .. taiga 6), profession id, level 1..5
+    kind: i32,
+    profession: i32,
+    level: i32,
+    xp: i32,
+    // the offers are drawn from it
+    seed: u64,
+    offers: roll.OfferList,
+    has_job: bool,
+    job_x: i32,
+    job_y: i32,
+    job_z: i32,
+    has_bed: bool,
+    bed_x: i32,
+    bed_y: i32,
+    bed_z: i32,
+    sleeping: bool,
+    restocks_today: i32,
+    last_restock: i64,
+    last_check_day: i64,
+    // ticks until a due level-up happens
+    level_timer: i32,
+    // entity id of the player trading right now, 0 for nobody
+    customer: i32,
+    last_gossip: i64,
+    last_decay: i64,
+    gossips: gossip.GossipBook,
+}
+
+fn villager_new() -> *mut Villager {
+    let p: u64 = rt.heap_alloc(size_of[Villager]())
+    rt.mem_set(p, 0 as u8, size_of[Villager]())
+    unsafe {
+        let v: *mut Villager = p as *mut Villager
+        (*v).level = 1
+        (*v).offers = roll.offer_list_new()
+        (*v).gossips = gossip.book_new()
+        return v
+    }
+}
+
+fn villager_of(e: *mut ent_table.Entity) -> *mut Villager {
+    unsafe { return (*mob_rec.mob_of(e)).ext as *mut Villager }
+}
+
+fn villager_free(e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).ext != 0 as u64 { rt.heap_free((*m).ext, size_of[Villager]()) }
+        (*m).ext = 0 as u64
+    }
+}
+
+// Word layout: 0 profession|level, 1 xp|kind, 2 seed, 3-6 job and bed, 7 last restock, 8 day of the last check,
+// 9-18 uses|demand per offer, 19 gossip entries, 20-34 three words per entry.
+const OFFER_AT: usize = 9
+const GOSSIP_AT: usize = 19
+
+fn flags_of(v: *mut Villager) -> i32 {
+    unsafe {
+        var f: i32 = (*v).restocks_today * 4
+        if (*v).has_job { f = f | 1 }
+        if (*v).has_bed { f = f | 2 }
+        return f
+    }
+}
+
+fn words_write(v: *mut Villager, out: u64, at: usize) {
+    unsafe {
+        rt.st64(out, at, codec.pack((*v).profession, (*v).level))
+        rt.st64(out, at + 1, codec.pack((*v).xp, (*v).kind))
+        rt.st64(out, at + 2, (*v).seed)
+        rt.st64(out, at + 3, codec.pack((*v).job_x, (*v).job_z))
+        rt.st64(out, at + 4, codec.pack((*v).job_y, flags_of(v)))
+        rt.st64(out, at + 5, codec.pack((*v).bed_x, (*v).bed_z))
+        rt.st64(out, at + 6, codec.pack((*v).bed_y, 0))
+        rt.st64(out, at + 7, (*v).last_restock as u64)
+        rt.st64(out, at + 8, (*v).last_check_day as u64)
+        for i in 0..roll.OFFER_CAP {
+            rt.st64(out, at + OFFER_AT + i, codec.pack((*v).offers.at[i].uses, (*v).offers.at[i].demand))
+        }
+        write_gossips(v, out, at + GOSSIP_AT)
+    }
+}
+
+fn write_gossips(v: *mut Villager, out: u64, at: usize) {
+    unsafe {
+        rt.st64(out, at, (*v).gossips.n as u64)
+        for i in 0..gossip.BOOK_CAP {
+            let g: gossip.Gossip = (*v).gossips.at[i]
+            var packed: u64 = 0 as u64
+            for k in 0..gossip.KINDS { packed = packed | ((g.value[k] as u64) << (k as u64 * 8)) }
+            rt.st64(out, at + 1 + i * 3, g.hi)
+            rt.st64(out, at + 2 + i * 3, g.lo)
+            rt.st64(out, at + 3 + i * 3, packed)
+        }
+    }
+}
+
+// The offers themselves are drawn again by the caller before the counters go on top (trading.restore_offers).
+fn words_read(v: *mut Villager, p: u64, at: usize) {
+    unsafe {
+        (*v).profession = codec.unpack_high(rt.ld64(p, at))
+        (*v).level = codec.unpack_low(rt.ld64(p, at))
+        if (*v).level < 1 { (*v).level = 1 }
+        (*v).xp = codec.unpack_high(rt.ld64(p, at + 1))
+        (*v).kind = codec.unpack_low(rt.ld64(p, at + 1))
+        (*v).seed = rt.ld64(p, at + 2)
+        (*v).job_x = codec.unpack_high(rt.ld64(p, at + 3))
+        (*v).job_z = codec.unpack_low(rt.ld64(p, at + 3))
+        (*v).job_y = codec.unpack_high(rt.ld64(p, at + 4))
+        let f: i32 = codec.unpack_low(rt.ld64(p, at + 4))
+        (*v).has_job = (f & 1) != 0
+        (*v).has_bed = (f & 2) != 0
+        (*v).restocks_today = f / 4
+        (*v).bed_x = codec.unpack_high(rt.ld64(p, at + 5))
+        (*v).bed_z = codec.unpack_low(rt.ld64(p, at + 5))
+        (*v).bed_y = codec.unpack_high(rt.ld64(p, at + 6))
+        (*v).last_restock = rt.ld64(p, at + 7) as i64
+        (*v).last_check_day = rt.ld64(p, at + 8) as i64
+        read_gossips(v, p, at + GOSSIP_AT)
+    }
+}
+
+fn read_gossips(v: *mut Villager, p: u64, at: usize) {
+    unsafe {
+        (*v).gossips.n = rt.ld64(p, at) as i32
+        for i in 0..gossip.BOOK_CAP {
+            var g: gossip.Gossip = gossip.Gossip { hi: rt.ld64(p, at + 1 + i * 3), lo: rt.ld64(p, at + 2 + i * 3), value: [0; 5] }
+            let packed: u64 = rt.ld64(p, at + 3 + i * 3)
+            for k in 0..gossip.KINDS { g.value[k] = ((packed >> (k as u64 * 8)) & 255) as i32 }
+            (*v).gossips.at[i] = g
+        }
+    }
+}

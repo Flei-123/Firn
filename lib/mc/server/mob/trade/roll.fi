@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/trade/roll.fi -- draws the offers of one trade level from trade_data (vanilla updateTrades). The draw is a
+// function of the seed, so a saved villager only keeps the seed, its level and the use counters.
+
+import std.text
+import mc.mc_noise
+import mc.server.sv_state
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.trade.offer
+import mc.server.mob.trade.trade_data
+import mc.server.mob.trade.result_stack
+
+export { roll_level, OfferList, offer_list_new, OFFER_CAP }
+
+// Five levels of two trades each; the wandering trader has five plus one.
+const OFFER_CAP: usize = 10
+const POOL_CAP: usize = 32
+const DEFAULT_USES: i32 = 12
+const STEW_USES: i32 = 12
+const BOOK_USES: i32 = 12
+const BOOK_MULT: i32 = 20
+const DYED_MULT: i32 = 20
+const SMALL_MULT: i32 = 5
+
+struct OfferList {
+    n: i32,
+    at: [offer.Offer; 10],
+}
+
+fn offer_list_new() -> OfferList { return OfferList { n: 0, at: [offer.offer_none(); 10] } }
+
+fn word(line: str, k: usize) -> str { return text.field(line, " ", k) }
+
+fn num(line: str, k: usize) -> i32 { return text.int32(word(line, k)) }
+
+fn item_of(srv: *mut sv_state.Server, line: str, k: usize, count: i32) -> stack.Stack {
+    return stack.of(equip.item_named(srv, word(line, k)), count)
+}
+
+fn made(first: stack.Stack, second: stack.Stack, result: stack.Stack, uses: i32, xp: i32, mult: i32) -> offer.Offer {
+    var o: offer.Offer = offer.offer_none()
+    o.first = first
+    o.second = second
+    o.result = result
+    o.max_uses = uses
+    o.xp = xp
+    o.mult = mult
+    return o
+}
+
+fn emeralds(srv: *mut sv_state.Server, n: i32) -> stack.Stack { return stack.of(equip.item_named(srv, "emerald"), n) }
+
+// One listing line: "<level> <code> args"; false when the listing yields nothing (treasure maps need a structure search).
+fn build_offer(srv: *mut sv_state.Server, g: *mut mc_noise.JavaRandom, line: str, kind: i32, slot: inout offer.Offer) -> bool {
+    let code: str = word(line, 1)
+    if code == "S" {
+        *slot = made(item_of(srv, line, 2, num(line, 3)), stack.none(), emeralds(srv, 1), num(line, 4), num(line, 5), num(line, 6))
+    } else if code == "T" {
+        *slot = made(item_of(srv, line, 5 + kind as usize, num(line, 2)), stack.none(), emeralds(srv, 1), num(line, 3), num(line, 4), SMALL_MULT)
+    } else if code == "B" {
+        *slot = made(emeralds(srv, num(line, 3)), stack.none(), item_of(srv, line, 2, num(line, 4)), num(line, 5), num(line, 6), num(line, 7))
+    } else if code == "P" {
+        *slot = made(emeralds(srv, num(line, 4)), item_of(srv, line, 2, num(line, 3)), item_of(srv, line, 5, num(line, 6)), num(line, 7), num(line, 8),
+            num(line, 9))
+    } else {
+        return build_tagged(srv, g, line, inout slot)
+    }
+    return true
+}
+
+fn build_tagged(srv: *mut sv_state.Server, g: *mut mc_noise.JavaRandom, line: str, slot: inout offer.Offer) -> bool {
+    let code: str = word(line, 1)
+    let none: stack.Stack = stack.none()
+    if code == "U" {
+        let s: stack.Stack = result_stack.stew(srv, equip.item_named(srv, "suspicious_stew"), word(line, 2), num(line, 3))
+        *slot = made(emeralds(srv, 1), none, s, STEW_USES, num(line, 4), SMALL_MULT)
+    } else if code == "A" {
+        let arrows: stack.Stack = result_stack.tipped(srv, g, equip.item_named(srv, word(line, 5)), num(line, 6))
+        *slot = made(emeralds(srv, num(line, 4)), item_of(srv, line, 2, num(line, 3)), arrows, num(line, 7), num(line, 8), SMALL_MULT)
+    } else if code == "E" {
+        var level: i32 = 0
+        let gear: stack.Stack = result_stack.enchanted_gear(srv, g, equip.item_named(srv, word(line, 2)), &level)
+        var price: i32 = num(line, 3) + level
+        if price > 64 { price = 64 }
+        *slot = made(emeralds(srv, price), none, gear, num(line, 4), num(line, 5), num(line, 6))
+    } else if code == "K" {
+        let roll: result_stack.BookRoll = result_stack.enchanted_book(srv, g)
+        *slot = made(emeralds(srv, roll.emeralds), stack.of(equip.item_named(srv, "book"), 1), roll.book, BOOK_USES, num(line, 2), BOOK_MULT)
+    } else if code == "D" {
+        let coat: stack.Stack = result_stack.dyed(srv, g, equip.item_named(srv, word(line, 2)))
+        *slot = made(emeralds(srv, num(line, 3)), none, coat, num(line, 4), num(line, 5), DYED_MULT)
+    } else {
+        return false
+    }
+    return true
+}
+
+// Adds `count` different listings of `level` from the table to `out` (vanilla addOffersFromItemListings).
+fn roll_level(srv: *mut sv_state.Server, table: i32, level: i32, kind: i32, seed: u64, count: i32, list: inout OfferList) {
+    let rows: str = trade_data.table_text(table)
+    var pool: [str; 32] = [""; 32]
+    var n: i32 = 0
+    var k: usize = 0
+    while text.field(rows, "\n", k).n > 0 && n < POOL_CAP as i32 {
+        let line: str = text.field(rows, "\n", k)
+        if num(line, 0) == level {
+            pool[n as usize] = line
+            n = n + 1
+        }
+        k = k + 1
+    }
+    var g: mc_noise.JavaRandom = mc_noise.jrandom_new((seed +% (level as u64 *% 2654435761)) as i64)
+    var added: i32 = 0
+    while added < count && n > 0 && list.n < OFFER_CAP as i32 {
+        let pick: i32 = mc_noise.jrandom_next_int_bound(&g, n)
+        var o: offer.Offer = offer.offer_none()
+        if build_offer(srv, &g, pool[pick as usize], kind, inout o) {
+            list.at[list.n as usize] = o
+            list.n = list.n + 1
+            added = added + 1
+        }
+        n = n - 1
+        pool[pick as usize] = pool[n as usize]
+    }
+}

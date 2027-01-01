@@ -1,34 +1,115 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/mob/species/villager.fi -- the villager: strolls by day, goes home at night, runs from zombies and when hurt. No trading and no
-// professions yet.
+// lib/mc/server/mob/species/villager.fi -- the villager: professions and trading (mob/villager), strolls by day, sleeps at night,
+// runs from zombies and when hurt.
 
+import mc.mc_noise
+import mc.server.ent.ent_meta
 import mc.server.ent.ent_table
+import mc.server.sv_state
 import mc.server.mob.ai.ai_state as st
 import mc.server.mob.ai.foes
 import mc.server.mob.ai.goal.flee
-import mc.server.mob.ai.goal.home
 import mc.server.mob.ai.goal.idle
 import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.biome_here
+import mc.server.mob.mob_meta
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_species
-import mc.server.sv_state
+import mc.server.mob.villager.state
+import mc.server.mob.villager.routine
+import mc.server.mob.villager.trading
+import mc.server.mob.villager.merchant
+import mc.server.mob.villager.gossip
 
 export { villager }
 
 const SPEED: f64 = 0.5
 const ZOMBIE_NOTICE: f64 = 8.0
+const POSE_STANDING: i32 = 0
+const POSE_SLEEPING: i32 = 2
+const HURT_GOSSIP: i32 = 25
+const KILL_GOSSIP: i32 = 25
 
-fn init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { unsafe { (*mob_rec.mob_of(e)).persistent = true } }
+// Vanilla VillagerType.byBiome; everything else is plains (2). Order: desert, jungle, savanna, snow, swamp, taiga.
+fn type_of_biome(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> i32 {
+    if biome_here.biome_in(srv, e, "badlands desert eroded_badlands wooded_badlands") { return 0 }
+    if biome_here.biome_in(srv, e, "bamboo_jungle jungle sparse_jungle") { return 1 }
+    if biome_here.biome_in(srv, e, "savanna_plateau savanna windswept_savanna") { return 3 }
+    if biome_here.biome_in(srv, e, "deep_frozen_ocean frozen_ocean frozen_river ice_spikes snowy_beach snowy_taiga snowy_plains grove snowy_slopes frozen_peaks jagged_peaks") {
+        return 4
+    }
+    if biome_here.biome_in(srv, e, "swamp mangrove_swamp") { return 5 }
+    if biome_here.biome_in(srv, e, "old_growth_spruce_taiga old_growth_pine_taiga windswept_gravelly_hills windswept_hills taiga windswept_forest") {
+        return 6
+    }
+    return 2
+}
+
+fn init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let v: *mut state.Villager = state.villager_new()
+    unsafe {
+        (*v).kind = type_of_biome(srv, e)
+        (*v).seed = (sense.unit(srv) * 9007199254740992.0) as u64
+        (*mob_rec.mob_of(e)).ext = v as u64
+        (*mob_rec.mob_of(e)).persistent = true
+    }
+}
 
 fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     let a: *mut st.Ai = st.ai_of(e)
     selector.add_goal(a, 0, idle.float_goal())
     selector.add_goal(a, 1, flee.avoid_goal(foes.villager_threat, ZOMBIE_NOTICE, SPEED * 1.5))
     selector.add_goal(a, 1, flee.panic_goal(SPEED * 1.5))
-    selector.add_goal(a, 2, home.go_home_goal(SPEED))
-    selector.add_goal(a, 3, idle.wander_goal(SPEED))
-    selector.add_goal(a, 4, idle.watch_player_goal())
-    selector.add_goal(a, 5, idle.look_around_goal())
+    selector.add_goal(a, 2, routine.sleep_goal(SPEED))
+    selector.add_goal(a, 3, routine.work_goal(SPEED))
+    selector.add_goal(a, 4, idle.wander_goal(SPEED))
+    selector.add_goal(a, 5, idle.watch_player_goal())
+    selector.add_goal(a, 6, idle.look_around_goal())
+}
+
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        let key: i32 = mob_meta.key_of(e, "DATA_VILLAGER_DATA")
+        if key >= 0 { ent_meta.meta_villager(list, key, (*v).kind, (*v).profession, (*v).level) }
+        let bed: i32 = mob_meta.key_of(e, "SLEEPING_POS_ID")
+        if (*v).sleeping {
+            ent_meta.meta_pose(list, mob_meta.key_of(e, "DATA_POSE"), POSE_SLEEPING)
+            if bed >= 0 { ent_meta.meta_opt_pos(list, bed, (*v).bed_x, (*v).bed_y, (*v).bed_z) }
+        } else {
+            ent_meta.meta_pose(list, mob_meta.key_of(e, "DATA_POSE"), POSE_STANDING)
+            if bed >= 0 { ent_meta.meta_no_pos(list, bed) }
+        }
+    }
+}
+
+fn interact(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, slot: i32) -> bool {
+    return merchant.start_trade(srv, s, e)
+}
+
+fn remember(srv: *mut sv_state.Server, e: *mut ent_table.Entity, attacker: *mut ent_table.Entity, kind: i32, amount: i32) {
+    if attacker as u64 == 0 as u64 { return }
+    let s: *mut sv_state.Session = sense.player_session(srv, attacker)
+    if s as u64 == 0 as u64 { return }
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        var book: gossip.GossipBook = (*v).gossips
+        gossip.add(inout book, (*s).uuid_hi, (*s).uuid_lo, kind, amount)
+        (*v).gossips = book
+    }
+}
+
+fn hurt_by(srv: *mut sv_state.Server, e: *mut ent_table.Entity, damage: i32, attacker: *mut ent_table.Entity) {
+    var kind: i32 = gossip.MINOR_NEGATIVE
+    var amount: i32 = HURT_GOSSIP
+    unsafe {
+        if (*mob_rec.mob_of(e)).health <= 0.0f {
+            kind = gossip.MAJOR_NEGATIVE
+            amount = KILL_GOSSIP
+        }
+    }
+    remember(srv, e, attacker, kind, amount)
 }
 
 fn villager() -> mob_species.Species {
@@ -36,6 +117,13 @@ fn villager() -> mob_species.Species {
     sp.flags = mob_species.SP_ZOMBIE_PREY | mob_species.SP_NPC
     sp.init = init
     sp.goals = goals
+    sp.tick = routine.tick
+    sp.meta = meta
+    sp.interact = interact
+    sp.hurt_by = hurt_by
+    sp.save = trading.save_record
+    sp.load = trading.load_record
+    sp.released = state.villager_free
     sp.xp_base = 0
     sp.xp_spread = 1
     return sp
