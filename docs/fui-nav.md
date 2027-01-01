@@ -92,5 +92,5 @@ the shell on top of the `ACTIONS` manifest of each app (`action.act_manifest`).
 
 * No per-section back stacks yet (one stack for the whole app); a rail with one stack per entry is a small extension.
 * Palette entries keep `str` views: titles of routes and actions must outlive the palette (literals or registry).
-* Icons: lucide has no calendar symbol yet, the preview uses `CLOCK` for Calendar.
+* Icons: the preview uses `clock` for Calendar.
 * The preview draws with the kit parts, not with the final FirnChat views; pictures are in `docs/fui/nav/`.

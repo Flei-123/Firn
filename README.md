@@ -343,7 +343,7 @@ and may be closed; changes to Firn's own files must stay open when you
 distribute them. MPL-2.0 is compatible with the GPL.
 
 Exceptions, each with its own permissive licence: the icon path data in
-`lib/fui/lucide.fi` (ISC; icons from Feather: MIT), and the Unicode data,
+`lib/fui/ds_icons_data*.fi` (Fluent System Icons, MIT), and the Unicode data,
 fonts and test fonts listed in [THIRD_PARTY.md](THIRD_PARTY.md) with their
 licence texts in `LICENSES/`. [LICENSING.md](LICENSING.md) records where
 files came from.

@@ -23,7 +23,7 @@ import sys
 ALLOW = "tools/fui/uistr_allow.txt"
 LANGS = ("en", "de", "ar")
 # generated or pure input-method data, no sentences of the toolkit
-DATA_FILES = ("lib/fui/lucide.fi", "lib/fui/pinyin.fi", "lib/fui/pywords.fi", "lib/fui/ime.fi")
+DATA_FILES = ("lib/fui/pinyin.fi", "lib/fui/pywords.fi", "lib/fui/ime.fi")
 
 LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 CALL = re.compile(r'uistr\.t\("([^"]+)",\s*(?:key|"((?:[^"\\\n]|\\.)*)")\)')

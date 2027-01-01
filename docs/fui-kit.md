@@ -13,7 +13,7 @@ piece is at a point **from the same geometry** that painted it.
 | text field, text area, undo, selection | `editor.fi`, `textarea.fi`, `render.draw_textfield` | the search field wraps them |
 | list view, table, tree, card, badge, dialog frame, file/colour/date dialogs | `controls/`, `listrow.fi` | -- |
 | scrolling | `viewport.fi` | the tile grid and the Markdown view use it |
-| Lucide symbols | `lucide.fi` + `icons.fi` (74) | 19 more (play, package, puzzle, layout-grid, library, triangle-alert, loader-circle, folder-open, gamepad-2, server, hard-drive, circle-x, file-text, rocket, sparkles, layers, list, terminal, box) |
+| Symbols | `ds_icons.fi` + `icons.fi` | Fluent System Icons, one set for all of fUi (see docs/fui-design-system.md) |
 | progress bar | `ctl_progressbar.draw_progress` (no text) | bar with a label that reads on fill and track, indeterminate sweep |
 | tabs | `ctl_tabstrip.draw_tab` (text only) | tab bar with symbol, label, count badge |
 | **toast / snackbar** | -- | `toasts_*` |
