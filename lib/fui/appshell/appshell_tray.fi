@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// The program's one tray icon, served by the window loop of fui.app.
+import desktop.tray
+import fui.app
+import std.gcobj
+
+export { open, item, separator, show, close, CLICK }
+
+// what `on_pick` receives for a click on the icon itself; menu ids start at 1
+const CLICK: u32 = 0
+// Windows has no descriptor to sleep on, so its messages are looked at this often
+const NO_FD_POLL_MS: i64 = 100
+
+// A heap record: a static can hold neither a struct without a literal nor a fn value.
+struct State {
+    tray: tray.Tray,
+    app: *mut app.App,
+    pick: fn(*mut app.App, u32),
+    open: bool,
+    pumped: *mut app.App, // the window that already serves the tray
+}
+
+const STATE_BYTES: usize = 4096
+
+static mut G_STATE: u64 = 0
+
+fn state() -> *mut State {
+    unsafe {
+        if G_STATE == 0 { G_STATE = gcobj.alloc[State](STATE_BYTES) }
+        return G_STATE as *mut State
+    }
+}
+
+fn open(a: *mut app.App, app_id: str, title: str, on_pick: fn(*mut app.App, u32)) {
+    unsafe {
+        close()
+        let s: *mut State = state()
+        (*s).tray = tray.tray_new(app_id, title)
+        (*s).app = a
+        (*s).pick = on_pick
+        (*s).open = true
+        // the pump cannot be removed again, so it is added once per window
+        if (*s).pumped != a { app.set_pump(a, 0 as u64, pump_fd, pump_ms, pump_step) }
+        (*s).pumped = a
+    }
+}
+
+fn item(id: u32, label: str) -> bool {
+    unsafe {
+        let s: *mut State = state()
+        if !(*s).open || id == CLICK { return false }
+        return tray.tray_menu_add(&(*s).tray, id, label, tray.ITEM_ENABLED)
+    }
+}
+
+fn separator() {
+    unsafe {
+        let s: *mut State = state()
+        if (*s).open { tray.tray_menu_separator(&(*s).tray) }
+    }
+}
+
+fn show(icon_name: str) -> bool {
+    unsafe {
+        let s: *mut State = state()
+        if !(*s).open { return false }
+        tray.tray_set_icon_name(&(*s).tray, icon_name)
+        return tray.tray_show(&(*s).tray)
+    }
+}
+
+fn close() {
+    unsafe {
+        let s: *mut State = state()
+        if (*s).open { tray.tray_close(&(*s).tray) }
+        (*s).open = false
+    }
+}
+
+fn pump_fd(ud: u64) -> i32 {
+    unsafe {
+        let s: *mut State = state()
+        if !(*s).open { return 0 - 1 }
+        return tray.tray_fd(&(*s).tray)
+    }
+}
+
+fn pump_ms(ud: u64, wanted: i64) -> i64 {
+    unsafe {
+        let s: *mut State = state()
+        if !(*s).open || tray.tray_fd(&(*s).tray) >= 0 { return wanted }
+        if wanted >= 0 && wanted < NO_FD_POLL_MS { return wanted }
+        return NO_FD_POLL_MS
+    }
+}
+
+// true = a callback ran, so the window may look different now
+fn pump_step(ud: u64) -> bool {
+    unsafe {
+        let s: *mut State = state()
+        var ev: tray.TrayEvent = tray.tray_event_zero()
+        var picked: bool = false
+        // a callback may close the tray, hence the check on every turn
+        while (*s).open && tray.tray_poll(&(*s).tray, 0, &ev) {
+            if ev.kind == tray.EV_MENU || ev.kind == tray.EV_ACTIVATE {
+                var id: u32 = CLICK
+                if ev.kind == tray.EV_MENU { id = ev.id }
+                let f: fn(*mut app.App, u32) = (*s).pick
+                f((*s).app, id)
+                picked = true
+            }
+        }
+        return picked
+    }
+}

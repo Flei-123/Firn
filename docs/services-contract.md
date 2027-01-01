@@ -91,7 +91,7 @@ svc.reply_free(&r)
 ```
 
 ```
-struct Reply { id: u32, op: u32, status: i32, index: u32, name: rt.Buf, data: rt.Buf }
+struct Reply { id: u32, op: u32, status: i32, index: u32, name: rt.Buf, data: rt.Buf, path: rt.Buf }
 fn reply_new() -> Reply
 fn reply_free(r: *mut Reply)
 fn poll(r: *mut Reply) -> bool          // false = queue empty; r's buffers are cleared and refilled
@@ -204,9 +204,10 @@ A page has no file system, so `svcdir.list` works on a VIRTUAL tree the user han
   Browser storage: localStorage key `firn.svc.<app>.<key>`.
 - `accept` of `svcfile.open`: `""` (every file) or a comma list of extensions `".png,.jpg"`. Native turns it into the
   std.dialog filter `"Files|*.png;*.jpg|All files|*"`; the browser hands it to `<input accept>`.
-- A browser gives a file's NAME and CONTENT, never a path; so does the contract on every backend (`r.name` = base name).
+- A browser gives a file's NAME and CONTENT, never a path; so does the contract on every backend (`r.name` = base name). A backend that does know the file additionally sets `r.path` (native file replies);
+  a browser and Android leave it empty. Never hand `path` to web content.
 - File size: native reads up to 256 MiB per file (more = `FAILED` item).
-- Reply queue: 28-octet record head, then name and data, each padded to 4 octets, so every head is 4-aligned
+- Reply queue: 32-octet record head, then name, data and path, each padded to 4 octets, so every head is 4-aligned
   (aarch64 / wasm loads stay aligned for names of any length).
 
 ## Firn-page contract (Certus) compatibility

@@ -19,6 +19,9 @@ on a separate path.
 (`lib/plat/fuiwin.fi`) and the browser host (`lib/@web/fui/webclipboard.fi`)
 connect the system's. Gate: `tools/fui/clipshare.sh`.
 
+`appshell.fi` is the one door to notification, tray icon and start at login (`appshell/`). `docfile.fi` is the
+open/save/unsaved-changes flow of document programs.
+
 ## Controls
 
 One module per control or tight family under `controls/` (see
@@ -46,7 +49,7 @@ File names say what a module does, never which work round wrote it
   `find`, `name_of`. Rare glyphs need `ds_icons_full.install()`. Glyphs
   Fluent lacks (`battery_plug`) are Fluent-style SVGs in
   `tools/fui/icons_local/`, added offline by `ds_icons.py --add-local lib/fui`.
-- `ds_settings.fi` + `ds_settings_input.fi` — settings blocks: section heading,
+- `ds_settings.fi` (door of `ds_settings/`) + `ds_settings_input.fi` — settings blocks: section heading,
   card rows (toggle, combo, slider, button, value), segmented, colour and text
   field rows. Callers: `ds_tpl_settings`, `examples/fui_apps/settings`.
   Gates: `tools/fui/ds_settings_main.fi`, `tools/fui/ds_settings_input_main.fi`.
