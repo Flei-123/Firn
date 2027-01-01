@@ -13,6 +13,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `std/json.fi`, `std/csv.fi`, `std/xml.fi`, `std/nbt.fi`, `std/base64.fi` | parse/emit formats
 - `std/time.fi`, `std/log.fi`, `std/args.fi`, `std/cmdline.fi`, `std/env.fi`, `std/process.fi`, `std/shell.fi` | clocks, logging, CLI, spawn
 - `std/hash.fi`, `std/md5.fi`, `std/tar.fi`, `std/extract.fi`, `std/stats.fi`, `std/mathx.fi`, `std/rng.fi` | hashes, archives, math
+- `std/math.fi` | math, also the ONE place for bits of a u64: leading zeros (64 for 0), bit length, floor/ceil log2, upper half of a 64x64 product (intrinsics `__clz64`, `__mulhi64`; never hand-roll them) | `math.leading_zeros(v)`, `math.bit_length(v)`, `math.ilog2(v)`, `math.ceil_log2(v)`, `math.mul_hi(a, b)`
 - `std/pool.fi`, `std/scope.fi`, `std/rc.fi`, `std/mem.fi` | worker pool, scopes, refcount, memory
 - `mem/slab.fi` | fixed-size object allocator, no GC (`--no-gc`, docs/NOGC.md) | `slab.slab_new(size)`, `slab.slab_alloc(&s)`, `slab.slab_free(&s, p)`, `slab.slab_destroy(&s)`
 - `std/dialog.fi`, `std/clipboard.fi`, `std/toast.fi` | native dialogs, clipboard, notifications (use via `services` in apps)

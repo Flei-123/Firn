@@ -864,6 +864,19 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
             e.line(&format!("clz {}, {}", A, A));
             store_dst(e, fr, d, A);
         }
+        SimdKind::Clz64 => {
+            let d = need(dst)?;
+            load_full(e, fr, A, args[0]);
+            e.line(&format!("clz {}, {}", A, A));
+            store_dst(e, fr, d, A);
+        }
+        SimdKind::MulHi64 => {
+            let d = need(dst)?;
+            load_full(e, fr, A, args[0]);
+            load_full(e, fr, B, args[1]);
+            e.line(&format!("umulh {}, {}, {}", A, A, B));
+            store_dst(e, fr, d, A);
+        }
         SimdKind::MoveMaskF64
         | SimdKind::LoadWide
         | SimdKind::StoreWide

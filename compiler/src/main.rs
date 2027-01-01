@@ -272,6 +272,7 @@ mod sema;
 mod spirv;
 mod simd;
 mod simd_a64;
+mod simd_scalar;
 mod sizeof;
 mod zero_of;
 mod jumpthread;
