@@ -193,6 +193,7 @@ public class WgFeatures {
                         .getOrThrow(dimensionType);
                 case "levelEvent": return null;
                 case "gameEvent": return null;
+                case "playSound": return null;
                 case "setCurrentlyGenerating": return null;
                 case "getLevel":
                     // Template placement skips an entity it cannot create; mobs do not change any block.

@@ -23,8 +23,9 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
   (`code/`), stronghold (`code/stronghold/`), Nether fortress (`code/fortress/`), trail ruins (jigsaw), mineshafts (`code/mineshaft/`), igloo, shipwreck, ocean ruin, ruined portal,
   ocean monument (`code/monument/`), woodland mansion (`tmpl/mansion/`), nether fossil, end city with its ship (`tmpl/`), bastion remnant (jigsaw). The other structure types do not start and end
   the weighted draw.
-- Missing: ancient city (needs the `sculk_patch` feature). With it all structure types of vanilla 1.20.1 would be
-  ported.
+- All structure types of vanilla 1.20.1 are ported. The ancient city places sculk through the `sculk_patch`
+  feature (`../wgft_sculk*.fi`); gate `tools/mc/wgen/ancient_city_gate.sh`. The `sculk_vein` biome feature
+  (`multiface_growth`) is not ported.
 - Vanilla rechecks fence connections once a chunk is complete (`markPosForPostprocessing`); we keep the states as
   placed, which is what the block gates compare.
 - Archaeology loot is recorded, but the server has no brushing yet.

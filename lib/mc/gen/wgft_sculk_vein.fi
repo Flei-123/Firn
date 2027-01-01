@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/wgft_sculk_vein.fi -- sculk veins during generation: faces, what they cling to, and how they spread
+// (vanilla MultifaceSpreader with SculkVeinBlock's rules). Directions are 0..5: down, up, north, south, west, east.
+import mc.gen.wgft_def
+import mc.gen.wgft_region
+import mc.gen.wgft_sculk_def
+
+export { dir_x, dir_y, dir_z, opposite, is_vein, faces_of, is_water, is_water_block, sturdy, put, spread_all, regrow, discharge, SAME_ONLY, ALL_KINDS }
+
+// Where a vein spreads to: onto another face of its own block, along the surface, or around an edge.
+const SAME_POSITION: i32 = 0
+const SAME_PLANE: i32 = 1
+const WRAP_AROUND: i32 = 2
+const SAME_ONLY: i32 = 1
+const ALL_KINDS: i32 = 3
+
+fn dir_x(d: i32) -> i32 {
+    if d == 4 { return 0 - 1 }
+    if d == 5 { return 1 }
+    return 0
+}
+
+fn dir_y(d: i32) -> i32 {
+    if d == 0 { return 0 - 1 }
+    if d == 1 { return 1 }
+    return 0
+}
+
+fn dir_z(d: i32) -> i32 {
+    if d == 2 { return 0 - 1 }
+    if d == 3 { return 1 }
+    return 0
+}
+
+fn opposite(d: i32) -> i32 { return d ^ 1 }
+
+fn is_vein(r: *wgft_region.Region, code: u16) -> bool {
+    unsafe { return (*(*r).ft).sculk.vein_of[code as usize] != wgft_sculk_def.NOT_VEIN }
+}
+
+// Face bits of a vein, none for any other block.
+fn faces_of(r: *wgft_region.Region, code: u16) -> i32 {
+    unsafe { return ((*(*r).ft).sculk.vein_of[code as usize] & 63) as i32 }
+}
+
+// A source of water, on its own or inside a waterlogged block.
+fn is_water(r: *wgft_region.Region, code: u16) -> bool {
+    unsafe { return (*(*r).ft).water_source[code as usize] }
+}
+
+// A water block itself, whichever way its state is written.
+fn is_water_block(r: *wgft_region.Region, code: u16) -> bool {
+    unsafe { return (*(*r).ft).fluid[code as usize] && is_water(r, code) }
+}
+
+// Whether the block at (x, y, z) shows a full face towards d.
+fn sturdy(r: *wgft_region.Region, x: i32, y: i32, z: i32, d: i32) -> bool {
+    unsafe {
+        let ft: *wgft_def.FtDef = (*r).ft
+        let code: usize = wgft_region.block_at(r, x, y, z) as usize
+        if (*ft).full_cube[code] { return true }
+        if d == 0 { return (*ft).sturdy_down[code] }
+        if d == 1 { return (*ft).sturdy_up[code] }
+        return (*ft).sturdy_side[code]
+    }
+}
+
+// Whether a vein on face d of (x, y, z) has something to cling to.
+fn attaches(r: *wgft_region.Region, x: i32, y: i32, z: i32, d: i32) -> bool {
+    return sturdy(r, x + dir_x(d), y + dir_y(d), z + dir_z(d), opposite(d))
+}
+
+fn put(r: *mut wgft_region.Region, x: i32, y: i32, z: i32, code: u16) {
+    if wgft_region.can_write(r, x, z) { wgft_region.set_block(r, x, y, z, code) }
+}
+
+fn vein_state(r: *wgft_region.Region, faces: i32, wet: bool) -> u16 {
+    var state: usize = faces as usize
+    if wet { state = state | (wgft_sculk_def.VEIN_WET as usize) }
+    unsafe { return (*(*r).ft).sculk.vein[state] }
+}
+
+fn fluid_blocks(r: *wgft_region.Region, code: u16) -> bool {
+    unsafe { return (*(*r).ft).fluid[code as usize] && !is_water(r, code) }
+}
+
+// SculkVeinSpreaderConfig.stateCanBeReplaced: may a vein go to face `face` of (x, y, z), coming from (sx, sy, sz)?
+fn can_replace(r: *wgft_region.Region, sx: i32, sy: i32, sz: i32, x: i32, y: i32, z: i32, face: i32) -> bool {
+    unsafe {
+        let ft: *wgft_def.FtDef = (*r).ft
+        let behind: u16 = wgft_region.block_at(r, x + dir_x(face), y + dir_y(face), z + dir_z(face))
+        if behind == (*ft).sculk.block || behind == (*ft).sculk.catalyst { return false }
+        let dx: i32 = x - sx
+        let dy: i32 = y - sy
+        let dz: i32 = z - sz
+        // Around a corner only if the corner itself is not a wall.
+        if dx * dx + dy * dy + dz * dz == 2 && sturdy(r, sx - dir_x(face), sy - dir_y(face), sz - dir_z(face), face) { return false }
+        let code: u16 = wgft_region.block_at(r, x, y, z)
+        if fluid_blocks(r, code) { return false }
+        return (*ft).repl[code as usize] || (*ft).air[code as usize] || is_vein(r, code)
+    }
+}
+
+fn can_spread_into(r: *wgft_region.Region, sx: i32, sy: i32, sz: i32, x: i32, y: i32, z: i32, face: i32) -> bool {
+    if !can_replace(r, sx, sy, sz, x, y, z, face) { return false }
+    let code: u16 = wgft_region.block_at(r, x, y, z)
+    if is_vein(r, code) && ((faces_of(r, code) >> face) & 1) != 0 { return false }
+    return attaches(r, x, y, z, face)
+}
+
+fn place_face(r: *mut wgft_region.Region, x: i32, y: i32, z: i32, face: i32) {
+    let code: u16 = wgft_region.block_at(r, x, y, z)
+    let faces: i32 = faces_of(r, code) | (1 << face)
+    put(r, x, y, z, vein_state(r, faces, is_water(r, code)))
+}
+
+// Tries the first `kinds` spread types from face `face` towards `to`; true if a vein face was placed.
+fn spread_toward(r: *mut wgft_region.Region, x: i32, y: i32, z: i32, face: i32, to: i32, kinds: i32) -> bool {
+    var kind: i32 = 0
+    while kind < kinds {
+        var tx: i32 = x
+        var ty: i32 = y
+        var tz: i32 = z
+        var on: i32 = to
+        if kind != SAME_POSITION {
+            tx = tx + dir_x(to)
+            ty = ty + dir_y(to)
+            tz = tz + dir_z(to)
+            on = face
+        }
+        if kind == WRAP_AROUND {
+            tx = tx + dir_x(face)
+            ty = ty + dir_y(face)
+            tz = tz + dir_z(face)
+            on = opposite(to)
+        }
+        if can_spread_into(r, x, y, z, tx, ty, tz, on) {
+            place_face(r, tx, ty, tz, on)
+            return true
+        }
+        kind = kind + 1
+    }
+    return false
+}
+
+// spreadAll: `source` is the state that spreads (it stays what it was while blocks change); true if anything grew.
+fn spread_all(r: *mut wgft_region.Region, source: u16, x: i32, y: i32, z: i32, kinds: i32) -> bool {
+    let faces: i32 = faces_of(r, source)
+    // Anything but a vein may grow veins on all its faces.
+    let any: bool = !is_vein(r, source)
+    var grew: bool = false
+    var face: i32 = 0
+    while face < 6 {
+        var to: i32 = 0
+        while to < 6 {
+            let open: bool = any || (((faces >> face) & 1) != 0 && ((faces >> to) & 1) == 0)
+            if to / 2 != face / 2 && open && spread_toward(r, x, y, z, face, to, kinds) { grew = true }
+            to = to + 1
+        }
+        face = face + 1
+    }
+    return grew
+}
+
+// SculkVeinBlock.regrow: puts back the faces a charge remembers.
+fn regrow(r: *mut wgft_region.Region, x: i32, y: i32, z: i32, facings: i32) -> bool {
+    var faces: i32 = 0
+    var d: i32 = 0
+    while d < 6 {
+        if ((facings >> d) & 1) != 0 && attaches(r, x, y, z, d) { faces = faces | (1 << d) }
+        d = d + 1
+    }
+    if faces == 0 { return false }
+    put(r, x, y, z, vein_state(r, faces, is_water(r, wgft_region.block_at(r, x, y, z))))
+    return true
+}
+
+// SculkVeinBlock.onDischarged: faces lying on sculk disappear. `seen` is the state the caller read, as in vanilla.
+fn discharge(r: *mut wgft_region.Region, seen: u16, x: i32, y: i32, z: i32) {
+    if !is_vein(r, seen) { return }
+    unsafe {
+        var faces: i32 = faces_of(r, seen)
+        var d: i32 = 0
+        while d < 6 {
+            if ((faces >> d) & 1) != 0 && wgft_region.block_at(r, x + dir_x(d), y + dir_y(d), z + dir_z(d)) == (*(*r).ft).sculk.block { faces = faces & (63 ^ (1 << d)) }
+            d = d + 1
+        }
+        let wet: bool = is_water(r, seen)
+        var next: u16 = vein_state(r, faces, wet)
+        if faces == 0 {
+            next = (*(*r).ft).air_code
+            if wet { next = (*(*r).ft).water_code }
+        }
+        put(r, x, y, z, next)
+    }
+}

@@ -41,7 +41,8 @@ public class WgStructureBlockOracle {
             "buried_treasure", "monument", "mansion", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
             "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold",
-            "mineshaft", "mineshaft_mesa", "end_city", "bastion_remnant", "fortress", "trail_ruins", "nether_fossil", "ruined_portal_nether");
+            "mineshaft", "mineshaft_mesa", "end_city", "bastion_remnant", "fortress", "trail_ruins", "nether_fossil", "ruined_portal_nether",
+            "ancient_city");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}

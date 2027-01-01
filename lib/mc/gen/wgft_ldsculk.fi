@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/wgft_ldsculk.fi -- loads the sculk_patch feature and registers every block state it can place.
+import std.rt
+import std.json
+import std.jsonstr
+import mc.gen.wgsr_def
+import mc.gen.wgtag
+import mc.gen.wgft_def
+import mc.gen.wgft_ldctx
+import mc.gen.wgft_sculk_def
+
+export { load }
+
+// Vanilla's direction order, which the face bits follow, and the order the properties are written in.
+const FACE_NAMES: str = "down up north south west east "
+const NAME_LIMIT: usize = 128
+
+fn append(buf: *mut [u8; 128], n: usize, s: str) -> usize {
+    var i: usize = 0
+    while i < s.n {
+        unsafe { if n + i < NAME_LIMIT { (*buf)[n + i] = rt.ld8(s.p as u64, i) } }
+        i = i + 1
+    }
+    return n + s.n
+}
+
+fn flag(on: bool) -> str {
+    if on { return "=true" }
+    return "=false"
+}
+
+fn vein_code(l: *mut wgft_ldctx.Ld, state: usize) -> u16 {
+    var keys: [str; 7] = ["down", "east", "north", "south", "up", "waterlogged", "west"]
+    var bits: [usize; 7] = [0, 5, 2, 3, 1, 6, 4]
+    var buf: [u8; 128] = [0 as u8; 128]
+    var n: usize = append(&buf, 0, "sculk_vein[")
+    var i: usize = 0
+    while i < 7 {
+        if i > 0 { n = append(&buf, n, ",") }
+        n = append(&buf, n, keys[i])
+        n = append(&buf, n, flag(((state >> bits[i]) & 1) != 0))
+        i = i + 1
+    }
+    n = append(&buf, n, "]")
+    unsafe {
+        let code: i32 = wgsr_def.block_code((*l).sdef, (&buf[0]) as u64, n)
+        if code < 0 || code >= (wgsr_def.CODE_SPACE as i32) {
+            (*l).ok = false
+            return 0 as u16
+        }
+        return code as u16
+    }
+}
+
+fn register(l: *mut wgft_ldctx.Ld, s: *mut wgft_sculk_def.Sculk) {
+    unsafe {
+        var state: usize = 0
+        while state < wgft_sculk_def.VEIN_STATES {
+            let code: u16 = vein_code(l, state)
+            (*s).vein[state] = code
+            if (*l).ok { (*s).vein_of[code as usize] = (state as u8) | wgft_sculk_def.VEIN_MARK }
+            state = state + 1
+        }
+        (*s).block = wgft_ldctx.reg_code(l, "sculk")
+        (*s).catalyst = wgft_ldctx.reg_code(l, "sculk_catalyst[bloom=false]")
+        (*s).sensor[0] = wgft_ldctx.reg_code(l, "sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]")
+        (*s).sensor[1] = wgft_ldctx.reg_code(l, "sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=true]")
+        (*s).shrieker[0] = wgft_ldctx.reg_code(l, "sculk_shrieker[can_summon=true,shrieking=false,waterlogged=false]")
+        (*s).shrieker[1] = wgft_ldctx.reg_code(l, "sculk_shrieker[can_summon=true,shrieking=false,waterlogged=true]")
+    }
+}
+
+// Templates bring sensors and shriekers in states of their own, so these are found by name among all codes.
+fn mark_growths(l: *mut wgft_ldctx.Ld, s: *mut wgft_sculk_def.Sculk) {
+    unsafe {
+        var code: usize = 0
+        while code < wgsr_def.CODE_SPACE {
+            let name: str = wgtag.code_name((*l).sdef, code as i32)
+            (*s).growth[code] = begins(name, "sculk_sensor") || begins(name, "sculk_shrieker")
+            code = code + 1
+        }
+    }
+}
+
+fn begins(name: str, start: str) -> bool {
+    if name.n < start.n { return false }
+    var i: usize = 0
+    while i < start.n {
+        unsafe { if rt.ld8(name.p as u64, i) != rt.ld8(start.p as u64, i) { return false } }
+        i = i + 1
+    }
+    return true
+}
+
+fn load_rare_growths(f: *mut wgft_def.Feat, d: *mut json.Json, cfg: u32) {
+    unsafe {
+        let node: u32 = jsonstr.get(d, cfg, "extra_rare_growths")
+        if json.json_kind(d, node) != json.JSON_OBJECT {
+            (*f).p[5] = json.json_number(d, node) as i32
+            (*f).p[6] = (*f).p[5]
+            return
+        }
+        let value: u32 = jsonstr.get(d, node, "value")
+        var at: u32 = value
+        if at == wgft_ldctx.NONE_NODE { at = node }
+        (*f).p[5] = wgft_ldctx.num_or_default(d, at, "min_inclusive", 0)
+        (*f).p[6] = wgft_ldctx.num_or_default(d, at, "max_inclusive", 0)
+        // A uniform provider draws even for a range of one value, a plain number never does.
+        (*f).p[7] = 1
+    }
+}
+
+fn load(l: *mut wgft_ldctx.Ld, f: *mut wgft_def.Feat, d: *mut json.Json, ty: str, cfg: u32) -> bool {
+    if ty != "sculk_patch" { return false }
+    unsafe {
+        (*f).kind = wgft_def.FK_SCULK
+        (*f).p[0] = wgft_ldctx.num_or_fail(l, d, cfg, "charge_count")
+        (*f).p[1] = wgft_ldctx.num_or_fail(l, d, cfg, "amount_per_charge")
+        (*f).p[2] = wgft_ldctx.num_or_fail(l, d, cfg, "spread_attempts")
+        (*f).p[3] = wgft_ldctx.num_or_fail(l, d, cfg, "growth_rounds")
+        (*f).p[4] = wgft_ldctx.num_or_fail(l, d, cfg, "spread_rounds")
+        (*f).discard = json.json_number(d, jsonstr.get(d, cfg, "catalyst_chance")) as f32
+        load_rare_growths(f, d, cfg)
+        let s: *mut wgft_sculk_def.Sculk = &(*(*l).def).sculk
+        register(l, s)
+        mark_growths(l, s)
+        wgtag.tag_mask((*l).root, (*l).sdef, "sculk_replaceable", (&(*s).substrate[0]) as u64, (wgsr_def.CODE_SPACE as i32))
+        wgtag.tag_mask((*l).root, (*l).sdef, "sculk_replaceable_world_gen", (&(*s).replaceable[0]) as u64, (wgsr_def.CODE_SPACE as i32))
+        return true
+    }
+}
