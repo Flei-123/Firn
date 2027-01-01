@@ -27,7 +27,7 @@ for tree in "$@"; do
     $ADB logcat -c
     $ADB shell am start -n $PKG$n/android.app.NativeActivity >/dev/null
     for _ in $(seq $POLLS); do
-        $ADB logcat -d -s AREA:I | grep -q 'AREA *: done' && break
+        $ADB logcat -d -s AREA:I | grep 'AREA *: done' >/dev/null && break
         sleep 1
     done
     echo "== $tree"
