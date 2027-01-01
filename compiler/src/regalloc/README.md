@@ -13,7 +13,8 @@ register-aware emission path. Design notes live in the module doc of `mod.rs`.
 - Allocation: `linear_scan/` -> `result.rs` (`Alloc`), `frame.rs` (layout, compaction).
   `linear_scan/mod.rs` holds the shared state (`Scan`) and the order of the phases: `coalesce.rs`,
   `candidates.rs`, `int_registers.rs` / `float_registers.rs`, `second_chance.rs` (evicted values
-  get another register that is free over their pieces), `remat.rs` (wide constants weigh less), `cell_alias.rs`, `call_saves.rs`.
+  get another register that is free over their pieces), `remat.rs` (wide constants weigh less),
+  `cell_alias.rs`, `call_saves.rs`.
 - Emission: `driver.rs` -> `emit_func.rs` -> `block_order.rs`, `emit_block.rs`, `emit_inst/` (dispatch in
   `mod.rs`, one file per kind of instruction),
   with helpers `context.rs` (`Ra`), `address.rs`, `cmp_branch.rs`, `test_fuse.rs`, `emit_bin.rs`,
