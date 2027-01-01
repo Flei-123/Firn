@@ -9,6 +9,15 @@
 //! becomes `bbA -> E` and `bbB -> T`. This is what remains of every `Option` or result flag
 //! once the producer and the consumer are embedded into one body.
 //!
+//! An incoming value is also known when the predecessor has just branched on it, which is
+//! what `a && b` and `a || b` leave behind:
+//!
+//! ```text
+//! bbA: brcond %a, bbB, bbJ;  bbJ: %c = phi.bool [bbA %a, bbB %b]; brcond %c, T, E
+//! ```
+//!
+//! Here `bbA -> bbJ` is the arm on which `%a` is false, so that edge goes to `E`.
+//!
 //! The values of the join may be read further down, where two ways now meet that used to be
 //! one. They travel through stack cells for a moment and `mem2reg` builds the new phis.
 //! `threading.rs` handles the joins that hold nothing but a computed condition.
@@ -105,13 +114,27 @@ fn join_at(f: &Func, j: usize, constants: &HashMap<Val, bool>) -> Option<Join> {
         .incoming
         .iter()
         .filter(|(p, _)| **p as usize != j)
-        .filter_map(|(p, v)| Some((*p, if *constants.get(v)? { then_bb } else { else_bb })))
+        .filter_map(|(p, v)| {
+            let known = constants.get(v).copied().or_else(|| tested_on_edge(f, *p, j, *v))?;
+            Some((*p, if known { then_bb } else { else_bb }))
+        })
         .collect();
     edges.sort_unstable();
     if edges.is_empty() || read_by_untouchable(f, &phis) {
         return None;
     }
     Some(Join { block: j, phis, edges })
+}
+
+/// The value of `v` on the edge `pred -> join`, if `pred` branches on `v` and only one of
+/// its arms leads to the join.
+fn tested_on_edge(f: &Func, pred: BlockId, join: usize, v: Val) -> Option<bool> {
+    match f.blocks[pred as usize].term {
+        Term::BrCond { cond, then_bb, else_bb } if cond == v && then_bb != else_bb => {
+            Some(then_bb as usize == join)
+        }
+        _ => None,
+    }
 }
 
 fn read_by_untouchable(f: &Func, phis: &[Phi]) -> bool {
