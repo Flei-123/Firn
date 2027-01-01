@@ -61,6 +61,9 @@
 #                         service (Android 11+ hides the engines without it)
 #   --camera              the program uses lib/plat/android/camera.fi (NDK Camera2): links
 #                         libcamera2ndk + libmediandk, the manifest gets CAMERA
+#   --env-file <file>     default environment (NAME=VALUE lines), shipped as assets/env.txt (lib/@android/plat/envblob.fi)
+#   --orientation <v>     android:screenOrientation of the activity (e.g. sensorLandscape)
+#   --fullscreen          no status bar
 #   --icon-res <dir>      launcher icon resources (tools/pack/icons.fi makes them:
 #                         <outdir>/android/res with mipmap-*dpi, mipmap-anydpi-v26
 #                         and values/ic_launcher_background.xml): compiled with
@@ -95,7 +98,7 @@ SRCDIR=$(dirname "$ENTRY_ABS")
 NAME=$(basename "$SRCDIR"); PKG=""; LIB=firnapp; ABI=both
 VCODE=1; VNAME=0.1; OPT=release-safe; ASSETS=""; PERMS=(); EXTRA=""; DEX=""
 OWNDEX=0; PUSH=0; PICK=0; INSTALL=0; CAMERA=0; SPEECH=0; TTS=0; ARGSFILE=""; RELEASE=${FIRN_RELEASE:-0}
-OUT=""; ICONRES=""
+OUT=""; ICONRES=""; ENVFILE=""; ORIENT=""; THEME=@android:style/Theme.DeviceDefault.NoActionBar
 while [ $# -gt 0 ]; do
     case "$1" in
         --name) NAME=$2; shift 2 ;;
@@ -118,6 +121,9 @@ while [ $# -gt 0 ]; do
         --tts) TTS=1; shift ;;
         --args-file) ARGSFILE=$2; shift 2 ;;
         --icon-res) ICONRES=$2; shift 2 ;;
+        --env-file) ENVFILE=$2; shift 2 ;;
+        --orientation) ORIENT="android:screenOrientation=\"$2\""; shift 2 ;;
+        --fullscreen) THEME=@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen; shift ;;
         --out) OUT=$2; shift 2 ;;
         --release) RELEASE=1; shift ;;
         *) echo "unknown option $1" >&2; usage ;;
@@ -276,8 +282,8 @@ EOF
     <application android:label="$NAME" android:hasCode="$HASCODE" $ICONATTR
         android:extractNativeLibs="true">
         <activity android:name="$MAINACT"
-            android:label="$NAME" android:exported="true" $LAUNCHMODE
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:label="$NAME" android:exported="true" $LAUNCHMODE $ORIENT
+            android:theme="$THEME"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|uiMode|density|fontScale">
             <meta-data android:name="android.app.lib_name" android:value="$LIB" />
             <meta-data android:name="android.app.func_name" android:value="firn_activity_create" />
@@ -324,18 +330,26 @@ fi
 if [ -n "$ARGSFILE" ]; then
     mkdir -p "$PACK/assets"; cp "$ARGSFILE" "$PACK/assets/args.txt"
 fi
+if [ -n "$ENVFILE" ]; then
+    mkdir -p "$PACK/assets"; cp "$ENVFILE" "$PACK/assets/env.txt"
+fi
 # `zip` is not always on the build host, Python is. Assets stay STORED:
 # AAssetManager hands out only uncompressed assets in one piece.
 python3 - "$BUILD/raw.apk" "$PACK" <<'PY'
 import os, sys, zipfile
 apk, pack = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
-    for top, _, files in os.walk(pack):
-        for f in files:
+    for top, dirs, files in os.walk(pack):
+        dirs.sort()
+        for f in sorted(files):
             full = os.path.join(top, f)
             rel = os.path.relpath(full, pack)
             kind = zipfile.ZIP_STORED if rel.startswith("assets/") else zipfile.ZIP_DEFLATED
-            z.write(full, rel, compress_type=kind)
+            # a fixed time stamp: the same sources give the same APK, byte for byte
+            info = zipfile.ZipInfo(rel.replace(os.sep, "/"), date_time=(1981, 1, 1, 1, 1, 2))
+            info.external_attr = 0o644 << 16
+            with open(full, "rb") as data:
+                z.writestr(info, data.read(), compress_type=kind)
 PY
 "$BT/zipalign" -f -p 4 "$BUILD/raw.apk" "$BUILD/aligned.apk"
 if [ ! -f "$KEYSTORE" ]; then
