@@ -19,15 +19,19 @@
 
 use crate::abi::{self, ArgClass};
 use crate::ast::{Program, TypeExpr};
+use crate::diag::Diags;
 use crate::types::{Type, TypeCtx};
 use crate::fx::HashMap;
 
-pub fn render(p: &Program) -> String {
+pub fn render(p: &Program, dg: &mut Diags) -> String {
     // 1. Register the structs (order = declaration order).
     let mut tcx = TypeCtx::new();
     let mut idx: HashMap<String, usize> = HashMap::default();
     for s in &p.structs {
         let i = tcx.declare(&s.name);
+        let la = crate::layout_attrs::read(s, dg);
+        tcx.structs[i].packed = la.packed;
+        tcx.structs[i].min_align = la.min_align;
         idx.insert(s.name.clone(), i);
     }
     // 2. Resolve the fields. A struct may contain one declared LATER in the

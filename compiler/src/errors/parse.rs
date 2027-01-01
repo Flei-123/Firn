@@ -100,7 +100,7 @@ impl<'a> Parser<'a> {
         );
         if leaves || self.at(&TokKind::LBrace) {
             let body = crate::matchexpr::arm_block(self, true);
-            return crate::matchexpr::block_call(self, body);
+            return crate::matchexpr::block_value(self, body);
         }
         self.or_expr()
     }

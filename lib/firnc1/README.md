@@ -22,7 +22,7 @@ Tests: `tests/790*.fi`, `tools/langprobe/compile_time.probe`.
 Interfaces: `iface` (registry, checks, `dyn I`), `ifacegen` (contract of generic interface
 methods), `genmethod` (solves them per call), `assoc` (associated types), `genimpl` (`impl I for Box[T]`).
 
-Generics: `mono` (instances, literal arguments), `constparam` (`const N: usize`); `lam*` gathers the evidence
+Generics: `mono` (instances, literal arguments), `bounddiag` (messages about type arguments), `constparam` (`const N: usize`); `lam*` gathers the evidence
 for inferred arguments. Tests: `tests/76[23]*.fi`, `tools/langprobe/generics.probe`.
 The borrow check (twin of `compiler/src/borrowcheck/`) is `borrow.fi` (entry) with `borrow_{walk,expr,loops,assign,
 calls,scope,closures,handles}` for the walk, `borrow_{state,views,types,cx}` for the owner sets, `borrow_summary` for the function

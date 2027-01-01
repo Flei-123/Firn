@@ -39,6 +39,7 @@ import lamtypes
 import lamvalue
 import err
 import report
+import bounddiag
 import nameidx
 import pattern
 import typealias
@@ -1288,6 +1289,11 @@ fn binding_find(g: *mut Gen, nr: u32) -> u32 {
 // Does the type fulfil ALL bounds of the type parameter `tp`?
 // (mono.rs::bind_params -- the first violated one is reported.)
 fn satisfied_all(g: *mut Gen, t: u32, tp: u32) -> bool {
+    return first_unmet(g, t, tp) == NONE
+}
+
+// The index into `sk_*` of the first bound `t` violates, or NONE.
+fn first_unmet(g: *mut Gen, t: u32, tp: u32) -> u32 {
     unsafe {
         let off: u32 = vec_at[u32](&(*g).tp_soff, tp as usize)
         let len: u32 = vec_at[u32](&(*g).tp_slen, tp as usize)
@@ -1296,16 +1302,71 @@ fn satisfied_all(g: *mut Gen, t: u32, tp: u32) -> bool {
             let kind: u32 = vec_at[u32](&(*g).sk_kind, (off + i) as usize)
             if kind == BOUND_IFACE {
                 if !satisfied_iface(g, t, vec_at[u32](&(*g).sk_name, (off + i) as usize)) {
-                    return false
+                    return off + i
                 }
             } else {
                 if !satisfied(g, t, kind) {
-                    return false
+                    return off + i
                 }
             }
             i = i + 1
         }
-        return true
+        return NONE
+    }
+}
+
+fn diag_site(g: *mut Gen, ii: u32) -> bounddiag.Site {
+    unsafe {
+        return bounddiag.Site { pend: &(*g).pend, msg: &(*g).dmsg, tree: gtree(g), names: gnames(g),
+            pos: vec_at[u64](&(*g).iv_pos, ii as usize) }
+    }
+}
+
+// Says why `arg` violates the bound `sk` of the type parameter `tp`. Interface defaults are
+// instantiated without an instance (NONE): there is nothing to point at.
+fn report_unmet(g: *mut Gen, ii: u32, arg: u32, tp: u32, sk: u32) {
+    if ii == NONE { return }
+    unsafe {
+        var site: bounddiag.Site = diag_site(g, ii)
+        let kind: u32 = vec_at[u32](&(*g).sk_kind, sk as usize)
+        let param: u32 = vec_at[u32](&(*g).tp_name, tp as usize)
+        let base: u32 = vec_at[u32](&(*g).iv_base, ii as usize)
+        if kind != BOUND_IFACE {
+            var builtin: str = "Plain"
+            if kind == BOUND_INT { builtin = "Int" }
+            if kind == BOUND_SCALAR { builtin = "Scalar" }
+            bounddiag.bound_unmet(&site, arg, builtin, param, base)
+            return
+        }
+        let iname: u32 = vec_at[u32](&(*g).sk_name, sk as usize)
+        let f: *mut iface.If = (*g).ifr as *mut iface.If
+        let b: *mut ast.Tree = gtree(g)
+        if (*g).ifr == 0 || iface.if_index(f, iname) == NONE {
+            bounddiag.unknown_interface(&site, iname, param, base)
+        } else if ast.t_kind(b, arg) != ast.T_NAME {
+            let it: *mut intern.Interner = gnames(g)
+            let text: str = str { p: intern.intern_ptr(it, iname) as *u8, n: intern.intern_length(it, iname) }
+            bounddiag.bound_unmet(&site, arg, text, param, base)
+        } else {
+            let named: u32 = typealias.canon_alias(gnames(g), ast.t_a(b, arg))
+            bounddiag.interface_missing(&site, named, iname, param, base)
+        }
+    }
+}
+
+// The argument list of instance `ii` has the wrong length for its template.
+fn report_arg_count(g: *mut Gen, ii: u32, expected: u32, found: u32) {
+    if ii == NONE { return }
+    unsafe {
+        var site: bounddiag.Site = diag_site(g, ii)
+        let base: u32 = vec_at[u32](&(*g).iv_base, ii as usize)
+        var what: str = "struct"
+        if vec_at[u32](&(*g).iv_isfn, ii as usize) == 1 {
+            what = "function"
+        } else if enum_template_find(g, base) != NONE {
+            what = "enum"
+        }
+        bounddiag.arg_count(&site, what, base, expected, found)
     }
 }
 
@@ -1431,12 +1492,13 @@ fn hide_constant(g: *mut Gen, name: u32) {
     }
 }
 
-// Binds the type parameters [toff, toff+tlen) to the arguments [aoff, aoff+alen).
-fn bind(g: *mut Gen, toff: u32, tlen: u32, aoff: u32, alen: u32) -> bool {
+// Binds the type parameters [toff, toff+tlen) to the arguments [aoff, aoff+alen) of instance `ii`.
+fn bind(g: *mut Gen, ii: u32, toff: u32, tlen: u32, aoff: u32, alen: u32) -> bool {
     unsafe {
         vec_clear[u32](&(*g).bd_name)
         vec_clear[u32](&(*g).bd_ty)
         if tlen != alen {
+            report_arg_count(g, ii, tlen, alen)
             (*g).err = (*g).err + 1
             return false
         }
@@ -1447,7 +1509,9 @@ fn bind(g: *mut Gen, toff: u32, tlen: u32, aoff: u32, alen: u32) -> bool {
             if constparam.cp_is_const(&(*g).consts, toff + k) && !type_value(g, arg, &v) && !is_const_name(g, arg) {
                 return false
             }
-            if !satisfied_all(g, arg, toff + k) {
+            let unmet: u32 = first_unmet(g, arg, toff + k)
+            if unmet != NONE {
+                report_unmet(g, ii, arg, toff + k, unmet)
                 (*g).err = (*g).err + 1
                 return false
             }
@@ -1987,15 +2051,15 @@ fn fn_instantiate(g: *mut Gen, ii: u32) {
             (*g).err = (*g).err + 1
             return
         }
-        fn_instantiate_as(g, vi, name, vec_at[u32](&(*g).iv_aoff, ii as usize),
+        fn_instantiate_as(g, ii, vi, name, vec_at[u32](&(*g).iv_aoff, ii as usize),
             vec_at[u32](&(*g).iv_alen, ii as usize))
     }
 }
 
-fn fn_instantiate_as(g: *mut Gen, vi: u32, name: u32, aoff: u32, alen: u32) {
+fn fn_instantiate_as(g: *mut Gen, ii: u32, vi: u32, name: u32, aoff: u32, alen: u32) {
     unsafe {
         let b: *mut ast.Tree = gtree(g)
-        let ok: bool = bind(g, vec_at[u32](&(*g).fv_toff, vi as usize),
+        let ok: bool = bind(g, ii, vec_at[u32](&(*g).fv_toff, vi as usize),
             vec_at[u32](&(*g).fv_tlen, vi as usize), aoff, alen)
         if !ok {
             return
@@ -2091,7 +2155,7 @@ fn defaults_instantiate(g: *mut Gen, iface: u32, target: u32, arg: u32, first: u
                     vec_push[u32](&(*g).iargs, arg)
                     let vi: u32 = fn_template_find(g, vec_at[u32](&(*g).mv_key, k))
                     let made: usize = vec_len[u32](&(*g).made)
-                    fn_instantiate_as(g, vi, name, aoff, 1)
+                    fn_instantiate_as(g, NONE, vi, name, aoff, 1)
                     // method tables refer to defaults too: they are never lazy
                     if vec_len[u32](&(*g).made) > made { vec_pop[u32](&(*g).made) }
                 }
@@ -2120,7 +2184,7 @@ fn enum_instantiate(g: *mut Gen, ii: u32, ti: u32) {
         let base: u32 = vec_at[u32](&(*g).iv_base, ii as usize)
         let name: u32 = vec_at[u32](&(*g).iv_name, ii as usize)
         let m: *mut pattern.Pat = (*g).pat as *mut pattern.Pat
-        let ok: bool = bind(g, vec_at[u32](&(*g).ev_toff, ti as usize),
+        let ok: bool = bind(g, ii, vec_at[u32](&(*g).ev_toff, ti as usize),
             vec_at[u32](&(*g).ev_tlen, ti as usize),
             vec_at[u32](&(*g).iv_aoff, ii as usize),
             vec_at[u32](&(*g).iv_alen, ii as usize))
@@ -2165,7 +2229,7 @@ fn struct_instantiate(g: *mut Gen, ii: u32) {
             (*g).err = (*g).err + 1
             return
         }
-        let ok: bool = bind(g, vec_at[u32](&(*g).sv_toff, vi as usize),
+        let ok: bool = bind(g, ii, vec_at[u32](&(*g).sv_toff, vi as usize),
             vec_at[u32](&(*g).sv_tlen, vi as usize),
             vec_at[u32](&(*g).iv_aoff, ii as usize),
             vec_at[u32](&(*g).iv_alen, ii as usize))
@@ -2241,7 +2305,7 @@ fn methods_instantiate(g: *mut Gen, ii: u32) {
                 let alen: u32 = vec_at[u32](&(*g).iv_alen, ii as usize)
                 if bounds_hold(g, vi, aoff, alen) {
                     let made: usize = vec_len[u32](&(*g).made)
-                    fn_instantiate_as(g, vi, name, aoff, alen)
+                    fn_instantiate_as(g, ii, vi, name, aoff, alen)
                     // method tables refer to the methods of an interface: they are never lazy
                     if vec_len[u32](&(*g).made) > made && interface_method(g, base, meth) {
                         vec_pop[u32](&(*g).made)
@@ -2318,7 +2382,7 @@ fn block_assoc(g: *mut Gen, f: *mut iface.If, k: usize, ii: u32) {
         let sname: u32 = vec_at[u32](&(*g).iv_name, ii as usize)
         for i in 0 as usize..iface.if_assoc_count(f) {
             if !iface.if_assoc_of(f, i, iname, base) { continue }
-            if !bind(g, genimpl.bl_toff(&(*g).blocks, k), genimpl.bl_tlen(&(*g).blocks, k),
+            if !bind(g, ii, genimpl.bl_toff(&(*g).blocks, k), genimpl.bl_tlen(&(*g).blocks, k),
                 vec_at[u32](&(*g).iv_aoff, ii as usize), vec_at[u32](&(*g).iv_alen, ii as usize)) { return }
             let te: u32 = subst_ty(g, iface.if_assoc_type(f, i))
             iface.if_assoc_instance(f, i, sname, te)
