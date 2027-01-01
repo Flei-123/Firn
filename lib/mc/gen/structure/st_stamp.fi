@@ -5,6 +5,7 @@ import mc.gen.wgft_def
 import mc.gen.wgft_ctx
 import mc.gen.wgft_place
 import mc.gen.wgft_region
+import mc.gen.structure.st_contents
 import mc.gen.structure.st_names
 import mc.gen.structure.st_rot
 import mc.gen.structure.st_state
@@ -13,62 +14,10 @@ import mc.gen.structure.st_tpl
 import mc.gen.structure.st_pool
 import mc.gen.structure.st_piece
 import mc.gen.structure.st_process
+import mc.gen.structure.st_capped
+import mc.gen.structure.st_cell
 
-export { Loot, Resident, Spawner, Contents, contents_empty, contents_clear, add_loot, set_loot, add_spawner, add_resident, record_resident, Stamp, stamp_piece }
-
-const MAX_LOOT: usize = 32
-const MAX_RESIDENTS: usize = 64
-const MAX_SPAWNERS: usize = 8
-
-// A container placed with its loot table; `table` is NO_NAME for containers without one.
-struct Loot {
-    x: i32,
-    y: i32,
-    z: i32,
-    table: i32,
-    seed: i64,
-}
-
-// An entity a template holds (villager, cat, golem, ...); the caller spawns it.
-struct Resident {
-    id: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f32,
-}
-
-// A monster spawner and the entity it breeds.
-struct Spawner {
-    x: i32,
-    y: i32,
-    z: i32,
-    kind: i32,
-}
-
-// What structures put into a chunk beyond its blocks.
-struct Contents {
-    nloot: usize,
-    loot: [Loot; 32],
-    nresidents: usize,
-    residents: [Resident; 64],
-    nspawners: usize,
-    spawners: [Spawner; 8],
-}
-
-fn contents_empty() -> Contents {
-    return Contents { nloot: 0, loot: [Loot { x: 0, y: 0, z: 0, table: 0, seed: 0 as i64 }; 32],
-        nresidents: 0, residents: [Resident { id: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f }; 64],
-        nspawners: 0, spawners: [Spawner { x: 0, y: 0, z: 0, kind: 0 }; 8] }
-}
-
-fn contents_clear(out: *mut Contents) {
-    unsafe {
-        (*out).nloot = 0
-        (*out).nresidents = 0
-        (*out).nspawners = 0
-    }
-}
+export { Stamp, record_resident, stamp_piece }
 
 struct Stamp {
     lib: *mut st_pool.Lib,
@@ -76,57 +25,16 @@ struct Stamp {
     rng: *mut mg_random.Rng,
     seed: i64,
     // 0 unless the decorated chunk is the one being generated.
-    out: *mut Contents,
+    out: *mut st_contents.Contents,
     // Position predicates measure from here: vanilla's centre of the first piece, at its lowest y.
     pivot: [i32; 3],
-}
-
-// `out` is 0 for chunks that are only decorated for their neighbour; both adders then do nothing.
-fn add_loot(out: *mut Contents, l: Loot) {
-    unsafe {
-        if out == (0 as *mut Contents) || (*out).nloot >= MAX_LOOT { return }
-        (*out).loot[(*out).nloot] = l
-        (*out).nloot = (*out).nloot + 1
-    }
-}
-
-// Replaces the table of the container at that place (a data marker names it after the block went in), or adds it.
-fn set_loot(out: *mut Contents, l: Loot) {
-    unsafe {
-        if out == (0 as *mut Contents) { return }
-        var i: usize = 0
-        while i < (*out).nloot {
-            if (*out).loot[i].x == l.x && (*out).loot[i].y == l.y && (*out).loot[i].z == l.z {
-                (*out).loot[i] = l
-                return
-            }
-            i = i + 1
-        }
-        add_loot(out, l)
-    }
-}
-
-fn add_spawner(out: *mut Contents, sp: Spawner) {
-    unsafe {
-        if out == (0 as *mut Contents) || (*out).nspawners >= MAX_SPAWNERS { return }
-        (*out).spawners[(*out).nspawners] = sp
-        (*out).nspawners = (*out).nspawners + 1
-    }
-}
-
-fn add_resident(out: *mut Contents, r: Resident) {
-    unsafe {
-        if out == (0 as *mut Contents) || (*out).nresidents >= MAX_RESIDENTS { return }
-        (*out).residents[(*out).nresidents] = r
-        (*out).nresidents = (*out).nresidents + 1
-    }
 }
 
 fn record_loot(s: *Stamp, c: *st_process.Cell, table: i32) {
     unsafe {
         // Drawn for every container, also outside the generated chunk: later draws depend on it.
         let seed: i64 = mg_random.rng_next_long((*s).rng)
-        add_loot((*s).out, Loot { x: (*c).x, y: (*c).y, z: (*c).z, table: table, seed: seed })
+        st_contents.add_loot((*s).out, st_contents.Loot { x: (*c).x, y: (*c).y, z: (*c).z, table: table, seed: seed })
     }
 }
 
@@ -143,41 +51,22 @@ fn write_cell(s: *Stamp, c: *st_process.Cell, b: *st_tpl.TBlock, rot: i32) {
     }
 }
 
-// The fixed processors around the pool's list: jigsaws turn into their final state, ignored blocks vanish.
-fn resolve_jigsaw(l: *st_pool.Lib, t: *st_tpl.Tpl, b: *st_tpl.TBlock) -> i32 {
+// `over` holds what a capped processor changed, and is empty for most pieces.
+fn stamp_block(s: *Stamp, e: *st_pool.Element, t: *st_tpl.Tpl, i: usize, p: *st_piece.Piece, over: *st_capped.Overrides) {
     unsafe {
-        if (*b).jig == st_tpl.NO_JIG { return (*b).state }
-        let state: i32 = (*st_tpl.tpl_jig(t, (*b).jig as usize)).final_state
-        if (st_state.state_at((*l).states, state).flags & st_state.F_VOID) != 0 { return st_state.NO_STATE }
-        return state
-    }
-}
-
-fn ignored(l: *st_pool.Lib, state: i32, legacy: bool) -> bool {
-    unsafe {
-        let flags: u8 = st_state.state_at((*l).states, state).flags
-        if (flags & st_state.F_STRUCT_BLOCK) != 0 { return true }
-        return legacy && (flags & st_state.F_AIR) != 0
-    }
-}
-
-fn stamp_block(s: *Stamp, e: *st_pool.Element, t: *st_tpl.Tpl, b: *st_tpl.TBlock, p: *st_piece.Piece) {
-    unsafe {
-        let l: *mut st_pool.Lib = (*s).lib
+        let b: *st_tpl.TBlock = st_tpl.tpl_block(t, i)
         let r: *mut wgft_region.Region = (*s).region
         let x: i32 = (*p).x + st_rot.rot_x((*p).rot, (*b).x, (*b).z)
         let z: i32 = (*p).z + st_rot.rot_z((*p).rot, (*b).x, (*b).z)
         // Processors keep x and z and draw per position, so other chunks' blocks can be skipped early.
         if (x >> 4) != (*r).nx || (z >> 4) != (*r).nz { return }
-        let legacy: bool = (*e).kind == st_pool.EL_LEGACY
-        if !legacy && ignored(l, (*b).state, false) { return }
-        var c: st_process.Cell = st_process.Cell { x: x, y: (*p).y + (*b).y, z: z, state: resolve_jigsaw(l, t, b), original: (*b).state }
-        if c.state == st_state.NO_STATE { return }
-        st_process.process(l, (*e).proc, r, &(*s).pivot[0], &c)
-        if c.state == st_state.NO_STATE { return }
-        // terrain_matching: every column follows the surface below it.
-        if (*e).terrain { c.y = wgft_region.height_of(r, wgft_def.HM_SURFACE_WG, x, z) - 1 + (*b).y }
-        if legacy && ignored(l, c.state, true) { return }
+        var c: st_process.Cell = st_process.Cell { x: 0, y: 0, z: 0, state: st_state.NO_STATE, original: 0 }
+        if !st_cell.processed_cell((*s).lib, r, e, t, b, p, &(*s).pivot[0], &c) { return }
+        let changed: *st_capped.Override = st_capped.override_of(over, i)
+        if changed != (0 as *st_capped.Override) {
+            c.state = (*changed).state
+            st_contents.add_loot((*s).out, st_contents.Loot { x: c.x, y: c.y, z: c.z, table: (*changed).table, seed: (*changed).seed })
+        }
         write_cell(s, &c, b, (*p).rot)
     }
 }
@@ -185,12 +74,12 @@ fn stamp_block(s: *Stamp, e: *st_pool.Element, t: *st_tpl.Tpl, b: *st_tpl.TBlock
 #[allow_fp]
 fn record_resident(s: *Stamp, e: *st_tpl.TEnt, p: *st_piece.Piece) {
     unsafe {
-        let out: *mut Contents = (*s).out
+        let out: *mut st_contents.Contents = (*s).out
         let r: *wgft_region.Region = (*s).region
         let bx: i32 = (*p).x + st_rot.rot_x((*p).rot, (*e).bx, (*e).bz)
         let bz: i32 = (*p).z + st_rot.rot_z((*p).rot, (*e).bx, (*e).bz)
         if (bx >> 4) != (*r).nx || (bz >> 4) != (*r).nz { return }
-        add_resident(out, Resident {
+        st_contents.add_resident(out, st_contents.Resident {
                 id: (*e).id,
                 x: ((*p).x as f64) + st_rot.rot_fx((*p).rot, (*e).x, (*e).z),
                 y: ((*p).y as f64) + (*e).y,
@@ -203,13 +92,15 @@ fn record_resident(s: *Stamp, e: *st_tpl.TEnt, p: *st_piece.Piece) {
 fn stamp_template(s: *Stamp, e: *st_pool.Element, p: *st_piece.Piece) {
     unsafe {
         let t: *st_tpl.Tpl = st_tpl.tpl_at((*(*s).lib).tpls, (*e).tpl)
+        var over: st_capped.Overrides = st_capped.overrides_empty()
+        st_capped.capped_apply((*s).lib, (*s).region, e, t, p, &(*s).pivot[0], (*s).seed, &over)
         var i: usize = 0
         while i < (*t).nblocks {
-            stamp_block(s, e, t, st_tpl.tpl_block(t, i), p)
+            stamp_block(s, e, t, i, p, &over)
             i = i + 1
         }
         i = 0
-        while (*s).out != (0 as *mut Contents) && i < (*t).nent {
+        while (*s).out != (0 as *mut st_contents.Contents) && i < (*t).nent {
             record_resident(s, st_tpl.tpl_ent(t, i), p)
             i = i + 1
         }
@@ -224,7 +115,7 @@ fn stamp_feature(s: *Stamp, e: *st_pool.Element, p: *st_piece.Piece) {
         let ft: *wgft_def.FtDef = (*r).ft
         let fi: i32 = wgft_def.find_feat(ft, name.p as u64, name.n)
         if fi < 0 { return }
-        var c: wgft_ctx.PlaceCtx = wgft_ctx.PlaceCtx { r: r, rng: (*s).rng, f: &(*ft).feats[fi as usize], fi: fi, seed: (*s).seed }
+        var c: wgft_ctx.PlaceCtx = wgft_ctx.PlaceCtx { r: r, rng: (*s).rng, f: &(*ft).feats[fi as usize], fi: fi, seed: (*s).seed, out: (*s).out }
         wgft_place.run_feature(&c, (*p).x, (*p).y, (*p).z)
     }
 }

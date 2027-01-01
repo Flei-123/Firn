@@ -41,7 +41,7 @@ public class WgStructureBlockOracle {
             "buried_treasure", "desert_pyramid", "jungle_pyramid", "swamp_hut", "igloo", "shipwreck",
             "shipwreck_beached", "ocean_ruin_cold", "ocean_ruin_warm", "ruined_portal", "ruined_portal_desert",
             "ruined_portal_jungle", "ruined_portal_swamp", "ruined_portal_mountain", "ruined_portal_ocean", "stronghold",
-            "mineshaft", "mineshaft_mesa", "end_city", "bastion_remnant", "nether_fossil", "ruined_portal_nether");
+            "mineshaft", "mineshaft_mesa", "end_city", "bastion_remnant", "fortress", "trail_ruins", "nether_fossil", "ruined_portal_nether");
     static final int REFERENCE_RADIUS = 8;
 
     record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
@@ -136,9 +136,13 @@ public class WgStructureBlockOracle {
                     // These add entities themselves while they are placed (chest carts, shulkers, item frames).
                     region.codeEntities = piece.contains("MineshaftPieces") || piece.contains("EndCityPieces");
                     region.placingStructure = true;
+                    // The capped processor of trail ruins draws from the level's seed.
+                    var key = vanilla.access.registryOrThrow(Registries.STRUCTURE).getKey(structure);
+                    region.templateSeed = key != null && key.getPath().equals("trail_ruins") ? seed : null;
                     if (WgOceanRuins.matches(start)) WgOceanRuins.place(start, level, manager, generator, rnd, area, at, region, seed);
                     else start.placeInChunk(level, manager, generator, rnd, area, at);
                     region.placingStructure = false;
+                    region.templateSeed = null;
                     region.rnd = features;
                 }
             }
@@ -165,6 +169,8 @@ public class WgStructureBlockOracle {
             if (world == null || world.seed != dump.seed) world = new World(vanilla, dump.seed);
             final World w = world;
             env.reset(dump.seed);
+            // Pieces remember what they placed (chests, spawners); every dump builds its chunks from scratch.
+            w.starts.clear();
             env.beardifier = at -> Beardifier.forStructuresInChunk(w.manager, at);
             // Terrain stage: beardifier, surface and carvers only, to separate the two halves of a difference.
             WgFeatures.hook = terrain ? (step, rnd, seed, chunk, region, level, gen) -> {} : w::place;
@@ -282,7 +288,10 @@ public class WgStructureBlockOracle {
         for (var entry : region.blockEntities.entrySet()) {
             BlockPos pos = entry.getKey();
             if (pos.getX() >> 4 != dump.cx || pos.getZ() >> 4 != dump.cz) continue;
-            if (!(entry.getValue() instanceof RandomizableContainerBlockEntity box)) continue;
+            var box = entry.getValue();
+            // Suspicious sand and gravel carry a loot table like a container.
+            if (!(box instanceof RandomizableContainerBlockEntity
+                    || box instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity)) continue;
             var tag = box.saveWithoutMetadata();
             if (!tag.contains("LootTable")) continue;
             want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + tag.getLong("LootTableSeed") + " "

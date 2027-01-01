@@ -67,7 +67,8 @@ public class WgFeatures {
         boolean setOn;
         String setFile;
         // Non-null with structures: containers need their block entity to draw the loot seed.
-        Map<BlockPos, BlockEntity> blockEntities;
+        // Always kept: vanilla only draws a loot or spawner seed when the block entity exists.
+        final Map<BlockPos, BlockEntity> blockEntities = new HashMap<>();
         // Positions a structure wrote and no feature overwrote since.
         Set<BlockPos> structureCells = new java.util.HashSet<>();
         boolean placingStructure;
@@ -84,7 +85,7 @@ public class WgFeatures {
             else structureCells.remove(p);
             ChunkAccess c = chunk(p.getX() >> 4, p.getZ() >> 4);
             // As in a vanilla chunk, the block entity stays while the block does (water running into a chest).
-            if (blockEntities != null && !c.getBlockState(p).is(st.getBlock())) blockEntities.remove(p);
+            if (!c.getBlockState(p).is(st.getBlock())) blockEntities.remove(p);
             c.setBlockState(p, st, false);
             for (java.util.Map.Entry<Heightmap.Types, Heightmap> en : c.getHeightmaps()) {
                 // Vanilla leaves the worldgen heightmaps as the carvers left them; ores and paths read them.
@@ -110,7 +111,6 @@ public class WgFeatures {
         }
 
         BlockEntity blockEntity(BlockPos p) {
-            if (blockEntities == null) return null;
             BlockState st = chunk(p.getX() >> 4, p.getZ() >> 4).getBlockState(p);
             if (!(st.getBlock() instanceof EntityBlock owner)) return null;
             return blockEntities.computeIfAbsent(p.immutable(), at -> owner.newBlockEntity(at, st));
@@ -291,7 +291,6 @@ public class WgFeatures {
         int height = Math.max(e.buildHeight, e.ngs.noiseSettings().height());
         Region r = new Region();
         last = r;
-        if (hook != null) r.blockEntities = new HashMap<>();
         r.grid = new HashMap<>();
         r.seed = e.seed;
         r.empty = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY, LevelHeightAccessor.create(minY, height), e.biomeReg, null);
