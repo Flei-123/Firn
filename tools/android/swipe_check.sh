@@ -131,7 +131,7 @@ check "the vertical area did not move" "[ \"$(field v)\" = 0 ]"
 echo "== 5b. on-screen keyboard =="
 # without this an emulator with a hardware keyboard never shows the on-screen one
 $ADB shell settings put secure show_ime_with_hard_keyboard 1 >/dev/null 2>&1
-keyboard_shown() { $ADB shell dumpsys input_method 2>/dev/null | grep -q 'mInputShown=true'; }
+keyboard_shown() { $ADB shell dumpsys input_method 2>/dev/null | grep 'mInputShown=true' >/dev/null; }
 arrived_swipe restart 500 920 500 850 300
 settled last
 sleep 2
