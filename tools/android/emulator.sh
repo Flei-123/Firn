@@ -6,6 +6,10 @@ AVD_TEMPLATE=${AVD_TEMPLATE:-a31e}
 EMU_PORT=${EMU_PORT:-5588}
 ADB_PORT=${ADB_PORT:-5095}
 BOOT_POLLS=200
+# -gpu mode: swiftshader_indirect draws no GLES 3 terrain, checks of 3D programs need angle_indirect
+EMU_GPU=${EMU_GPU:-swiftshader_indirect}
+# "-no-audio" by default; set empty (or "-audio none") for checks that need the guest's sound device
+EMU_AUDIO=${EMU_AUDIO--no-audio}
 BOOT_POLL_SECONDS=3
 SCREEN_SIZE=1080x2400
 SCREEN_DENSITY=420
@@ -42,8 +46,8 @@ emu_start() {
     printf 'avd.ini.encoding=UTF-8\npath=%s/%s.avd\npath.rel=avd/%s.avd\ntarget=android-35\n' "$AVDHOME" "$AVD" "$AVD" >"$AVDHOME/$AVD.ini"
     $ADBX start-server >/dev/null 2>&1 9>&-
     ANDROID_ADB_SERVER_PORT=$ADB_PORT ANDROID_SDK_ROOT=$SDK ANDROID_AVD_HOME=$AVDHOME \
-        "$SDK/emulator/emulator" -avd $AVD -port $EMU_PORT -no-window -no-audio -no-boot-anim -no-snapshot \
-        -wipe-data -gpu swiftshader_indirect >"$EMU_WORK/emu.log" 2>&1 9>&- &
+        "$SDK/emulator/emulator" -avd $AVD -port $EMU_PORT -no-window $EMU_AUDIO -no-boot-anim -no-snapshot \
+        -wipe-data -gpu "$EMU_GPU" >"$EMU_WORK/emu.log" 2>&1 9>&- &
     EMU_PID=$!
     emu_wait_boot
     $ADB shell wm size $SCREEN_SIZE >/dev/null
