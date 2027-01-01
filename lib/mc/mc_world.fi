@@ -6,6 +6,7 @@
 import std.rt
 import std.bytes
 import mc.mc_chunk
+import mc.mc_world_grid
 import mc.mc_version
 import mc.mc_lightpkt
 
@@ -21,13 +22,14 @@ struct World {
     items: u64, // array of u64 = pointers to heap allocated Chunk
     pend_n: usize, // light of columns that are not stored yet (1.14 - 1.16.5 send update_light BEFORE the chunk)
     pend: u64, // PEND_CAP entries of 24 octets: x i32, z i32, LightData*, update_hash flag
+    grid: mc_world_grid.Grid, // lookup table over `items`
 }
 
 const PEND_CAP: usize = 64
 const PEND_BYTES: usize = 24
 
 fn world_new() -> World {
-    return World { n: 0, cap: 0, items: 0, pend_n: 0, pend: 0 }
+    return World { n: 0, cap: 0, items: 0, pend_n: 0, pend: 0, grid: mc_world_grid.grid_new() }
 }
 
 fn world_count(w: *mut World) -> usize { unsafe { return (*w).n } }
@@ -45,6 +47,7 @@ fn world_free(w: *mut World) {
         (*w).items = 0
         (*w).n = 0
         (*w).cap = 0
+        mc_world_grid.grid_free(&(*w).grid)
         pend_clear(w)
     }
 }
@@ -73,6 +76,7 @@ fn world_store(w: *mut World, p: u64) -> bool {
         while i < (*w).n {
             let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
             if (*o).x == (*c).x && (*o).z == (*c).z {
+                mc_world_grid.grid_replace(&(*w).grid, rt.ld64((*w).items, i), p)
                 mc_chunk.chunk_release(rt.ld64((*w).items, i))
                 rt.st64((*w).items, i, p)
                 return true
@@ -95,6 +99,7 @@ fn world_store(w: *mut World, p: u64) -> bool {
             (*w).items = ni
             (*w).cap = nc
         }
+        if !mc_world_grid.grid_insert(&(*w).grid, p) { return false }
         rt.st64((*w).items, (*w).n, p)
         (*w).n = (*w).n + 1
         return true
@@ -134,6 +139,8 @@ fn world_apply(w: *mut World, p: u64) -> i32 {
 // chunk with coordinates (x, z), or 0
 fn world_find(w: *mut World, x: i32, z: i32) -> u64 {
     unsafe {
+        let hit: u64 = mc_world_grid.grid_get(&(*w).grid, x, z)
+        if hit != 0 as u64 || mc_world_grid.grid_complete(&(*w).grid) { return hit }
         var i: usize = 0
         while i < (*w).n {
             let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
@@ -153,6 +160,7 @@ fn world_remove(w: *mut World, x: i32, z: i32) -> bool {
         while i < (*w).n {
             let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
             if (*o).x == x && (*o).z == z {
+                mc_world_grid.grid_remove(&(*w).grid, rt.ld64((*w).items, i))
                 mc_chunk.chunk_release(rt.ld64((*w).items, i))
                 var j: usize = i + 1
                 while j < (*w).n {
@@ -160,6 +168,8 @@ fn world_remove(w: *mut World, x: i32, z: i32) -> bool {
                     j = j + 1
                 }
                 (*w).n = (*w).n - 1
+                // an empty world shadows nothing any more
+                if (*w).n == 0 { mc_world_grid.grid_free(&(*w).grid) }
                 return true
             }
             i = i + 1
