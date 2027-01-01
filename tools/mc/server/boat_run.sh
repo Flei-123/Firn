@@ -4,5 +4,5 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 BOT=boat_bot.cjs
-EXPECT=12
+EXPECT=13
 . tools/mc/server/vehicle_env.sh

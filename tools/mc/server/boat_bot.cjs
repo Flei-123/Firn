@@ -176,6 +176,24 @@ async function relog () {
   rider.c.end()
 }
 
+// A boat on a rising column shakes for a while and is then thrown up.
+async function bubbles () {
+  const x = Math.floor(actor.pos.x)
+  const y = Math.floor(actor.pos.y)
+  const z = Math.floor(actor.pos.z) + 3
+  // Wider than the boat, or it rests on the rim and never touches the column.
+  await command(`/fill ${x - 1} ${y - 2} ${z - 1} ${x + 1} ${y - 2} ${z + 1} soul_sand`)
+  await command(`/fill ${x - 1} ${y - 1} ${z - 1} ${x + 1} ${y - 1} ${z + 1} bubble_column[drag=false]`)
+  await command(`/summon boat ${x + 0.5} ${y} ${z + 0.5}`)
+  await k.until(() => k.of(watcher, 'boat').length > 0)
+  const boat = k.of(watcher, 'boat')[0]
+  if (!boat) return say('bubble', { spawned: false })
+  const start = boat.y
+  const shaken = await k.until(() => boat.meta[14] > 0)
+  const thrown = await k.until(() => boat.y > start + 0.3)
+  say('bubble', { shaken, thrown })
+}
+
 async function main () {
   await k.until(() => actor.pos && watcher.pos, 30000)
   await k.sleep(2000)
@@ -195,6 +213,8 @@ async function main () {
   await lateViewer()
   await clear()
   await relog()
+  await clear()
+  await bubbles()
   process.exit(0)
 }
 main()
