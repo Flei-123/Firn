@@ -8,6 +8,8 @@ const TARGET_Z = 3
 // A short draw: slow enough that the damage does not sit on a rounding edge.
 const DRAW_TICKS = 10
 const AIM_DOWN = 15
+// What `target` takes: the command settles for four ticks and waits two more.
+const SUMMON_TICKS = 6
 const RELEASE_USE_ITEM = 5
 const META_FLAGS = 0
 const META_HEALTH = 9
@@ -18,12 +20,13 @@ const WORN = 100
 async function clean(a, bot) {
   await a.command('gamemode creative')
   await a.command('kill @e[type=!player]')
+  await a.command('gamerule doMobSpawning false')
   for (let slot = 9; slot <= 44; slot++) await a.give(slot, null)
   bot.seen = { spawned: new Map(), meta: new Map(), events: [] }
 }
 
+// Summoned as late as possible: a pig that has had time to wander walks out of the line of fire.
 async function target(a, bot) {
-  await a.command('gamerule doMobSpawning false')
   await a.command(`summon pig ~ ~ ~${TARGET_Z}`)
   await a.ticks(2)
   return [...bot.seen.spawned].filter(([, t]) => t === 'pig').map(([id]) => id)[0]
@@ -45,10 +48,10 @@ async function shootPig(a, bot, enchantments) {
   await a.give(9, 'arrow', ARROWS)
   await a.hold(HELD)
   await a.command('gamemode survival')
-  const pig = await target(a, bot)
   bot.c.write('look', { yaw: 0, pitch: AIM_DOWN, onGround: true })
   bot.wire.useItem(++bot.seq)
-  await a.ticks(DRAW_TICKS)
+  await a.ticks(DRAW_TICKS - SUMMON_TICKS)
+  const pig = await target(a, bot)
   bot.wire.dig({ x: 0, y: 0, z: 0 }, ++bot.seq, RELEASE_USE_ITEM)
   await a.ticks(8)
   await a.sync()
@@ -68,8 +71,9 @@ async function swingAtPig(a, bot, enchantments) {
   await a.give(HELD, 'wooden_sword', 1, { enchantments })
   await a.hold(HELD)
   await a.command('gamemode survival')
-  const pig = await target(a, bot)
+  // Long enough for the swing to recharge.
   await a.ticks(20)
+  const pig = await target(a, bot)
   bot.c.write('use_entity', { target: pig, mouse: 1, sneaking: false })
   await a.ticks(5)
   return condition(bot, pig).burning

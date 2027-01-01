@@ -13,7 +13,8 @@ const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_module
 const data = require(path.join(root, 'minecraft-data'))('1.20.1')
 const typeName = (id) => (data.entitiesArray.find((e) => e.internalId === id) || data.entities[id] || {}).name
 
-const cases = { ...potions, ...dispensing, ...enchants, ...hands }
+// `vanishing` kills the bot, which respawns elsewhere: it has to stay last.
+const cases = { ...potions, ...dispensing, ...hands, ...enchants }
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : Object.keys(cases)
 
 function listen(bot) {
