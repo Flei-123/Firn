@@ -51,7 +51,6 @@ def spider(texture, scale=1.0):
 # EnderDragonRenderer repeats the neck and tail segment; (count, start, step) in model pixels, drawn straight.
 DRAGON_REPEAT = {"head": (1, (0, 20, -62), (0, 0, 0)), "neck": (5, (0, 20, -12), (0, 0, -10)), "tail": (12, (0, 10, 60), (0, 0, 10))}
 
-ILLAGER_CROSSED = ("right_arm", "left_arm")
 WOLF_ROT = {"tail": (0.6283185, 0.0, 0.0)}
 
 MOBS = {
@@ -76,9 +75,9 @@ MOBS = {
     "villager": one("villager", "villager/villager", scale=0.9375),
     "wandering_trader": one("wandering_trader", "wandering_trader", scale=0.9375),
     "witch": one("witch", "witch", scale=0.9375),
-    "evoker": one("evoker", "illager/evoker", scale=0.9375, hide=ILLAGER_CROSSED + ("hat",)),
-    "illusioner": one("illusioner", "illager/illusioner", scale=0.9375, hide=ILLAGER_CROSSED),
-    "vindicator": one("vindicator", "illager/vindicator", scale=0.9375, hide=("arms", "hat")),
+    "evoker": one("evoker", "illager/evoker", scale=0.9375, hide=("hat",)),
+    "illusioner": one("illusioner", "illager/illusioner", scale=0.9375),
+    "vindicator": one("vindicator", "illager/vindicator", scale=0.9375, hide=("hat",)),
     "pillager": one("pillager", "illager/pillager", scale=0.9375, hide=("arms", "hat")),
     "vex": one("vex", "illager/vex"),
     "ravager": one("ravager", "illager/ravager"),
@@ -99,7 +98,7 @@ MOBS = {
     "goat": one("goat", "goat/goat"),
     "frog": one("frog", "frog/temperate_frog"),
     "tadpole": one("tadpole", "tadpole/tadpole"),
-    "turtle": one("turtle", "turtle/big_sea_turtle", hide=("egg_belly",)),
+    "turtle": one("turtle", "turtle/big_sea_turtle"),
     "axolotl": one("axolotl", "axolotl/axolotl_lucy"),
     "bee": one("bee", "bee/bee"),
     "bat": one("bat", "bat", scale=0.35),
