@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/uiascroll_main.fi -- UIA ScrollPattern, long Value.SetValue and TextPattern of a fui.app program,
+// through the objects' own vtables (Wine). Build+run: sh tools/fui/uiacom.sh
+import std.rt
+import uiacom_testkit
+import fui.app
+import fui.a11y
+import fui.uia
+import fui.uiacom
+import fui.vlist
+import fui.viewport
+import fui.scene
+import fui.a11y.a11y_scroll
+import plat.fuiwirt
+import gpu.wgl
+
+const ROWS: usize = 50
+const LONG_UNITS: usize = 3000
+const PID_SCROLL: u64 = 10004
+const E_INVALIDARG: u64 = 2147942487
+const E_INVALIDOPERATION: u64 = 2148734217
+
+// vrow_text copies the bytes before this frame ends
+#[allow_escape]
+fn row_of(ud: u64, i: usize, out: *mut vlist.VRow) {
+    var d: [u8; 5] = [82, 111, 119, 32, 120]
+    vlist.vrow_text(out, str { p: &d[0], n: 5 })
+}
+
+// depth-first search over Navigate for the Simple interface of the element with this name; 0 = none
+fn find(frag: u64, name: str, depth: usize) -> u64 {
+    unsafe {
+        let simple: u64 = uiacom_testkit.qi(frag, 0x433286fdd6dd68d1, 0x4cd2a2debe9a6686)
+        if simple != 0 && uiacom_testkit.prop_str_is(simple, 30005, name) { return simple }
+        if depth > 10 { return 0 }
+        var next: [u64; 1] = [0; 1]
+        var r: u64 = uiacom_testkit.vc(frag, 3, 3, (&next[0]) as u64, 0)
+        while next[0] != 0 {
+            let hit: u64 = find(next[0], name, depth + 1)
+            if hit != 0 { return hit }
+            let cur: u64 = next[0]
+            next[0] = 0
+            r = uiacom_testkit.vc(cur, 3, 1, (&next[0]) as u64, 0)
+        }
+        return 0
+    }
+}
+
+fn pattern(simple: u64, id: u64) -> u64 {
+    unsafe {
+        var out: [u64; 1] = [0; 1]
+        if uiacom_testkit.hr(uiacom_testkit.vc(simple, 4, id, (&out[0]) as u64, 0)) != 0 { return 0 }
+        return out[0]
+    }
+}
+
+fn number(sp: u64, slot: usize) -> f64 {
+    unsafe {
+        var out: [f64; 1] = [-7.0]
+        if uiacom_testkit.hr(uiacom_testkit.vc(sp, slot, (&out[0]) as u64, 0, 0)) != 0 { return -7.0 }
+        return out[0]
+    }
+}
+
+fn flag(sp: u64, slot: usize) -> u32 {
+    unsafe {
+        var out: [u32; 2] = [7 as u32, 0 as u32]
+        if uiacom_testkit.hr(uiacom_testkit.vc(sp, slot, (&out[0]) as u64, 0, 0)) != 0 { return 7 as u32 }
+        return out[0]
+    }
+}
+
+fn scroll(sp: u64, h: u64, v: u64) -> u64 { return uiacom_testkit.hr(uiacom_testkit.vc(sp, 3, h, v, 0)) }
+
+// SetScrollPercent with real doubles in xmm1 / xmm2, as a UIA client calls it
+fn set_percent(caller: u64, sp: u64, h: f64, v: f64) -> u64 {
+    return uiacom_testkit.hr(wgl.call4(caller, sp, uiacom_testkit.bits_of(h), uiacom_testkit.bits_of(v), 0))
+}
+
+fn seen(from: u64, id: u64) -> bool {
+    var q: u64 = from
+    while q < uiacom.event_count() {
+        if uiacom.event_at(q, 0) == 2 && uiacom.event_at(q, 1) == id { return true }
+        q = q + 1
+    }
+    return false
+}
+
+fn check_scroll(a: *mut app.App, s: *mut uiacom_testkit.Surface, list: u64, id: usize) {
+    let sp: u64 = pattern(list, PID_SCROLL)
+    uiacom_testkit.check(sp != 0, "GetPatternProvider(Scroll) on the list")
+    if sp == 0 { return }
+    uiacom_testkit.check(uiacom_testkit.qi(list, 0x42a51fc3b38b8077, 0x5a0515220cd4ae8c) == sp, "QI IScrollProvider gives the same slot")
+    uiacom_testkit.check(flag(sp, 10) == 1 as u32 && flag(sp, 9) == 0 as u32, "scrolls vertically, not horizontally")
+    uiacom_testkit.check(number(sp, 5) == -1.0 && number(sp, 6) == 0.0, "percent: horizontal NoScroll, vertical 0")
+    uiacom_testkit.check(number(sp, 7) == 100.0 && number(sp, 8) > 0.0 && number(sp, 8) < 100.0, "view size: all of the width, part of the height")
+    uiacom.force_listening(true)
+    let baseline: usize = uiacom.poll()
+    let ev: u64 = uiacom.event_count()
+    uiacom_testkit.check(scroll(sp, 2, 3) == 0, "Scroll(NoAmount, LargeIncrement)")
+    let page: f64 = number(sp, 6)
+    uiacom_testkit.check(page > 0.0, "a page down moved the list")
+    uiacom_testkit.frame(a, s)
+    uiacom_testkit.check(uiacom.poll() >= 1 && seen(ev, 30055), "poll: VerticalScrollPercent property event")
+    uiacom.force_listening(false)
+    uiacom_testkit.check(scroll(sp, 2, 1) == 0 && number(sp, 6) < page, "SmallDecrement moves back a step")
+    uiacom_testkit.check(scroll(sp, 3, 2) == E_INVALIDOPERATION, "horizontal scroll of a vertical list -> INVALIDOPERATION")
+    uiacom_testkit.check(scroll(sp, 2, 9) == E_INVALIDARG, "unknown ScrollAmount -> E_INVALIDARG")
+    let caller: u64 = uiacom.double_caller(rt.ld64(rt.ld64(sp, 0), 4), 3)
+    uiacom_testkit.check(caller != 0 && set_percent(caller, sp, -1.0, 100.0) == 0, "SetScrollPercent(NoScroll, 100)")
+    uiacom_testkit.frame(a, s)
+    let model: *mut vlist.Vlist = app.vlist_model(a, id)
+    uiacom_testkit.check(number(sp, 6) == 100.0 && vlist.vl_end(model) == ROWS, "the last row is in view")
+    uiacom_testkit.check(set_percent(caller, sp, -1.0, 101.0) == E_INVALIDARG, "SetScrollPercent(101) -> E_INVALIDARG")
+    uiacom_testkit.check(set_percent(caller, sp, 50.0, -1.0) == E_INVALIDOPERATION, "horizontal percent on a vertical list -> INVALIDOPERATION")
+    uiacom_testkit.check(set_percent(caller, sp, -1.0, 0.0) == 0 && number(sp, 6) == 0.0, "SetScrollPercent(NoScroll, 0) goes back to the top")
+}
+
+fn check_text(a: *mut app.App, field: u64, id: usize) {
+    unsafe {
+        uiacom_testkit.check(pattern(field, 10014) != 0, "TextPattern is offered by an app without a screen bridge")
+        uiacom_testkit.check(pattern(field, PID_SCROLL) == 0, "no ScrollPattern on a text field")
+        let vp: u64 = pattern(field, 10002)
+        let alloc: u64 = wgl.dll_sym("oleaut32.dll", "SysAllocStringLen")
+        var text: u64 = 0
+        if alloc != 0 { text = wgl.call2(alloc, 0, LONG_UNITS as u64) }
+        if vp == 0 || text == 0 {
+            uiacom_testkit.check(false, "Value pattern and a BSTR for the long text")
+            return
+        }
+        var i: usize = 0
+        while i < LONG_UNITS {
+            rt.st16(text, i, 97 as u16)
+            i = i + 1
+        }
+        uiacom_testkit.check(uiacom_testkit.hr(uiacom_testkit.vc(vp, 3, text, 0, 0)) == 0, "Value.SetValue(3000 characters)")
+        uiacom_testkit.check(app.text(a, id).n == LONG_UNITS, "nothing was cut off")
+    }
+}
+
+// a plain scroll container (N_VIEWPORT) that scrolls on both axes, without an app around it
+fn check_container() {
+    var box: viewport.Viewport = viewport.viewport_new(0.0, 0.0, 200.0, 200.0, 800.0, 800.0)
+    var sc: scene.Scene = scene.scene_new()
+    var ax: a11y.A11y = a11y.a11y_new()
+    let root: usize = scene.scene_add(&sc, scene.SCENE_NONE, scene.N_BOX)
+    let area: usize = scene.scene_add(&sc, root, scene.N_VIEWPORT)
+    scene.node_set_viewport(&sc, area, &box)
+    var pv: uia.Provider = uia.provider_new(&sc, &ax, "Box")
+    uiacom_testkit.check(uia.el_has_pattern(&pv, uia.el_from_node(&pv, area), uia.PAT_SCROLL), "scroll container: Scroll pattern")
+    uiacom_testkit.check(!uia.el_has_pattern(&pv, uia.el_from_node(&pv, root), uia.PAT_SCROLL), "a plain box: none")
+    uiacom_testkit.check(a11y_scroll.scroll_to_percents(&box, 50.0, 25.0) == a11y_scroll.SCROLL_DONE
+        && a11y_scroll.scroll_percent(&box, a11y_scroll.HORIZONTAL) == 50.0
+        && a11y_scroll.scroll_percent(&box, a11y_scroll.VERTICAL) == 25.0, "both axes move to their percent")
+}
+
+fn main(start: u64) -> i32 {
+    unsafe {
+        if !uiacom_testkit.load_font() {
+            uiacom_testkit.say("uiascroll: no font\n")
+            return 9
+        }
+        let a: *mut app.App = app.window("Scroll", 520, 500)
+        let list_id: usize = app.vlist_new(a, "Big list", 480, 150, ROWS, row_of, 0)
+        let field_id: usize = app.textarea_big(a, "Notes", 4, 8192)
+        fuiwirt.host_bind(app.app_host(a))
+        let s: *mut uiacom_testkit.Surface = uiacom_testkit.surface_for(a, 520, 500)
+        uiacom_testkit.frame(a, s)
+        uiacom_testkit.frame(a, s)
+        uiacom_testkit.say("== UIA scroll + text (through the vtables) ==\n")
+        uiacom_testkit.check(uiacom.test_attach(a, "Scroll"), "tables + pool + provider set up")
+        let root: u64 = uiacom.root_interface()
+        let frag: u64 = uiacom_testkit.qi(root, 0x439c8359f7063da8, 0x877d9a29c5bb9792)
+        let list: u64 = find(frag, "Big list", 0)
+        let field: u64 = find(frag, "Notes", 0)
+        uiacom_testkit.check(list != 0 && field != 0, "found the list and the text field")
+        if list != 0 && field != 0 {
+            check_scroll(a, s, list, list_id)
+            check_text(a, field, field_id)
+        }
+        check_container()
+        uiacom_testkit.say("UIASCROLL bad=")
+        uiacom_testkit.say_num(uiacom_testkit.failures() as i64)
+        uiacom_testkit.say("\n")
+        if uiacom_testkit.failures() > 0 { return 1 }
+        return 0
+    }
+}
