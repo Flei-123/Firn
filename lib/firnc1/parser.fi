@@ -30,6 +30,7 @@ import intern
 import lexer
 import holes
 import arraylen
+import arraylenmsg
 import diag
 import ast
 import deprecation
@@ -532,8 +533,8 @@ fn par_scope_set(p: *mut Parser, scope: u64, file: u32) {
     }
 }
 
-// Reads the length of `[T; <constant>]`. A parser without the table of all
-// files (generated sources) knows its own constants only.
+// Reads the length of `[T; <constant>]`, reporting why it is none. A parser
+// without the table of all files (generated sources) knows its own constants only.
 fn const_length(p: *mut Parser, len: *mut u64) -> bool {
     unsafe {
         var own: arraylen.Files = arraylen.files_new()
@@ -543,7 +544,13 @@ fn const_length(p: *mut Parser, len: *mut u64) -> bool {
             files = &own
             arraylen.files_add(files, (*p).alias, (*p).lx)
         }
-        return arraylen.eval(files, (*p).alias, (*p).lx, &(*p).pos, len)
+        let at: u64 = at_pos(p, 0)
+        if arraylen.eval(files, (*p).alias, (*p).lx, &(*p).pos, len) { return true }
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        arraylenmsg.render(files, lexer.lex_names(lx(p)), &text)
+        complain_text(p, at, 1, rt.buf_ptr(&text), rt.buf_len(&text))
+        return false
     }
 }
 
@@ -591,8 +598,13 @@ fn par_file_set(p: *mut Parser, f: u32) { unsafe { (*p).file = f } }
 // stream the position of the last token, so that a message never loses its
 // place.
 fn at_pos(p: *mut Parser, k: usize) -> u64 {
+    unsafe { return tok_pos(p, (*p).pos + k) }
+}
+
+// The place of token `i`; behind the end it is the last one.
+fn tok_pos(p: *mut Parser, i0: usize) -> u64 {
     unsafe {
-        var i: usize = (*p).pos + k
+        var i: usize = i0
         if i >= (*p).n {
             if (*p).n == 0 {
                 return ast.pos_pack((*p).file, 1, 1)
@@ -1041,6 +1053,10 @@ fn complain_note(p: *mut Parser, pos: u64, text: *mut rt.Buf, note: str) {
         }
         (*p).err = (*p).err + 1
     }
+}
+
+fn refuse_text(p: *mut Parser, at: u64, why: str) {
+    unsafe { complain_text(p, at, 1, why.p as u64, why.n) }
 }
 
 fn complain_lexer(p: *mut Parser, d: *mut diag.Diags) {
@@ -1852,7 +1868,6 @@ fn generic_arg(p: *mut Parser) -> u32 {
         }
         var v: u64 = 0
         if !const_length(p, &v) {
-            complain(p)
             return ast.NOTHING
         }
         return ast.ty_new(par_tree(p), ast.T_NAME, mono.gen_value_name(gn(p), v), 0)
@@ -2589,12 +2604,11 @@ fn ty_inner(p: *mut Parser) -> u32 {
                 // Only where an initializer follows -- a parameter, a field and
                 // a `const` have to write the number out.
                 if !(*p).infer_len_ok {
-                    complain(p)
+                    refuse_text(p, at_pos(p, 0), "the length '_' needs an initializer to be taken from")
                     return ast.NOTHING
                 }
                 next_bump(p)
             } else if !param_length(p, &len) && !const_length(p, &len) {
-                complain(p)
                 return ast.NOTHING
             }
             var cx39: [u8; 22] = "after the array length"
@@ -3861,6 +3875,7 @@ fn postfix_from(p: *mut Parser, e0: u32, in_chain: bool) -> u32 {
                 // ROUND 34 (gc.rs::hook_postfix): `x.as?[C]` -- the checked
                 // downcast. In the tree it is a call `__gc#as:C`.
                 if has_gc(p) && actual(p, A_KWAS) && near(p, 1) == A_QUESTION {
+                    let as_at: u64 = at_pos(p, 0)
                     next_bump(p)
                     next_bump(p)
                     if !expect(p, A_LBRACKET) {
@@ -3888,6 +3903,7 @@ fn postfix_from(p: *mut Parser, e0: u32, in_chain: bool) -> u32 {
                     let off4: u32 = list_store(p, &tmp4)
                     vec_free[u32](&tmp4)
                     e = ast.expr_new(par_tree(p), ast.E_CALL, an, off4, 1, 0)
+                    ast.expr_aux_set(par_tree(p), e, as_at)
                     pos_default(p, e, base_pos)
                     continue
                 }
@@ -3946,14 +3962,16 @@ fn postfix_from(p: *mut Parser, e0: u32, in_chain: bool) -> u32 {
                 if template {
                     let base: u32 = ast.e_a(par_tree(p), e)
                     var targs: Vec[u32] = vec_new[u32]()
+                    // the instance is reported at the template name (the module part of `m.f`),
+                    // not at a type argument that is an instance itself
+                    var name_at: u64 = prev_pos(p)
+                    if e == (*p).qual_tpl { name_at = ast.expr_pos(par_tree(p), e) }
                     let ok: bool = ty_args(p, &targs)
                     if !ok {
                         vec_free[u32](&targs)
                         return e
                     }
-                    if e == (*p).qual_tpl {
-                        mono.gen_use_at(gn(p), ast.expr_pos(par_tree(p), e))
-                    }
+                    mono.gen_use_at(gn(p), name_at)
                     let m: u32 = mono.gen_instance(gn(p), base, &targs, true)
                     vec_free[u32](&targs)
                     if !actual(p, A_LPAREN) {
@@ -5947,13 +5965,16 @@ fn type_function_primary(p: *mut Parser, owner: u32) -> u32 {
     unsafe {
         next_bump(p)
         let method: u32 = tok_nr(p, 0)
+        let method_at: u64 = at_pos(p, 0)
         next_bump(p)
         next_bump(p)
         var sep: [u8; 2] = "__"
         let full: u32 = join(p, owner, (&sep[0]) as u64, 2, method)
         let aoff: u32 = call_args(p)
         let alen: u32 = ast.child_count(par_tree(p)) - aoff
-        return ast.expr_new(par_tree(p), ast.E_CALL, full, aoff, alen, 0)
+        let call: u32 = ast.expr_new(par_tree(p), ast.E_CALL, full, aoff, alen, 0)
+        ast.expr_aux_set(par_tree(p), call, method_at)
+        return call
     }
 }
 
@@ -6505,13 +6526,15 @@ fn tuple_pattern(p: *mut Parser, enc: *mut Vec[u32]) -> bool {
     unsafe {
         if actual(p, A_IDENT) {
             let nr: u32 = tok_nr(p, 0)
+            let name_tok: u32 = (*p).pos as u32
             next_bump(p)
             var us: [u8; 1] = "_"
             if intern.intern_equal(lexer.lex_names(lx(p)), nr, (&us[0]) as u64, 1) {
                 vec_push[u32](enc, 1)
                 vec_push[u32](enc, 0)
             } else {
-                vec_push[u32](enc, 0)
+                // the kind word of a name also keeps its token, for messages about the binding
+                vec_push[u32](enc, name_tok << 2)
                 vec_push[u32](enc, nr)
             }
             return true
@@ -6645,7 +6668,7 @@ fn tuple_bindings(p: *mut Parser, enc: *mut Vec[u32], cur: *mut usize, tmp: u32,
         *cur = *cur + 2
         var i: u32 = 0
         while i < count {
-            let k: u32 = vec_at[u32](enc, *cur)
+            let k: u32 = vec_at[u32](enc, *cur) & 3
             let v: u32 = vec_at[u32](enc, *cur + 1)
             if k == 1 {
                 *cur = *cur + 2
@@ -6655,6 +6678,7 @@ fn tuple_bindings(p: *mut Parser, enc: *mut Vec[u32], cur: *mut usize, tmp: u32,
             let base: u32 = ast.expr_new(par_tree(p), ast.E_ID, tmp, 0, 0, 0)
             let field: u32 = ast.expr_new(par_tree(p), ast.E_FIELD, base, index_name(p, i as u64), 0, 0)
             if k == 0 {
+                ast.expr_pos_set(par_tree(p), field, tok_pos(p, (vec_at[u32](enc, *cur) >> 2) as usize))
                 *cur = *cur + 2
                 vec_push[u32](out, ast.stmt_new(par_tree(p), kind_s, v, ast.NOTHING, field, 0))
                 rp_shadow(p, v, at_pos(p, 0))
@@ -6737,7 +6761,9 @@ fn let_stmt(p: *mut Parser) -> u32 {
         next_bump(p)
         rp_shadow(p, name, kpos)
         var t: u32 = ast.NOTHING
+        var type_at: u64 = 0
         if eat(p, A_COLON) {
+            type_at = at_pos(p, 0)
             // ROUND 79: `[T; _]` is allowed HERE and only here.
             (*p).infer_len_ok = true
             t = ty(p)
@@ -6773,7 +6799,7 @@ fn let_stmt(p: *mut Parser) -> u32 {
             if ast.t_kind(b, t) == ast.T_ARR && ast.t_b(b, t) == ast.LEN_INFER {
                 let n: u64 = literal_length(p, init)
                 if n == ast.LEN_INFER {
-                    complain(p)
+                    refuse_text(p, type_at, "the length '_' can only be taken from a literal")
                     return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
                 }
                 ast.ty_b_set(b, t, n)
@@ -6984,7 +7010,7 @@ fn for_name(p: *mut Parser, name: u32, source: u32, fpos: u64, npos: u64, comp: 
 // `_` nothing, a nested tuple a hidden `let __tup#<k>#<n>` plus its parts.
 fn bind_pat(p: *mut Parser, enc: *mut Vec[u32], cur: *mut usize, init: u32, out: *mut Vec[u32]) {
     unsafe {
-        let k: u32 = vec_at[u32](enc, *cur)
+        let k: u32 = vec_at[u32](enc, *cur) & 3
         let v: u32 = vec_at[u32](enc, *cur + 1)
         if k == 1 {
             *cur = *cur + 2
@@ -7058,7 +7084,7 @@ fn for_pair(p: *mut Parser, fpos: u64, comp: bool) -> u32 {
         }
         var si: usize = 0
         while si < vec_len[u32](&enc) {
-            if vec_at[u32](&enc, si) == 0 {
+            if (vec_at[u32](&enc, si) & 3) == 0 {
                 rp_shadow(p, vec_at[u32](&enc, si + 1), at_pos(p, 0))
             }
             si = si + 2

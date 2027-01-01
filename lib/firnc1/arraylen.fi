@@ -10,9 +10,18 @@
 import vec
 import lexer
 
-export { Files, files_new, files_free, files_add, files_import, eval, names_constant, NO_ALIAS }
+export { WHY_NOT_CONSTANT, WHY_CYCLE, WHY_UNKNOWN, WHY_FOREIGN, WHY_NEGATIVE, WHY_ARITHMETIC, why, why_module, why_name, why_value,
+    Files, files_new, files_free, files_add, files_import, eval, names_constant, NO_ALIAS }
 
 // Token kinds of lexer.fi (parser.fi `A_*`; importing parser would be a cycle).
+// Why `eval` failed, for the message (arraylenmsg.fi). The first reason wins.
+const WHY_NOT_CONSTANT: u32 = 0
+const WHY_CYCLE: u32 = 1
+const WHY_UNKNOWN: u32 = 2
+const WHY_FOREIGN: u32 = 3
+const WHY_NEGATIVE: u32 = 4
+const WHY_ARITHMETIC: u32 = 5
+
 const T_INT: u32 = 0
 const T_IDENT: u32 = 1
 const T_KWCONST: u32 = 12
@@ -53,12 +62,16 @@ struct Files {
     kind: Vec[u32], val: Vec[u64],
     file: Vec[u32], name: Vec[u32], at: Vec[u32],
     imp_file: Vec[u32], imp_alias: Vec[u32], imp_to: Vec[u32],
+    fail_why: u32,
+    fail_module: u32,
+    fail_name: u32,
+    fail_value: i64,
 }
 
 struct Query { files: *mut Files, pos: usize, depth: u32, failed: bool }
 
 fn files_new() -> Files {
-    return Files { kind: vec_new[u32](), val: vec_new[u64](), file: vec_new[u32](), name: vec_new[u32](), at: vec_new[u32](),
+    return Files { fail_why: WHY_NOT_CONSTANT, fail_module: NO_ALIAS, fail_name: 0, fail_value: 0, kind: vec_new[u32](), val: vec_new[u64](), file: vec_new[u32](), name: vec_new[u32](), at: vec_new[u32](),
         imp_file: vec_new[u32](), imp_alias: vec_new[u32](), imp_to: vec_new[u32]() }
 }
 
@@ -125,6 +138,26 @@ fn files_add(f: *mut Files, file: u32, lx: u64) {
     }
 }
 
+fn why(f: *mut Files) -> u32 { unsafe { return (*f).fail_why } }
+fn why_module(f: *mut Files) -> u32 { unsafe { return (*f).fail_module } }
+fn why_name(f: *mut Files) -> u32 { unsafe { return (*f).fail_name } }
+fn why_value(f: *mut Files) -> i64 { unsafe { return (*f).fail_value } }
+
+fn fail(q: *mut Query, reason: u32, module: u32, name: u32) {
+    unsafe {
+        if (*q).failed { return }
+        (*q).failed = true
+        let f: *mut Files = (*q).files
+        (*f).fail_why = reason
+        (*f).fail_module = module
+        (*f).fail_name = name
+    }
+}
+
+fn fail_unless(q: *mut Query, holds: bool) {
+    if !holds { fail(q, WHY_NOT_CONSTANT, NO_ALIAS, 0) }
+}
+
 fn kind_at(q: *mut Query, i: usize) -> u32 {
     unsafe { if i >= vec_len[u32](&(*(*q).files).kind) { return T_END } }
     unsafe { return vec_at[u32](&(*(*q).files).kind, i) }
@@ -150,7 +183,7 @@ fn apply(q: *mut Query, op: u32, a: i64, b: i64) -> i64 {
     if op == T_MINUS { return a - b }
     if op == T_STAR { return a * b }
     if (op == T_SLASH || op == T_PERCENT) && b == 0 {
-        unsafe { (*q).failed = true }
+        fail(q, WHY_ARITHMETIC, NO_ALIAS, 0)
         return 0
     }
     if op == T_SLASH { return a / b }
@@ -159,7 +192,7 @@ fn apply(q: *mut Query, op: u32, a: i64, b: i64) -> i64 {
     if op == T_PIPE { return a | b }
     if op == T_CARET { return a ^ b }
     if b < 0 || b > 62 {
-        unsafe { (*q).failed = true }
+        fail(q, WHY_ARITHMETIC, NO_ALIAS, 0)
         return 0
     }
     if op == T_SHL { return a << (b as u32) }
@@ -199,7 +232,7 @@ fn atom(q: *mut Query, file: u32) -> i64 {
         if k == T_MINUS { return 0 - operand(q, file) }
         if k == T_LPAREN {
             let v: i64 = binary(q, file, 1)
-            if peek(q) != T_RPAREN { (*q).failed = true }
+            if peek(q) != T_RPAREN { fail(q, WHY_NOT_CONSTANT, NO_ALIAS, 0) }
             (*q).pos = (*q).pos + 1
             return v
         }
@@ -211,7 +244,7 @@ fn atom(q: *mut Query, file: u32) -> i64 {
             }
             return constant(q, file, val_at(q, at) as u32)
         }
-        (*q).failed = true
+        fail(q, WHY_NOT_CONSTANT, NO_ALIAS, 0)
         return 0
     }
 }
@@ -227,7 +260,7 @@ fn imported(q: *mut Query, file: u32, alias: u32, item: u32) -> i64 {
             }
             k = k + 1
         }
-        (*q).failed = true
+        fail(q, WHY_FOREIGN, alias, item)
         return 0
     }
 }
@@ -236,8 +269,12 @@ fn imported(q: *mut Query, file: u32, alias: u32, item: u32) -> i64 {
 fn constant(q: *mut Query, file: u32, name: u32) -> i64 {
     unsafe {
         let files: *mut Files = (*q).files
+        if (*q).depth >= MAX_DEPTH {
+            fail(q, WHY_CYCLE, NO_ALIAS, name)
+            return 0
+        }
         var i: usize = 0
-        while i < vec_len[u32](&(*files).name) && (*q).depth < MAX_DEPTH {
+        while i < vec_len[u32](&(*files).name) {
             if vec_at[u32](&(*files).file, i) == file && vec_at[u32](&(*files).name, i) == name {
                 let back: usize = (*q).pos
                 (*q).pos = vec_at[u32](&(*files).at, i) as usize
@@ -249,7 +286,7 @@ fn constant(q: *mut Query, file: u32, name: u32) -> i64 {
             }
             i = i + 1
         }
-        (*q).failed = true
+        fail(q, WHY_UNKNOWN, NO_ALIAS, name)
         return 0
     }
 }
@@ -295,9 +332,15 @@ fn eval(f: *mut Files, file: u32, lx: u64, pos: *mut usize, out: *mut u64) -> bo
         }
         vec_push[u32](&(*f).kind, T_END)
         vec_push[u64](&(*f).val, 0)
+        (*f).fail_why = WHY_NOT_CONSTANT
         var q: Query = Query { files: f, pos: mark, depth: 0, failed: false }
         let v: i64 = binary(&q, file, 1)
-        let ok: bool = !q.failed && v >= 0 && q.pos == mark + (end - *pos)
+        if !q.failed && v < 0 {
+            fail(&q, WHY_NEGATIVE, NO_ALIAS, 0)
+            (*f).fail_value = v
+        }
+        fail_unless(&q, q.pos == mark + (end - *pos))
+        let ok: bool = !q.failed
         while vec_len[u32](&(*f).kind) > mark {
             vec_pop[u32](&(*f).kind)
             vec_pop[u64](&(*f).val)

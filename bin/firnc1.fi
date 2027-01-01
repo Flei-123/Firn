@@ -280,6 +280,9 @@ struct ModuleList {
     imp_from: Vec[u32],
     imp_alias: Vec[u32],
     imp_target: Vec[u32],
+    // where that `import` stands, for messages about it
+    imp_line: Vec[u32],
+    imp_col: Vec[u32],
     // The file whose imports `imports_collect` reads right now.
     cur: usize,
 }
@@ -290,7 +293,7 @@ fn ml_new() -> ModuleList {
         off: vec_new[u32](), len: vec_new[u32](), alias: vec_new[u32](),
         from_std: vec_new[u32](),
         uname: vec_new[u32](), imp_from: vec_new[u32](), imp_alias: vec_new[u32](),
-        imp_target: vec_new[u32](), cur: 0,
+        imp_target: vec_new[u32](), imp_line: vec_new[u32](), imp_col: vec_new[u32](), cur: 0,
     }
 }
 
@@ -305,6 +308,8 @@ fn ml_free(m: *mut ModuleList) {
         vec_free[u32](&(*m).imp_from)
         vec_free[u32](&(*m).imp_alias)
         vec_free[u32](&(*m).imp_target)
+        vec_free[u32](&(*m).imp_line)
+        vec_free[u32](&(*m).imp_col)
     }
 }
 
@@ -411,7 +416,7 @@ const NO_IMPORTER: usize = 4294967295
 
 // r1395b: record that the file `ml.cur` reaches file `target` under the
 // alias of the import whose path ends just before token `at` (`as c` renames).
-fn ml_note_import(l: *mut lexer.Lexer, ml: *mut ModuleList, at: usize, last: u32, target: i64) {
+fn ml_note_import(l: *mut lexer.Lexer, ml: *mut ModuleList, keyword: usize, at: usize, last: u32, target: i64) {
     var chosen: u32 = last
     if at + 1 < lexer.lex_count(l) && lexer.lex_kind(l, at) == 14 && lexer.lex_kind(l, at + 1) == 1 {
         chosen = lexer.lex_nr(l, at + 1)
@@ -422,6 +427,8 @@ fn ml_note_import(l: *mut lexer.Lexer, ml: *mut ModuleList, at: usize, last: u32
         vec_push[u32](&(*ml).imp_from, (*ml).cur as u32)
         vec_push[u32](&(*ml).imp_alias, chosen)
         vec_push[u32](&(*ml).imp_target, target as u32)
+        vec_push[u32](&(*ml).imp_line, lexer.lex_line(l, keyword))
+        vec_push[u32](&(*ml).imp_col, lexer.lex_col(l, keyword))
     }
 }
 
@@ -592,22 +599,45 @@ fn says_kernel(l: *mut lexer.Lexer) -> bool {
     }
 }
 
-// The message of `compiler/src/prof.rs::hook_import`, word for word (the
-// position comes out of `firnc0`; `firnc1` has no source map for imports).
-fn complain_std_module(it: *mut intern.Interner, alias: u32) {
-    var a: [u8; 23] = "error: the module 'std."
-    var b: [u8; 75] = "' belongs to the standard library and is not available in profile 'kernel'\n"
-    var c: [u8; 125] = "note: SPEC 2: the kernel profile has no global allocator and no runtime; the standard library presupposes both (mmap, write)\n"
+// The message of `compiler/src/prof.rs::hook_import`, at the first `import`
+// that reached the module.
+fn complain_std_module(it: *mut intern.Interner, ml: *mut ModuleList, mi: usize) {
+    var head: str = "error: the module 'std."
+    var tail: str = "' belongs to the standard library and is not available in profile 'kernel'\n"
+    var note: str = "note: SPEC 2: the kernel profile has no global allocator and no runtime; the standard library presupposes both (mmap, write)\n"
     var out: rt.Buf = rt.buf_new()
-    unsafe { rt.buf_push_bytes(&out, (&a[0]) as u64, 23) }
-    if alias != 4294967295 {
-        rt.buf_push_bytes(&out, intern.intern_ptr(it, alias),
-            intern.intern_length(it, alias))
+    defer rt.buf_free(&out)
+    unsafe {
+        rt.buf_push_bytes(&out, head.p as u64, head.n)
+        let alias: u32 = ml_alias(ml, mi)
+        if alias != 4294967295 {
+            rt.buf_push_bytes(&out, intern.intern_ptr(it, alias), intern.intern_length(it, alias))
+        }
+        rt.buf_push_bytes(&out, tail.p as u64, tail.n)
     }
-    unsafe { rt.buf_push_bytes(&out, (&b[0]) as u64, 75) }
-    unsafe { rt.buf_push_bytes(&out, (&c[0]) as u64, 125) }
+    push_import_place(&out, ml, mi)
+    unsafe { rt.buf_push_bytes(&out, note.p as u64, note.n) }
     codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
-    rt.buf_free(&out)
+}
+
+// "  --> file:line:col" of the first `import` of module `mi`; nothing for one no file wrote.
+fn push_import_place(out: *mut rt.Buf, ml: *mut ModuleList, mi: usize) {
+    unsafe {
+        var k: usize = 0
+        while k < vec_len[u32](&(*ml).imp_target) && vec_at[u32](&(*ml).imp_target, k) as usize != mi {
+            k = k + 1
+        }
+        if k == vec_len[u32](&(*ml).imp_target) { return }
+        let from: usize = vec_at[u32](&(*ml).imp_from, k) as usize
+        var arrow: str = "  --> "
+        rt.buf_push_bytes(out, arrow.p as u64, arrow.n)
+        rt.buf_push_bytes(out, ml_ptr(ml, from), ml_length(ml, from))
+        rt.buf_push(out, 58 as u8)
+        rt.buf_push_dec_u64(out, vec_at[u32](&(*ml).imp_line, k) as u64)
+        rt.buf_push(out, 58 as u8)
+        rt.buf_push_dec_u64(out, vec_at[u32](&(*ml).imp_col, k) as u64)
+        rt.buf_push(out, 10 as u8)
+    }
 }
 
 // NAME CLASH (round 48, r1533): module names are unique per package. Two
@@ -938,7 +968,7 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
                 ml_add(ml, rt.buf_ptr(&path), n, alias, from_std)
                 target = ml_count(ml) as i64 - 1
             }
-            ml_note_import(l, ml, j, alias, target)
+            ml_note_import(l, ml, i, j, alias, target)
             i = j
         }
         return 0
@@ -1982,7 +2012,7 @@ fn main(start: u64) -> i32 {
             if kernel_early {
                 if ml_from_std(&ml, mi) {
                     if !says_kernel(vl) {
-                        complain_std_module(it, ml_alias(&ml, mi))
+                        complain_std_module(it, &ml, mi)
                         return 1
                     }
                 }
