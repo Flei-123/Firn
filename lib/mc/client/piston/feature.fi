@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/piston/feature.fi -- pistons move on the client: the block action packet starts the stroke, every tick
+// advances it and every frame draws what is on the way. MCPLAY_PISTONS=0 leaves the jump to the server's block updates.
+
+import std.math
+import mc.mc_backend
+import mc.mc_client
+import mc.mc_pkt_field
+import mc.mc_sem
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.objects.model_cache
+import mc.client.piston.draw
+import mc.client.piston.sim
+import mc.client.piston.state
+import mc.server.rs.rs_piston_state
+
+export { install }
+
+const TICK_MS: f64 = 50.0
+
+fn on_open(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).st.piston.sim != 0 as u64 || (*c).cl.ver.protocol != 763 || !cl_env.env_flag("MCPLAY_PISTONS", true) { return }
+        sim.sim_open(c, &(*c).st.piston)
+        (*c).st.piston.hold = cl_env.env_flag("MCPLAY_PISTON_HOLD", false)
+    }
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        sim.sim_close(&(*c).st.piston)
+        model_cache.cache_free(&(*c).st.piston.models)
+    }
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe { if (*c).st.piston.sim != 0 as u64 { sim.sim_clear(&(*c).st.piston) } }
+}
+
+// Note blocks, bells and chests use the same packet; only a piston base starts a stroke.
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        if (*c).st.piston.sim == 0 as u64 || !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_BLOCK_ACTION) { return }
+        var e: rs_piston_state.BlockEvent = rs_piston_state.BlockEvent { x: 0, y: 0, z: 0, kind: 0, facing: 0 }
+        if !mc_pkt_field.pkt_pos(cl, id, "location", &e.x, &e.y, &e.z) || !mc_pkt_field.pkt_i8(cl, id, "byte1", &e.kind)
+        || !mc_pkt_field.pkt_i8(cl, id, "byte2", &e.facing) { return }
+        if sim.sim_stroke(&(*c).st.piston, e) { cl_env.say(f"mcplay: piston stroke kind={e.kind} at {e.x},{e.y},{e.z}\n") }
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).st.piston.sim == 0 as u64 { return }
+        // a loaded host draws no frame within a stroke, so the gate looks at a held one
+        if !(*c).st.piston.hold { sim.sim_tick(&(*c).st.piston) }
+        (*c).st.piston.tick_ms = cl_env.now_ms()
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
+    unsafe {
+        if (*c).st.piston.sim == 0 as u64 || !(*c).st.quads.ready { return }
+        let now: u64 = cl_env.now_ms()
+        let partial: f64 = math.fmin(((now - (*c).st.piston.tick_ms) as f64) / TICK_MS, 1.0)
+        let n: usize = draw.draw_movers(c, partial, now)
+        if n != (*c).st.piston.quads {
+            (*c).st.piston.quads = n
+            cl_env.say(f"mcplay: piston quads={n} partial={(partial * 100.0) as i32}\n")
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_open
+    f.close = on_close
+    f.reset = on_reset
+    f.packet = on_packet
+    f.tick = on_tick
+    f.world = on_world
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

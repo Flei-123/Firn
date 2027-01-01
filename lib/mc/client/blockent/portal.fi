@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/portal.fi -- end portals and gateways: the star field behind their faces and the beam of a new or
+// just used gateway (vanilla TheEndPortalRenderer and TheEndGatewayRenderer). Drawn every frame: the stars move with the eye.
+
+import std.math
+import mc.mc_nbt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.blockent.draw_beam
+import mc.client.blockent.kinds
+import mc.client.blockent.spots
+import mc.client.blockent.stars
+import mc.client.blockent.store
+import mc.quad.quad_list
+import mc.quad.sheet
+
+export { Gateways, gateways_new, gateways_clear, gateways_see, gateways_tick, gateways_used, portals_draw }
+
+const DEPTH: f64 = 4.0 // blocks behind a face at which the stars seem to lie
+const PERIOD: f64 = 8.0 // blocks the picture covers at that depth
+const DRIFT: f64 = 0.00005 // periods per millisecond
+const SPAWN_TICKS: i32 = 200
+const COOLDOWN_TICKS: i32 = 40
+const BEAM_SPAWNING: u32 = 0xC74EBD // dye magenta
+const BEAM_COOLING: u32 = 0x8932B8 // dye purple
+const COOLING_HEIGHT: f64 = 50.0
+const BEAM_CORE: f64 = 0.15
+const BEAM_SHELL: f64 = 0.175
+const TICK_MS: f64 = 50.0
+const PI: f64 = 3.141592653589793
+
+struct Gateways {
+    spots: spots.Spots,
+    age: [i32; 32],
+    cooldown: [i32; 32],
+    said: bool,
+}
+
+fn gateways_new() -> Gateways { return Gateways { spots: spots.spots_new(), age: [0; 32], cooldown: [0; 32], said: false } }
+
+fn gateways_clear(g: *mut Gateways) { unsafe { (*g).spots.n = 0 } }
+
+fn stored_age(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32) -> i32 {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var age: i32 = SPAWN_TICKS
+    unsafe {
+        if store.store_doc(&(*c).st.be_store, x, y, z, &d) {
+            let name: str = "Age"
+            let n: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), name.p as u64, name.n)
+            if n != 0 as u32 {
+                let stored: i64 = mc_nbt.nbt_i64(&d, n)
+                if stored < SPAWN_TICKS as i64 { age = stored as i32 }
+            }
+        }
+    }
+    mc_nbt.doc_free(&d)
+    return age
+}
+
+fn gateways_see(c: *mut cl_ctx.Ctx, g: *mut Gateways, x: i32, y: i32, z: i32) {
+    unsafe {
+        let i: i32 = spots.spot_add(&(*g).spots, x, y, z)
+        if i < 0 { return }
+        (*g).age[i as usize] = stored_age(c, x, y, z)
+        (*g).cooldown[i as usize] = 0
+    }
+}
+
+// Block event 1: somebody went through.
+fn gateways_used(g: *mut Gateways, x: i32, y: i32, z: i32) {
+    unsafe {
+        let i: i32 = spots.spot_of(&(*g).spots, x, y, z)
+        if i >= 0 { (*g).cooldown[i as usize] = COOLDOWN_TICKS }
+    }
+}
+
+fn gateways_tick(g: *mut Gateways) {
+    unsafe {
+        var i: usize = 0
+        while i < (*g).spots.n {
+            if (*g).age[i] < SPAWN_TICKS { (*g).age[i] = (*g).age[i] + 1 }
+            if (*g).cooldown[i] > 0 { (*g).cooldown[i] = (*g).cooldown[i] - 1 }
+            i = i + 1
+        }
+    }
+}
+
+// Texel of the in-plane coordinate `at`, seen from `eye` through the face: the ray goes on DEPTH blocks behind it.
+fn seen(at: f64, eye: f64, factor: f64, drift: f64) -> f64 {
+    let t: f64 = (eye + (at - eye) * factor) / PERIOD + drift
+    return t - math.floor(t)
+}
+
+struct Plane {
+    o: [f64; 3],
+    u: usize, // the two axes the face spans
+    v: usize,
+    normal: usize,
+}
+
+fn star_face(c: *mut cl_ctx.Ctx, tile: sheet.Sprite, p: Plane, drift: f64) {
+    unsafe {
+        let eye: [f64; 3] = [(*c).cam.x, (*c).cam.y, (*c).cam.z]
+        let factor: f64 = 1.0 + DEPTH / math.fmax(math.fabs(eye[p.normal] - p.o[p.normal]), DEPTH / 3.0)
+        var q: quad_list.Quad = quad_list.quad_new()
+        var du: [f64; 3] = [0.0; 3]
+        var dv: [f64; 3] = [0.0; 3]
+        du[p.u] = 1.0
+        dv[p.v] = 1.0
+        q.ox = p.o[0]
+        q.oy = p.o[1]
+        q.oz = p.o[2]
+        q.ux = du[0]
+        q.uy = du[1]
+        q.uz = du[2]
+        q.vx = dv[0]
+        q.vy = dv[1]
+        q.vz = dv[2]
+        let size: f64 = stars.STAR_SIZE as f64
+        q.u0 = tile.x as f64 + seen(p.o[p.u], eye[p.u], factor, drift * 0.3) * size
+        q.v0 = tile.y as f64 + seen(p.o[p.v], eye[p.v], factor, drift) * size
+        q.u1 = q.u0 + factor / PERIOD * size
+        q.v1 = q.v0 + factor / PERIOD * size
+        q.flags = quad_list.F_FOGLESS
+        quad_list.list_add(&(*c).st.quads.cut, &q)
+    }
+}
+
+// A portal shows its top and bottom, a gateway all six sides.
+fn faces(c: *mut cl_ctx.Ctx, tile: sheet.Sprite, x: f64, y: f64, z: f64, gateway: bool, drift: f64) {
+    var low: f64 = y + 0.375
+    var high: f64 = y + 0.75
+    if gateway {
+        low = y
+        high = y + 1.0
+    }
+    star_face(c, tile, Plane { o: [x, high, z], u: 0, v: 2, normal: 1 }, drift)
+    star_face(c, tile, Plane { o: [x, low, z], u: 0, v: 2, normal: 1 }, drift)
+    if !gateway { return }
+    star_face(c, tile, Plane { o: [x, y, z], u: 0, v: 1, normal: 2 }, drift)
+    star_face(c, tile, Plane { o: [x, y, z + 1.0], u: 0, v: 1, normal: 2 }, drift)
+    star_face(c, tile, Plane { o: [x, y, z], u: 2, v: 1, normal: 0 }, drift)
+    star_face(c, tile, Plane { o: [x + 1.0, y, z], u: 2, v: 1, normal: 0 }, drift)
+}
+
+fn beam(c: *mut cl_ctx.Ctx, g: *mut Gateways, i: usize, partial: f64) -> bool {
+    unsafe {
+        let spawning: bool = (*g).age[i] < SPAWN_TICKS
+        if !spawning && (*g).cooldown[i] == 0 { return false }
+        var part: f64 = ((*g).age[i] as f64 + partial) / SPAWN_TICKS as f64
+        var height: f64 = (*c).dim.height as f64
+        var colour: u32 = BEAM_SPAWNING
+        if !spawning {
+            part = 1.0 - ((*g).cooldown[i] as f64 - partial) / COOLDOWN_TICKS as f64
+            height = COOLING_HEIGHT
+            colour = BEAM_COOLING
+        }
+        let reach: f64 = math.floor(math.sin(math.fmin(math.fmax(part, 0.0), 1.0) * PI) * height)
+        var tile: sheet.Sprite = sheet.Sprite { x: 0, y: 0, w: 0, h: 0 }
+        if reach < 1.0 || !draw_beam.beam_picture(&(*c).st.quads.sheet, &(*c).st.quads.pk, &tile) { return false }
+        let y: f64 = (*g).spots.y[i] as f64
+        draw_beam.beam_emit(&(*c).st.quads.cut, &(*c).st.quads.blend, tile, draw_beam.Column {
+            x: (*g).spots.x[i] as f64, y0: y - reach, z: (*g).spots.z[i] as f64, y1: y + reach, colour: colour,
+            core: BEAM_CORE, shell: BEAM_SHELL }, cl_env.now_ms() as f64 / TICK_MS)
+        return true
+    }
+}
+
+fn portals_draw(c: *mut cl_ctx.Ctx, g: *mut Gateways, partial: f64) {
+    unsafe {
+        var tile: sheet.Sprite = sheet.Sprite { x: 0, y: 0, w: 0, h: 0 }
+        var ready: bool = false
+        let drift: f64 = (cl_env.now_ms() % 1000000 as u64) as f64 * DRIFT
+        var i: usize = 0
+        while i < (*c).st.blockent.found.n {
+            let kind: u8 = kinds.kind_of(&(*c).st.blockent.kinds, (*c).st.blockent.found.list[i].state)
+            if kind == kinds.K_PORTAL || kind == kinds.K_GATEWAY {
+                if !ready { ready = stars.stars_picture(&(*c).st.quads.sheet, &(*c).st.quads.pk, &tile) }
+                if !ready { return }
+                faces(c, tile, (*c).st.blockent.found.list[i].x as f64, (*c).st.blockent.found.list[i].y as f64,
+                    (*c).st.blockent.found.list[i].z as f64, kind == kinds.K_GATEWAY, drift)
+            }
+            i = i + 1
+        }
+        var beams: bool = false
+        i = 0
+        while i < (*g).spots.n {
+            if beam(c, g, i, partial) { beams = true }
+            i = i + 1
+        }
+        if beams != (*g).said {
+            (*g).said = beams
+            cl_env.say(f"mcplay: gateway beam drawn={beams}\n")
+        }
+    }
+}

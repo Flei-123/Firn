@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/blockent/conduit.fi -- the conduit: a resting shell, and with enough frame blocks in water the turning cage,
+// the wind and the eye (vanilla ConduitRenderer and the client side of ConduitBlockEntity).
+
+import std.math
+import mc.mc_move_fluid
+import mc.mc_world_view
+import mc.mc_registry
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.world_env
+import mc.client.blockent.pictures
+import mc.client.blockent.spots
+import mc.quad.box_model
+import mc.quad.quad_list
+import mc.quad.xform
+
+export { Conduits, conduits_new, conduits_clear, conduits_see, conduits_tick, conduits_draw }
+
+const SHAPE_TICKS: u32 = 40 // vanilla looks at the frame every 40 ticks
+const ACTIVE_FRAME: i32 = 16
+const HUNTING_FRAME: i32 = 42
+const WIND_TICKS: u32 = 66 // the wind changes its axis
+const TICK_MS: f64 = 50.0
+const SPIN: f64 = -2.148591731740587 // -0.0375 radians per tick, in degrees
+const AXIS_SIDE: f64 = 0.4082482904638631 // x and z of (0.5, 1, 0.5) normalized
+const AXIS_UP: f64 = 0.816496580927726
+
+struct Conduit {
+    x: i32, y: i32, z: i32,
+    frame: i32, // frame blocks in place, 0 unless the cube around it is all water
+    turned: u32, // ticks spent active
+    age: u32,
+}
+
+struct Conduits {
+    spots: spots.Spots,
+    list: [Conduit; 32],
+    said: i32, // of the last log line
+}
+
+fn none() -> Conduit { return Conduit { x: 0, y: 0, z: 0, frame: 0, turned: 0 as u32, age: 0 as u32 } }
+
+fn conduits_new() -> Conduits { return Conduits { spots: spots.spots_new(), list: [none(); 32], said: 0 } }
+
+fn conduits_clear(s: *mut Conduits) { unsafe { (*s).spots.n = 0 } }
+
+// A conduit found by the scan; those over the cap are not drawn.
+fn conduits_see(s: *mut Conduits, x: i32, y: i32, z: i32) {
+    unsafe {
+        let i: i32 = spots.spot_add(&(*s).spots, x, y, z)
+        if i < 0 { return }
+        var one: Conduit = none()
+        one.x = x
+        one.y = y
+        one.z = z
+        (*s).list[i as usize] = one
+    }
+}
+
+fn wet(c: *mut cl_ctx.Ctx, v: *mut mc_world_view.WorldView, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return mc_move_fluid.kind_is_water(mc_world_view.view_kind(v, (*c).pl.mv, x, y, z)) }
+}
+
+fn is_frame(c: *mut cl_ctx.Ctx, v: *mut mc_world_view.WorldView, x: i32, y: i32, z: i32) -> bool {
+    let id: i32 = mc_world_view.view_id(v, x, y, z)
+    if id <= 0 { return false }
+    unsafe {
+        let b: i32 = mc_registry.reg_block_of_state(&(*c).reg, id)
+        return b == mc_registry.reg_block_by_name(&(*c).reg, "prismarine".p as u64, 10)
+            || b == mc_registry.reg_block_by_name(&(*c).reg, "prismarine_bricks".p as u64, 17)
+            || b == mc_registry.reg_block_by_name(&(*c).reg, "sea_lantern".p as u64, 11)
+            || b == mc_registry.reg_block_by_name(&(*c).reg, "dark_prismarine".p as u64, 15)
+    }
+}
+
+// Whether the offset lies on one of the three rings of radius two around the conduit.
+fn on_ring(dx: i32, dy: i32, dz: i32) -> bool {
+    // squares: 4 means two blocks away
+    let x: i32 = dx * dx
+    let y: i32 = dy * dy
+    let z: i32 = dz * dz
+    if x <= 1 && y <= 1 && z <= 1 { return false }
+    return (dx == 0 && (y == 4 || z == 4)) || (dy == 0 && (x == 4 || z == 4)) || (dz == 0 && (x == 4 || y == 4))
+}
+
+fn view(c: *mut cl_ctx.Ctx) -> mc_world_view.WorldView {
+    unsafe { return mc_world_view.view_new(&(*c).world, (*c).dim.min_y) }
+}
+
+// ConduitBlockEntity.updateShape
+fn frame_of(c: *mut cl_ctx.Ctx, k: Conduit) -> i32 {
+    var v: mc_world_view.WorldView = view(c)
+    var i: i32 = 0
+    while i < 27 {
+        if !wet(c, &v, k.x + i % 3 - 1, k.y + i / 9 - 1, k.z + (i / 3) % 3 - 1) { return 0 }
+        i = i + 1
+    }
+    var n: i32 = 0
+    i = 0
+    while i < 125 {
+        let dx: i32 = i % 5 - 2
+        let dy: i32 = i / 25 - 2
+        let dz: i32 = (i / 5) % 5 - 2
+        if on_ring(dx, dy, dz) && is_frame(c, &v, k.x + dx, k.y + dy, k.z + dz) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn conduits_tick(c: *mut cl_ctx.Ctx, s: *mut Conduits) {
+    unsafe {
+        var i: usize = 0
+        while i < (*s).spots.n {
+            let k: *mut Conduit = &(*s).list[i]
+            if (*k).age % SHAPE_TICKS == 0 as u32 { (*k).frame = frame_of(c, *k) }
+            (*k).age = (*k).age + 1 as u32
+            if (*k).frame >= ACTIVE_FRAME { (*k).turned = (*k).turned + 1 as u32 }
+            i = i + 1
+        }
+    }
+}
+
+fn skin(c: *mut cl_ctx.Ctx, name: str, w: f64, h: f64, light: f64, out: *mut box_model.Skin) -> bool {
+    unsafe {
+        if !pictures.file_skin(&(*c).st.quads.sheet, &(*c).st.quads.pk, name, w, h, out) { return false }
+        (*out).light = light
+    }
+    return true
+}
+
+fn cube(out: *mut quad_list.QuadList, sk: *mut box_model.Skin, f: *mut xform.Xf, half: f64, v: f64) {
+    var b: box_model.Box = box_model.Box { x: 0.0 - half, y: 0.0 - half, z: 0.0 - half, w: half * 2.0, h: half * 2.0, d: half * 2.0, u: 0.0, v: v }
+    box_model.box_emit(out, sk, &b, f)
+}
+
+fn centred(k: Conduit, y: f64) -> xform.Xf {
+    var f: xform.Xf = xform.xf_identity()
+    xform.xf_translate(&f, k.x as f64 + 0.5, k.y as f64 + y, k.z as f64 + 0.5)
+    return f
+}
+
+// The wind sheet is a strip of 64 x 32 frames, one per tick.
+fn wind(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, k: Conduit, light: f64) {
+    let axis: u32 = k.age / WIND_TICKS % 3 as u32
+    var name: str = "entity/conduit/wind"
+    if axis == 1 as u32 { name = "entity/conduit/wind_vertical" }
+    var sk: box_model.Skin = box_model.skin_none()
+    if !skin(c, name, 64.0, 32.0, light, &sk) { return }
+    sk.tex_h = 64.0 * sk.sprite.h as f64 / sk.sprite.w as f64
+    let frames: u32 = (sk.tex_h / 32.0) as u32
+    var v: f64 = 0.0
+    if frames > 0 as u32 { v = (k.age % frames) as f64 * 32.0 }
+    var f: xform.Xf = centred(k, 0.5)
+    if axis == 1 as u32 { xform.xf_rot_x(&f, 90.0) } else if axis == 2 as u32 { xform.xf_rot_z(&f, 90.0) }
+    cube(out, &sk, &f, 8.0, v)
+    var inner: xform.Xf = centred(k, 0.5)
+    xform.xf_scale(&inner, 0.875, 0.875, 0.875)
+    // half a turn about x, then about z
+    xform.xf_rot_x(&inner, 180.0)
+    xform.xf_rot_z(&inner, 180.0)
+    cube(out, &sk, &inner, 8.0, v)
+}
+
+// The eye always looks at the camera.
+fn eye(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, k: Conduit, y: f64, light: f64) {
+    var name: str = "entity/conduit/closed_eye"
+    if k.frame >= HUNTING_FRAME { name = "entity/conduit/open_eye" }
+    var sk: box_model.Skin = box_model.skin_none()
+    if !skin(c, name, 16.0, 16.0, light, &sk) { return }
+    var f: xform.Xf = centred(k, y)
+    xform.xf_scale(&f, 0.5, 0.5, 0.5)
+    unsafe {
+        xform.xf_rot_y(&f, 0.0 - (*c).pl.yaw)
+        xform.xf_rot_x(&f, (*c).pl.pitch)
+    }
+    xform.xf_rot_z(&f, 180.0)
+    xform.xf_scale(&f, 1.3333334, 1.3333334, 1.3333334)
+    box_model.plane_emit(out, &sk, &f, -0.25, -0.25, 0.25, 0.25, 0.0, 0.0, 0.0, 8.0, 8.0)
+}
+
+fn active(c: *mut cl_ctx.Ctx, out: *mut quad_list.QuadList, k: Conduit, ticks: f64, partial: f64, light: f64) {
+    var s: f64 = math.sin((k.age as f64 + partial) * 0.1) / 2.0 + 0.5
+    s = s * s + s
+    let y: f64 = 0.3 + s * 0.2
+    var sk: box_model.Skin = box_model.skin_none()
+    if skin(c, "entity/conduit/cage", 32.0, 16.0, light, &sk) {
+        var f: xform.Xf = centred(k, y)
+        xform.xf_rot_axis(&f, AXIS_SIDE, AXIS_UP, AXIS_SIDE, ticks * SPIN)
+        cube(out, &sk, &f, 4.0, 0.0)
+    }
+    wind(c, out, k, light)
+    eye(c, out, k, y, light)
+}
+
+fn conduits_draw(c: *mut cl_ctx.Ctx, s: *mut Conduits, out: *mut quad_list.QuadList, partial: f64) {
+    var turning: i32 = 0
+    unsafe {
+        var e: world_env.Env = world_env.env_new(c, 0 - 1)
+        var i: usize = 0
+        while i < (*s).spots.n {
+            let k: Conduit = (*s).list[i]
+            i = i + 1
+            let l: f64 = world_env.env_brightness(&e, k.x as f64 + 0.5, k.y as f64 + 0.5, k.z as f64 + 0.5)
+            if k.frame >= ACTIVE_FRAME {
+                turning = turning + 1
+                active(c, out, k, k.turned as f64 + partial, partial, l)
+            } else {
+                var sk: box_model.Skin = box_model.skin_none()
+                if !skin(c, "entity/conduit/base", 32.0, 16.0, l, &sk) { continue }
+                var f: xform.Xf = centred(k, 0.5)
+                xform.xf_rot_y(&f, k.turned as f64 * SPIN)
+                cube(out, &sk, &f, 3.0, 0.0)
+            }
+        }
+        if turning != (*s).said {
+            (*s).said = turning
+            cl_env.say(f"mcplay: conduits active={turning}\n")
+        }
+    }
+}
