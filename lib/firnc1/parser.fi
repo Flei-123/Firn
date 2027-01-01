@@ -1099,6 +1099,11 @@ fn prev_pos(p: *mut Parser) -> u64 {
     }
 }
 
+// `head a mid b tail`.
+fn refuse_pair(p: *mut Parser, pos: u64, head: str, a: u32, mid: str, b: u32, tail: str) {
+    complain_named(p, pos, 1, head.p as u64, head.n, a, mid.p as u64, mid.n, b, tail.p as u64, tail.n)
+}
+
 fn complain_found(p: *mut Parser, head: u64, head_n: usize) {
     unsafe {
         if (*p).err == 0 {
@@ -1747,9 +1752,10 @@ fn ty_param_list(p: *mut Parser) -> bool {
                 return false
             }
             let name: u32 = tok_nr(p, 0)
+            let npos: u64 = at_pos(p, 0)
             next_bump(p)
             if mono.gen_tp_duplicate(gn(p), off, name) {
-                complain(p)
+                refuse_name(p, npos, "type parameter '", name, "' is already declared")
                 return false
             }
             mono.gen_tp_add(gn(p), name)
@@ -1766,8 +1772,7 @@ fn ty_param_list(p: *mut Parser) -> bool {
                     let snr: u32 = tok_nr(p, 0)
                     let sa: u32 = mono.gen_bound(gn(p), snr)
                     if !mono.gen_tp_bound_add(gn(p), sa, snr) {
-                        // the same bound appears twice
-                        complain(p)
+                        refuse_pair(p, at_pos(p, 0), "the bound '", snr, "' appears twice on '", name, "'")
                         return false
                     }
                     next_bump(p)
@@ -2366,7 +2371,7 @@ fn alias_struct_name(p: *mut Parser, name: u32) -> u32 {
 // `size_of[Idx]()` and `impl Idx { .. }`: the same, for a name that is read
 // without being renamed first. `raw` is the source spelling; the answer is
 // the target's name or `raw` itself.
-fn alias_plain_name(p: *mut Parser, raw: u32) -> u32 {
+fn alias_plain_name(p: *mut Parser, raw: u32, for_impl: bool) -> u32 {
     let r: u32 = alias_lookup(p, renamed(p, raw))
     if r == NONE {
         return raw
@@ -2375,6 +2380,9 @@ fn alias_plain_name(p: *mut Parser, raw: u32) -> u32 {
         return raw
     }
     if ast.t_kind(par_tree(p), r) != ast.T_NAME {
+        if for_impl {
+            refuse_name(p, prev_pos(p), "methods cannot be attached to the type alias '", raw, "'")
+        }
         complain(p)
         return raw
     }
@@ -4264,6 +4272,7 @@ fn asm_block(p: *mut Parser) -> u32 {
                 break
             }
             let before: usize = (*p).pos
+            let reg_pos: u64 = at_pos(p, 2) // firnc0 points at the register text
             var which: u32 = 3
             if actual(p, A_KWIN) {
                 next_bump(p)
@@ -4300,7 +4309,7 @@ fn asm_block(p: *mut Parser) -> u32 {
                 // and of those there is still at most one.
                 if actual(p, A_COMMA) || actual(p, A_RPAREN) || at_end(p) {
                     if out != ast.NOTHING {
-                        complain(p)
+                        refuse(p, reg_pos, "an asm block has at most one 'out' register WITHOUT a target")
                     }
                     out = reg
                 } else {
@@ -4674,6 +4683,60 @@ fn env_note_has(p: *mut Parser, nq: u64, nn: usize, set: bool) {
     }
 }
 
+fn env_not_literal(p: *mut Parser, kind: u32, pos: u64) {
+    if kind == 2 {
+        refuse(p, pos, "the first argument of '__env_has' has to be a text literal")
+    } else {
+        refuse(p, pos, "the first argument of '__env_or' has to be a text literal")
+    }
+}
+
+// A name of the wrong shape and a name outside the permitted prefixes are told apart.
+fn env_name_refused(p: *mut Parser, pos: u64, q: u64, n: usize) {
+    unsafe {
+        if n == 0 || n > ENV_MAX_NAME {
+            complain(p)
+            return
+        }
+        var shaped: bool = true
+        var i: usize = 0
+        while i < n {
+            if !env_name_octet(rt.ld8(q, i), i == 0) { shaped = false }
+            i = i + 1
+        }
+        var msg: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&msg)
+        if !shaped {
+            push_text(&msg, "'")
+            rt.buf_push_bytes(&msg, q, n)
+            push_text(&msg, "' is no permitted name for an environment variable — allowed are 'A'-'Z', '0'-'9' and '_', and a digit not in first place")
+        } else {
+            push_text(&msg, "the environment variable '")
+            rt.buf_push_bytes(&msg, q, n)
+            push_text(&msg, "' may not be read here (permitted prefixes: FIRN_")
+            if (*p).eallow_n > 0 {
+                push_text(&msg, ", ")
+                var k: usize = 0
+                while k < (*p).eallow_n {
+                    let c: u8 = rt.ld8((*p).eallow_p, k)
+                    if c == ',' {
+                        push_text(&msg, ", ")
+                    } else {
+                        rt.buf_push(&msg, c)
+                    }
+                    k = k + 1
+                }
+            }
+            push_text(&msg, ") — add '--env-allow=<prefix>' to the build if that is intended")
+        }
+        complain_text(p, pos, 1, rt.buf_ptr(&msg), rt.buf_len(&msg))
+    }
+}
+
+fn push_text(b: *mut rt.Buf, text: str) {
+    rt.buf_push_bytes(b, text.p as u64, text.n)
+}
+
 // The fold itself. `kind` is 1 for `__env_or` and 2 for `__env_has`; `off`
 // and `len` describe the argument list already parsed.
 fn env_call(p: *mut Parser, kind: u32, off: u32, len: u32) -> u32 {
@@ -4689,13 +4752,13 @@ fn env_call(p: *mut Parser, kind: u32, off: u32, len: u32) -> u32 {
     var nm: rt.Buf = rt.buf_new()
     defer rt.buf_free(&nm)
     if !env_lit_octets(p, ast.child_at(b, off), &nm) {
-        complain(p)
+        env_not_literal(p, kind, ast.expr_pos(b, ast.child_at(b, off)))
         return ast.expr_new(b, ast.E_INT, 0, 0, 0, 0)
     }
     let nq: u64 = rt.buf_ptr(&nm)
     let nn: usize = rt.buf_len(&nm)
     if !env_name_ok(p, nq, nn) {
-        complain(p)
+        env_name_refused(p, ast.expr_pos(b, ast.child_at(b, off)), nq, nn)
         return ast.expr_new(b, ast.E_INT, 0, 0, 0, 0)
     }
     var val: rt.Buf = rt.buf_new()
@@ -5540,7 +5603,7 @@ fn size_of_expr(p: *mut Parser, kind: u32) -> u32 {
     }
     // HOOK alias: `size_of[Idx]()` with `type Idx = u32` is `size_of[u32]()`
     // A struct of an imported module is known under its qualified name only.
-    let tn: u32 = renamed(p, alias_plain_name(p, tok_nr(p, 0)))
+    let tn: u32 = renamed(p, alias_plain_name(p, tok_nr(p, 0), false))
     next_bump(p)
     if !expect(p, A_RBRACKET) {
         return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
@@ -8476,8 +8539,25 @@ fn is_where(p: *mut Parser) -> bool {
     }
 }
 
+fn unknown_where_name(p: *mut Parser, pos: u64, name: u32, what: str) {
+    unsafe {
+        if (*p).err == 0 {
+            let it: *mut intern.Interner = lexer.lex_names(lx(p))
+            var head: str = "'where' clause names '"
+            var mid: str = "', which is no type parameter of the "
+            rt.buf_clear(&(*p).dmsg)
+            rt.buf_push_bytes(&(*p).dmsg, head.p as u64, head.n)
+            rt.buf_push_bytes(&(*p).dmsg, intern.intern_ptr(it, name), intern.intern_length(it, name))
+            rt.buf_push_bytes(&(*p).dmsg, mid.p as u64, mid.n)
+            rt.buf_push_bytes(&(*p).dmsg, what.p as u64, what.n)
+            report.pend_add(&(*p).pend, pos, 1, &(*p).dmsg)
+        }
+        (*p).err = (*p).err + 1
+    }
+}
+
 // `where T: A + B, U: C` between the signature and the body of a generic function.
-fn where_clause(p: *mut Parser, toff: u32, tlen: u32) -> bool {
+fn where_clause(p: *mut Parser, toff: u32, tlen: u32, what: str) -> bool {
     if !is_where(p) {
         return true
     }
@@ -8488,6 +8568,7 @@ fn where_clause(p: *mut Parser, toff: u32, tlen: u32) -> bool {
             return false
         }
         let pname: u32 = tok_nr(p, 0)
+        let ppos: u64 = at_pos(p, 0)
         next_bump(p)
         if !expect(p, A_COLON) {
             return false
@@ -8499,8 +8580,13 @@ fn where_clause(p: *mut Parser, toff: u32, tlen: u32) -> bool {
             }
             let snr: u32 = tok_nr(p, 0)
             let kind: u32 = mono.gen_bound(gn(p), snr)
-            if mono.gen_tp_where_add(gn(p), toff, tlen, pname, kind, snr) != 0 {
-                complain(p)
+            let refused: u32 = mono.gen_tp_where_add(gn(p), toff, tlen, pname, kind, snr)
+            if refused == 1 {
+                refuse_pair(p, ppos, "the bound '", snr, "' appears twice on '", pname, "'")
+                return false
+            }
+            if refused != 0 {
+                unknown_where_name(p, ppos, pname, what)
                 return false
             }
             next_bump(p)
@@ -8545,7 +8631,7 @@ fn fn_template(p: *mut Parser, name: u32) {
                 return
             }
         }
-        if !where_clause(p, toff, tlen) {
+        if !where_clause(p, toff, tlen, "function") {
             loc_off(p)
             mono.gen_depth_off(gn(p))
             return
@@ -8624,7 +8710,7 @@ fn struct_template(p: *mut Parser, name: u32) {
         }
         let toff: u32 = (*p).tpoff
         let tlen: u32 = mono.gen_tp_start(gn(p)) - toff
-        if !where_clause(p, toff, tlen) {
+        if !where_clause(p, toff, tlen, "struct") {
             return
         }
         if !expect(p, A_LBRACE) {
@@ -9104,7 +9190,7 @@ fn enum_template(p: *mut Parser, name: u32) {
         }
         let toff: u32 = (*p).tpoff
         let tlen: u32 = mono.gen_tp_start(gn(p)) - toff
-        if !where_clause(p, toff, tlen) {
+        if !where_clause(p, toff, tlen, "enum") {
             return
         }
         if !expect(p, A_LBRACE) {
@@ -10174,7 +10260,10 @@ fn generic_method(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u
         let own: u32 = mono.gen_tp_start(gn(p)) - (*p).tpoff
         for k in 0 as u32..own {
             for i in 0 as u32..tlen {
-                if mono.gen_tp_name(gn(p), all + i) == mono.gen_tp_name(gn(p), (*p).tpoff + k) { complain(p) }
+                let name: u32 = mono.gen_tp_name(gn(p), (*p).tpoff + k)
+                if mono.gen_tp_name(gn(p), all + i) == name {
+                    refuse_name(p, fn_at, "type parameter '", name, "' is already declared")
+                }
             }
         }
         if !template { mono.gen_depth_on(gn(p)) }
@@ -10284,7 +10373,7 @@ fn impl_generic_decl(p: *mut Parser) {
         }
         let toff: u32 = (*p).tpoff
         let tlen: u32 = mono.gen_tp_start(gn(p)) - toff
-        if !where_clause(p, toff, tlen) {
+        if !where_clause(p, toff, tlen, "impl block") {
             return
         }
         mono.gen_depth_on(gn(p))
@@ -10391,7 +10480,7 @@ fn interface_decl(p: *mut Parser) {
                     return
                 }
                 if ii != NONE && !iface.if_inherit(ifr(p), ii, tok_nr(p, 0)) {
-                    complain(p)
+                    refuse_pair(p, at_pos(p, 0), "unknown interface '", tok_nr(p, 0), "' in the parents of '", name, "'")
                     return
                 }
                 next_bump(p)
@@ -10465,7 +10554,7 @@ fn interface_type_item(p: *mut Parser, iname: u32) -> bool {
 
 fn impl_type_item(p: *mut Parser, iname: u32, tname: u32, is_for: bool) -> bool {
     if !is_for {
-        complain(p)
+        refuse(p, at_pos(p, 0), "an associated type belongs in 'impl Interface for Type'")
         return false
     }
     next_bump(p)
@@ -10528,6 +10617,10 @@ fn interface_own_params(p: *mut Parser, own: *mut Vec[u32]) -> bool {
     }
 }
 
+fn receiver_complain(p: *mut Parser, iname: u32, mnr: u32) {
+    refuse_pair(p, at_pos(p, 0), "the receiver of an interface method is '*self' or '*mut self' ('", iname, ".", mnr, "')")
+}
+
 fn interface_signature(p: *mut Parser, ii: u32, iname: u32, self_toff: u32, head_pos: usize, mnr: u32,
     own: *mut Vec[u32]) -> bool {
     unsafe {
@@ -10538,7 +10631,7 @@ fn interface_signature(p: *mut Parser, ii: u32, iname: u32, self_toff: u32, head
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
         let snr: u32 = intern.intern_number(it, (&sw[0]) as u64, 4) as u32
         if !actual(p, A_STAR) {
-            complain(p)
+            receiver_complain(p, iname, mnr)
             return false
         }
         var k: usize = 1
@@ -10546,7 +10639,7 @@ fn interface_signature(p: *mut Parser, ii: u32, iname: u32, self_toff: u32, head
             k = 2
         }
         if kind(p, k) != A_IDENT || tok_nr(p, k) != snr {
-            complain(p)
+            receiver_complain(p, iname, mnr)
             return false
         }
         next_bump(p)
@@ -10734,7 +10827,7 @@ fn impl_decl(p: *mut Parser) {
             is_for = true
         }
         // HOOK alias: `impl Idx` with `type Idx = Point` is `impl Point`
-        raw = alias_plain_name(p, raw)
+        raw = alias_plain_name(p, raw, true)
         // ROUND 70: `int` -> `i32` BEFORE the module renaming.
         raw = canon_alias(p, raw)
         let tname: u32 = renamed(p, raw)
@@ -11107,8 +11200,8 @@ fn gc_class_decl(p: *mut Parser) {
                 bpos = at_pos(p, 0)
                 next_bump(p)
                 if actual(p, A_COMMA) {
-                    // multiple inheritance is not allowed (SPEC 4.4)
-                    complain(p)
+                    // SPEC 4.4
+                    refuse(p, at_pos(p, 0), "multiple inheritance is not allowed")
                     return
                 }
             }
@@ -11338,11 +11431,30 @@ fn is_include_str(p: *mut Parser) -> bool {
     }
 }
 
+// `path` is NUL-terminated. The system's wording for the reasons a file is usually missing.
+fn include_unreadable(p: *mut Parser, pos: u64, path: *mut rt.Buf) {
+    unsafe {
+        let fd: i64 = syscall(2, rt.buf_ptr(path) as i64, 0, 0, 0, 0, 0)
+        if fd >= 0 { syscall(3, fd, 0, 0, 0, 0, 0) }
+        var msg: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&msg)
+        push_text(&msg, "'__include_str': cannot read '")
+        rt.buf_push_bytes(&msg, rt.buf_ptr(path), rt.buf_len(path) - 1)
+        if fd == -13 {
+            push_text(&msg, "': Permission denied (os error 13)")
+        } else {
+            push_text(&msg, "': No such file or directory (os error 2)")
+        }
+        complain_text(p, pos, 1, rt.buf_ptr(&msg), rt.buf_len(&msg))
+    }
+}
+
 fn include_str(p: *mut Parser) -> u32 {
     unsafe {
         next_bump(p) // __include_str
         next_bump(p) // (
         let k: usize = tok_nr(p, 0) as usize
+        let path_pos: u64 = at_pos(p, 0)
         var path: rt.Buf = rt.buf_new()
         defer rt.buf_free(&path)
         // the directory of the current file, with its slash
@@ -11377,7 +11489,7 @@ fn include_str(p: *mut Parser) -> u32 {
         var body: rt.Buf = rt.buf_new()
         defer rt.buf_free(&body)
         if !rt.read_file(rt.buf_ptr(&path), &body) {
-            complain(p)
+            include_unreadable(p, path_pos, &path)
             return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
         }
         var tmp: Vec[u32] = vec_new[u32]()
