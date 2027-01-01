@@ -29,7 +29,7 @@ NOT done (roadmap): the demo itself (demos/mcplay), packet senders/receivers glu
   Resize rebuilds the raster; F11 fullscreen; frame cap `MCPLAY_FPS` (sleep via wait_event; CPU path has no vsync); Esc releases the mouse.
 * Input: W A S D / Space / Shift / Ctrl, 1-9 + wheel -> HELD_ITEM_SLOT, LMB -> ARM_ANIMATION + BLOCK_DIG (creative: start only + local
   break; survival: start, finish after `MCPLAY_DIG_MS`, cancel on release/target change), RMB -> BLOCK_PLACE (face from the pick normal,
-  cursor = face middle; local prediction only with `MCPLAY_PLACE_ID`, otherwise the server's Block Update shows the block), F fly, N noclip.
+  cursor = face middle; local prediction only with `MCPLAY_PLACE_ID`, otherwise the server's Block Update shows the block), double tap on jump = fly.
 * Server -> client: Block Update / Multi Block Change (`mc_play.decode_block_change`, `multi_begin/next`) -> `mc_blockset.world_set_block`
   + `wr_mark_block`; chunk load/unload mark/drop the mesh cache.
 * `lib/mc/mc_play.fi` (window free, test `tests/4390_mc_play.fi`): key map, hotbar keys, face numbers, decoders, schema driven senders.

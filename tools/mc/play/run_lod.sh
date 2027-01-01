@@ -70,7 +70,7 @@ run_one() { # name, env...
         if wait_log "$pn joined the game" 90; then
             sleep 3
             xdotool mousemove 320 180 2>/dev/null
-            xdotool key f
+            bash tools/mc/play/double_jump.sh
             local tries=0 nl
             while [ $tries -lt 4 ]; do
                 nl=$(wc -l < "$W/server.log")

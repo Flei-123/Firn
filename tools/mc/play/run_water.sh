@@ -74,7 +74,7 @@ run_one() {
         if wait_log "$pn joined the game" 120; then
             sleep 3
             xdotool mousemove 320 180 2>/dev/null
-            xdotool key f
+            bash tools/mc/play/double_jump.sh
             nl=$(wc -l < "$W/server.log")
             echo "tp $pn $pos $rot" >&3
             wait_log "Teleported $pn to" 10 "$nl" || ok=0
