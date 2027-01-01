@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/use/bu_wash.fi -- washing in a water cauldron: leather dye, the top banner pattern, shulker box colour.
+
+import std.bytes
+import std.rt
+import std.nbt
+import mc.mc_nbt
+import mc.server.block.bk_query
+import mc.server.block.use.bu_item
+import mc.server.inv.sv_inv
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.menu.sync
+import mc.server.mob.mob_items
+import mc.server.rs.rs_core
+import mc.server.sv_state
+import mc.server.use.use_hand
+
+export { wash }
+
+const FLAGS_ALL: i32 = 3
+const SHULKER_SUFFIX: str = "_shulker_box"
+const LEATHER_PREFIX: str = "leather_"
+const BLOCK_TAG: str = "BlockEntityTag"
+const BANNER_ID: str = "minecraft:banner"
+
+// The list of banner patterns without its last entry.
+fn put_patterns(out: *mut bytes.Bytes, d: *mut mc_nbt.Doc, list: u32, keep: i32) {
+    nbt.nbt_list_open(out, "Patterns".p as u64, 8, nbt.TAG_COMPOUND, keep)
+    var c: u32 = mc_nbt.nbt_first(d, list)
+    var i: i32 = 0
+    while c != 0 as u32 && i < keep {
+        mc_nbt.doc_write_node(d, c, out)
+        c = mc_nbt.nbt_next(d, c)
+        i = i + 1
+    }
+}
+
+fn pattern_count(d: *mut mc_nbt.Doc, list: u32) -> i32 {
+    var c: u32 = mc_nbt.nbt_first(d, list)
+    var n: i32 = 0
+    while c != 0 as u32 {
+        n = n + 1
+        c = mc_nbt.nbt_next(d, c)
+    }
+    return n
+}
+
+// One banner with a pattern less; none() when it has no pattern.
+fn cleaned_banner(srv: *mut sv_state.Server, st: stack.Stack) -> stack.Stack {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var out: stack.Stack = stack.none()
+    if tag_edit.open_tag(srv, st, &d) {
+        let tag: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), BLOCK_TAG.p as u64, BLOCK_TAG.n)
+        var list: u32 = 0 as u32
+        if tag != 0 as u32 { list = mc_nbt.nbt_get(&d, tag, "Patterns".p as u64, 8) }
+        if list != 0 as u32 && pattern_count(&d, list) > 0 {
+            var extra: bytes.Bytes = bytes.bytes_new()
+            let keep: i32 = pattern_count(&d, list) - 1
+            // vanilla drops the whole block tag together with the last pattern
+            if keep > 0 {
+                nbt.nbt_compound_begin(&extra, BLOCK_TAG.p as u64, BLOCK_TAG.n)
+                tag_edit.copy_children(&d, tag, "Patterns id", &extra)
+                nbt.nbt_string(&extra, "id".p as u64, 2, BANNER_ID.p as u64, BANNER_ID.n)
+                put_patterns(&extra, &d, list, keep)
+                nbt.nbt_end(&extra)
+            }
+            out = tag_edit.rewrite(srv, stack.with_count(st, 1), BLOCK_TAG, &extra)
+            bytes.bytes_free(&extra)
+        }
+    }
+    mc_nbt.doc_free(&d)
+    return out
+}
+
+fn is_leather(name: str) -> bool {
+    return name.n > LEATHER_PREFIX.n && rt.mem_eq(name.p as u64, LEATHER_PREFIX.p as u64, LEATHER_PREFIX.n)
+}
+
+// What washing turns one item of the held stack into; none() when there is nothing to wash off.
+fn washed(srv: *mut sv_state.Server, st: stack.Stack, name: str) -> stack.Stack {
+    if mob_items.ends_with(name, SHULKER_SUFFIX) {
+        var plain: stack.Stack = stack.with_count(st, 1)
+        plain.item = equip.item_named(srv, "shulker_box")
+        return plain
+    }
+    if mob_items.ends_with(name, "_banner") { return cleaned_banner(srv, st) }
+    if is_leather(name) && tag_edit.has_child(srv, st, "display", "color") {
+        return tag_edit.without_child(srv, stack.with_count(st, 1), "display", "color")
+    }
+    return stack.none()
+}
+
+fn lower(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let level: i32 = bk_query.int_of(rs, state, "level")
+        var next: i32 = bk_query.default_of(rs, "cauldron")
+        if level > 1 { next = bk_query.with_int(rs, state, "level", level - 1) }
+        rs_core.rs_set(rs, x, y, z, next, FLAGS_ALL)
+    }
+}
+
+fn wash(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32, state: i32) -> bool {
+    unsafe { if !bk_query.is_named(&(*srv).rs, state, "water_cauldron") { return false } }
+    let slot: i32 = bu_item.held_slot(s)
+    let held: stack.Stack = sv_inv.slot_get(s, slot)
+    if stack.is_none(held) { return false }
+    let out: stack.Stack = washed(srv, held, bu_item.held_name(srv, s))
+    if stack.is_none(out) { return false }
+    // a single item changes where it is, even in creative
+    if held.count == 1 {
+        sv_inv.slot_put(s, slot, out)
+        sync.push_slot(srv, s, slot)
+    } else {
+        use_hand.hand_swap(srv, s, slot, out)
+    }
+    lower(srv, x, y, z, state)
+    return true
+}
