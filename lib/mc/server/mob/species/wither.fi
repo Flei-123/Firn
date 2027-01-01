@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/wither.fi -- the wither (vanilla 1.20.1 WitherBoss). Heads and skulls: ../../boss/wither.
+// `Mob.variant` counts down the invulnerable arrival.
+
+import std.math
+import std.rt
+import mc.server.boss.boss_bar
+import mc.server.boss.wither.wither_heads
+import mc.server.boss.wither.wither_state as ws
+import mc.server.ent.ent_item
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.mob_math
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.session.slot_set
+import mc.server.sv_blocks
+import mc.server.sv_block_sync
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.explosion.explode
+import mc.server.vitals.gamerules
+import mc.mc_registry
+
+export { wither }
+
+const ARRIVAL: i32 = 220
+const ARRIVAL_BLAST: f32 = 7.0f
+const ARRIVAL_EVENT: i32 = 1023
+const BREAK_EVENT: i32 = 1022
+const BREAK_AFTER: i32 = 20
+const ARRIVAL_HEAL: f32 = 10.0f
+
+// Vanilla tag wither_immune: what it cannot break.
+fn immune(reg: *mut mc_registry.Registry, b: i32) -> bool {
+    var names: [str; 14] = ["air", "cave_air", "void_air", "barrier", "bedrock", "end_portal", "end_portal_frame", "end_gateway", "command_block",
+        "repeating_command_block", "chain_command_block", "structure_block", "jigsaw", "moving_piston"]
+    var i: usize = 0
+    while i < 14 {
+        if mc_registry.reg_block_by_name(reg, names[i].p as u64, names[i].n) == b { return true }
+        i = i + 1
+    }
+    return mc_registry.reg_block_by_name(reg, "light".p as u64, 5) == b || mc_registry.reg_block_by_name(reg, "reinforced_deepslate".p as u64, 20) == b
+}
+
+// Breaks the 3x4x3 around itself, some time after it was hurt.
+fn break_around(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        var any: bool = false
+        var i: i32 = 0
+        while i < 36 {
+            let x: i32 = math.floor((*e).x) as i32 + i % 3 - 1
+            let y: i32 = math.floor((*e).y) as i32 + i / 9
+            let z: i32 = math.floor((*e).z) as i32 + (i / 3) % 3 - 1
+            let state: i32 = sv_blocks.block_get(srv, x, y, z)
+            if state > 0 && !immune(&reg, mc_registry.reg_block_of_state(&reg, state)) {
+                sv_block_sync.sync_apply(srv, x, y, z, 0)
+                any = true
+            }
+            i = i + 1
+        }
+        if any { sv_effects.effect_event(srv, BREAK_EVENT, (*e).x as i32, (*e).y as i32, (*e).z as i32, 0) }
+    }
+}
+
+fn heal(e: *mut ent_table.Entity, m: *mut mob_rec.Mob, by: f32) {
+    unsafe {
+        let full: f32 = (*m).attrs.max_health as f32
+        if (*m).health >= full { return }
+        (*m).health = (*m).health + by
+        if (*m).health > full { (*m).health = full }
+        (*e).meta_dirty = true
+    }
+}
+
+// Climbs above its victim and closes in.
+fn fly(srv: *mut sv_state.Server, e: *mut ent_table.Entity, m: *mut mob_rec.Mob) {
+    unsafe {
+        (*e).vy = (*e).vy * 0.6
+        let t: *mut ent_table.Entity = wither_target(srv, m)
+        if t as u64 != 0 as u64 {
+            let powered: bool = (*m).health <= (*m).attrs.max_health as f32 / 2.0f
+            if (*e).y < (*t).y || (!powered && (*e).y < (*t).y + 5.0) {
+                (*e).vy = math.fmax(0.0, (*e).vy)
+                (*e).vy = (*e).vy + 0.3 - (*e).vy * 0.6
+            }
+            let dx: f64 = (*t).x - (*e).x
+            let dz: f64 = (*t).z - (*e).z
+            let far: f64 = dx * dx + dz * dz
+            if far > 9.0 {
+                let len: f64 = math.sqrt(far)
+                (*e).vx = (*e).vx + dx / len * 0.3 - (*e).vx * 0.6
+                (*e).vz = (*e).vz + dz / len * 0.3 - (*e).vz * 0.6
+            }
+        }
+        if (*e).vx * (*e).vx + (*e).vz * (*e).vz > 0.05 {
+            (*e).yaw = mob_math.yaw_to((*e).vx, (*e).vz)
+            (*m).body_yaw = (*e).yaw
+            (*e).head_yaw = (*e).yaw
+        }
+    }
+}
+
+fn wither_target(srv: *mut sv_state.Server, m: *mut mob_rec.Mob) -> *mut ent_table.Entity {
+    unsafe { return ent_table.table_find_eid(&(*srv).ents, (*m).target_eid) }
+}
+
+// Everyone who is tracking it sees the bar.
+fn show_bar(srv: *mut sv_state.Server, e: *mut ent_table.Entity, w: *mut ws.Wither, progress: f32) {
+    unsafe {
+        boss_bar.bar_progress(srv, &(*w).bar, progress)
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            boss_bar.bar_show(srv, &(*w).bar, sv_state.session_at(srv, i), i, slot_set.set_has(&(*e).track, i))
+            i = i + 1
+        }
+    }
+}
+
+fn arrive(srv: *mut sv_state.Server, e: *mut ent_table.Entity, m: *mut mob_rec.Mob, w: *mut ws.Wither) {
+    unsafe {
+        (*m).variant = (*m).variant - 1
+        (*e).meta_dirty = true
+        (*e).vx = 0.0
+        (*e).vy = 0.0
+        (*e).vz = 0.0
+        show_bar(srv, e, w, 1.0f - (*m).variant as f32 / ARRIVAL as f32)
+        if (*e).age % 10 == 0 { heal(e, m, ARRIVAL_HEAL) }
+        if (*m).variant > 0 { return }
+        let griefing: bool = gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING)
+        explode.explode(srv, explode.Blast { x: (*e).x, y: (*e).y + 3.0, z: (*e).z, radius: ARRIVAL_BLAST, kind: damage_kind.EXPLOSION,
+            by: e, decay: true, fire: false, keep_blocks: !griefing })
+        sv_effects.effect_event(srv, ARRIVAL_EVENT, (*e).x as i32, (*e).y as i32, (*e).z as i32, 0)
+    }
+}
+
+fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let w: *mut ws.Wither = ws.wither_of(e)
+        (*w).srv = srv
+        if (*m).variant > 0 {
+            arrive(srv, e, m, w)
+            return
+        }
+        wither_heads.heads_tick(srv, e, w)
+        fly(srv, e, m)
+        if (*w).break_in > 0 {
+            (*w).break_in = (*w).break_in - 1
+            if (*w).break_in == 0 && gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING) { break_around(srv, e) }
+        }
+        if (*e).age % 20 == 0 { heal(e, m, 1.0f) }
+        show_bar(srv, e, w, (*m).health / (*m).attrs.max_health as f32)
+    }
+}
+
+fn setup(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*m).persistent = true
+        if (*m).ext == 0 as u64 { ws.wither_new(m, (*e).uuid_hi, (*e).uuid_lo) }
+    }
+}
+
+fn load(srv: *mut sv_state.Server, e: *mut ent_table.Entity, p: u64, at: usize) { setup(srv, e) }
+
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe {
+        let w: *mut ws.Wither = ws.wither_of(e)
+        mob_meta.put_int(e, list, "DATA_TARGET_A", (*w).targets[0], 0)
+        mob_meta.put_int(e, list, "DATA_TARGET_B", (*w).targets[1], 0)
+        mob_meta.put_int(e, list, "DATA_TARGET_C", (*w).targets[2], 0)
+        mob_meta.put_int(e, list, "DATA_ID_INV", (*mob_rec.mob_of(e)).variant, 0)
+    }
+}
+
+fn absorbs(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, amount: f32, attacker: *mut ent_table.Entity) -> f32 {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if kind == damage_kind.GENERIC_KILL || kind == damage_kind.OUT_OF_WORLD { return amount }
+        if kind == damage_kind.DROWN || (*m).variant > 0 { return 0.0f }
+        // below half health arrows bounce off
+        if kind == damage_kind.ARROW && (*m).health <= (*m).attrs.max_health as f32 / 2.0f { return 0.0f }
+        if attacker as u64 != 0 as u64 && attacker == e { return 0.0f }
+        let w: *mut ws.Wither = ws.wither_of(e)
+        if (*w).break_in <= 0 { (*w).break_in = BREAK_AFTER }
+        (*w).idle[0] = (*w).idle[0] + 3
+        (*w).idle[1] = (*w).idle[1] + 3
+        return amount
+    }
+}
+
+fn hurt_by(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, attacker: *mut ent_table.Entity) {
+    wither_heads.retaliate(srv, e, attacker)
+}
+
+// The star stays where it fell for longer than other items.
+fn died(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let w: *mut ws.Wither = ws.wither_of(e)
+        boss_bar.bar_hide_all(srv, &(*w).bar)
+        let star: i32 = equip.item_named(srv, "nether_star")
+        if star > 0 { ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, stack.of(star, 1)) }
+    }
+}
+
+fn wither() -> mob_species.Species {
+    var sp: mob_species.Species = mob_species.species_default("wither")
+    sp.flags = mob_species.SP_HOSTILE | mob_species.SP_UNDEAD | mob_species.SP_FLYING | mob_species.SP_NO_FALL_DAMAGE | mob_species.SP_WATER_BREATHING
+    sp.init = setup
+    sp.tick = tick
+    sp.meta = meta
+    sp.absorbs = absorbs
+    sp.hurt_by = hurt_by
+    sp.died = died
+    sp.load = load
+    sp.released = ws.wither_free
+    sp.xp_base = 50
+    sp.xp_spread = 0
+    return sp
+}
