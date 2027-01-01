@@ -9,7 +9,7 @@ Everything `demos/mcplay/main.fi` needs between "connected" and "session ended".
 | Session | `cl_session` (order of steps), `cl_launch` (request, failure text), `cl_settings`, `cl_ctx_new`, `cl_setup` (assets), `cl_join` (login), `cl_display` (window, threads), `cl_loop` (frame loop), `cl_finish` + `cl_report` (end lines the gates read), `cl_free`, `cl_login`, `cl_log`, `cl_env` (environment) |
 | Network | `cl_net` (one packet), `cl_world_net` (chunks, blocks), `cl_health`, `cl_net_reply` |
 | Tick (20 Hz) | `cl_tick`, `cl_dig`, `cl_use`, `cl_options` |
-| Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `cl_shot` |
+| Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `hud_pass/` (HUD order and change marker), `cl_shot` |
 | Windows and input | `cl_window` (events, keys), `cl_chat`, `cl_inv_view`, `cl_cont_view`, `cl_trade`, `cl_creative`, `cl_ui_input`, `cl_screen` |
 | Sound | `cl_audio_setup`, `cl_audio` |
 | Screens | `cl_beacon` (beacon window buttons), `cl_sign` (sign editor) |

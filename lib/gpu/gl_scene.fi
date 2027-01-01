@@ -55,7 +55,7 @@ export {
     scene_attach, scene_draw_entities,
     Scene, Ent, scene_empty, scene_open, scene_close, scene_frame, scene_pass_begin, scene_pass_end, scene_pass_ms,
     scene_set_cull, scene_set_rebind, scene_sky, scene_tint, ent_new, scene_ent_add, scene_ent_emissive, scene_ent_occluder,
-    scene_ent_flush, scene_ent_clear, scene_hud, scene_present_window,
+    scene_ent_flush, scene_ent_clear, scene_hud, scene_hud_keep, scene_present_window,
     PASS_TERRAIN, PASS_SKY, PASS_ENT, PASS_TINT, PASS_HUD, PASS_RESOLVE, PASS_PRESENT, PASS_FRAME, PASS_COUNT,
 }
 
@@ -111,6 +111,8 @@ struct Scene {
     inst_vbo: u32,
     hud_vao: u32,
     hud_vbo: u32,
+    hud_kept_vbo: u32,
+    hud_kept_version: u64, // of the rectangles in hud_kept_vbo
     ents: rt.Buf, // queued entities, ENT_WORDS f64 each
     skin: gl_skin.GlSkin,
     quads: gl_quad.GlQuad,
@@ -265,7 +267,7 @@ fn cube_data(vp: u64, ip: u64) {
 fn scene_empty() -> Scene {
     return Scene { ok: false, step: 0, gb: 0 as *mut gl_mc.GlBackend, sky_p: gl_prog.prog_new(), tint_p: gl_prog.prog_new(), ent_p: gl_prog.prog_new(),
         hud_p: gl_prog.prog_new(), vao0: 0 as u32, ent_vao: 0 as u32, cube_vbo: 0 as u32, cube_ibo: 0 as u32, inst_vbo: 0 as u32,
-        hud_vao: 0 as u32, hud_vbo: 0 as u32, ents: rt.buf_new(), skin: gl_skin.skin_new(), quads: gl_quad.quad_new(), inst: 0, inst_cap: 0,
+        hud_vao: 0 as u32, hud_vbo: 0 as u32, hud_kept_vbo: 0 as u32, hud_kept_version: 0 as u64, ents: rt.buf_new(), skin: gl_skin.skin_new(), quads: gl_quad.quad_new(), inst: 0, inst_cap: 0,
         tm: gl_query.timer_none(gl_query.MODE_STAMP), cu: cull.cull_new(128, 72), cull_on: true, auto_rebind: true,
         st_in: 0 as u32, st_drawn: 0 as u32, st_frustum: 0 as u32, st_occ: 0 as u32, st_hud_rects: 0 as u32, st_hud_runs: 0 as u32 }
 }
@@ -334,6 +336,7 @@ fn scene_open(gb: *mut gl_mc.GlBackend) -> Scene {
         gl33.gl_attrib_i(g, 1 as u32, 1, gl33.GL_UNSIGNED_INT, 24, 16)
         gl33.gl_attrib_divisor(g, 1 as u32, 1 as u32)
         gl33.gl_bind_vao(g, 0 as u32)
+        sc.hud_kept_vbo = gl33.gl_gen_buffer(g)
         if sc.vao0 == 0 as u32 || sc.ent_vao == 0 as u32 || sc.hud_vao == 0 as u32 || sc.inst_vbo == 0 as u32 {
             sc.step = 3
             return sc
@@ -364,6 +367,7 @@ fn scene_close(sc: *mut Scene) {
         gl33.gl_delete_buffer(g, (*sc).cube_ibo)
         gl33.gl_delete_buffer(g, (*sc).inst_vbo)
         gl33.gl_delete_buffer(g, (*sc).hud_vbo)
+        gl33.gl_delete_buffer(g, (*sc).hud_kept_vbo)
         cull.cull_free(&(*sc).cu)
         rt.buf_free(&(*sc).ents)
         if (*sc).inst != 0 {
@@ -713,10 +717,25 @@ fn scene_attach(sc: *mut Scene, b: *mut mc_backend.Backend) {
 // Draws the rectangles recorded by mc_hud.hud_record (6 u32 each: x0 y0 x1 y1 colour mode) over the frame, in the recorded order.
 fn scene_hud(sc: *mut Scene, rec: *mut rt.Buf) {
     unsafe {
+        (*sc).st_hud_rects = 0 as u32
+        (*sc).st_hud_runs = 0 as u32
+        hud_draw(sc, (*sc).hud_vbo, rec, true)
+    }
+}
+
+// Like scene_hud, for rectangles that mostly stay: they are uploaded only when `version` moved. Call after scene_hud.
+fn scene_hud_keep(sc: *mut Scene, rec: *mut rt.Buf, version: u64) {
+    unsafe {
+        hud_draw(sc, (*sc).hud_kept_vbo, rec, version != (*sc).hud_kept_version)
+        (*sc).hud_kept_version = version
+    }
+}
+
+fn hud_draw(sc: *mut Scene, vbo: u32, rec: *mut rt.Buf, upload: bool) {
+    unsafe {
         if !(*sc).ok { return }
         let n: usize = rt.buf_len(rec) / HUD_REC_BYTES
-        (*sc).st_hud_rects = n as u32
-        (*sc).st_hud_runs = 0 as u32
+        (*sc).st_hud_rects = (*sc).st_hud_rects + n as u32
         if n == 0 { return }
         let gb: *mut gl_mc.GlBackend = (*sc).gb
         let x: *mut gl_ext.GlX = gl_mc_target.glbe_x(gb)
@@ -729,8 +748,8 @@ fn scene_hud(sc: *mut Scene, rec: *mut rt.Buf) {
         gl_prog.prog_use(x, p)
         gl_prog.u_2f(x, p, "u_size", gl_mc_target.glbe_width(gb) as f64, gl_mc_target.glbe_height(gb) as f64)
         gl33.gl_bind_vao(g, (*sc).hud_vao)
-        gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, (*sc).hud_vbo)
-        gl33.gl_buffer_data(g, gl33.GL_ARRAY_BUFFER, data, n * HUD_REC_BYTES, gl33.GL_STREAM_DRAW)
+        gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, vbo)
+        if upload { gl33.gl_buffer_data(g, gl33.GL_ARRAY_BUFFER, data, n * HUD_REC_BYTES, gl33.GL_STREAM_DRAW) }
         var i: usize = 0
         while i < n {
             let mode: u32 = rt.ld32(data, i * 6 + 5)
