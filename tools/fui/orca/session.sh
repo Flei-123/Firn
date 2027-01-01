@@ -5,6 +5,8 @@ set -u
 APP=$1 OUT=$2 DRIVER=$3
 export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run DISPLAY=:99 LANG=C.UTF-8
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+# a log left by the session before would pass for "Orca is ready" and be read at the wrong offset
+rm -f "$OUT/orca.log" "$OUT/app.log"
 Xvfb :99 -screen 0 1280x900x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 &
 i=0
 while ! xdpyinfo >/dev/null 2>&1 && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
