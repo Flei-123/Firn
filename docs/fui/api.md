@@ -54,7 +54,7 @@ true while a list is still running out (a fling, a wheel tween): the window has 
 
 ### `fn tick_flings(a: *mut App, now: i64) -> bool`
 
-Run-outs are advanced by the window timer, never by the paint: a widget that is covered (on-screen keyboard) or scrolled away is not painted and would otherwise stay "moving" for ever. True = something moved, paint again.
+Run-outs are advanced by the window timer, never by the paint: a widget that is covered (on-screen keyboard) or scrolled away is not painted and would otherwise stay "moving" for ever. True = something moved that has no known rectangle, paint everything; the others noted their own.
 
 ### `fn set_extra_wake(a: *mut App, ud: u64, tick: fn(u64, i64) -> bool, wait: fn(u64, i64) -> i64)`
 
@@ -160,7 +160,7 @@ A push button; `on_click(a)` runs on a click, on Enter and on the space bar whil
 
 ### `fn list(a: *mut App) -> usize`
 
-A LIST OF ROWS. The rows after this stand one below the other, until `end`: app.list(a) app.list_item(a, "folder", "Documents", "12 items", "3", open_docs) app.list_item(a, "edit", "notes.txt", "2 KB", "", open_notes) app.end(a) Every row has a symbol on the left (a fui.ds_icons name, "" = none), its text, and on the right an optional detail text and badge ("" = none). A click on a row chooses it (one at a time) and runs its handler; the row under the mouse is highlighted (lib/fui/listrow.fi describes the look and the keys). Every row takes several of the scene.SCENE_MAX nodes; long lists use vlist_new.
+A LIST OF ROWS. The rows after this stand one below the other, until `end`: app.list(a) app.list_item(a, "folder", "Documents", "12 items", "3", open_docs) app.list_item(a, "pencil", "notes.txt", "2 KB", "", open_notes) app.end(a) Every row has a symbol on the left (a fui.ds_icons name, "" = none), its text, and on the right an optional detail text and badge ("" = none). A click on a row chooses it (one at a time) and runs its handler; the row under the mouse is highlighted (lib/fui/listrow.fi describes the look and the keys). Every row takes several of the scene.SCENE_MAX nodes; long lists use vlist_new.
 
 ### `fn list_item(a: *mut App, icon: str, text: str, detail: str, badge: str, on_pick: fn(*mut App)) -> usize`
 
@@ -201,6 +201,14 @@ The line layout of a text area (textarea.ta_line_count, ta_scroll_y ...); 0 when
 ### `fn set_text_scoped(a: *mut App, id: usize, s: str)`
 
 r459: set_text for a timer / pump callback: only the ink rectangle of the node is repainted (a fps label that changes once a second no longer repaints the window). If the new text changes the layout, the partial paint notices (layout_stable) and paints everything. Falls back to a full repaint when the node's ink bounds are not known.
+
+### `fn load_text(a: *mut App, id: usize, s: str)`
+
+set_text for a freshly loaded document: undo must not bring back the previous one.
+
+### `fn replace_all_text(a: *mut App, id: usize, needle: str, with: str) -> usize`
+
+Replace all matches in a text field as one undo step; returns how many.
 
 ### `fn touch_rotated(a: *mut App, id: usize)`
 
@@ -725,6 +733,10 @@ A line between two groups of items.
 ### `fn menu_shortcut(a: *mut app.App, act: usize, key: u32, mods: u32)`
 
 The keyboard shortcut of an item: `key` is the capital letter (83 = 'S') or an action.SK_* key, `mods` is action.MOD_CTRL / MOD_SHIFT / MOD_ALT. It is shown in the menu and works anywhere in the window.
+
+### `fn menu_set_label(a: *mut app.App, act: usize, label: str)`
+
+`label` must stay valid; "" hides the item.
 
 ### `fn menu_enable(a: *mut app.App, act: usize, on: bool)`
 

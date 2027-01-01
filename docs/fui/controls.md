@@ -71,7 +71,7 @@ A line of text; long text wraps. Size 0 is the default.
 let id: usize = app.label(a, "Hello", 0)
 ```
 
-Related: `app.set_text`, `app.text`, `app.set_number`, `app.number`, `app.set_text_mn`, `app.set_text_align`, `app.set_text_scoped`, `app.touch_rotated`
+Related: `app.set_text`, `app.text`, `app.set_number`, `app.number`, `app.set_text_mn`, `app.set_text_align`, `app.set_text_scoped`, `app.touch_rotated`, `app.load_text`, `app.replace_all_text`
 
 ### `app.button`
 
@@ -369,7 +369,7 @@ appctl.menu_item(a, m, "file.open", "Open", changed)
 appctl.menubar_end(a)
 ```
 
-Related: `appctl.menu`, `appctl.menu_item`, `appctl.menu_check`, `appctl.menu_sep`, `appctl.menu_shortcut`, `appctl.menu_enable`, `appctl.menu_checked`, `appctl.menu_set_checked`, `appctl.open_menu_id`, `appctl.menu_is_open`, `appctl.menubar_end`
+Related: `appctl.menu`, `appctl.menu_item`, `appctl.menu_check`, `appctl.menu_sep`, `appctl.menu_shortcut`, `appctl.menu_enable`, `appctl.menu_checked`, `appctl.menu_set_checked`, `appctl.open_menu_id`, `appctl.menu_is_open`, `appctl.menubar_end`, `appctl.menu_set_label`
 
 ### `appctl.popup_menu`
 

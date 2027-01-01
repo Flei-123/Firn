@@ -20,7 +20,7 @@ app.set_data | Keeps your own pointer with the window; callbacks read it back. |
 == Text and buttons
 @ tools/fui/golden/gallery-light.png
 app.label | A line of text; long text wraps. Size 0 is the default. | let id: usize = app.label(a, "Hello", 0)
-+ app.set_text app.text app.set_number app.number app.set_text_mn app.set_text_align app.set_text_scoped app.touch_rotated
++ app.set_text app.text app.set_number app.number app.set_text_mn app.set_text_align app.set_text_scoped app.touch_rotated app.load_text app.replace_all_text
 app.button | A push button; the callback runs on click. | app.button(a, "Save", clicked)
 + app.node_set_click app.node_clear_click app.activated app.bind_action
 app.entry | A one line text field; the argument is the hint. | let name: usize = app.entry(a, "Your name")
@@ -77,7 +77,7 @@ appctl.accordion | Expanders that can be exclusive. | let acc: usize = appctl.ac
 == Menus, context menus, actions
 @ tools/fui/golden/gallery2-light.png
 appctl.menubar | A menu bar with Alt+letter; menu and menu_item inside, menubar_end after. | appctl.menubar(a); let m: usize = appctl.menu(a, "&File"); appctl.menu_item(a, m, "file.open", "Open", changed); appctl.menubar_end(a)
-+ appctl.menu appctl.menu_item appctl.menu_check appctl.menu_sep appctl.menu_shortcut appctl.menu_enable appctl.menu_checked appctl.menu_set_checked appctl.open_menu_id appctl.menu_is_open appctl.menubar_end
++ appctl.menu appctl.menu_item appctl.menu_check appctl.menu_sep appctl.menu_shortcut appctl.menu_enable appctl.menu_checked appctl.menu_set_checked appctl.open_menu_id appctl.menu_is_open appctl.menubar_end appctl.menu_set_label
 appctl.popup_menu | A menu without a bar, for context_menu. | let pm: usize = appctl.popup_menu(a); appctl.context_menu(a, app.root(a), pm)
 + appctl.context_menu
 app.on_context | Fills the context menu of one node when it opens. | app.on_context(a, app.root(a), provide)
