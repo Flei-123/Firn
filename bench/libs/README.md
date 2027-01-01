@@ -14,3 +14,4 @@ simdjson (release amalgamation) and rg are not vendored; fetch them into a temp 
   Callgrind counts every round of `rep movs`, so copy-heavy code looks worse there than on a clock.
 - The run is also the comparison test: it exits non-zero when a result differs from the reference.
 - `check_decoders.py`: PNG/JPEG edge cases (filters, sizes, subsampling) against Pillow.
+- The `ref ms` of ripgrep include its process start (about 9 ms); compare search by instructions.
