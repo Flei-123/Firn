@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/mc/play/run_item_icons.sh [off|gl|vk] -- chest, ender chest, shulker box, banner, heads and shield in the hotbar show
-# their models, not the particle picture. `off` is the negative control (MCPLAY_BLOCK_MODELS=0) and must FAIL.
+# their models, not the particle picture, and a banner held in the first person hand does too. `off` is the negative control (MCPLAY_BLOCK_MODELS=0) and must FAIL.
 # Prints `RESULT mc-play-item-icons: ok|FAIL`.
 set -uo pipefail
 GATE=mc-play-item-icons
@@ -30,4 +30,11 @@ PY
 )
 echo "  model icons=$BARE of 8"
 [ "$BARE" -eq 8 ] || bad "only $BARE of 8 items show a model icon"
+# the banner's white cloth against its particle picture, oak planks
+cmd "item replace entity WorldA weapon.mainhand with minecraft:white_banner"
+sleep 3
+shot held
+CLOTH=$(python3 -I -c 'import sys; from PIL import Image; print(sum(1 for r, g, b in Image.open(sys.argv[1]).convert("RGB").crop((360, 120, 640, 315)).getdata() if min(r, g, b) > 100 and max(r, g, b) - min(r, g, b) < 24))' "$W/held.png")
+echo "  held banner white=$CLOTH"
+[ "$CLOTH" -gt 500 ] || bad "no banner model in the hand"
 finish
