@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/use/use_trident.fi -- drawing the trident and letting go (vanilla 1.20.1 TridentItem): a throw, or with
+// riptide a spin that only works in water or rain.
+
+import std.math
+import mc.server.block.bk_query
+import mc.server.enchant.levels
+import mc.server.inv.sv_inv
+import mc.server.item.durability
+import mc.server.item.stack
+import mc.server.mob.mob_items
+import mc.server.proj.proj_trident
+import mc.server.sv_state
+import mc.server.menu.sync
+import mc.server.use.riptide
+import mc.server.use.use_food
+import mc.server.use.use_hand
+import mc.server.vitals.world.lightning
+import mc.server.vitals.world.weather
+import mc.server.world.ray
+
+export { trident_use, trident_release }
+
+const HOLD_TICKS: i32 = 72000
+const THROW_AFTER: i32 = 10
+const THROW_SPEED: f64 = 2.5
+const INACCURACY: f64 = 1.0
+const EYE_HEIGHT: f64 = 1.62
+const ITEM: str = "trident"
+
+fn is_trident(srv: *mut sv_state.Server, item: i32) -> bool { return mob_items.item_name(srv, item) == ITEM }
+
+fn wet(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    unsafe {
+        let x: i32 = math.floor((*s).x) as i32
+        let y: i32 = math.floor((*s).y) as i32
+        let z: i32 = math.floor((*s).z) as i32
+        if bk_query.water_at(&(*srv).rs, x, y, z) || bk_query.water_at(&(*srv).rs, x, y + 1, z) { return true }
+        return weather.is_raining(sv_state.srv_root(srv)) && lightning.open_sky(srv, x, y + 1, z)
+    }
+}
+
+// True when the held item is a trident. A nearly broken one and a riptide one on dry land stay put.
+fn trident_use(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32) -> bool {
+    if !is_trident(srv, sv_inv.slot_item(s, slot)) { return false }
+    let it: stack.Stack = sv_inv.slot_get(s, slot)
+    if it.damage >= durability.max_damage(ITEM.p as u64, ITEM.n) - 1 { return true }
+    if levels.of(srv, it, "riptide") > 0 && !wet(srv, s) { return true }
+    use_food.start_using(srv, s, slot, HOLD_TICKS)
+    return true
+}
+
+fn throw_from(srv: *mut sv_state.Server, s: *mut sv_state.Session, slot: i32, it: stack.Stack) {
+    let creative: bool = use_hand.hand_is_creative(s)
+    var thrown: bool = false
+    unsafe {
+        thrown = proj_trident.throw_trident(srv, (*s).eid, [(*s).x, (*s).y + EYE_HEIGHT - 0.1, (*s).z],
+            ray.ray_look((*s).yaw, (*s).pitch), THROW_SPEED, INACCURACY, it, !creative)
+    }
+    if !thrown || creative { return }
+    sv_inv.slot_put(s, slot, stack.none())
+    sync.push_slot(srv, s, slot)
+}
+
+// The use button was let go.
+fn trident_release(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    var slot: i32 = 0
+    var held: i32 = 0
+    unsafe {
+        slot = (*s).vit.use_slot
+        held = HOLD_TICKS - (*s).vit.use_left
+        if slot < 0 || !is_trident(srv, (*s).vit.use_item) || sv_inv.slot_item(s, slot) != (*s).vit.use_item { return }
+    }
+    if held < THROW_AFTER { return }
+    let spin: i32 = levels.of(srv, sv_inv.slot_get(s, slot), "riptide")
+    if spin > 0 && !wet(srv, s) { return }
+    use_hand.hand_wear(srv, s, slot, 1)
+    if spin > 0 {
+        riptide.start(srv, s)
+        return
+    }
+    let it: stack.Stack = sv_inv.slot_get(s, slot)
+    if !stack.is_none(it) { throw_from(srv, s, slot, it) }
+}
