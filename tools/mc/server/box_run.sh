@@ -3,6 +3,7 @@
 # chest, double chest, breaking, other boxes, furnace with tick timing, hopper/dropper/dispenser, survival mining drops.
 # Env: BOX_PROTOCOL=763|777  BOX_BOT=bot_place_core.cjs (block placement core instead of the containers)  BOX_ONLY=crafting,chest,breaking,others,furnace,comparator,machines,drops  BOX_KEEP=<dir>
 # BOX_ANIMALS=true keeps summoned animals alive on both servers.
+# BOX_FETCH_JAR=1: the Firn side is firnmc-server without a game jar, which fetches it itself (caller: serverjar_run.sh sets the mirror).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -17,6 +18,8 @@ case $BOX_PROTOCOL in
   777) JAR="$JARS/server-26.3.jar"; JAVA=${JAVA:-/root/tools/jdk25/bin/java}; MAIN=demos/firnmc-server/main.fi; FLAT='minecraft\:flat' ;;
   *) echo "  FAIL  unknown BOX_PROTOCOL $BOX_PROTOCOL"; exit 1 ;;
 esac
+FETCH=${BOX_FETCH_JAR:-}
+[ -n "$FETCH" ] && MAIN=demos/firnmc-server/main.fi
 
 W=$(mktemp -d)
 VPID=""; FPID=""
@@ -44,7 +47,7 @@ generate-structures=false
 gamemode=creative
 PROPS
 cp "$W/vanilla/server.properties" "$W/firn/server.properties"
-echo "game-jar=$JAR" >> "$W/firn/server.properties"
+if [ -n "$FETCH" ]; then echo "eula=true" > "$W/firn/eula.txt"; else echo "game-jar=$JAR" >> "$W/firn/server.properties"; fi
 echo "eula=true" > "$W/vanilla/eula.txt"
 # The mining cases switch the game mode, so both servers must know the bot as an operator.
 python3 -I -c 'import hashlib,uuid,json
@@ -59,13 +62,15 @@ for i in $(seq 1 120); do grep -aq 'Done (' "$W/vanilla/server.out" 2>/dev/null 
 grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
 node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
 # Started only now: the tick limit of the Firn server must not run out while vanilla is still busy.
-if [ $BOX_PROTOCOL = 763 ]; then
+if [ $BOX_PROTOCOL = 763 ] && [ -z "$FETCH" ]; then
   "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 --jar "$JAR" --spawning $([ "${BOX_ANIMALS:-false}" = true ] && echo 2 || echo 0) > "$W/f.out" 2>&1 &
 else
-  ( cd "$W/firn" && exec "$W/mcsrv" nogui --protocol 777 --port "$FPORT" < "$W/firn/in" > "$W/f.out" 2>&1 ) &
+  ( cd "$W/firn" && exec "$W/mcsrv" nogui --protocol "$BOX_PROTOCOL" --port "$FPORT" < "$W/firn/in" > "$W/f.out" 2>&1 ) &
 fi
 FPID=$!
 sleep 2
+# The download comes before the port opens.
+if [ -n "$FETCH" ]; then for i in $(seq 1 120); do grep -aq 'Done (' "$W/f.out" && break; sleep 1; done; fi
 node "$BOT" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
 [ $BOX_PROTOCOL = 777 ] && [ -z "${BOX_BOT:-}" ] && echo "  note  survival drops are not compared on 777"
 echo "vanilla:"; node "$TOOLS/check_box.cjs" "$W/vanilla.json" || ERR=1

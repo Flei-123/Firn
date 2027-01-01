@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/dedi/dd_gamejar.fi -- the game jar of the dedicated server (recipes come from it): found relative to the server
+// folder, fetched from Mojang when it is missing and eula.txt allows it. An existing file is used as it is, without network.
+
+import std.rt
+import std.fs
+import mc.mc_version
+import mc.mc_versions
+import mc.server.sv_state
+import mc.assetfetch.fetch
+import mc.dedi.dd_eula
+import mc.dedi.dd_state
+import mc.dedi.dd_signal
+import mc.dedi.dd_log
+
+export { ensure_game_jar }
+
+// Version manifest and version JSON are kept here, apart from the operator's files.
+const METADATA_DIR: str = ".mojang"
+
+// A stop signal during the download cancels it; the .part file stays and the next start resumes.
+fn keep_going(signal_fd: u64, done: u64, total: u64) -> bool {
+    return !dd_signal.signal_pending(signal_fd as i64)
+}
+
+// The manager keeps &f only while it runs, inside this frame.
+#[allow_escape]
+fn download(root: str, version: str, dest: str, signal_fd: i64) -> bool {
+    dd_log.log_info("Downloading the Minecraft " + version + " server jar from Mojang to " + dest)
+    let progress: fetch.Progress = fetch.Progress { call: keep_going, ud: signal_fd as u64 }
+    var f: fetch.Fetch = fetch.fetch_new(fs.path_join(root, METADATA_DIR), version, progress)
+    let rc: i32 = fetch.fetch_server_jar(&f, dest)
+    fetch.fetch_free(&f)
+    return rc == fetch.FETCH_OK
+}
+
+fn version_name(protocol: i32) -> str {
+    var ver: mc_version.Version = mc_version.version_empty()
+    if !mc_versions.version_by_protocol(protocol, &ver) { return "" }
+    unsafe { return str { p: ver.name as *u8, n: ver.name_len } }
+}
+
+// Rewrites cfg.game_jar to the path below the server folder; without a jar the server still starts, unable to craft.
+fn ensure_game_jar(d: *mut dd_state.Dedi, cfg: *mut sv_state.Config, protocol: i32, signal_fd: i64) {
+    unsafe {
+        if (*cfg).game_jar.n == 0 { return }
+        var root: str = rt.buf_str(&(*d).root)
+        if root.n == 0 { root = "." }
+        let dest: str = fs.path_join(root, (*cfg).game_jar)
+        (*cfg).game_jar = dest
+        if fs.is_file(dest) { return }
+        let version: str = version_name(protocol)
+        if version.n == 0 { return }
+        if !dd_eula.eula_accepted(d) {
+            dd_log.log_warn("No game jar: set eula=true in eula.txt to let the server download it from Mojang")
+            return
+        }
+        if !download(root, version, dest, signal_fd) { dd_log.log_error("Could not download the server jar: nothing can be crafted") }
+    }
+}
