@@ -1,0 +1,81 @@
+// expect_exit: 0
+// The vector inverse DCT (through jpeg_idct.idct) against the scalar one on random blocks of every size of value,
+// with the block, the steps and the last output row ending on the last octet before an unmapped page.
+import jpeg.jpeg_idct
+import std.rt
+
+const PAGE_OCTETS: u64 = 4096
+const BLOCKS: usize = 20000
+const STRIDE: usize = 16
+// The x86-64 number; the compiler translates it for other targets.
+const SYS_MUNMAP: i64 = 11
+
+// A page whose successor is unmapped; returns the first octet behind it.
+fn edge_page() -> u64 {
+    unsafe {
+        let base: u64 = rt.heap_alloc((PAGE_OCTETS * 2) as usize)
+        if base == 0 {
+            return 0
+        }
+        if syscall(SYS_MUNMAP, (base + PAGE_OCTETS) as i64, PAGE_OCTETS as i64, 0, 0, 0, 0) != 0 {
+            return 0
+        }
+        return base + PAGE_OCTETS
+    }
+}
+
+fn next(seed: *mut u64) -> u64 {
+    unsafe {
+        var x: u64 = *seed
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        *seed = x
+        return x
+    }
+}
+
+// Coefficient ranges from what a photo has to the extremes of a damaged file.
+fn fill(blk: u64, q: u64, round: usize, seed: *mut u64) {
+    unsafe {
+        let reach: u64 = [2 as u64, 64, 1024, 32768][round % 4]
+        let steps: u64 = [1 as u64, 16, 255, 65535][(round / 4) % 4]
+        let density: u64 = [1 as u64, 4, 16, 64][(round / 16) % 4]
+        var i: u64 = 0
+        while i < 64 {
+            var c: i64 = 0
+            if next(seed) % 64 < density || i == 0 {
+                c = (next(seed) % (reach * 2)) as i64 - reach as i64
+            }
+            *((blk + i * 2) as *mut i16) = c as i16
+            *((q + i * 2) as *mut u16) = (1 + next(seed) % steps) as u16
+            i = i + 1
+        }
+    }
+}
+
+fn main() -> i32 {
+    let blk: u64 = edge_page() - 128
+    let q: u64 = edge_page() - 128
+    let out: u64 = edge_page() - (7 * STRIDE + 8) as u64
+    let want: u64 = rt.heap_alloc(8 * STRIDE)
+    var seed: u64 = 0x9E3779B97F4A7C15
+    var round: usize = 0
+    while round < BLOCKS {
+        fill(blk, q, round, &seed)
+        unsafe {
+            jpeg_idct.idct(blk, q as *mut u16, out, STRIDE)
+            jpeg_idct.idct_scalar(blk, q as *mut u16, want, STRIDE)
+        }
+        var k: usize = 0
+        while k < 64 {
+            let at: usize = k / 8 * STRIDE + k % 8
+            if rt.ld8(out, at) != rt.ld8(want, at) {
+                return 1
+            }
+            k = k + 1
+        }
+        round = round + 1
+    }
+    return 0
+}

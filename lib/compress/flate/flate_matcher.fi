@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/flate/flate_matcher.fi -- the match search of the compressor in `std.deflate`: hash chains over
+// four octets, plus the newest position of every three octet hash for the shortest matches.
+//
+// A chain over four octets holds far fewer false candidates than one over three, so a short walk finds what a
+// long one did before.
+import std.rt
+
+export { Matcher, matcher_new, matcher_free, matcher_find, matcher_insert }
+
+const WSIZE: usize = 32768
+const WMASK: usize = 32767
+const HASH_ENTRIES: usize = 32768
+const HASH_SHIFT: u32 = 17 // keeps the top 15 bits
+const HASH_FACTOR: u32 = 0x1E35A7BD
+const NIL: u32 = 4294967295
+const MAXMATCH: usize = 258
+// A three octet match from further back costs more bits than three literals.
+const SHORT_REACH: usize = 4096
+// head4, head3 and prev in one block of u32.
+const TABLE_OCTETS: usize = 3 * 32768 * 4
+
+struct Matcher {
+    src: u64,
+    n: usize,
+    head4: u64,
+    head3: u64,
+    prev: u64, // per window position; written on insert and only read for inserted positions
+    nice: usize, // a match this long ends the search
+}
+
+fn matcher_new(src: u64, n: usize, nice: usize) -> Matcher {
+    var m: Matcher = Matcher { src: src, n: n, head4: rt.heap_alloc(TABLE_OCTETS), head3: 0, prev: 0, nice: nice }
+    if m.head4 != 0 {
+        m.head3 = m.head4 + (HASH_ENTRIES * 4) as u64
+        m.prev = m.head3 + (HASH_ENTRIES * 4) as u64
+        rt.mem_set(m.head4, 255 as u8, 2 * HASH_ENTRIES * 4) // every head NIL
+    }
+    return m
+}
+
+fn matcher_free(m: *mut Matcher) {
+    unsafe {
+        if (*m).head4 != 0 {
+            rt.heap_free((*m).head4, TABLE_OCTETS)
+            (*m).head4 = 0
+        }
+    }
+}
+
+#[inline]
+fn load32(p: u64) -> u32 {
+    unsafe {
+        return *(p as *mut u32)
+    }
+}
+
+#[inline]
+fn hash(v: u32) -> usize {
+    return ((v *% HASH_FACTOR) >> HASH_SHIFT) as usize
+}
+
+// Common octets of the two positions, at most `limit`; reads stay below b + limit.
+#[inline]
+fn match_len(a: u64, b: u64, limit: usize) -> usize {
+    unsafe {
+        var k: usize = 0
+        while k + 8 <= limit {
+            let differ: u64 = *((a + k as u64) as *mut u64) ^ *((b + k as u64) as *mut u64)
+            if differ != 0 {
+                return k + (__ctz64(differ) >> 3) as usize
+            }
+            k = k + 8
+        }
+        while k < limit && rt.ld8(a, k) == rt.ld8(b, k) {
+            k = k + 1
+        }
+        return k
+    }
+}
+
+// Enters `count` positions from `pos` on. The last three of the input are never entered: nothing after them
+// is searched.
+fn matcher_insert(m: *mut Matcher, pos: usize, count: usize) {
+    unsafe {
+        var end: usize = pos + count
+        if end + 3 > (*m).n {
+            if (*m).n < 3 {
+                return
+            }
+            end = (*m).n - 3
+        }
+        var at: usize = pos
+        while at < end {
+            let v: u32 = load32((*m).src + at as u64)
+            let h4: usize = hash(v)
+            rt.st32((*m).prev, at & WMASK, rt.ld32((*m).head4, h4))
+            rt.st32((*m).head4, h4, at as u32)
+            rt.st32((*m).head3, hash(v & 0xFFFFFF), at as u32)
+            at = at + 1
+        }
+    }
+}
+
+// Enters `pos` and returns the longest match for it that is longer than `floor` (0 = none), walking at most
+// `depth` chain links.
+fn matcher_find(m: *mut Matcher, pos: usize, floor: usize, depth: usize, out_dist: *mut usize) -> usize {
+    unsafe {
+        if pos + 4 > (*m).n {
+            return 0
+        }
+        let src: u64 = (*m).src
+        let here: u64 = src + pos as u64
+        let v: u32 = load32(here)
+        let h3: usize = hash(v & 0xFFFFFF)
+        let h4: usize = hash(v)
+        let short: u32 = rt.ld32((*m).head3, h3)
+        var cur: u32 = rt.ld32((*m).head4, h4)
+        rt.st32((*m).head3, h3, pos as u32)
+        rt.st32((*m).prev, pos & WMASK, cur)
+        rt.st32((*m).head4, h4, pos as u32)
+
+        var limit: usize = (*m).n - pos
+        if limit > MAXMATCH {
+            limit = MAXMATCH
+        }
+        var best: usize = floor
+        if best < 2 {
+            best = 2
+        }
+        if best >= limit {
+            return 0
+        }
+        var found: usize = 0
+        if best == 2 && short != NIL && pos - short as usize <= SHORT_REACH {
+            if (load32(src + short as u64) & 0xFFFFFF) == (v & 0xFFFFFF) {
+                best = 3
+                found = 3
+                *out_dist = pos - short as usize
+            }
+        }
+        var left: usize = depth
+        while cur != NIL && left > 0 && best < limit {
+            let cp: usize = cur as usize
+            if pos - cp > WSIZE {
+                break
+            }
+            // The four octets ending just behind the best length have to agree before a candidate can win.
+            var off: usize = 0
+            if best > 3 {
+                off = best - 3
+            }
+            if load32(src + (cp + off) as u64) == load32(here + off as u64) {
+                let len: usize = match_len(src + cp as u64, here, limit)
+                if len > best && len >= 4 {
+                    best = len
+                    found = len
+                    *out_dist = pos - cp
+                    if len >= (*m).nice {
+                        break
+                    }
+                }
+            }
+            cur = rt.ld32((*m).prev, cp & WMASK)
+            left = left - 1
+        }
+        return found
+    }
+}

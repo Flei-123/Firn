@@ -19,6 +19,12 @@ sit between the generics pass and the checker: `profcheck` (profiles, `#[interru
 the kernel), `inoutcheck` (one `inout` per call). `attrtable` lists the attributes, `hidden_members`
 holds the uses of names a module does not export.
 
+Messages that sit apart from the pass raising them: `parserefuse` (unbuilt syntax), `arraylenmsg`,
+`monoinfermsg` and `lamreport` (inference), `typemsg` and `fieldmsg` (unknown names, member access),
+`unsafecheck` (the `unsafe` sites), `maincheck` (the rule for `main`, last of all checks), `timepath`
+(files `comptime` may read), `lowerrefuse`. `attrparse` reads the attributes for the parser.
+`report.pend_flush` keeps the order of firnc0 where later passes print for themselves.
+
 Token passes behind the lexer: `macro{tok,decl,splice}` (`macro`), `reflect` (`comptime for` over fields).
 `derive_readgen` writes `from_json`. Compile time: `construn` (statements, expressions), `construnplace` (arrays,
 structs, assignment), `constfloat`, `cvalue` (values), `cencode` (bytes of a `static`).

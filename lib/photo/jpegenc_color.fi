@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/photo/jpegenc_color.fi -- RGBA to the sample planes of the encoder: libjpeg's fixed point YCbCr
+// (jccolor.c) eight pixels per step, and its 2 x 2 chroma average (jcsample.c).
+
+export { convert_row, halve_rows }
+
+// Pairs of signed 16-bit factors for `maddwd`, low lane first. 38470 (green in Y) does not fit 16 bits:
+// it is 22086 beside red plus 16384 beside blue.
+const Y_RED_GREEN: u64 = 0x56464C8B56464C8B // (19595, 22086)
+const Y_BLUE_GREEN: u64 = 0x40001D2F40001D2F // (7471, 16384)
+const CB_RED_GREEN: u64 = 0xAB33D4CDAB33D4CD // (-11059, -21709)
+const CR_BLUE_GREEN: u64 = 0x94D1EB2F94D1EB2F // (-5329, -27439)
+const Y_ROUND: u64 = 0x0000800000008000
+const CHROMA_ROUND: u64 = 0x00807FFF00807FFF // 128 << 16 + 32767
+const OCTET_LANES: u64 = 0x000000FF000000FF
+const LOW_OCTETS: u64 = 0x00FF00FF00FF00FF
+const HALVE_BIAS: u64 = 0x0002000100020001 // libjpeg rounds down and up in turn
+
+#[inline]
+fn twice(word: u64) -> v128 {
+    unsafe {
+        return __v128_from_u64(word, word)
+    }
+}
+
+// Y, Cb and Cr of four pixels, one value per 32-bit lane.
+struct Four { y: v128, cb: v128, cr: v128 }
+
+#[inline]
+fn convert_four(p: u64, out: *mut Four) {
+    unsafe {
+        let px: v128 = __v128_load(p as *u8)
+        let mask: v128 = twice(OCTET_LANES)
+        let r: v128 = __v128_and(px, mask)
+        let g: v128 = __v128_shl32(__v128_and(__v128_shr32(px, 8), mask), 16)
+        let b: v128 = __v128_and(__v128_shr32(px, 16), mask)
+        let rg: v128 = __v128_or(r, g)
+        let bg: v128 = __v128_or(b, g)
+        let y: v128 = __v128_add32(__v128_maddwd(rg, twice(Y_RED_GREEN)), __v128_maddwd(bg, twice(Y_BLUE_GREEN)))
+        (*out).y = __v128_shr32(__v128_add32(y, twice(Y_ROUND)), 16)
+        let cb: v128 = __v128_add32(__v128_maddwd(rg, twice(CB_RED_GREEN)), __v128_shl32(b, 15))
+        (*out).cb = __v128_shr32(__v128_add32(cb, twice(CHROMA_ROUND)), 16)
+        let cr: v128 = __v128_add32(__v128_maddwd(bg, twice(CR_BLUE_GREEN)), __v128_shl32(r, 15))
+        (*out).cr = __v128_shr32(__v128_add32(cr, twice(CHROMA_ROUND)), 16)
+    }
+}
+
+#[inline]
+fn store_eight(at: u64, first: v128, second: v128) {
+    unsafe {
+        let words: v128 = __v128_packs32(first, second)
+        *(at as *mut u64) = __v128_get_u64(__v128_packus16(words, words), 0)
+    }
+}
+
+fn convert_pixel(p: u64, y: u64, cb: u64, cr: u64) {
+    unsafe {
+        let r: i32 = (*(p as *mut u8)) as i32
+        let g: i32 = (*((p + 1) as *mut u8)) as i32
+        let b: i32 = (*((p + 2) as *mut u8)) as i32
+        *(y as *mut u8) = ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) as u8
+        *(cb as *mut u8) = ((8421375 - 11059 * r - 21709 * g + 32768 * b) >> 16) as u8
+        *(cr as *mut u8) = ((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16) as u8
+    }
+}
+
+// Converts one row of `w` pixels into `padded` samples per plane; the last pixel repeats.
+fn convert_row(rgba: u64, w: usize, padded: usize, y: u64, cb: u64, cr: u64) {
+    unsafe {
+        var x: usize = 0
+        var a: Four = Four { y: __v128_zero(), cb: __v128_zero(), cr: __v128_zero() }
+        var b: Four = a
+        while x + 8 <= w {
+            convert_four(rgba + (x * 4) as u64, &a)
+            convert_four(rgba + (x * 4 + 16) as u64, &b)
+            store_eight(y + x as u64, a.y, b.y)
+            store_eight(cb + x as u64, a.cb, b.cb)
+            store_eight(cr + x as u64, a.cr, b.cr)
+            x = x + 8
+        }
+        while x < padded {
+            var from: usize = x
+            if from >= w {
+                from = w - 1
+            }
+            convert_pixel(rgba + (from * 4) as u64, y + x as u64, cb + x as u64, cr + x as u64)
+            x = x + 1
+        }
+    }
+}
+
+// Two rows of `width` samples (a multiple of 16) into one row of half as many.
+fn halve_rows(upper: u64, lower: u64, width: usize, out: u64) {
+    unsafe {
+        let mask: v128 = twice(LOW_OCTETS)
+        var x: usize = 0
+        while x < width {
+            let a: v128 = __v128_load((upper + x as u64) as *u8)
+            let b: v128 = __v128_load((lower + x as u64) as *u8)
+            let pairs_a: v128 = __v128_add16(__v128_and(a, mask), __v128_srl16(a, 8))
+            let pairs_b: v128 = __v128_add16(__v128_and(b, mask), __v128_srl16(b, 8))
+            let sum: v128 = __v128_add16(__v128_add16(pairs_a, pairs_b), twice(HALVE_BIAS))
+            let means: v128 = __v128_srl16(sum, 2)
+            *((out + (x / 2) as u64) as *mut u64) = __v128_get_u64(__v128_packus16(means, means), 0)
+            x = x + 16
+        }
+    }
+}

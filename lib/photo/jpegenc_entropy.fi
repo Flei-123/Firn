@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/photo/jpegenc_entropy.fi -- the output side of photo.jpegenc: bytes and bits with 0xFF stuffing,
+// canonical Huffman tables and the coding of one block of quantized coefficients.
+
+export { Writer, Tables, raw8, raw16, put_bits, pad_bits, build_table, code_block }
+
+struct Writer {
+    out: u64,
+    cap: usize,
+    n: usize,
+    acc: u64,
+    nb: u32, // pending bits, below 32 between calls
+    bad: bool,
+}
+
+// Set 0 is luma, set 1 chroma.
+struct Tables {
+    dc_code: [u32; 24],
+    dc_len: [u8; 24],
+    ac_code: [u32; 512],
+    ac_len: [u8; 512],
+}
+
+fn raw8(w: *mut Writer, b: u32) {
+    unsafe {
+        if (*w).n + 1 > (*w).cap {
+            (*w).bad = true
+            return
+        }
+        *(((*w).out + (*w).n as u64) as *mut u8) = b as u8
+        (*w).n = (*w).n + 1
+    }
+}
+
+fn raw16(w: *mut Writer, v: u32) {
+    raw8(w, (v >> 8) & 255)
+    raw8(w, v & 255)
+}
+
+// An octet of coded data: 0xFF is followed by a zero.
+fn emit(w: *mut Writer, b: u32) {
+    unsafe {
+        if (*w).n + 2 > (*w).cap {
+            (*w).bad = true
+            return
+        }
+        raw8(w, b)
+        if b == 255 {
+            raw8(w, 0)
+        }
+    }
+}
+
+// Four octets at once when none of them is 0xFF.
+fn emit_four(w: *mut Writer, v: u64) {
+    unsafe {
+        let has_ff: u64 = ((0xFFFFFFFF ^ v) -% 0x01010101) & v & 0x80808080
+        if has_ff == 0 && (*w).n + 4 <= (*w).cap {
+            let swapped: u64 = ((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF)
+            let big: u64 = ((swapped << 16) | (swapped >> 16)) & 0xFFFFFFFF
+            *(((*w).out + (*w).n as u64) as *mut u32) = big as u32
+            (*w).n = (*w).n + 4
+            return
+        }
+        emit(w, (v >> 24) as u32)
+        emit(w, ((v >> 16) & 255) as u32)
+        emit(w, ((v >> 8) & 255) as u32)
+        emit(w, (v & 255) as u32)
+    }
+}
+
+// Appends the low `len` bits of `code` (len <= 32, nothing above them set).
+fn put_bits(w: *mut Writer, code: u32, len: u32) {
+    unsafe {
+        (*w).acc = ((*w).acc << (len as u64)) | (code as u64)
+        (*w).nb = (*w).nb + len
+        if (*w).nb >= 32 {
+            (*w).nb = (*w).nb - 32
+            emit_four(w, ((*w).acc >> ((*w).nb as u64)) & 0xFFFFFFFF)
+        }
+    }
+}
+
+// Fills the last octet with one bits and writes what is still pending.
+fn pad_bits(w: *mut Writer) {
+    unsafe {
+        let pad: u32 = (8 - (*w).nb % 8) % 8
+        put_bits(w, ((1 << pad) - 1) as u32, pad)
+        while (*w).nb >= 8 {
+            (*w).nb = (*w).nb - 8
+            emit(w, (((*w).acc >> ((*w).nb as u64)) & 255) as u32)
+        }
+    }
+}
+
+// Canonical codes of one table: `counts` holds the number of codes of each length 1..16 followed by the values.
+fn build_table(t: *mut Tables, counts: u64, dc: bool, set: usize) {
+    unsafe {
+        var code: u32 = 0
+        var k: usize = 0
+        var l: usize = 1
+        while l <= 16 {
+            let cnt: u32 = (*((counts + (l - 1) as u64) as *mut u8)) as u32
+            var i: u32 = 0
+            while i < cnt {
+                let v: usize = (*((counts + (16 + k) as u64) as *mut u8)) as usize
+                if dc {
+                    (*t).dc_code[set * 12 + v] = code
+                    (*t).dc_len[set * 12 + v] = l as u8
+                } else {
+                    (*t).ac_code[set * 256 + v] = code
+                    (*t).ac_len[set * 256 + v] = l as u8
+                }
+                code = code + 1
+                k = k + 1
+                i = i + 1
+            }
+            code = code << 1
+            l = l + 1
+        }
+    }
+}
+
+// Bits needed for |v|, read from the exponent of the float (exact for these sizes).
+#[inline]
+#[allow_fp]
+fn bitlen(v: i32) -> u32 {
+    if v == 0 {
+        return 0
+    }
+    var a: i32 = v
+    if a < 0 {
+        a = 0 - a
+    }
+    return ((__bits(a as f32) >> 23) - 126) as u32
+}
+
+// The magnitude bits of a value of category `size`: negative values count down from all ones.
+#[inline]
+fn magnitude(v: i32, size: u32) -> u32 {
+    var bits: i32 = v
+    if v < 0 {
+        bits = v - 1
+    }
+    return (bits & ((1 << size) - 1) as i32) as u32
+}
+
+#[inline]
+fn coefficient(block: u64, i: usize) -> i32 {
+    unsafe {
+        return (*((block + (i * 2) as u64) as *mut i16)) as i32
+    }
+}
+
+// Huffman code and magnitude bits of one AC symbol in one write (16 + 11 bits at most).
+#[inline]
+fn put_ac(w: *mut Writer, t: *mut Tables, set: usize, run: u32, v: i32) {
+    unsafe {
+        let size: u32 = bitlen(v)
+        let sym: usize = set * 256 + (run * 16 + size) as usize
+        put_bits(w, ((*t).ac_code[sym] << size) | magnitude(v, size), (*t).ac_len[sym] as u32 + size)
+    }
+}
+
+// Codes the 64 quantized coefficients at `block` (natural order) in the order of `zz`. Returns the DC value,
+// the predictor of the next block.
+fn code_block(w: *mut Writer, t: *mut Tables, block: u64, zz: *mut [u8; 64], set: usize, pred: i32) -> i32 {
+    unsafe {
+        let dc: i32 = coefficient(block, 0)
+        let size: u32 = bitlen(dc - pred)
+        let sym: usize = set * 12 + size as usize
+        put_bits(w, ((*t).dc_code[sym] << size) | magnitude(dc - pred, size), (*t).dc_len[sym] as u32 + size)
+        var run: u32 = 0
+        var i: usize = 1
+        while i < 64 {
+            let c: i32 = coefficient(block, (*zz)[i] as usize)
+            if c == 0 {
+                run = run + 1
+            } else {
+                while run > 15 {
+                    put_bits(w, (*t).ac_code[set * 256 + 240], (*t).ac_len[set * 256 + 240] as u32)
+                    run = run - 16
+                }
+                put_ac(w, t, set, run, c)
+                run = 0
+            }
+            i = i + 1
+        }
+        if run > 0 {
+            put_bits(w, (*t).ac_code[set * 256], (*t).ac_len[set * 256] as u32)
+        }
+        return dc
+    }
+}

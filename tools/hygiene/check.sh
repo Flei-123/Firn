@@ -13,6 +13,7 @@
 #      futex and tell the collector, a `while __atomic_swap` loop does neither.
 #   6. No `grep -q` behind a pipe in a script with `pipefail`: it leaves at the first
 #      match, the producer dies of SIGPIPE and the check is red now and then.
+#   7. No test that prints FAIL and still exits 0 (silent_fail.py).
 # Exit 0 = clean, 1 = a guard struck. Usage: bash tools/hygiene/check.sh
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -48,6 +49,7 @@ if [ -n "$NEW" ]; then
     echo "HYGIENE: rename to a free number (ls tests | sed -E 's/_.*//' | sort -u | tail)"
     rc=1
 fi
+python3 -I tools/hygiene/silent_fail.py || rc=1
 # Grandfathered entries that are no longer duplicates should be dropped.
 GONE=$(comm -13 "$T/dups" "$T/known")
 [ -n "$GONE" ] && echo "HYGIENE: note: resolved, remove from known_dup_testnums.txt: $(echo $GONE)"
