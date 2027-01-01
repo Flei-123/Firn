@@ -1,55 +1,45 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/client/objects/feature.fi -- entities that are objects rather than mobs (minecarts, armour stands) as textured models.
-// At join it finds their type ids in the registry and takes them away from the placeholder boxes of mc_entity_draw; each frame
-// it draws the visible ones. MCPLAY_OBJECT_MODELS=0 keeps the boxes. Only protocol 763.
+// lib/mc/client/objects/feature.fi -- entities that are objects rather than mobs, as textured models. At join it takes their
+// types away from the placeholder boxes of mc_entity_draw; each frame it draws the visible ones and lights them.
+// MCPLAY_OBJECT_MODELS=0 keeps the boxes. Only protocol 763.
 
 import mc.client.cl_ctx
 import mc.client.cl_env
 import mc.client.cl_feature
+import mc.client.world_env
 import mc.mc_backend
 import mc.mc_camera
 import mc.mc_entity
 import mc.mc_entity_draw
+import mc.mc_hurt_tint
 import mc.mc_math
 import mc.mc_registry
-import mc.quad.stage
-import mc.quad.sheet
-import mc.quad.box_model
+import mc.entity_data.state
+import mc.quad.quad_list
 import mc.client.objects.kinds
-import mc.client.objects.draw_minecart
-import mc.client.objects.draw_armor_stand
+import mc.client.objects.scene
+import mc.client.objects.model_cache
+import mc.client.objects.draw
 
 export { ObjectsState, objects_state_new, install }
 
-const MAX_TYPES: usize = 16
+const MAX_TYPES: usize = 64
 const MAX_DIST: f64 = 64.0 // blocks
+const REACH: f64 = 2.5 // a painting or a crystal sticks out this far from its position
+const HURT_GB: f64 = 0.45
 
 struct ObjectsState {
     ready: bool,
-    types: [i32; 16], // registry type ids ...
-    kind: [i32; 16], // ... and the model of each
+    types: [i32; 64], // registry type ids ...
+    kind: [i32; 64], // ... and the drawer of each
     n: usize,
-    skin: [box_model.Skin; 2], // per kinds.*
+    cache: model_cache.Cache,
     drawn: u64,
-    said: bool,
+    said: u32, // bit per drawer already reported
 }
 
 fn objects_state_new() -> ObjectsState {
-    return ObjectsState { ready: false, types: [0; 16], kind: [0; 16], n: 0, skin: [box_model.skin_none(); 2], drawn: 0 as u64, said: false }
-}
-
-fn load_skins(c: *mut cl_ctx.Ctx, st: *mut ObjectsState) -> bool {
-    var k: i32 = 0
-    unsafe {
-        while k < kinds.KINDS {
-            let i: i32 = sheet.sheet_load(&(*c).st.quads.sheet, &(*c).st.quads.pk, kinds.picture_of(k))
-            if i < 0 { return false }
-            (*st).skin[k as usize] = box_model.Skin { sprite: sheet.sheet_get(&(*c).st.quads.sheet, i),
-                tex_w: kinds.texture_width(k), tex_h: kinds.texture_height(k), light: 1.0 }
-            k = k + 1
-        }
-    }
-    return true
+    return ObjectsState { ready: false, types: [0; 64], kind: [0; 64], n: 0, cache: model_cache.cache_new(), drawn: 0 as u64, said: 0 as u32 }
 }
 
 fn claim_types(c: *mut cl_ctx.Ctx, st: *mut ObjectsState) {
@@ -74,53 +64,80 @@ fn on_open(c: *mut cl_ctx.Ctx) {
     unsafe {
         let st: *mut ObjectsState = &(*c).st.objects
         if (*st).ready || !(*c).st.quads.ready || (*c).cl.ver.protocol != 763 || !cl_env.env_flag("MCPLAY_OBJECT_MODELS", true) { return }
-        if !load_skins(c, st) {
-            cl_env.say(f"mcplay: object models unavailable (entity pictures missing in the pack)\n")
-            return
-        }
         claim_types(c, st)
-        (*st).ready = true
+        // experience orbs have no registry type in their spawn packet
+        (*st).ready = (*st).n > 0
     }
 }
 
-fn kind_of_type(st: *mut ObjectsState, type_id: i32) -> i32 {
-    var i: usize = 0
+fn kind_of(st: *mut ObjectsState, e: *mut mc_entity.Entity) -> i32 {
     unsafe {
+        if (*e).kind == mc_entity.KIND_ORB { return kinds.ORB }
+        var i: usize = 0
         while i < (*st).n {
-            if (*st).types[i] == type_id { return (*st).kind[i] }
+            if (*st).types[i] == (*e).type_id { return (*st).kind[i] }
             i = i + 1
         }
     }
     return kinds.NONE
 }
 
-fn visible(cam: *mut mc_camera.Camera, x: f64, y: f64, z: f64) -> bool {
+fn visible(cam: *mut mc_camera.Camera, p: &scene.Pose) -> bool {
     unsafe {
-        let dx: f64 = x - (*cam).x
-        let dy: f64 = y - (*cam).y
-        let dz: f64 = z - (*cam).z
+        let dx: f64 = p.x - (*cam).x
+        let dy: f64 = p.y - (*cam).y
+        let dz: f64 = p.z - (*cam).z
         if dx * dx + dy * dy + dz * dz > MAX_DIST * MAX_DIST { return false }
-        return mc_math.frustum_test_box(&(*cam).frustum, x - 1.0, y, z - 1.0, x + 1.0, y + 2.0, z + 1.0) != 0
+        return mc_math.frustum_test_box(&(*cam).frustum, p.x - REACH, p.y - REACH, p.z - REACH, p.x + REACH, p.y + REACH, p.z + REACH) != 0
     }
 }
 
-fn emit_one(c: *mut cl_ctx.Ctx, st: *mut ObjectsState, e: *mut mc_entity.Entity, kind: i32) {
+fn pose_of(e: *mut mc_entity.Entity, now: u64) -> scene.Pose {
     unsafe {
-        var x: f64 = (*e).x
-        var y: f64 = (*e).y
-        var z: f64 = (*e).z
-        var yaw: f64 = (*e).yaw
+        if (*e).data.born_ms == 0 as u64 { (*e).data.born_ms = now }
+        var p: scene.Pose = scene.Pose { x: (*e).x, y: (*e).y, z: (*e).z, yaw: (*e).yaw, pitch: (*e).pitch,
+            age_ms: now - (*e).data.born_ms, hidden: state.invisible(&(*e).data) }
         if (*e).rinit {
-            x = (*e).rx
-            y = (*e).ry
-            z = (*e).rz
-            yaw = (*e).ryaw
+            p.x = (*e).rx
+            p.y = (*e).ry
+            p.z = (*e).rz
+            p.yaw = (*e).ryaw
+            p.pitch = (*e).rpitch
         }
-        if !visible(&(*c).cam, x, y, z) { return }
-        let sk: *mut box_model.Skin = &(*st).skin[kind as usize]
-        if kind == kinds.MINECART { draw_minecart.minecart_emit(&(*c).st.quads.cut, sk, x, y, z, yaw) }
-        if kind == kinds.ARMOR_STAND { draw_armor_stand.armor_stand_emit(&(*c).st.quads.cut, sk, x, y, z, yaw) }
-        (*st).drawn = (*st).drawn + 1 as u64
+        return p
+    }
+}
+
+// World light and the red flash of a hit, over every quad from `from` on.
+fn shade(c: *mut cl_ctx.Ctx, env: *mut world_env.Env, id: i32, p: &scene.Pose, from: usize, now: u64) {
+    unsafe {
+        let light: f64 = world_env.env_brightness(env, p.x, p.y + 0.25, p.z)
+        var gb: f64 = light
+        if mc_hurt_tint.hurt_strength_permille(&(*c).cfx.tint, id, now) > 0 { gb = light * HURT_GB }
+        quad_list.list_modulate(&(*c).st.quads.cut, from, light, gb, gb)
+    }
+}
+
+// One line per drawer the first time it puts quads on the screen (read by the gate).
+fn report(c: *mut cl_ctx.Ctx, kind: i32, n: usize) {
+    unsafe {
+        let bit: u32 = 1 as u32 << kind as u32
+        if n == 0 || ((*c).st.objects.said & bit) != 0 as u32 { return }
+        (*c).st.objects.said = (*c).st.objects.said | bit
+        cl_env.say(f"mcplay: object models kind={kind} quads={n}\n")
+    }
+}
+
+fn emit_one(c: *mut cl_ctx.Ctx, env: *mut world_env.Env, e: *mut mc_entity.Entity, kind: i32, now: u64) {
+    let p: scene.Pose = pose_of(e, now)
+    unsafe {
+        if !visible(&(*c).cam, &p) { return }
+        let s: scene.Scene = scene.Scene { c: c, now_ms: now }
+        let from: usize = quad_list.list_count(&(*c).st.quads.cut)
+        draw.object_emit(&(*c).st.objects.cache, s, e, &p, kind)
+        shade(c, env, (*e).id, &p, from, now)
+        report(c, kind, quad_list.list_count(&(*c).st.quads.cut) - from)
+        (*c).st.objects.drawn = (*c).st.objects.drawn + 1 as u64
     }
 }
 
@@ -129,27 +146,25 @@ fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
         let st: *mut ObjectsState = &(*c).st.objects
         if !(*st).ready || !(*c).ents_on { return }
         let cap: usize = mc_entity.store_slot_cap(&(*c).ents)
+        var env: world_env.Env = world_env.env_new(c, 0 - 1)
+        let now: u64 = cl_env.now_ms()
         var i: usize = 0
-        var seen: u32 = 0 as u32
         while i < cap {
             let e: *mut mc_entity.Entity = mc_entity.store_drawable_at(&(*c).ents, i)
             i = i + 1
             if e as u64 == 0 { continue }
-            let kind: i32 = kind_of_type(st, (*e).type_id)
-            if kind == kinds.NONE { continue }
-            emit_one(c, st, e, kind)
-            seen = seen + 1 as u32
-        }
-        if seen > 0 as u32 && !(*st).said {
-            (*st).said = true
-            cl_env.say(f"mcplay: object models first={seen}\n")
+            let kind: i32 = kind_of(st, e)
+            if kind != kinds.NONE { emit_one(c, &env, e, kind, now) }
         }
     }
 }
+
+fn on_close(c: *mut cl_ctx.Ctx) { unsafe { model_cache.cache_free(&(*c).st.objects.cache) } }
 
 fn install(c: *mut cl_ctx.Ctx) {
     var f: cl_feature.Feature = cl_feature.feature_new()
     f.open = on_open
     f.world = on_world
+    f.close = on_close
     unsafe { cl_feature.features_add(&(*c).feats, f) }
 }

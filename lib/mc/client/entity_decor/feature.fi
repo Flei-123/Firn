@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/entity_decor/feature.fi -- what hangs on entities besides their body: armour, held items, glint, glow
+// outline, flames and name tags. Fed by mc.entity_data and the limbs the entity drawers recorded. Only protocol 763.
+
+import mc.mc_backend
+import mc.mc_entity
+import mc.mc_registry
+import mc.entity_data.state
+import mc.quad.limb
+import mc.quad.quad_list
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.world_env
+import mc.client.entity_decor.armour
+import mc.client.entity_decor.held
+import mc.client.entity_decor.outline
+import mc.client.entity_decor.flames
+import mc.client.entity_decor.name_tag
+import mc.client.entity_decor.leash
+
+export { DecorState, decor_state_new, install }
+
+const MAX_DIST: f64 = 64.0
+const TAG_LIFT: f64 = 0.5
+const HUMAN_HEIGHT: f64 = 1.8
+const HUMAN_WIDTH: f64 = 0.6
+const HAND_HEIGHT: f64 = 1.0
+const KNOT_HEIGHT: f64 = 0.25
+
+struct DecorState {
+    font: name_tag.Font,
+    said: u32, // bit per kind of decoration already reported
+}
+
+fn decor_state_new() -> DecorState { return DecorState { font: name_tag.font_new(), said: 0 as u32 } }
+
+const SAY_ARMOUR: u32 = 1 as u32
+const SAY_HELD: u32 = 2 as u32
+const SAY_GLOW: u32 = 4 as u32
+const SAY_FIRE: u32 = 8 as u32
+const SAY_NAME: u32 = 16 as u32
+const SAY_LEASH: u32 = 32 as u32
+
+// One line per kind the first time it puts quads on the screen (read by the gate).
+fn report(c: *mut cl_ctx.Ctx, bit: u32, what: str, from: usize) {
+    unsafe {
+        let n: usize = quad_list.list_count(&(*c).st.quads.cut)
+        if n == from || ((*c).st.decor.said & bit) != 0 as u32 { return }
+        (*c).st.decor.said = (*c).st.decor.said | bit
+        cl_env.say(f"mcplay: entity decor {what} quads={n - from}\n")
+    }
+}
+
+fn count(c: *mut cl_ctx.Ctx) -> usize { unsafe { return quad_list.list_count(&(*c).st.quads.cut) } }
+
+fn on_limb(c: *mut cl_ctx.Ctx, env: *mut world_env.Env, l: &limb.Limb, now: u64) {
+    unsafe {
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, l.entity)
+        if e as u64 == 0 as u64 { return }
+        let start: usize = count(c)
+        var from: usize = start
+        armour.armour_on_limb(c, l, &(*e).data, now)
+        report(c, SAY_ARMOUR, "armour", from)
+        from = count(c)
+        held.held_on_limb(c, l, &(*e).data, now)
+        report(c, SAY_HELD, "held", from)
+        let light: f64 = world_env.env_brightness(env, l.c[0], l.c[1], l.c[2])
+        quad_list.list_modulate(&(*c).st.quads.cut, start, light, light, light)
+        if state.glowing(&(*e).data) {
+            from = count(c)
+            outline.outline_limb(c, l)
+            report(c, SAY_GLOW, "glow", from)
+        }
+    }
+}
+
+fn size_of(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, w: *mut f64, h: *mut f64) {
+    unsafe {
+        *w = HUMAN_WIDTH
+        *h = HUMAN_HEIGHT
+        if (*e).kind == mc_entity.KIND_PLAYER || (*e).type_id < 0 { return }
+        let ri: i32 = mc_registry.reg_entity_find(&(*c).reg, (*e).type_id)
+        if ri < 0 { return }
+        *w = (mc_registry.reg_entity_width_milli(&(*c).reg, ri) as f64) * 0.001
+        *h = (mc_registry.reg_entity_height_milli(&(*c).reg, ri) as f64) * 0.001
+    }
+}
+
+// Players always carry their name (hidden while sneaking or invisible), other entities only a custom one set visible.
+fn tag(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, x: f64, y: f64, z: f64) {
+    unsafe {
+        var p: u64 = 0
+        var n: usize = 0
+        if (*e).kind == mc_entity.KIND_PLAYER {
+            if state.invisible(&(*e).data) || state.crouching(&(*e).data) { return }
+            p = (&(*e).name[0]) as u64
+            n = (*e).name_len
+        } else if state.num(&(*e).data, state.IDX_NAME_VISIBLE, 0) != 0 {
+            p = (&(*e).data.name[0]) as u64
+            n = (*e).data.name_len
+        }
+        let from: usize = count(c)
+        name_tag.name_tag(c, &(*c).st.decor.font, p, n, x, y, z)
+        report(c, SAY_NAME, "name", from)
+    }
+}
+
+fn leashed(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, neck: [f64; 3]) {
+    unsafe {
+        let holder: i32 = (*e).data.leash_holder
+        if holder < 0 { return }
+        var to: [f64; 3] = [(*c).pl.x, (*c).pl.y + HAND_HEIGHT, (*c).pl.z]
+        if holder != (*c).fx.own {
+            let h: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, holder)
+            if h as u64 == 0 as u64 { return }
+            var lift: f64 = HAND_HEIGHT
+            if (*h).kind == mc_entity.KIND_OBJECT { lift = KNOT_HEIGHT } // a leash knot on a fence
+            to = [(*h).x, (*h).y + lift, (*h).z]
+        }
+        let from: usize = count(c)
+        leash.leash_ribbon(c, neck, to)
+        report(c, SAY_LEASH, "leash", from)
+    }
+}
+
+fn on_entity(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, now: u64) {
+    unsafe {
+        var x: f64 = (*e).x
+        var y: f64 = (*e).y
+        var z: f64 = (*e).z
+        if (*e).rinit {
+            x = (*e).rx
+            y = (*e).ry
+            z = (*e).rz
+        }
+        let dx: f64 = x - (*c).cam.x
+        let dz: f64 = z - (*c).cam.z
+        if dx * dx + dz * dz > MAX_DIST * MAX_DIST { return }
+        var w: f64 = 0.0
+        var h: f64 = 0.0
+        size_of(c, e, &w, &h)
+        if state.on_fire(&(*e).data) {
+            let from: usize = count(c)
+            flames.flames_on(c, x, y, z, w, h, now)
+            report(c, SAY_FIRE, "fire", from)
+        }
+        tag(c, e, x, y + h + TAG_LIFT, z)
+        leashed(c, e, [x, y + h * 0.7, z])
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
+    unsafe {
+        if (*c).cl.ver.protocol != 763 || !(*c).ents_on || !(*c).st.quads.ready { return }
+        var env: world_env.Env = world_env.env_new(c, 0 - 1)
+        let now: u64 = cl_env.now_ms()
+        var i: usize = 0
+        while i < limb.limb_count(&(*c).entl.limbs) {
+            let l: limb.Limb = limb.limb_at(&(*c).entl.limbs, i)
+            on_limb(c, &env, &l, now)
+            i = i + 1
+        }
+        let cap: usize = mc_entity.store_slot_cap(&(*c).ents)
+        var k: usize = 0
+        while k < cap {
+            let e: *mut mc_entity.Entity = mc_entity.store_drawable_at(&(*c).ents, k)
+            k = k + 1
+            if e as u64 != 0 as u64 { on_entity(c, e, now) }
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.world = on_world
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

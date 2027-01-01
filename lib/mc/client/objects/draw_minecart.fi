@@ -1,36 +1,135 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/client/objects/draw_minecart.fi -- the minecart body (MinecartModel + MinecartRenderer of 1.20.1). Cargo blocks and the
-// tilt on sloped rails are not drawn.
+// lib/mc/client/objects/draw_minecart.fi -- MinecartModel and MinecartRenderer of 1.20.1: tub, slope tilt, cargo block.
 
+import std.math
+import std.rt
 import mc.quad.quad_list
+import mc.mc_entity
+import mc.mc_registry
+import mc.entity_data.state
 import mc.quad.xform
 import mc.quad.box_model
+import mc.client.world_env
+import mc.client.objects.scene
+import mc.client.objects.model_cache
 
 export { minecart_emit }
 
-// A part: pivot (pixels), rotation about y and x (degrees), then its box.
-fn part(out: *mut quad_list.QuadList, sk: *mut box_model.Skin, base: &xform.Xf, px: f64, py: f64, pz: f64, ry: f64, rx: f64, box: box_model.Box) {
-    var f: xform.Xf = *base
-    xform.xf_translate(&f, px / 16.0, py / 16.0, pz / 16.0)
-    if ry != 0.0 { xform.xf_rot_y(&f, ry) }
-    if rx != 0.0 { xform.xf_rot_x(&f, rx) }
-    var b: box_model.Box = box
-    box_model.box_emit(out, sk, &b, &f)
+// metadata of AbstractMinecart
+const IDX_BLOCK: i32 = 11
+const IDX_BLOCK_OFFSET: i32 = 12
+const IDX_CUSTOM_BLOCK: i32 = 13
+
+const SLOPE_DEGREES: f64 = 45.0
+const CARGO_SCALE: f64 = 0.75
+const DEFAULT_OFFSET: i32 = 6
+const CHEST_OFFSET: i32 = 8
+
+// The climb direction of the rail under the cart: x/z of the higher end, both 0 on flat track.
+fn slope(s: scene.Scene, p: &scene.Pose, dx: *mut f64, dz: *mut f64) {
+    var env: world_env.Env = world_env.env_new(s.c, 0 - 1)
+    var id: i32 = world_env.env_id(&env, p.x, p.y, p.z)
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        if id > 0 && mc_registry.reg_state_text(&(*s.c).reg, id, &text) {
+            if contains(&text, "shape=ascending_east") { *dx = 1.0 }
+            if contains(&text, "shape=ascending_west") { *dx = 0.0 - 1.0 }
+            if contains(&text, "shape=ascending_south") { *dz = 1.0 }
+            if contains(&text, "shape=ascending_north") { *dz = 0.0 - 1.0 }
+        }
+        rt.buf_free(&text)
+    }
 }
 
-fn wall() -> box_model.Box {
-    return box_model.Box { x: 0.0 - 8.0, y: 0.0 - 9.0, z: 0.0 - 1.0, w: 16.0, h: 8.0, d: 2.0, u: 0.0, v: 0.0 }
+fn contains(b: *mut rt.Buf, want: str) -> bool {
+    let n: usize = rt.buf_len(b)
+    let p: u64 = rt.buf_ptr(b)
+    var i: usize = 0
+    while i + want.n <= n {
+        unsafe { if rt.mem_eq(p + i as u64, want.p as u64, want.n) { return true } }
+        i = i + 1
+    }
+    return false
 }
 
-fn minecart_emit(out: *mut quad_list.QuadList, sk: *mut box_model.Skin, x: f64, y: f64, z: f64, yaw: f64) {
+// The block a cart of this kind carries when the server set none.
+fn default_cargo(s: scene.Scene, e: *mut mc_entity.Entity) -> str {
+    unsafe {
+        var n: usize = 0
+        let ri: i32 = mc_registry.reg_entity_find(&(*s.c).reg, (*e).type_id)
+        if ri < 0 { return "" }
+        let p: u64 = mc_registry.reg_entity_name(&(*s.c).reg, ri, &n)
+        if is_name(p, n, "chest_minecart") { return "chest" }
+        if is_name(p, n, "furnace_minecart") { return "furnace" }
+        if is_name(p, n, "tnt_minecart") { return "tnt" }
+        if is_name(p, n, "hopper_minecart") { return "hopper" }
+        if is_name(p, n, "spawner_minecart") { return "spawner" }
+        if is_name(p, n, "command_block_minecart") { return "command_block" }
+    }
+    return ""
+}
+
+fn is_name(p: u64, n: usize, want: str) -> bool { unsafe { return n == want.n && rt.mem_eq(p, want.p as u64, n) } }
+
+fn cargo_state(s: scene.Scene, e: *mut mc_entity.Entity) -> i32 {
+    unsafe {
+        if state.num(&(*e).data, IDX_CUSTOM_BLOCK, 0) != 0 { return state.num(&(*e).data, IDX_BLOCK, 0) }
+        let name: str = default_cargo(s, e)
+        if name.n == 0 { return 0 }
+        let b: i32 = mc_registry.reg_block_by_name(&(*s.c).reg, name.p as u64, name.n)
+        if b < 0 { return 0 }
+        return mc_registry.reg_block_default_state(&(*s.c).reg, b)
+    }
+}
+
+fn cargo(k: *mut model_cache.Cache, s: scene.Scene, e: *mut mc_entity.Entity, frame: &xform.Xf) {
+    let st: i32 = cargo_state(s, e)
+    if st <= 0 { return }
+    var offset: i32 = DEFAULT_OFFSET
+    unsafe {
+        let chest: str = "chest"
+        let name: str = default_cargo(s, e)
+        if name.n == chest.n && rt.mem_eq(name.p as u64, chest.p as u64, name.n) { offset = CHEST_OFFSET }
+        offset = state.num(&(*e).data, IDX_BLOCK_OFFSET, offset)
+    }
+    var f: xform.Xf = *frame
+    xform.xf_scale(&f, CARGO_SCALE, CARGO_SCALE, CARGO_SCALE)
+    xform.xf_translate(&f, 0.0 - 0.5, ((offset - 8) as f64) / 16.0, 0.5)
+    xform.xf_rot_y(&f, 90.0)
+    model_cache.emit_block(k, s, st, &f)
+}
+
+fn tub(s: scene.Scene, f: &xform.Xf) {
+    var sk: box_model.Skin = scene.skin(s, "assets/minecraft/textures/entity/minecart.png", 64.0, 32.0)
+    var m: xform.Xf = *f
+    xform.xf_scale(&m, 0.0 - 1.0, 0.0 - 1.0, 1.0)
+    let out: *mut quad_list.QuadList = scene.quads(s)
+    let floor_box: box_model.Box = scene.bx(0.0 - 10.0, 0.0 - 8.0, 0.0 - 1.0, 20.0, 16.0, 2.0, 0.0, 10.0)
+    let wall: box_model.Box = scene.bx(0.0 - 8.0, 0.0 - 9.0, 0.0 - 1.0, 16.0, 8.0, 2.0, 0.0, 0.0)
+    scene.part(out, &sk, &m, 0.0, 4.0, 0.0, 90.0, 0.0, 0.0, floor_box)
+    scene.part(out, &sk, &m, 0.0 - 9.0, 4.0, 0.0, 0.0, 270.0, 0.0, wall)
+    scene.part(out, &sk, &m, 9.0, 4.0, 0.0, 0.0, 90.0, 0.0, wall)
+    scene.part(out, &sk, &m, 0.0, 4.0, 0.0 - 7.0, 0.0, 180.0, 0.0, wall)
+    scene.part(out, &sk, &m, 0.0, 4.0, 7.0, 0.0, 0.0, 0.0, wall)
+}
+
+fn minecart_emit(k: *mut model_cache.Cache, s: scene.Scene, e: *mut mc_entity.Entity, p: &scene.Pose) {
+    var dx: f64 = 0.0
+    var dz: f64 = 0.0
+    slope(s, p, &dx, &dz)
+    var yaw: f64 = p.yaw
+    var pitch: f64 = 0.0
+    var lift: f64 = 0.0
+    if dx != 0.0 || dz != 0.0 {
+        // on a slope the tub lies along the rail, its uphill end raised
+        yaw = math.atan2(dz, dx) / 0.017453292519943295
+        pitch = SLOPE_DEGREES
+        lift = 0.5
+    }
     var f: xform.Xf = xform.xf_identity()
-    xform.xf_translate(&f, x, y + 0.375, z)
+    xform.xf_translate(&f, p.x, p.y + 0.375 + lift, p.z)
     xform.xf_rot_y(&f, 180.0 - yaw)
-    xform.xf_scale(&f, 0.0 - 1.0, 0.0 - 1.0, 1.0)
-    let floor_box: box_model.Box = box_model.Box { x: 0.0 - 10.0, y: 0.0 - 8.0, z: 0.0 - 1.0, w: 20.0, h: 16.0, d: 2.0, u: 0.0, v: 10.0 }
-    part(out, sk, &f, 0.0, 4.0, 0.0, 0.0, 90.0, floor_box)
-    part(out, sk, &f, 0.0 - 9.0, 4.0, 0.0, 270.0, 0.0, wall())
-    part(out, sk, &f, 9.0, 4.0, 0.0, 90.0, 0.0, wall())
-    part(out, sk, &f, 0.0, 4.0, 0.0 - 7.0, 180.0, 0.0, wall())
-    part(out, sk, &f, 0.0, 4.0, 7.0, 0.0, 0.0, wall())
+    xform.xf_rot_z(&f, 0.0 - pitch)
+    if !p.hidden { tub(s, &f) }
+    cargo(k, s, e, &f)
 }

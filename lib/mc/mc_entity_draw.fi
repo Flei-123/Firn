@@ -24,6 +24,9 @@ import mc.mc_bolt_shape
 import mc.mc_emodel
 import mc.mc_emodel_pose
 import mc.mc_entity_skins
+import mc.entity_data.state
+import mc.quad.limb
+import mc.entity_data.baby
 
 export {
     EntList, entlist_new, entlist_free, entlist_clear, entlist_add_model, entlist_add_sized, entlist_build, entlist_build_reg, entlist_draw, entlist_boxes, entlist_set_hurt, entlist_set_bolt_type, entlist_add_bolt, entlist_set_skins, entlist_open_skins, entlist_set_backend, entlist_set_death, entlist_skinned, entlist_add_box, entlist_add_part, entlist_skip_type,
@@ -51,13 +54,15 @@ struct EntList {
     n_skinned: u32,
     skip_players: bool,
     // entity types a client feature draws itself (entlist_skip_type): no placeholder boxes for them
-    skip_types: [i32; 16],
+    skip_types: [i32; 64],
     n_skip: usize,
+    limbs: rt.Buf, // mc.quad.limb records of the drawn body parts
+    limb_owner: i32, // entity the next voxel parts belong to, -1 = record none
 }
 
 fn entlist_new() -> EntList {
     return EntList { buf: rt.buf_new(), n_in: 0 as u32, n_culled: 0 as u32, n_lod: 0 as u32, hurt: 0 as u64, now_ms: 0 as u64, tint_k: 0, n_tinted: 0 as u32, bolt_type: 0 - 1, n_bolts: 0 as u32, n_bolt_boxes: 0 as u32,
-        sk: rt.buf_new(), models: mc_emodel.emodels_build(), skins: mc_entity_skins.skins_new(), skin_px: 0 as u64, skin_dirty: false, skin_ok: false, death: 0 as u64, n_skinned: 0 as u32, skip_players: false, skip_types: [0; 16], n_skip: 0 }
+        sk: rt.buf_new(), models: mc_emodel.emodels_build(), skins: mc_entity_skins.skins_new(), skin_px: 0 as u64, skin_dirty: false, skin_ok: false, death: 0 as u64, n_skinned: 0 as u32, skip_players: false, skip_types: [0; 64], n_skip: 0, limbs: rt.buf_new(), limb_owner: 0 - 1 }
 }
 
 fn entlist_open_skins(l: *mut EntList, protocol: i32) -> bool {
@@ -118,11 +123,60 @@ fn try_skinned(l: *mut EntList, e: *mut mc_entity.Entity, reg: *mut mc_registry.
         let mob: i32 = mc_emodel.emodel_find(&(*l).models, np, nl)
         if mob < 0 { return false }
         var pose: mc_emodel_pose.Pose = skin_pose(l, e, eyaw, epitch)
+        if baby.is_baby(np, nl, &(*e).data) { pose.scale = pose.scale * BABY_SCALE }
+        let from: usize = rt.buf_len(&(*l).sk)
         mc_emodel_pose.emodel_emit(&(*l).models, mob, &pose, ex, ey, ez, eyaw, &(*l).sk)
+        record_limbs(l, e, mob, from, pose.scale / 16.0)
+        // an invisible mob keeps its limbs (armour and items stay visible) but not its skin
+        if state.invisible(&(*e).data) { (*l).sk.len = from }
         (*l).n_skinned = (*l).n_skinned + 1 as u32
         return true
     }
 }
+
+fn limb_role(l: *mut EntList, part: usize, w: f64, h: f64) -> i32 {
+    unsafe {
+        let role: i32 = mc_emodel.part_f(&(*l).models, part, mc_emodel.P_ROLE) as i32
+        let right: bool = mc_emodel.part_f(&(*l).models, part, mc_emodel.P_PX) < 0.0
+        if role == mc_emodel.ROLE_HEAD { return limb.LIMB_HEAD }
+        if role == mc_emodel.ROLE_ARM_R || role == mc_emodel.ROLE_ZARM_R { return limb.LIMB_RIGHT_ARM }
+        if role == mc_emodel.ROLE_ARM_L || role == mc_emodel.ROLE_ZARM_L { return limb.LIMB_LEFT_ARM }
+        if role == mc_emodel.ROLE_LEG_A || role == mc_emodel.ROLE_LEG_B {
+            if right { return limb.LIMB_RIGHT_LEG }
+            return limb.LIMB_LEFT_LEG
+        }
+        if w == 8.0 && h == 12.0 { return limb.LIMB_BODY }
+        return limb.LIMB_OTHER
+    }
+}
+
+// Turns the skinned records written from byte `from` on into limbs. `unit` = blocks per model pixel.
+fn record_limbs(l: *mut EntList, e: *mut mc_entity.Entity, mob: i32, from: usize, unit: f64) {
+    unsafe {
+        let first: usize = mc_emodel.mob_first(&(*l).models, mob)
+        var at: usize = from
+        var k: usize = 0
+        while at + mc_emodel_pose.SK_BYTES <= rt.buf_len(&(*l).sk) {
+            let p: u64 = rt.buf_ptr(&(*l).sk) + at as u64
+            var one: limb.Limb = limb.Limb { entity: (*e).id, role: 0, c: [0.0; 3], ax: [0.0; 3], ay: [0.0; 3], az: [0.0; 3], size: [0.0; 3] }
+            var i: usize = 0
+            while i < 3 {
+                one.c[i] = sk_f(p, mc_emodel_pose.SK_CX + i)
+                one.ax[i] = sk_f(p, mc_emodel_pose.SK_R + i * 3) * unit
+                one.ay[i] = sk_f(p, mc_emodel_pose.SK_R + i * 3 + 1) * unit
+                one.az[i] = sk_f(p, mc_emodel_pose.SK_R + i * 3 + 2) * unit
+                one.size[i] = sk_f(p, mc_emodel_pose.SK_W + i)
+                i = i + 1
+            }
+            one.role = limb_role(l, first + k, one.size[0], one.size[1])
+            limb.limb_push(&(*l).limbs, &one)
+            at = at + mc_emodel_pose.SK_BYTES
+            k = k + 1
+        }
+    }
+}
+
+fn sk_f(p: u64, i: usize) -> f64 { unsafe { return (*((p + (i * 4) as u64) as *mut f32)) as f64 } }
 
 fn entlist_set_hurt(l: *mut EntList, t: *mut mc_hurt_tint.HurtTable, now: u64) {
     unsafe { (*l).hurt = t as u64 }
@@ -133,6 +187,7 @@ fn entlist_free(l: *mut EntList) {
     unsafe {
         rt.buf_free(&(*l).buf)
         rt.buf_free(&(*l).sk)
+        rt.buf_free(&(*l).limbs)
         mc_entity_skins.skins_free(&(*l).skins)
         mc_emodel.emodels_free(&(*l).models)
     }
@@ -142,6 +197,8 @@ fn entlist_clear(l: *mut EntList) {
     unsafe {
         rt.buf_clear(&(*l).buf)
         rt.buf_clear(&(*l).sk)
+        rt.buf_clear(&(*l).limbs)
+        (*l).limb_owner = 0 - 1
         (*l).n_skinned = 0 as u32
         (*l).n_in = 0 as u32
         (*l).n_culled = 0 as u32
@@ -152,6 +209,7 @@ fn entlist_clear(l: *mut EntList) {
     }
 }
 
+const BABY_SCALE: f64 = 0.5
 const BOLT_MAX_DIST: f64 = 320.0
 const BOLT_SLICES: usize = 16
 const BOLT_REACH: f64 = 48.0
@@ -310,7 +368,7 @@ fn entlist_build_reg(l: *mut EntList, s: *mut mc_entity.Store, cam: *mut mc_came
 // Registers an entity type that a client feature draws; false when the table is full.
 fn entlist_skip_type(l: *mut EntList, type_id: i32) -> bool {
     unsafe {
-        if (*l).n_skip >= 16 { return false }
+        if (*l).n_skip >= 64 { return false }
         (*l).skip_types[(*l).n_skip] = type_id
         (*l).n_skip = (*l).n_skip + 1
         return true
@@ -340,6 +398,8 @@ fn build_inner(l: *mut EntList, s: *mut mc_entity.Store, cam: *mut mc_camera.Cam
             if e as u64 == 0 { continue }
             if (*l).skip_players && (*e).kind == mc_entity.KIND_PLAYER { continue }
             if drawn_elsewhere(l, (*e).type_id) { continue }
+            // orbs carry no type; whoever claims object types draws them too
+            if (*e).kind == mc_entity.KIND_ORB && (*l).n_skip > 0 { continue }
             (*l).n_in = (*l).n_in + 1 as u32
             // smoothed render state (mc_entity.store_interp) when it exists, else the network position
             var ex: f64 = (*e).x

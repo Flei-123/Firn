@@ -22,7 +22,7 @@ IRON=$(count objects 'abs(r - g) < 10 and abs(g - b) < 10 and 25 < r < 140')
 WOOD=$(count objects 'r > 110 and 70 < g < r - 20 and b < g - 20')
 echo "  iron pixels=$IRON wood pixels=$WOOD"
 grep -E 'mcplay: object models' "$W/a.out" | head -2
-grep -q 'object models first=' "$W/a.out" || bad "no object model was drawn"
+grep -q 'object models kind=' "$W/a.out" || bad "no object model was drawn"
 [ "$IRON" -gt 1500 ] || bad "no minecart"
 [ "$WOOD" -gt 200 ] || bad "no armour stand"
 finish
