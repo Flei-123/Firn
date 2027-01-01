@@ -58,6 +58,8 @@ mod thread;
 mod thread_closure;
 mod race;
 mod guard;
+mod testbatch;
+mod filememo;
 mod testcache;
 mod testrun;
 mod textloop;
@@ -502,6 +504,7 @@ fn usage() -> String {
          --test-cases=<n>   inputs per property (default 100)\n  \
          --test-replay=<name>:<choices>  run one failing input again, as printed by the report\n  \
          --test-all         with the tests, also run those unchanged since their last green run\n  \
+         --test-each        first argument: run each following file as its own --test program\n  \
          --no-run           with --test: only build, do not run\n  \
          --keep-asm         keep the generated .s file\n  \
          --asm-intern       assemble with the built-in encoder (default for x86_64-linux)\n  \
@@ -912,6 +915,9 @@ fn main() {
     if args[0] == "check" {
         std::process::exit(check::cli::run(&args[1..]));
     }
+    if args[0] == testbatch::FLAG {
+        std::process::exit(testbatch::run(&args[1..]));
+    }
     // ROUND KODIERER: `--object-only` takes a finished .s file and makes an
     // object file out of it -- the way `tools/kodierer/compare.py` sends the
     // same text once through `as` and once through the own encoder. Without
@@ -1081,7 +1087,7 @@ fn run(opts: &Options) -> i32 {
     let program_id = cache_dir.as_ref().and_then(|_| buildcache::resolve_key(&cli_args, &manifest_paths));
     let resolve_key = program_id.clone().filter(|_| !opts.lock && !opts.locked);
     if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
-        let answer = match cachemanifest::lookup(dir, rkey) {
+        let answer = match cachemanifest::lookup(dir, rkey, &filememo::FileMemo::default()) {
             Lookup::Same(key) => cache_hit(opts, path, &target_out_manifest, dir, &key),
             Lookup::Edited(seen) => {
                 let edited = recheck::Edited { slot: recheck::Slot { dir, key: rkey }, opts, world: &world, root: path, seen };

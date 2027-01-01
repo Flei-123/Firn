@@ -28,6 +28,8 @@ use std::sync::Mutex;
 
 /// Below this many tasks a batch is not worth the thread start.
 const MIN_TASKS: usize = 8;
+/// `map_slice` gives a thread at least this many items.
+const ITEMS_PER_THREAD: usize = 64;
 /// Virtual stack of a worker (pages are only touched when used).
 const WORKER_STACK: usize = 128 << 20;
 
@@ -49,7 +51,9 @@ where
     R: Send,
     F: Fn(&T) -> R + Sync,
 {
-    map_slice_with(threads(), items, work)
+    // asking for the core count reads cgroup files: not worth it for a batch that stays serial
+    let wanted = if items.len() < 2 * ITEMS_PER_THREAD { 1 } else { threads() };
+    map_slice_with(wanted, items, work)
 }
 
 pub(crate) fn map_slice_with<T, R, F>(max_threads: usize, items: &[T], work: F) -> Vec<R>
@@ -58,7 +62,7 @@ where
     R: Send,
     F: Fn(&T) -> R + Sync,
 {
-    let nthreads = max_threads.min(items.len() / 64);
+    let nthreads = max_threads.min(items.len() / ITEMS_PER_THREAD);
     if nthreads <= 1 {
         return items.iter().map(&work).collect();
     }

@@ -1,0 +1,177 @@
+// expect_exit: 0
+// std.json reads strings in blocks of octets. Every document here ends on
+// the last octet before an unmapped page, so one octet read too many is a
+// segmentation fault; the lengths cross the block borders and make the text buffer grow.
+import std.json
+import std.str
+import std.rt
+
+const PAGE_OCTETS: u64 = 4096
+const LONGEST: usize = 600
+const QUOTE: u8 = 34
+const BACKSLASH: u8 = 92
+const LETTER_N: u8 = 110
+const LINE_BREAK: u8 = 10
+// json_err_code values.
+const E_STRING: usize = 3
+const E_CONTROL: usize = 12
+// The x86-64 number; the compiler translates it for other targets.
+const SYS_MUNMAP: i64 = 11
+
+fn put(at: u64, c: u8) {
+    unsafe {
+        *(at as *mut u8) = c
+    }
+}
+
+fn letter(i: usize) -> u8 {
+    return (97 as usize + i % 26) as u8
+}
+
+// The first `n` letters, with the octet at `special` replaced by `c`.
+fn write_body(at: u64, n: usize, special: usize, c: u8) {
+    var i: usize = 0
+    while i < n {
+        if i == special {
+            put(at + i as u64, c)
+        } else {
+            put(at + i as u64, letter(i))
+        }
+        i = i + 1
+    }
+}
+
+fn parses(d: *mut json.Json, p: u64, n: usize) -> bool {
+    return json.json_parse(d, p, n) catch false
+}
+
+fn holds_letters(d: *mut json.Json, n: usize) -> bool {
+    let s: str.Span = json.json_string(d, json.json_root(d))
+    if s.n != n {
+        return false
+    }
+    var i: usize = 0
+    while i < n {
+        unsafe {
+            if *((s.p as usize + i) as *mut u8) != letter(i) {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// `"abc..."` and the same text without its closing quote.
+fn check_plain(d: *mut json.Json, edge: u64, n: usize) -> bool {
+    let doc: u64 = edge - (n + 2) as u64
+    put(doc, QUOTE)
+    write_body(doc + 1, n, n, 0 as u8)
+    put(edge - 1, QUOTE)
+    if !parses(d, doc, n + 2) || !holds_letters(d, n) {
+        return false
+    }
+    let open: u64 = edge - (n + 1) as u64
+    put(open, QUOTE)
+    write_body(open + 1, n, n, 0 as u8)
+    if parses(d, open, n + 1) {
+        return false
+    }
+    return json.json_err_code(d) == E_STRING && json.json_err_col(d) == n + 2
+}
+
+// A raw line break at `k` is an error one column behind it.
+fn check_control(d: *mut json.Json, edge: u64, n: usize, k: usize) -> bool {
+    let doc: u64 = edge - (n + 2) as u64
+    put(doc, QUOTE)
+    write_body(doc + 1, n, k, LINE_BREAK)
+    put(edge - 1, QUOTE)
+    if parses(d, doc, n + 2) {
+        return false
+    }
+    return json.json_err_code(d) == E_CONTROL
+}
+
+// `\n` written at `k` decodes to one line break between the letters around it.
+fn check_escape(d: *mut json.Json, edge: u64, n: usize, k: usize) -> bool {
+    let doc: u64 = edge - (n + 4) as u64
+    put(doc, QUOTE)
+    write_body(doc + 1, k, k, 0 as u8)
+    put(doc + 1 + k as u64, BACKSLASH)
+    put(doc + 2 + k as u64, LETTER_N)
+    var i: usize = k
+    while i < n {
+        put(doc + 3 + i as u64, letter(i))
+        i = i + 1
+    }
+    put(edge - 1, QUOTE)
+    if !parses(d, doc, n + 4) {
+        return false
+    }
+    let s: str.Span = json.json_string(d, json.json_root(d))
+    if s.n != n + 1 {
+        return false
+    }
+    var j: usize = 0
+    while j <= n {
+        var want: u8 = LINE_BREAK
+        if j < k {
+            want = letter(j)
+        } else if j > k {
+            want = letter(j - 1)
+        }
+        unsafe {
+            if *((s.p as usize + j) as *mut u8) != want {
+                return false
+            }
+        }
+        j = j + 1
+    }
+    return true
+}
+
+fn check_length(d: *mut json.Json, edge: u64, n: usize) -> i32 {
+    if !check_plain(d, edge, n) {
+        return 3
+    }
+    var k: usize = 0
+    while k <= n {
+        if k < n && !check_control(d, edge, n, k) {
+            return 4
+        }
+        if !check_escape(d, edge, n, k) {
+            return 5
+        }
+        if k < 70 || k + 70 > n {
+            k = k + 1
+        } else {
+            k = k + 97
+        }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    unsafe {
+        let base: u64 = rt.heap_alloc((PAGE_OCTETS * 2) as usize)
+        if base == 0 {
+            return 1
+        }
+        let edge: u64 = base + PAGE_OCTETS
+        if syscall(SYS_MUNMAP, edge as i64, PAGE_OCTETS as i64, 0, 0, 0, 0) != 0 {
+            return 2
+        }
+        var n: usize = 0
+        while n <= LONGEST {
+            // a new document each time: its text buffer grows inside a string
+            var d: json.Json = json.json_new()
+            let failed: i32 = check_length(&d, edge, n)
+            json.json_free(&d)
+            if failed != 0 {
+                return failed
+            }
+            n = n + 1
+        }
+    }
+    return 0
+}

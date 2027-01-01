@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+// A real fui.app window with a one-line, a multi-line and a password field. Every change of a field is logged as
+// "CLIP F <field> <hex>", so the drivers (drive.py, tools/android/clipshare_check.sh) read exactly what the field holds. CLIP_CMD names a file the driver
+// writes to make the program run a screen reader's clipboard action on its own field (app.text_clip).
+import std.rt
+import std.io
+import fui.app
+import fui.scene
+import plat.envvar
+import plat.blog
+
+const FIELDS: usize = 3
+const TICK_MS: i64 = 40
+const OP_COPY: u32 = 1
+const OP_PASTE: u32 = 3
+const CMD_CAP: usize = 256
+
+static mut IDS: [usize; 3] = [0; 3]
+static mut SEEN: [u64; 3] = [0; 3]
+static mut BOX_Y: i64 = 0
+
+// One line of the report: "CLIP <text>" on stderr, logcat tag CLIP on Android.
+fn say(line: *mut rt.Buf) {
+    unsafe {
+        blog.log("CLIP", str { p: rt.buf_ptr(line) as *mut u8, n: rt.buf_len(line) })
+    }
+    rt.buf_free(line)
+}
+
+fn add(line: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(line, s.p as u64, s.n) }
+}
+
+fn add_hex(line: *mut rt.Buf, s: str) {
+    var digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    var i: usize = 0
+    while i < s.n {
+        unsafe {
+            let b: u8 = rt.ld8(s.p as u64, i)
+            rt.buf_push_bytes(line, (&digits[(b >> 4) as usize]) as u64, 1)
+            rt.buf_push_bytes(line, (&digits[(b & 15) as usize]) as u64, 1)
+        }
+        i = i + 1
+    }
+}
+
+// FNV-1a: enough to notice that a field changed.
+fn fingerprint(s: str) -> u64 {
+    var h: u64 = 1469598103934665603
+    var i: usize = 0
+    while i < s.n {
+        unsafe { h = (h ^ (rt.ld8(s.p as u64, i) as u64)) *% 1099511628211 }
+        i = i + 1
+    }
+    return h
+}
+
+fn print_boxes(a: *mut app.App) {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    var k: usize = 0
+    while k < FIELDS {
+        var line: rt.Buf = rt.buf_new()
+        add(&line, "BOX ")
+        rt.buf_push_dec_i64(&line, k as i64)
+        unsafe {
+            add(&line, " ")
+            rt.buf_push_dec_i64(&line, (scene.node_x(sc, IDS[k]) + scene.node_w(sc, IDS[k]) / 2.0) as i64)
+            add(&line, " ")
+            rt.buf_push_dec_i64(&line, (scene.node_y(sc, IDS[k]) + scene.node_h(sc, IDS[k]) / 2.0) as i64)
+        }
+        say(&line)
+        k = k + 1
+    }
+    var ready: rt.Buf = rt.buf_new()
+    add(&ready, "READY")
+    say(&ready)
+}
+
+// Logged again when the layout moves (a soft keyboard); the first wake can come before the first layout.
+fn print_moved_boxes(a: *mut app.App) {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene(a)
+        let y: i64 = scene.node_y(sc, IDS[0]) as i64
+        if y != BOX_Y && scene.node_w(sc, IDS[0]) > 0.0 {
+            BOX_Y = y
+            print_boxes(a)
+        }
+    }
+}
+
+fn print_changes(a: *mut app.App) {
+    var k: usize = 0
+    while k < FIELDS {
+        unsafe {
+            let s: str = app.text(a, IDS[k])
+            let h: u64 = fingerprint(s)
+            if h != SEEN[k] {
+                SEEN[k] = h
+                var line: rt.Buf = rt.buf_new()
+                add(&line, "F ")
+                rt.buf_push_dec_i64(&line, k as i64)
+                add(&line, " ")
+                add_hex(&line, s)
+                say(&line)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// "copy" copies the whole one-line field, "paste" inserts at its start.
+fn run_command(a: *mut app.App) {
+    unsafe {
+        var path: [u8; 256] = [0; 256]
+        let n: usize = envvar.env_value_copy("CLIP_CMD", (&path[0]) as u64, CMD_CAP - 1)
+        if n == 0 {
+            return
+        }
+        var got: rt.Buf = rt.buf_new()
+        if io.read_file((&path[0]) as u64, &got) && rt.buf_len(&got) > 0 {
+            let cmd: u8 = rt.ld8(rt.buf_ptr(&got), 0)
+            let cleared: bool = io.write_file((&path[0]) as u64, 0, 0)
+            unsafe {
+                var ok: bool = false
+                if cmd == 99 as u8 {
+                    ok = app.text_clip(a, IDS[0], OP_COPY, 0, app.text(a, IDS[0]).n)
+                } else {
+                    ok = app.text_clip(a, IDS[0], OP_PASTE, 0, 0)
+                }
+                var line: rt.Buf = rt.buf_new()
+                if ok {
+                    add(&line, "CMD ok")
+                } else {
+                    add(&line, "CMD refused")
+                }
+                say(&line)
+            }
+        }
+        rt.buf_free(&got)
+    }
+}
+
+fn tick(ud: u64, now: i64) -> bool {
+    unsafe {
+        let a: *mut app.App = ud as *mut app.App
+        print_moved_boxes(a)
+        print_changes(a)
+        run_command(a)
+    }
+    return false
+}
+
+fn wait(ud: u64, now: i64) -> i64 {
+    return TICK_MS
+}
+
+fn main() -> i32 {
+    let a: *mut app.App = app.window("Clipshare", 420, 360)
+    unsafe {
+        IDS[0] = app.entry(a, "one line")
+        IDS[1] = app.textarea(a, "several lines", 5)
+        IDS[2] = app.entry(a, "password")
+        app.set_secret(a, IDS[2], true)
+    }
+    app.std_edit(a)
+    unsafe { app.set_extra_wake(a, a as u64, tick, wait) }
+    return app.run(a)
+}

@@ -915,6 +915,8 @@ build ctxmenu
 build ctxpress
 "$W/ctxpress"
 gate_or_skip tools/android/ctxmenu_check.sh
+# r706: copy and paste between two apps on the emulator
+gate_or_skip tools/android/clipshare_check.sh
 build menuview
 "$W/menuview"
 "$FIRNC" --opt-level=release-fast -o "$W/menuview_fast" tools/fui/menuview_main.fi
@@ -1136,6 +1138,10 @@ else
 fi
 echo "== 18p5c2. THE WEB BUILDS STAY WITHIN THEIR SIZE BUDGET (tools/wasm/sizegate.sh) =="
 FIRNC="$FIRNC" bash tools/wasm/sizegate.sh || exit 1
+echo "== 18p5c3. A LATE OR EMPTY PAGE NEVER PASSES AS A SCREENSHOT (tools/wasm/shotgate.sh) =="
+if command -v chromium >/dev/null 2>&1; then
+    FIRNC="$FIRNC" bash tools/wasm/shotgate.sh || exit 1
+fi
 echo "== 18p5d. THE APPS IN THE BROWSER, OPERATED (tools/wasm/inputgate.sh): input, context menus, services =="
 bash tools/wasm/onedriver.sh || exit 1
 if command -v chromium >/dev/null 2>&1; then
@@ -1344,6 +1350,8 @@ gate_or_skip tools/fui/atspi.sh
 gate_or_skip tools/fui/atspiset.sh
 # a real Orca in a throwaway container reads the same window (77 = no docker image, ORCA_BUILD=1 builds it)
 gate_or_skip tools/fui/orca/run.sh
+# r706: copy and paste between two programs and a foreign X client (own Xvfb)
+gate_or_skip tools/fui/clipshare.sh
 # W23-c: the UIA COM glue (Windows-only program), cross-built and run under Wine; skipped without Wine
 if [ -x /usr/lib/wine/wine64 ]; then
     rc=0

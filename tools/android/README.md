@@ -9,3 +9,4 @@ Android builds (`build.sh`) and device gates on the x86_64 emulator.
 - `ctxmenu_check.sh` with `ctxmenu_input.sh`, `ctxmenu_app.fi` and `ctxmenu_probe.fi`: the context menu with real
   input. The app reports what arrived; lost or distorted inputs are repeated, wrong results are not.
 - Callers: `tools/fui/run.sh`.
+- `clipshare_check.sh`: copy and paste between two apps (the program of `tools/fui/clipshare/`).

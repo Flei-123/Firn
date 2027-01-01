@@ -24,7 +24,6 @@ if [ -z "${OUT:-}" ]; then
 fi
 mkdir -p "$OUT/site"
 cleanup() {
-    web_serve_stop
     [ "$OWN" = 1 ] && [ -z "${KEEP:-}" ] && rm -rf "$OUT"
 }
 trap cleanup EXIT
@@ -42,10 +41,10 @@ for app in "${APPS[@]}"; do
         "$OUT/native-$app" --theme $th --size 1100x700 --shot "$OUT/$app-native-$th.png" >/dev/null
     done
 done
-web_serve_start "$OUT/site"
 for app in "${APPS[@]}"; do
     [ -f "$OUT/site/$app.wasm" ] || continue
-    web_shot "$app.html" "$OUT/$app-web.png" 1100 700 "$OUT/$app-chrome.log"
+    web_shot "$OUT/site" "$app.html" "$OUT/$app-web.png" 1100 700 "$OUT/$app-chrome.log" \
+        || { cat "$OUT/$app-chrome.log"; echo "RESULT $app NO-SCREENSHOT"; fail=1; continue; }
     python3 -I tools/wasm/screencmp.py "$LIM" "$app" "$OUT/$app-web.png" "$OUT/$app-native-light.png" "$OUT/$app-native-dark.png" || fail=1
     if [ "$app" = editor ]; then
         python3 -I tools/wasm/editorcheck.py "$OUT/site" editor || fail=1

@@ -468,8 +468,15 @@ fn skip_ws_run(d: *mut Json) {
             if c == 32 as u8 {
                 at = at +% 1
             } else if c == 10 as u8 {
+                // Indentation follows a line break: eight blanks per step, and
+                // the first octet that differs ends the run without a byte loop.
                 at = at +% 1
-                while at +% 8 <= n && *((src +% at as u64) as *mut u64) == 0x2020202020202020 as u64 {
+                while at +% 8 <= n {
+                    let other: u64 = *((src +% at as u64) as *mut u64) ^ 0x2020202020202020 as u64
+                    if other != 0 as u64 {
+                        at = at +% (__ctz64(other) >> 3) as usize
+                        break
+                    }
                     at = at +% 8
                 }
             } else if c == 9 as u8 || c == 13 as u8 {
@@ -548,34 +555,67 @@ fn blob_push_cp(d: *mut Json, cp0: u32) -> bool {
     return blob_push(d, (128 as u32 | (cp & 63 as u32)) as u8)
 }
 
+const STRING_STEP: usize = 16
+const STRING_RUN_NO_MEMORY: usize = 0xFFFFFFFFFFFFFF
+const QUOTE_OCTETS: u64 = 0x2222222222222222
+const BACKSLASH_OCTETS: u64 = 0x5C5C5C5C5C5C5C5C
+const LAST_CONTROL_OCTETS: u64 = 0x1F1F1F1F1F1F1F1F
+
+// Bit k is set when octet k ends a plain run: a quote, a backslash or a
+// control character (min(c, 0x1F) == c).
 #[inline]
-#[inline]
-fn blob_copy(dst: u64, src: u64, n: usize) {
+fn string_stops(chunk: v128) -> u32 {
     unsafe {
-        if n >= 8 {
-            if n <= 16 {
-                *(dst as *mut u64) = *(src as *mut u64)
-                *((dst +% (n - 8) as u64) as *mut u64) = *((src +% (n - 8) as u64) as *mut u64)
-            } else {
-                var i: usize = 0
-                while i + 8 < n {
-                    *((dst +% i as u64) as *mut u64) = *((src +% i as u64) as *mut u64)
-                    i = i + 8
+        let quote: v128 = __v128_cmpeq8(chunk, __v128_from_u64(QUOTE_OCTETS, QUOTE_OCTETS))
+        let slash: v128 = __v128_cmpeq8(chunk, __v128_from_u64(BACKSLASH_OCTETS, BACKSLASH_OCTETS))
+        let limit: v128 = __v128_from_u64(LAST_CONTROL_OCTETS, LAST_CONTROL_OCTETS)
+        let control: v128 = __v128_cmpeq8(__v128_minu8(chunk, limit), chunk)
+        return __v128_movemask8(__v128_or(__v128_or(quote, slash), control)) as u32
+    }
+}
+
+// Copies the plain octets at `at` behind `blob_len` while looking for their
+// end, and returns how many there are. Neither cursor is moved. A whole chunk
+// is stored even when the run ends inside it, so the blob needs that slack;
+// nothing is read beyond the input.
+fn string_run(d: *mut Json) -> usize {
+    unsafe {
+        let at: usize = (*d).at
+        let lim: usize = (*d).n - at
+        let src: u64 = (*d).src +% at as u64
+        var run: usize = 0
+        while true {
+            if (*d).blob_len +% run +% STRING_STEP > (*d).blob_cap {
+                // Growing copies `blob_len` octets, so the run counts for it.
+                (*d).blob_len = (*d).blob_len +% run
+                let grown: bool = blob_reserve(d, STRING_STEP)
+                (*d).blob_len = (*d).blob_len -% run
+                if !grown {
+                    fail(d, E_MEMORY)
+                    return STRING_RUN_NO_MEMORY
                 }
-                *((dst +% (n - 8) as u64) as *mut u64) = *((src +% (n - 8) as u64) as *mut u64)
             }
-        } else if n >= 4 {
-            *(dst as *mut u32) = *(src as *mut u32)
-            *((dst +% (n - 4) as u64) as *mut u32) = *((src +% (n - 4) as u64) as *mut u32)
-        } else {
-            *(dst as *mut u8) = *(src as *mut u8)
-            if n > 1 {
-                *((dst +% (n - 1) as u64) as *mut u8) = *((src +% (n - 1) as u64) as *mut u8)
-                if n > 2 {
-                    *((dst +% 1) as *mut u8) = *((src +% 1) as *mut u8)
-                }
+            if run +% STRING_STEP > lim {
+                break
             }
+            let chunk: v128 = __v128_load((src +% run as u64) as *u8)
+            __v128_store(((*d).blob +% ((*d).blob_len +% run) as u64) as *mut u8, chunk)
+            let stops: u32 = string_stops(chunk)
+            if stops != 0 as u32 {
+                return run +% __ctz64(stops as u64) as usize
+            }
+            run = run +% STRING_STEP
         }
+        let out: u64 = (*d).blob +% (*d).blob_len as u64
+        while run < lim {
+            let c: u8 = *((src +% run as u64) as *mut u8)
+            if c < 32 as u8 || c == 34 as u8 || c == 92 as u8 {
+                break
+            }
+            *((out +% run as u64) as *mut u8) = c
+            run = run +% 1
+        }
+        return run
     }
 }
 
@@ -583,48 +623,15 @@ fn blob_copy(dst: u64, src: u64, n: usize) {
 // The opening quote has already been consumed.
 fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
     unsafe {
-        let at0: usize = (*d).at
-        let lim: usize = (*d).n - at0
-        let src0: u64 = (*d).src +% at0 as u64
-        var run: usize = 0
-        var found: bool = false
-        while run + 8 <= lim {
-            let w: u64 = *((src0 +% run as u64) as *mut u64)
-            let q: u64 = w ^ 0x2222222222222222 as u64
-            let r: u64 = w ^ 0x5C5C5C5C5C5C5C5C as u64
-            let lo: u64 = (w -% 0x2020202020202020 as u64) & (w ^ ALL_ONES)
-            let qz: u64 = (q -% 0x0101010101010101 as u64) & (q ^ ALL_ONES)
-            let rz: u64 = (r -% 0x0101010101010101 as u64) & (r ^ ALL_ONES)
-            let hit: u64 = (lo | qz | rz) & 0x8080808080808080 as u64
-            if hit != 0 as u64 {
-                run = run + lowest_flagged_byte(hit)
-                found = true
-                break
-            }
-            run = run + 8
+        let run: usize = string_run(d)
+        if run == STRING_RUN_NO_MEMORY {
+            return false
         }
-        if !found {
-            while run < lim {
-                let b: u8 = *((src0 +% run as u64) as *mut u8)
-                if b < 32 as u8 || b == 34 as u8 || b == 92 as u8 {
-                    break
-                }
-                run = run + 1
-            }
-        }
-        if run < lim && *((src0 +% run as u64) as *mut u8) == 34 as u8 {
+        let end: usize = (*d).at +% run
+        if end < (*d).n && *(((*d).src +% end as u64) as *mut u8) == 34 as u8 {
             let start: usize = (*d).blob_len
-            if run > 0 {
-                if start + run > (*d).blob_cap {
-                    if !blob_reserve(d, run) {
-                        fail(d, E_MEMORY)
-                        return false
-                    }
-                }
-                blob_copy((*d).blob +% start as u64, src0, run)
-                (*d).blob_len = start + run
-            }
-            (*d).at = at0 + run + 1
+            (*d).blob_len = start +% run
+            (*d).at = end +% 1
             *off = start as u64
             *len = run as u32
             return true
@@ -637,50 +644,14 @@ fn parse_string_slow(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
     unsafe {
         let start: usize = (*d).blob_len
         while true {
-            // A run of plain octets (not a quote, a backslash or a control
-            // character) is copied in one piece: it moves the cursor by its
-            // length, and none of it can be a line break, so the column is
-            // all that changes.
-            let at0: usize = (*d).at
-            let lim: usize = (*d).n - at0
-            let src0: u64 = (*d).src +% at0 as u64
-            var run: usize = 0
-            var found: bool = false
-            while run + 8 <= lim {
-                let w: u64 = *((src0 +% run as u64) as *mut u64)
-                let q: u64 = w ^ 0x2222222222222222 as u64
-                let r: u64 = w ^ 0x5C5C5C5C5C5C5C5C as u64
-                let lo: u64 = (w -% 0x2020202020202020 as u64) & (w ^ ALL_ONES)
-                let qz: u64 = (q -% 0x0101010101010101 as u64) & (q ^ ALL_ONES)
-                let rz: u64 = (r -% 0x0101010101010101 as u64) & (r ^ ALL_ONES)
-                let hit: u64 = (lo | qz | rz) & 0x8080808080808080 as u64
-                if hit != 0 as u64 {
-                    run = run + lowest_flagged_byte(hit)
-                    found = true
-                    break
-                }
-                run = run + 8
+            // A run of plain octets cannot hold a line break, so only the
+            // column moves.
+            let run: usize = string_run(d)
+            if run == STRING_RUN_NO_MEMORY {
+                return false
             }
-            if !found {
-                while run < lim {
-                    let b: u8 = *((src0 +% run as u64) as *mut u8)
-                    if b < 32 as u8 || b == 34 as u8 || b == 92 as u8 {
-                        break
-                    }
-                    run = run + 1
-                }
-            }
-            if run > 0 {
-                if (*d).blob_len + run > (*d).blob_cap {
-                    if !blob_reserve(d, run) {
-                        fail(d, E_MEMORY)
-                        return false
-                    }
-                }
-                blob_copy((*d).blob +% (*d).blob_len as u64, src0, run)
-                (*d).blob_len = (*d).blob_len + run
-                (*d).at = at0 + run
-            }
+            (*d).blob_len = (*d).blob_len +% run
+            (*d).at = (*d).at +% run
             let c: i32 = advance(d)
             if c < 0 {
                 fail(d, E_STRING)
