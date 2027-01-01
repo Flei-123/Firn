@@ -179,7 +179,28 @@ async function bed(bot, seen) {
   return got
 }
 
-const SCENARIOS = { professions, lostJob, career, grudge, reload, bed }
+// The trader's stock is drawn at random; its shape is the same on both servers.
+async function wanderer(bot, seen) {
+  await reset(bot)
+  await bot.cmd('time set 3000', 300)
+  await bot.cmd('clear MobBot', 300)
+  const e = await summonAt(bot, 'wandering_trader', 2.5, 0.5)
+  const list = await trade(bot, seen, e)
+  if (!list) return { opened: false }
+  const got = {
+    offers: list.trades.length,
+    level: list.villagerLevel,
+    experience: list.experience,
+    regular: list.isRegularVillager,
+    restocks: list.canRestock,
+    paidInEmeralds: list.trades.every((t) => name(bot, t.inputItem1).startsWith('emeraldx') && name(bot, t.inputItem2) === '-'),
+    distinct: new Set(list.trades.map((t) => name(bot, t.outputItem))).size === list.trades.length,
+  }
+  await close(bot, seen)
+  return got
+}
+
+const SCENARIOS = { professions, lostJob, career, grudge, reload, bed, wanderer }
 
 run(async (bot, facts) => {
   const seen = observe(bot)

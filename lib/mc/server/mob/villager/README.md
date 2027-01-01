@@ -1,6 +1,7 @@
 # lib/mc/server/mob/villager
 
-Professions, daily routine, gossip and trading of the villager. Hooked into the game by `mob/species/villager.fi`.
+Professions, daily routine, gossip and trading of the villager. Hooked into the game by `mob/species/villager.fi`; the wandering trader
+(`species/wandering_trader.fi`, spawned by `spawn/trader_spawn.fi`) trades through the same modules.
 
 - `state.fi`: per villager data (`Mob.ext`) and its words in the saved record.
 - `routine.fi`: job site and bed claims, work, restock, sleep, level-up timer, gossip exchange; `jobs.fi`: the block search.
