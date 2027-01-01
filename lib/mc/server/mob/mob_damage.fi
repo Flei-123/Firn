@@ -4,12 +4,15 @@
 import std.math
 import mc.mc_mobdata
 import mc.server.ent.ent_table
+import mc.server.mob.gear.gear_death
+import mc.server.mob.gear.gear_stats
 import mc.server.mob.mob_fx
 import mc.server.mob.mob_loot
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_species
 import mc.server.mob.mob_world
 import mc.server.sv_state
+import mc.server.vitals.armor
 import mc.server.vitals.damage_kind
 import mc.server.vitals.damage_math
 import mc.server.vitals.gamerules
@@ -51,24 +54,25 @@ fn knockback(e: *mut ent_table.Entity, strength: f64, from_x: f64, from_z: f64) 
     }
 }
 
-fn reduced(m: *mut mob_rec.Mob, kind: i32, amount: f32) -> f32 {
+// `worn` is what the equipment adds to the attributes of the type.
+fn reduced(m: *mut mob_rec.Mob, worn: armor.Armor, kind: i32, amount: f32) -> f32 {
     unsafe {
         if damage_kind.bypasses_armor(kind) { return amount }
-        return damage_math.after_armor(amount, (*m).attrs.armor, (*m).attrs.toughness)
+        return damage_math.after_armor(amount, (*m).attrs.armor + worn.points, (*m).attrs.toughness + worn.toughness)
     }
 }
 
 // Invulnerability window: a second hit only adds what exceeds the first. `fresh` tells whether it is a new hit.
-fn take(m: *mut mob_rec.Mob, kind: i32, amount: f32, fresh: *mut bool) -> bool {
+fn take(m: *mut mob_rec.Mob, worn: armor.Armor, kind: i32, amount: f32, fresh: *mut bool) -> bool {
     unsafe {
         *fresh = (*m).invulnerable <= INVULNERABLE_TICKS / 2
         if *fresh {
             (*m).invulnerable = INVULNERABLE_TICKS
             (*m).hurt_time = HURT_TICKS
-            (*m).health = (*m).health - reduced(m, kind, amount)
+            (*m).health = (*m).health - reduced(m, worn, kind, amount)
         } else {
             if amount <= (*m).last_hurt { return false }
-            (*m).health = (*m).health - reduced(m, kind, amount - (*m).last_hurt)
+            (*m).health = (*m).health - reduced(m, worn, kind, amount - (*m).last_hurt)
         }
         (*m).last_hurt = amount
         if (*m).health < 0.0f { (*m).health = 0.0f }
@@ -115,6 +119,7 @@ fn drop_experience(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
         var points: i32 = own(e)
         if points < 0 { points = (*sp).xp_base + (ent_table.rng_next(&(*srv).ents) % ((*sp).xp_spread as u64)) as i32 }
         if baby { points = points * 5 / 2 }
+        points = points + gear_death.xp_bonus(srv, e)
         orb.award(srv, (*e).x, (*e).y, (*e).z, points)
     }
 }
@@ -125,7 +130,9 @@ fn die(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
         mob_fx.status(srv, e, mob_fx.STATUS_DEATH)
         if gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.DO_MOB_LOOT) {
             mob_loot.drop_loot(srv, e)
+            // experience first: it counts the pieces the mob still wears
             drop_experience(srv, e)
+            gear_death.drop(srv, e)
         }
         let sp: *mut mob_species.Species = mob_world.species_of(e)
         let died: fn(*mut sv_state.Server, *mut ent_table.Entity) = (*sp).died
@@ -141,7 +148,7 @@ fn hurt_mob(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, amou
         if (*e).invulnerable && !damage_kind.bypasses_invulnerability(kind) { return false }
         if damage_kind.is_fire(kind) && fire_immune(m) { return false }
         var fresh: bool = false
-        if !take(m, kind, amount, &fresh) { return false }
+        if !take(m, gear_stats.worn(srv, e), kind, amount, &fresh) { return false }
         remember(srv, m, attacker)
         (*e).meta_dirty = true
         if fresh {

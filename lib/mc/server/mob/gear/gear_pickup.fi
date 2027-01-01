@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/gear/gear_pickup.fi -- a mob that may pick up loot takes better items off the ground (vanilla 1.20.1
+// Mob.aiStep, equipItemIfPossible, canReplaceCurrentItem).
+
+import std.rt
+import mc.mc_encode
+import mc.mc_mobdata
+import mc.mc_sem
+import mc.server.ent.ent_item
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_world
+import mc.server.sv_state
+import mc.server.vitals.armor
+import mc.server.vitals.gamerules
+
+export { pick_up }
+
+const REACH_XZ: f64 = 1.0
+const HAND_DROP_LUCK: f64 = 0.1
+
+// Which armor slot an item belongs to, the main hand for everything else.
+fn slot_for(name: str) -> usize {
+    let kind: i32 = equip.equip_slot_of_name(name)
+    if kind == equip.EQ_HEAD { return gear.SLOT_HEAD }
+    if kind == equip.EQ_CHEST { return gear.SLOT_CHEST }
+    if kind == equip.EQ_LEGS { return gear.SLOT_LEGS }
+    if kind == equip.EQ_FEET { return gear.SLOT_FEET }
+    return gear.SLOT_MAINHAND
+}
+
+fn weapon_damage(srv: *mut sv_state.Server, name: str) -> f64 {
+    var add: f64 = 0.0
+    var speed: f64 = 0.0
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe { if !mc_mobdata.md_weapon(&(*w).data, name, &add, &speed) { add = 0.0 } }
+    return add
+}
+
+// Points first, toughness second.
+fn protection(name: str, slot: usize) -> f32 {
+    var a: armor.Armor = armor.Armor { points: 0.0f, toughness: 0.0f, knockback_resistance: 0.0f }
+    armor.add_piece(&a, name, gear.SLOT_HEAD - slot)
+    return a.points * 100.0f + a.toughness
+}
+
+fn better(srv: *mut sv_state.Server, e: *mut ent_table.Entity, slot: usize, new: stack.Stack, name: str) -> bool {
+    let old: stack.Stack = gear.get(e, slot)
+    if stack.is_none(old) { return true }
+    let old_name: str = gear.name_of(srv, e, slot)
+    let fresher: bool = new.damage < old.damage
+    if slot != gear.SLOT_MAINHAND {
+        let now: f32 = protection(name, slot)
+        let had: f32 = protection(old_name, slot)
+        if now != had { return now > had }
+        return fresher
+    }
+    let sword: bool = mob_items.ends_with(name, "_sword")
+    if sword && !mob_items.ends_with(old_name, "_sword") { return true }
+    if !sword && mob_items.ends_with(old_name, "_sword") { return false }
+    let now: f64 = weapon_damage(srv, name)
+    let had: f64 = weapon_damage(srv, old_name)
+    if now != had { return now > had }
+    return name == old_name && fresher
+}
+
+fn collect_fx(srv: *mut sv_state.Server, mob: *mut ent_table.Entity, item: *mut ent_table.Entity, n: i32) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe {
+        mc_encode.vals_i64(&v, "collectedEntityId", (*item).eid as i64)
+        mc_encode.vals_i64(&v, "collectorEntityId", (*mob).eid as i64)
+    }
+    mc_encode.vals_i64(&v, "pickupItemCount", n as i64)
+    ent_track.track_send(srv, item, mc_sem.SEM_PLAY_S2C_COLLECT, &v)
+    rt.buf_free(&v)
+}
+
+fn take(srv: *mut sv_state.Server, e: *mut ent_table.Entity, item: *mut ent_table.Entity) {
+    unsafe {
+        let found: stack.Stack = (*item).stack
+        // The entity file keeps no item tags yet, so a tagged stack would come back without them after a restart.
+        if found.tag != 0 { return }
+        let name: str = mob_items.item_name(srv, found.item)
+        var slot: usize = slot_for(name)
+        if slot != gear.SLOT_MAINHAND && !better(srv, e, slot, found, name) { slot = gear.SLOT_MAINHAND }
+        if slot == gear.SLOT_MAINHAND && !better(srv, e, slot, found, name) { return }
+        let old: stack.Stack = gear.get(e, slot)
+        let chance: f64 = (*mob_rec.mob_of(e)).drop_chance[slot] as f64
+        var luck: f64 = sense.unit(srv) - HAND_DROP_LUCK
+        if luck < 0.0 { luck = 0.0 }
+        if !stack.is_none(old) && luck < chance { ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, old) }
+        var taken: i32 = found.count
+        if slot != gear.SLOT_MAINHAND { taken = 1 }
+        gear.put_guaranteed(e, slot, stack.with_count(found, taken))
+        collect_fx(srv, e, item, taken)
+        (*item).stack.count = (*item).stack.count - taken
+        (*item).meta_dirty = true
+        if (*item).stack.count <= 0 { (*item).dead = true }
+    }
+}
+
+fn reaches(e: *mut ent_table.Entity, item: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let wide: f64 = (*e).width * 0.5 + REACH_XZ + (*item).width * 0.5
+        let dx: f64 = (*item).x - (*e).x
+        let dz: f64 = (*item).z - (*e).z
+        return dx > 0.0 - wide && dx < wide && dz > 0.0 - wide && dz < wide && (*item).y < (*e).y + (*e).height && (*item).y + (*item).height > (*e).y
+    }
+}
+
+// Only mobs that may pick up get here, so the walk over the live entities stays rare.
+fn pick_up(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        if !(*mob_rec.mob_of(e)).picks_up || !gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING) { return }
+        var i: usize = ent_table.table_next(&(*srv).ents, 0)
+        while i < ent_table.TABLE_CAP {
+            let item: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if (*item).used && !(*item).dead && (*item).kind == ent_table.KIND_ITEM && (*item).pickup_delay <= 0 && reaches(e, item) { take(srv, e, item) }
+            i = ent_table.table_next(&(*srv).ents, i + 1)
+        }
+    }
+}
