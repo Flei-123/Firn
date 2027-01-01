@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/mc/menu/run_pause.sh -- r384/r385/r389: in-game pause menu in mcplay under Xvfb against the official 1.20.1 server.
 # Esc -> pause grid matches widgets.png -> Options (Done button) -> FOV slider to max -> Controls (rebind Walk Forwards to J, key file written) -> Done x2 -> Back to Game.
-# Checks: opt_fov=110 persisted in the cfg, key.forward=36 in <cfg>_keys.cfg, second Esc + Disconnect exits mcplay with code 0.
+# Checks: fov:1.0 and key_key.forward:key.keyboard.j persisted in options.txt, second Esc + Disconnect exits mcplay with code 0.
 # Needs MC_VANILLA_JAR / MC_VANILLA_ASSETS / MC_VANILLA_INDEX, java, Xvfb, xdotool, python3 + Pillow. Run via heavy. Prints `RESULT mc-pause: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -85,8 +85,8 @@ if [ -n "$WP" ]; then
   click "$WP" 426 348
 fi
 wait $PP; [ $? -eq 0 ] || { echo "  FAIL  exit code"; ERR=1; }
-grep -q '^opt_fov=110' "$W/p.cfg" || { echo "  FAIL  opt_fov=110 not in cfg"; grep opt_ "$W/p.cfg"; ERR=1; }
-grep -q 'key.forward=36' "$W/p_keys.cfg" 2>/dev/null || { echo "  FAIL  key.forward=36 not in key file"; cat "$W/p_keys.cfg" 2>/dev/null | head -5; ERR=1; }
+grep -qx 'fov:1.0' "$W/options.txt" || { echo "  FAIL  fov:1.0 not in options.txt"; grep fov "$W/options.txt"; ERR=1; }
+grep -qx 'key_key.forward:key.keyboard.j' "$W/options.txt" 2>/dev/null || { echo "  FAIL  key_key.forward:key.keyboard.j not in options.txt"; grep '^key_' "$W/options.txt" | head -5; ERR=1; }
 
 printf 'name=ReturnR\nprotocol=763\nview=3\nhost=127.0.0.1\nport=%s\n' "$PORT" > "$W/r.cfg"
 joins() { grep -c "ReturnR joined the game" "$W/server.log"; }

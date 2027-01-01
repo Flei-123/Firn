@@ -29,7 +29,7 @@ grep -q 'Done (' "$W/server.log" || fail "server did not start"
 menu_xvfb
 export MCPLAY_CONFIG="$W/m.cfg" XDG_CONFIG_HOME="$W/xdg"
 printf 'name=Solo\nprotocol=763\nview=3\n' > "$MCPLAY_CONFIG"
-saved() { grep -qx "$1" "$MCPLAY_CONFIG"; }
+saved() { grep -qx "$1" "$W/options.txt"; }
 # grid cells of an options page at 854x480: two columns, seven rows
 L=266; R=586; ROW0=76; ROW1=124; ROW3=220; DONE_X=427; DONE_Y=436
 
@@ -44,18 +44,18 @@ for page in "sounds $R $ROW1" "video $L 172" "controls $R 172" "language $L $ROW
     set -- $page; click "$WIN" $2 $3; shot "$WIN" page_$1; xdotool key Escape; sleep 0.6
 done
 kill $CL_PID 2>/dev/null; wait $CL_PID 2>/dev/null; CL_PID=""
-saved opt_skin_cape=0 || bad "menu: cape setting not saved"
-saved opt_skin_hat=0 || bad "menu: hat setting not saved"
-saved opt_main_hand=0 || bad "menu: main hand not saved"
-saved opt_skin_jacket=1 || bad "menu: an untouched option changed"
+saved modelPart_cape:false || bad "menu: cape setting not saved"
+saved modelPart_hat:false || bad "menu: hat setting not saved"
+saved 'mainHand:"left"' || bad "menu: main hand not saved"
+saved modelPart_jacket:true || bad "menu: an untouched option changed"
 
 # the chosen language translates the menu: the Singleplayer button reads differently in de_de
 INDEX_FILE="$MC_VANILLA_ASSETS/indexes/$MC_VANILLA_INDEX.json"
 HASH=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["objects"]["minecraft/lang/de_de.json"]["hash"])' "$INDEX_FILE")
 cp -r "$MC_VANILLA_ASSETS" "$W/assets"; mkdir -p "$W/assets/objects/${HASH:0:2}"
 curl -sfo "$W/assets/objects/${HASH:0:2}/$HASH" "https://resources.download.minecraft.net/${HASH:0:2}/$HASH" || fail "cannot fetch de_de.json"
-cp "$MCPLAY_CONFIG" "$W/de.cfg"; echo opt_lang=de_de >> "$W/de.cfg"
-MC_VANILLA_ASSETS="$W/assets" MCPLAY_CONFIG="$W/de.cfg" MCPLAY_RUN_S=30 "$BIN" > "$W/menu_de.out" 2>&1 & CL_PID=$!
+mkdir -p "$W/de"; cp "$MCPLAY_CONFIG" "$W/de/m.cfg"; sed 's/^lang:.*/lang:de_de/' "$W/options.txt" > "$W/de/options.txt"
+MC_VANILLA_ASSETS="$W/assets" MCPLAY_CONFIG="$W/de/m.cfg" MCPLAY_RUN_S=30 "$BIN" > "$W/menu_de.out" 2>&1 & CL_PID=$!
 WIN=$(win) || fail "no menu window"; sleep 6; shot "$WIN" title_de
 kill $CL_PID 2>/dev/null; wait $CL_PID 2>/dev/null; CL_PID=""
 python3 -I -c 'import sys; from PIL import Image, ImageChops
@@ -86,7 +86,7 @@ xdotool key Escape; sleep 0.6; xdotool key Escape; sleep 0.6; xdotool key Escape
 say_chat hello-hidden
 shot "$WIN" chat_hidden
 grep -q '<Solo> hello-hidden' "$W/server.log" && bad "chat: the server still accepted chat although it is hidden"
-saved opt_chat_visibility=2 || bad "chat: visibility not saved"
+saved chatVisibility:2 || bad "chat: visibility not saved"
 
 [ $ERR -eq 0 ] && echo "RESULT mc-options: ok" || echo "RESULT mc-options: FAIL"
 exit $ERR

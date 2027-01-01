@@ -11,6 +11,8 @@ NAME=Screener
 WIN_W=854; WIN_H=480; GUI_S=2
 ERR=0
 W=$(mktemp -d); SRV_PID=""; XV_PID=""; CL_PID=""
+# settings a gate saves (F3+P, options screens) must never reach the real user's configuration
+export MCPLAY_CONFIG="$W/mcplay.cfg"
 cleanup() {
     if [ -n "${MCPLAY_KEEP_DIR:-}" ]; then mkdir -p "$MCPLAY_KEEP_DIR"; cp "$W"/*.out "$W"/*.png "$W"/server.log "$MCPLAY_KEEP_DIR"/ 2>/dev/null; fi
     exec 3>&- 2>/dev/null
@@ -51,7 +53,7 @@ start_client() {
     Xvfb :$dn -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
     bash tools/mc/wait_display.sh $dn
     export DISPLAY=:$dn
-    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=${SCREEN_CREATIVE:-0} MCPLAY_CONT_LOG=1 MCPLAY_RUN_S=${SCREEN_RUN_S:-600} MCPLAY_VIEW=3 MCPLAY_FPS=30 MCPLAY_W=$WIN_W MCPLAY_H=$WIN_H \
+    MCPLAY_AUDIO=${MCPLAY_AUDIO_OVERRIDE:-0} MCPLAY_CREATIVE=${SCREEN_CREATIVE:-0} MCPLAY_CONT_LOG=1 MCPLAY_RUN_S=${SCREEN_RUN_S:-600} MCPLAY_VIEW=3 MCPLAY_FPS=30 MCPLAY_W=$WIN_W MCPLAY_H=$WIN_H \
         MCPLAY_PROTOCOL=763 MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} "$bin" 127.0.0.1 "$PORT" "$NAME" > "$W/client.out" 2>&1 &
     CL_PID=$!
     wait_log "$W/server.log" "$NAME joined the game" 90 || { tail -15 "$W/client.out"; fail "client did not join"; }

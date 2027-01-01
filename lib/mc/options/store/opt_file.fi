@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/options/store/opt_file.fi -- options.txt as vanilla writes it: "version:<data version>" and one "key:value" per line.
+
+import std.fs
+import std.rt
+
+export { options_path, file_read, line_value, file_update }
+
+const FILE_NAME: str = "options.txt"
+const VERSION_LINE: str = "version:3465\n" // data version of 1.20.1
+
+fn push_str(out: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(out, s.p as u64, s.n) }
+}
+
+// options.txt lives next to the launcher configuration (our game directory).
+fn options_path(cfg_path: str, out: *mut rt.Buf) {
+    var n: usize = cfg_path.length()
+    while n > 0 && cfg_path.chars(n - 1) != 47 as u8 {
+        n = n - 1
+    }
+    push_str(out, cfg_path.part(0, n))
+    push_str(out, FILE_NAME)
+}
+
+fn file_read(path: str, out: *mut rt.Buf) -> bool {
+    let n: usize = fs.read_file(path, out) catch 0 as usize
+    return n > 0
+}
+
+fn line_end(p: u64, n: usize, at: usize) -> usize {
+    var e: usize = at
+    while e < n && rt.ld8(p, e) != 10 as u8 {
+        e = e + 1
+    }
+    return e
+}
+
+fn key_len(p: u64, at: usize, end: usize) -> usize {
+    var k: usize = at
+    while k < end && rt.ld8(p, k) != 58 as u8 {
+        k = k + 1
+    }
+    return k - at
+}
+
+fn same_bytes(a: u64, b: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        if rt.ld8(a, i) != rt.ld8(b, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Start and length of the line whose key is the n bytes at key, or false.
+fn find_key(p: u64, n: usize, key: u64, key_n: usize, start: *mut usize, end: *mut usize) -> bool {
+    var at: usize = 0
+    while at < n {
+        var e: usize = line_end(p, n, at)
+        if key_len(p, at, e) == key_n && at + key_n < e && same_bytes(p + (at as u64), key, key_n) {
+            unsafe {
+                *start = at + key_n + 1
+                if e > at && rt.ld8(p, e - 1) == 13 as u8 { e = e - 1 }
+                *end = e
+            }
+            return true
+        }
+        at = line_end(p, n, at) + 1
+    }
+    return false
+}
+
+// Appends the value of `prefix` + `name` to out; false when the file has no such line.
+fn line_value(p: u64, n: usize, prefix: str, name: str, out: *mut rt.Buf) -> bool {
+    var key: rt.Buf = rt.buf_new()
+    push_str(&key, prefix)
+    push_str(&key, name)
+    var s: usize = 0
+    var e: usize = 0
+    let found: bool = find_key(p, n, rt.buf_ptr(&key), rt.buf_len(&key), &s, &e)
+    if found { rt.buf_push_bytes(out, p + (s as u64), e - s) }
+    rt.buf_free(&key)
+    return found
+}
+
+fn keep_old_lines(old: *mut rt.Buf, fresh: *mut rt.Buf, out: *mut rt.Buf) {
+    let p: u64 = rt.buf_ptr(old)
+    let n: usize = rt.buf_len(old)
+    var at: usize = 0
+    while at < n {
+        let e: usize = line_end(p, n, at)
+        let k: usize = key_len(p, at, e)
+        var s: usize = 0
+        var se: usize = 0
+        let version: bool = k == 7 && same_bytes(p + (at as u64), VERSION_LINE.p as u64, 7)
+        if !version && at + k < e && !find_key(rt.buf_ptr(fresh), rt.buf_len(fresh), p + (at as u64), k, &s, &se) {
+            rt.buf_push_bytes(out, p + (at as u64), e - at)
+            rt.buf_push(out, 10 as u8)
+        }
+        at = e + 1
+    }
+}
+
+// Replaces the lines of `fresh` in the file and keeps all other ones, so options and key binds can be saved on their own
+// and settings of a vanilla options.txt that we do not read survive.
+fn file_update(path: str, fresh: *mut rt.Buf) -> bool {
+    var old: rt.Buf = rt.buf_new()
+    file_read(path, &old)
+    var out: rt.Buf = rt.buf_new()
+    push_str(&out, VERSION_LINE)
+    rt.buf_push_bytes(&out, rt.buf_ptr(fresh), rt.buf_len(fresh))
+    keep_old_lines(&old, fresh, &out)
+    var n: usize = path.length()
+    while n > 0 && path.chars(n - 1) != 47 as u8 {
+        n = n - 1
+    }
+    if n > 1 { fs.mkdir_all(path.part(0, n - 1)) catch false }
+    let written: usize = fs.write_file(path, rt.buf_ptr(&out), rt.buf_len(&out)) catch 0 as usize
+    let ok: bool = written == rt.buf_len(&out)
+    rt.buf_free(&old)
+    rt.buf_free(&out)
+    return ok
+}

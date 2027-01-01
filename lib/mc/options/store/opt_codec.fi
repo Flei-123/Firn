@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/options/store/opt_codec.fi -- one option value between the client's integer and the text vanilla 1.20.1 writes.
+
+import std.rt
+import mc.options.opt_defs
+
+export { value_write, value_read }
+
+const MICRO: i64 = 1000000
+
+fn push_str(out: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(out, s.p as u64, s.n) }
+}
+
+// Vanilla stores a double; ours is an integer: value = (ours - offset) / scale.
+fn scale_of(store: i32) -> i64 {
+    if store == opt_defs.S_HUNDREDTHS { return 100 }
+    if store == opt_defs.S_TWO_HUNDREDTHS { return 200 }
+    return 40 // S_FOV: Options stores (fov - 70) / 40
+}
+
+fn offset_of(store: i32) -> i64 {
+    if store == opt_defs.S_FOV { return 70 }
+    return 0
+}
+
+fn push_decimal(out: *mut rt.Buf, num: i64, den: i64) {
+    var v: i64 = num
+    if v < 0 {
+        rt.buf_push(out, 45 as u8)
+        v = 0 - v
+    }
+    rt.buf_push_dec_i64(out, v / den)
+    rt.buf_push(out, 46 as u8)
+    var rest: i64 = v % den
+    var digits: i32 = 0
+    while digits == 0 || (rest != 0 && digits < 6) {
+        rest = rest * 10
+        rt.buf_push(out, (48 + rest / den) as u8)
+        rest = rest % den
+        digits = digits + 1
+    }
+}
+
+fn value_write(store: i32, v: i32, out: *mut rt.Buf) {
+    if store == opt_defs.S_BOOL {
+        if v != 0 { push_str(out, "true") } else { push_str(out, "false") }
+    } else if store == opt_defs.S_INT {
+        rt.buf_push_dec_i64(out, v as i64)
+    } else if store == opt_defs.S_HAND {
+        if v == 0 { push_str(out, "\"left\"") } else { push_str(out, "\"right\"") }
+    } else if store == opt_defs.S_CLOUDS {
+        if v == 0 { push_str(out, "\"false\"") } else if v == 1 { push_str(out, "\"fast\"") } else { push_str(out, "\"true\"") }
+    } else {
+        push_decimal(out, (v as i64) - offset_of(store), scale_of(store))
+    }
+}
+
+fn is_word(p: u64, n: usize, word: str) -> bool {
+    var s: usize = 0
+    var e: usize = n
+    if n >= 2 && rt.ld8(p, 0) == 34 as u8 && rt.ld8(p, n - 1) == 34 as u8 {
+        s = 1
+        e = n - 1
+    }
+    if e - s != word.length() { return false }
+    var i: usize = 0
+    while i < word.length() {
+        if rt.ld8(p, s + i) != word.chars(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// "-0.25" -> -250000; false when the text is not a plain decimal number.
+fn parse_micro(p: u64, n: usize, out: *mut i64) -> bool {
+    var i: usize = 0
+    var negative: bool = false
+    if n > 0 && rt.ld8(p, 0) == 45 as u8 {
+        negative = true
+        i = 1
+    }
+    var v: i64 = 0
+    var frac: i64 = 0 // place value of the next digit after the point, 0 before it
+    var digits: i32 = 0
+    while i < n {
+        let c: u8 = rt.ld8(p, i)
+        if c == 46 as u8 && frac == 0 {
+            frac = MICRO
+        } else if c >= 48 as u8 && c <= 57 as u8 {
+            let d: i64 = (c - 48 as u8) as i64
+            if frac == 0 {
+                if v > 1000000 * MICRO { return false }
+                v = v * 10 + d * MICRO
+            } else {
+                frac = frac / 10
+                v = v + d * frac
+                if frac == 0 { frac = 1 }
+            }
+            digits = digits + 1
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    if negative { v = 0 - v }
+    unsafe { *out = v }
+    return digits > 0
+}
+
+fn round_div(num: i64, den: i64) -> i64 {
+    if num < 0 { return 0 - (((0 - num) + den / 2) / den) }
+    return (num + den / 2) / den
+}
+
+// The stored text as our integer; `fallback` for anything vanilla would also reject.
+fn value_read(store: i32, p: u64, n: usize, fallback: i32) -> i32 {
+    if store == opt_defs.S_BOOL {
+        if is_word(p, n, "true") { return 1 }
+        if is_word(p, n, "false") { return 0 }
+        return fallback
+    }
+    if store == opt_defs.S_HAND {
+        if is_word(p, n, "left") { return 0 }
+        return 1
+    }
+    if store == opt_defs.S_CLOUDS {
+        if is_word(p, n, "false") { return 0 }
+        if is_word(p, n, "fast") { return 1 }
+        if is_word(p, n, "true") { return 2 }
+        return fallback
+    }
+    var micro: i64 = 0
+    if !parse_micro(p, n, &micro) { return fallback }
+    if store == opt_defs.S_INT { return round_div(micro, MICRO) as i32 }
+    return (round_div(micro * scale_of(store), MICRO) + offset_of(store)) as i32
+}

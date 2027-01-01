@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
-import std.fs
 import mc.options.key_latch
-import mc.mc_session
+import mc.options.store.opt_file
 import mc.mc_input
 import mc.mc_launch_cfg
 import mc.mc_keynames
@@ -243,10 +242,25 @@ fn kb_down(kb: *mut Keybinds, r: *mut raw.Raw, action: i32) -> bool {
     return raw.key_down(r, code as u32)
 }
 
+const SC_F3: u32 = 61
+
+// KeyboardHandler.handleDebugKeys consumes these while F3 is held, so no binding on the same key may fire
+// (A B C D F4 G H I L N P Q S T).
+fn is_debug_key(code: i32) -> bool {
+    let keys: [i32; 15] = [30, 48, 46, 32, 62, 34, 35, 23, 38, 49, 25, 16, 31, 20, 61]
+    var i: usize = 0
+    while i < 15 {
+        if keys[i] == code { return true }
+        i = i + 1
+    }
+    return false
+}
+
 fn kb_pressed(kb: *mut Keybinds, r: *mut raw.Raw, action: i32) -> bool {
     let code: i32 = kb_get(kb, action)
     if code <= 0 { return false }
     if code >= 256 { return raw.mouse_pressed(r, kb_mouse_button(code)) }
+    if raw.key_down(r, SC_F3) && is_debug_key(code) { return false }
     return raw.key_pressed(r, code as u32)
 }
 
@@ -288,91 +302,59 @@ fn kb_key_label(kb: *mut Keybinds, action: i32, out: *mut rt.Buf) {
     }
 }
 
+const LINE_PREFIX: str = "key_"
+
 fn kb_parse(kb: *mut Keybinds, p: u64, n: usize) {
+    var value: rt.Buf = rt.buf_new()
     var a: i32 = 0
     while a < KB_COUNT {
-        let v: i32 = mc_session.session_int(p, n, kb_name(a), 0 - 1)
-        if v >= 0 { kb_set(kb, a, v) }
+        rt.buf_clear(&value)
+        if opt_file.line_value(p, n, LINE_PREFIX, kb_name(a), &value) {
+            let code: i32 = mc_keynames.key_from_vanilla(rt.buf_ptr(&value), rt.buf_len(&value))
+            if code >= 0 { kb_set(kb, a, code) }
+        }
         a = a + 1
     }
+    rt.buf_free(&value)
 }
 
-fn push_number(out: *mut rt.Buf, value: i32) {
-    var digits: [u8; 12] = [0; 12]
-    var n: usize = 0
-    var v: i32 = value
-    if v <= 0 {
-        digits[0] = 48 as u8
-        n = 1
-    }
-    while v > 0 {
-        digits[n] = (48 + v % 10) as u8
-        n = n + 1
-        v = v / 10
-    }
-    while n > 0 {
-        n = n - 1
-        rt.buf_push(out, digits[n])
-    }
+fn push_str(out: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(out, s.p as u64, s.n) }
 }
 
+// All bindings, like vanilla: a key reset to its default has to replace the old line.
 fn kb_text(kb: *mut Keybinds, out: *mut rt.Buf) {
     var a: i32 = 0
     while a < KB_COUNT {
-        if !kb_is_default(kb, a) {
-            let nm: str = kb_name(a)
-            unsafe { rt.buf_push_bytes(out, nm.p as u64, nm.n) }
-            rt.buf_push(out, 61 as u8)
-            push_number(out, kb_get(kb, a))
-            rt.buf_push(out, 10 as u8)
-        }
+        push_str(out, LINE_PREFIX)
+        push_str(out, kb_name(a))
+        rt.buf_push(out, 58 as u8)
+        mc_keynames.key_vanilla_name(kb_get(kb, a), out)
+        rt.buf_push(out, 10 as u8)
         a = a + 1
     }
 }
 
 fn kb_default_path(out: *mut rt.Buf) -> bool {
     var base: rt.Buf = rt.buf_new()
-    if !mc_launch_cfg.cfg_default_path(&base) {
-        rt.buf_free(&base)
-        return false
-    }
-    var n: usize = rt.buf_len(&base)
-    if n > 4 && rt.buf_at(&base, n - 4) == 46 as u8 { n = n - 4 }
-    rt.buf_push_bytes(out, rt.buf_ptr(&base), n)
-    let suffix: str = "_keys.cfg"
-    unsafe { rt.buf_push_bytes(out, suffix.p as u64, suffix.n) }
+    let ok: bool = mc_launch_cfg.cfg_default_path(&base)
+    if ok { opt_file.options_path(rt.buf_str(&base), out) }
     rt.buf_free(&base)
-    return true
+    return ok
 }
 
 fn kb_load(path: str, kb: *mut Keybinds) -> bool {
     var blob: rt.Buf = rt.buf_new()
-    let n: usize = fs.read_file(path, &blob) catch 0 as usize
-    if n == 0 || rt.buf_len(&blob) == 0 {
-        rt.buf_free(&blob)
-        return false
-    }
-    kb_parse(kb, rt.buf_ptr(&blob), rt.buf_len(&blob))
+    let found: bool = opt_file.file_read(path, &blob)
+    if found { kb_parse(kb, rt.buf_ptr(&blob), rt.buf_len(&blob)) }
     rt.buf_free(&blob)
-    return true
-}
-
-fn parent_len(path: str) -> usize {
-    var i: usize = path.length()
-    while i > 0 {
-        if path.chars(i - 1) == 47 as u8 { return i - 1 }
-        i = i - 1
-    }
-    return 0
+    return found
 }
 
 fn kb_save(path: str, kb: *mut Keybinds) -> bool {
-    let pl: usize = parent_len(path)
-    if pl > 0 { fs.mkdir_all(path.part(0, pl)) catch false }
     var text: rt.Buf = rt.buf_new()
     kb_text(kb, &text)
-    let n: usize = fs.write_file(path, rt.buf_ptr(&text), rt.buf_len(&text)) catch 0 as usize
-    let ok: bool = n == rt.buf_len(&text)
+    let ok: bool = opt_file.file_update(path, &text)
     rt.buf_free(&text)
     return ok
 }

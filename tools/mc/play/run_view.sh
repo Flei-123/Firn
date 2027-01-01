@@ -84,12 +84,12 @@ set_view 12 "view applied requested=12 view=8 lod=12 wire=12" || { echo "  FAIL 
 sleep 3
 echo "  view 12: view=$(prog A view) lod=$(prog A lod) fsview=$(prog A fsview) ssec=$(prog A ssec)"
 [ "$(prog A view)" = 8 ] && [ "$(prog A lod)" = 12 ] && [ "$(prog A fsview)" = 12 ] || { echo "  FAIL  progress line does not show view=8 lod=12 fsview=12"; ERR=1; }
-grep -q '^view=12' "$W/v.cfg" || { echo "  FAIL  view=12 not persisted in the cfg"; cat "$W/v.cfg"; ERR=1; }
+grep -qx 'renderDistance:12' "$W/options.txt" || { echo "  FAIL  renderDistance:12 not persisted in options.txt"; cat "$W/options.txt"; ERR=1; }
 set_view 3 "view applied requested=3 view=3 lod=0 wire=3" || { echo "  FAIL  no 'view applied requested=3' in the client log"; grep "view applied" "$W/A.out"; ERR=1; }
 sleep 3
 echo "  view 3: view=$(prog A view) lod=$(prog A lod) fsview=$(prog A fsview) ssec=$(prog A ssec)"
 [ "$(prog A view)" = 3 ] && [ "$(prog A lod)" = 0 ] && [ "$(prog A fsview)" = 3 ] || { echo "  FAIL  progress line does not show view=3 lod=0 fsview=3"; ERR=1; }
-grep -q '^view=3' "$W/v.cfg" || { echo "  FAIL  view=3 not persisted in the cfg"; cat "$W/v.cfg"; ERR=1; }
+grep -qx 'renderDistance:3' "$W/options.txt" || { echo "  FAIL  renderDistance:3 not persisted in options.txt"; cat "$W/options.txt"; ERR=1; }
 kill "$PP" 2>/dev/null; wait "$PP" 2>/dev/null; PP=""
 sleep 2
 "$W/mcplay" 127.0.0.1 "$PORT" ViewV > "$W/B.out" 2>&1 & PP=$!
