@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_release.fi -- resources that must outlive the frames in flight.
+
+import std.rt
+import mc.vk_draw.vk_list
+import gpu.vk_mem
+import gpu.vk_frame
+import mc.vk_back.vkb_state
+
+export { reap, defer_add }
+
+// ---- deferred releases ---------------------------------------------------------------------------------------------------
+fn reap(b: *mut vkb_state.VkBackend) {
+    unsafe {
+        vk_list.draw_reap(&(*b).lists, &(*b).x, (*b).fr.done)
+        var i: usize = 0
+        var keep: usize = 0
+        while i < (*b).dn {
+            let q: usize = i * vkb_state.DW
+            if rt.ld64((*b).dfr, q + vkb_state.D_TAG) <= (*b).fr.done {
+                vk_mem.cx(&(*b).x, vk_mem.X_DESTROY_BUFFER, (*b).x.dev, rt.ld64((*b).dfr, q + vkb_state.D_BUF), 0, 0, 0, 0, 0, 0, 0, 0)
+                var a: vk_mem.Alloc = vk_mem.alloc_none()
+                a.ok = true
+                a.blk = rt.ld64((*b).dfr, q + vkb_state.D_BLK) as usize
+                a.off = rt.ld64((*b).dfr, q + vkb_state.D_OFF)
+                a.size = rt.ld64((*b).dfr, q + vkb_state.D_SIZE)
+                vk_mem.mem_free(&(*b).x, &a)
+            } else {
+                if keep != i {
+                    var k: usize = 0
+                    while k < vkb_state.DW {
+                        rt.st64((*b).dfr, keep * vkb_state.DW + k, rt.ld64((*b).dfr, q + k))
+                        k = k + 1
+                    }
+                }
+                keep = keep + 1
+            }
+            i = i + 1
+        }
+        (*b).dn = keep
+    }
+}
+
+fn defer_add(b: *mut vkb_state.VkBackend, kind: u64, buf: u64, blk: usize, off: u64, size: u64) {
+    unsafe {
+        if (*b).dn >= (*b).dcap {
+            // full: finish all frames, which releases everything
+            vk_frame.frame_wait_all(&(*b).x, &(*b).fr)
+            reap(b)
+        }
+        if (*b).dn >= (*b).dcap {
+            // still full: the entries of the frame being recorded (tag serial + 1) cannot be released before it is submitted (a burst of
+            // uploads in one frame, e.g. the world load of the benchmark at radius 16 = thousands of meshes) -> grow the table, else the write below overflows
+            let ncap: usize = (*b).dcap * 2
+            let nd: u64 = rt.heap_alloc(ncap * vkb_state.DW * 8)
+            rt.mem_copy(nd, (*b).dfr, (*b).dn * vkb_state.DW * 8)
+            rt.heap_free((*b).dfr, (*b).dcap * vkb_state.DW * 8)
+            (*b).dfr = nd
+            (*b).dcap = ncap
+        }
+        let q: usize = (*b).dn * vkb_state.DW
+        rt.st64((*b).dfr, q + vkb_state.D_KIND, kind)
+        rt.st64((*b).dfr, q + vkb_state.D_BUF, buf)
+        rt.st64((*b).dfr, q + vkb_state.D_BLK, blk as u64)
+        rt.st64((*b).dfr, q + vkb_state.D_OFF, off)
+        rt.st64((*b).dfr, q + vkb_state.D_SIZE, size)
+        rt.st64((*b).dfr, q + vkb_state.D_TAG, (*b).fr.serial + 1)
+        (*b).dn = (*b).dn + 1
+    }
+}

@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_open.fi -- open: device, targets, pipelines and the static buffers.
+
+import std.rt
+import mc.vk_draw.vk_words
+import mc.vk_draw.vk_tables
+import gpu.vk
+import gpu.vk_mem
+import gpu.vk_desc
+import gpu.vk_frame
+import gpu.vk_shaders
+import gpu.vk_life
+import gpu.vk_quad
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_swapchain
+
+export { rec_f, targets_free, targets_make, vkbe_open, vkbe_open_into, vkbe_open_win, vkbe_open_win_v, vkbe_open_cache }
+
+// The 24 vertices (x y z face as f32, faces -x +x -y +y -z +z) and 36 u16 indices of the unit cube -0.5 .. 0.5 (same order as gl_scene).
+fn cube_fill(p: u64) {
+    unsafe {
+        var f: usize = 0
+        while f < 6 {
+            let axis: usize = f / 2
+            var sgn: f64 = 0.0 - 0.5
+            if f % 2 == 1 { sgn = 0.5 }
+            var k: usize = 0
+            while k < 4 {
+                var a: f64 = 0.0 - 0.5
+                if k % 2 == 1 { a = 0.5 }
+                var bb: f64 = 0.0 - 0.5
+                if k / 2 == 1 { bb = 0.5 }
+                var c: [f64; 3] = [0.0, 0.0, 0.0]
+                c[axis] = sgn
+                c[(axis + 1) % 3] = a
+                c[(axis + 2) % 3] = bb
+                let o: usize = (f * 4 + k) * 16
+                vk_mem.wf(p, o, c[0])
+                vk_mem.wf(p, o + 4, c[1])
+                vk_mem.wf(p, o + 8, c[2])
+                vk_mem.wf(p, o + 12, f as f64)
+                k = k + 1
+            }
+            let base: u16 = (f * 4) as u16
+            let ip: u64 = p + vkb_state.CUBE_IB + (f as u64) * (12 as u64)
+            *(ip as *mut u16) = base
+            *((ip + 2 as u64) as *mut u16) = base + 1 as u16
+            *((ip + 4 as u64) as *mut u16) = base + 3 as u16
+            *((ip + 6 as u64) as *mut u16) = base
+            *((ip + 8 as u64) as *mut u16) = base + 3 as u16
+            *((ip + 10 as u64) as *mut u16) = base + 2 as u16
+            f = f + 1
+        }
+    }
+}
+
+fn rec_f(p: u64, i: usize) -> f64 {
+    unsafe { return *((p + (i as u64) * (8 as u64)) as *mut f64) }
+}
+
+// ---- targets (colour + depth + framebuffer + UBO + read back per slot) -------------------------------------------------------
+fn targets_free(b: *mut vkb_state.VkBackend) {
+    unsafe {
+        var i: usize = 0
+        while i < vkb_state.NFR {
+            if (*b).fs[i].fb != 0 {
+                vk_mem.cx(&(*b).x, vk_mem.X_DESTROY_FB, (*b).x.dev, (*b).fs[i].fb, 0, 0, 0, 0, 0, 0, 0, 0)
+                (*b).fs[i].fb = 0
+            }
+            vk_mem.img_free(&(*b).x, &(*b).fs[i].col)
+            vk_mem.img_free(&(*b).x, &(*b).fs[i].dep)
+            vk_mem.buf_free(&(*b).x, &(*b).fs[i].ubo)
+            vk_mem.buf_free(&(*b).x, &(*b).fs[i].rb)
+            vk_mem.buf_free(&(*b).x, &(*b).fs[i].dyn)
+            i = i + 1
+        }
+    }
+}
+
+fn targets_make(b: *mut vkb_state.VkBackend) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vkb_state.NFR {
+            // colour: render target + copy source
+            (*b).fs[i].col = vk_mem.img_make(&(*b).x, (*b).w as u32, (*b).h as u32, 1 as u32, vk_desc.FMT_RGBA8, 0x11 as u64, 1 as u64)
+            (*b).fs[i].dep = vk_desc.depth_make(&(*b).x, (*b).w as u32, (*b).h as u32)
+            if !(*b).fs[i].col.ok || !(*b).fs[i].dep.ok {
+                return false
+            }
+            (*b).fs[i].fb = vk_desc.fb_make2(&(*b).x, (*b).rp, (*b).fs[i].col.view, (*b).fs[i].dep.view, (*b).w as u32, (*b).h as u32)
+            if (*b).fs[i].fb == 0 {
+                return false
+            }
+            if !(*b).fs[i].ubo.ok {
+                (*b).fs[i].ubo = vk_mem.buf_make(&(*b).x, vkb_state.UBO_BYTES, vk_mem.U_UNIFORM, vk_mem.MEM_STAGING)
+                if !(*b).fs[i].ubo.ok {
+                    return false
+                }
+                vk_desc.desc_write_ubo(&(*b).x, &(*b).d, i, (*b).fs[i].ubo.buf, vk_shaders.FRAME_SIZE as u64)
+                vk_quad.quad_bind_ubo(&(*b).quads, &(*b).x, i, (*b).fs[i].ubo.buf)
+            }
+            (*b).fs[i].dyn = vk_mem.buf_make(&(*b).x, vkb_state.DYN_BYTES, vk_mem.U_VERTEX | vk_mem.U_INDEX, vk_mem.MEM_STAGING)
+            if !(*b).fs[i].dyn.ok {
+                return false
+            }
+            (*b).fs[i].rb = vk_mem.buf_make(&(*b).x, ((*b).w as u64) * ((*b).h as u64) * 4, vk_mem.U_DST, vk_mem.MEM_STAGING)
+            if !(*b).fs[i].rb.ok {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// Bindings 5 / 6 (pool mode) are not used by this backend yet (one draw per section): zero filled dummy texel buffers keep the
+// descriptor sets complete.
+fn vkbe_open(w: i32, h: i32) -> vkb_state.VkBackend {
+    return vkbe_open_cache(w, h, "")
+}
+
+// `cache_path` != "": the pipeline cache lives in that file (loaded now when valid for this device, saved by vkbe_close).
+// Opens IN PLACE (the structures keep pointers into `*b`: do not copy a VkBackend after this). false = see `b.step`.
+fn vkbe_open_into(b: *mut vkb_state.VkBackend, w: i32, h: i32, cache_path: str) -> bool {
+    return vkbe_open_win(b, w, h, cache_path, 0, 0)
+}
+
+// Like vkbe_open_into, plus a swapchain on the X11 window `xid` (mode 0 = xlib surface, 1 = xcb) when xid != 0: end() then blits the colour image
+// into the swapchain image and presents it (Present = swapchain, no readback needed). No surface / swapchain / TRANSFER_DST support = the back
+// end still opens, `vkbe_sc_on` is false and the caller presents the read back image as before. The window must exist (and be mapped).
+fn vkbe_open_win(b: *mut vkb_state.VkBackend, w: i32, h: i32, cache_path: str, xid: u64, mode: i32) -> bool {
+    return vkbe_open_win_v(b, w, h, cache_path, xid, mode, true)
+}
+
+// Same with the vsync choice: vsync false = IMMEDIATE / MAILBOX present mode when the surface offers one (benchmarks), true = FIFO.
+fn vkbe_open_win_v(b: *mut vkb_state.VkBackend, w: i32, h: i32, cache_path: str, xid: u64, mode: i32, vsync: bool) -> bool {
+    unsafe {
+        *b = vkb_state.blank()
+        vk.sc_set_vsync(&(*b).sc, vsync)
+        (*b).w = w
+        (*b).h = h
+        (*b).cache_path = cache_path
+        (*b).sc_xid = xid
+        (*b).sc_mode = mode
+        if !vk.open(&(*b).v, xid != 0, true) {
+            (*b).step = 1
+            return false
+        }
+        if !vk_mem.x_open(&(*b).x, &(*b).v) {
+            (*b).step = 2
+            return false
+        }
+        if !vk_life.life_open(&(*b).v, &(*b).life) {
+            (*b).step = 2
+            return false
+        }
+        vk_life.cache_open(&(*b).v, &(*b).life, cache_path) // never fails the open: pipelines also work uncached
+        (*b).fr = vk_frame.frames_new(&(*b).x, vkb_state.NFR)
+        (*b).d = vk_desc.desc_new(&(*b).x, vkb_state.NFR)
+        if !(*b).fr.ok || !(*b).d.ok {
+            (*b).step = 3
+            return false
+        }
+        (*b).lists.multi = (*b).v.multi_draw
+        if !vk_tables.tables_open(&(*b).lists.tables, &(*b).x, &(*b).d) {
+            (*b).step = 3
+            return false
+        }
+        (*b).rp = vk_desc.rpass_voxel(&(*b).x, vk_desc.FMT_RGBA8, vk_desc.FINAL_TRANSFER_SRC)
+        (*b).playout = vk_desc.playout_make(&(*b).x, (*b).d.dsl)
+        if (*b).rp == 0 || (*b).playout == 0 {
+            (*b).step = 4
+            return false
+        }
+        (*b).pipe_op = vk_desc.pipeline_voxel(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, vk_shaders.MC_VS.p as u64, vk_shaders.MC_VS.n,
+            vk_shaders.MC_FS.p as u64, vk_shaders.MC_FS.n, false)
+        (*b).pipe_tr = vk_desc.pipeline_voxel(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, vk_shaders.MC_VS.p as u64, vk_shaders.MC_VS.n,
+            vk_shaders.MC_FS.p as u64, vk_shaders.MC_FS.n, true)
+        var ssp: vk_desc.PipeSpec = vk_desc.spec_new(vk_shaders.SKY_VS.p as u64, vk_shaders.SKY_VS.n, vk_shaders.SKY_FS.p as u64, vk_shaders.SKY_FS.n)
+        ssp.topo = vk_desc.TOPO_STRIP
+        (*b).pipe_sky = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &ssp)
+        // tint: the same strip, only where the world left depth < 1 (fragment depth 1.0 GREATER), no depth write, colour * tint (DST_COLOR, ZERO)
+        var tsp: vk_desc.PipeSpec = vk_desc.spec_new(vk_shaders.TINT_VS.p as u64, vk_shaders.TINT_VS.n, vk_shaders.TINT_FS.p as u64, vk_shaders.TINT_FS.n)
+        tsp.topo = vk_desc.TOPO_STRIP
+        tsp.depth_test = true
+        tsp.depth_op = vk_desc.CMP_GREATER
+        tsp.blend = vk_desc.BLEND_MUL
+        (*b).pipe_tint = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &tsp)
+        tsp.depth_op = vk_desc.CMP_ALWAYS
+        tsp.depth_write = true
+        tsp.blend = vk_desc.BLEND_NONE
+        tsp.wmask = 0 as u32
+        (*b).pipe_clear = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &tsp)
+        // HUD: one instance per rectangle straight from the mc_hud.hud_record records (24 octets: x0 y0 x1 y1 colour mode), strip of 4; colour
+        // only (alpha untouched), alpha blend or invert (mode 1, U_INVERT)
+        var hsp: vk_desc.PipeSpec = vk_desc.spec_new(vk_shaders.HUD_VS.p as u64, vk_shaders.HUD_VS.n, vk_shaders.HUD_FS.p as u64, vk_shaders.HUD_FS.n)
+        vk_desc.spec_bind(&hsp, vkb_state.HUD_REC_BYTES as u32, true)
+        vk_desc.spec_attr(&hsp, 0 as u32, 0 as u32, vk_desc.FMT_R32G32B32A32_SINT, 0 as u32)
+        vk_desc.spec_attr(&hsp, 1 as u32, 0 as u32, vk_desc.FMT_R32_UINT, 16 as u32)
+        hsp.topo = vk_desc.TOPO_STRIP
+        hsp.wmask = 7 as u32
+        hsp.blend = vk_desc.BLEND_ALPHA
+        (*b).pipe_hud = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &hsp)
+        hsp.blend = vk_desc.BLEND_INVERT
+        (*b).pipe_hud_inv = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &hsp)
+        // entities: instanced unit cube (binding 0 per vertex: pos + face, binding 1 per instance: 3 x vec4), depth LESS with write, no culling
+        var esp: vk_desc.PipeSpec = vk_desc.spec_new(vk_shaders.ENT_VS.p as u64, vk_shaders.ENT_VS.n, vk_shaders.ENT_FS.p as u64, vk_shaders.ENT_FS.n)
+        vk_desc.spec_bind(&esp, vk_shaders.ENT_VERT_STRIDE as u32, false)
+        vk_desc.spec_bind(&esp, vk_shaders.ENT_INST_STRIDE as u32, true)
+        vk_desc.spec_attr(&esp, 0 as u32, 0 as u32, vk_desc.FMT_R32G32B32_SFLOAT, 0 as u32)
+        vk_desc.spec_attr(&esp, 1 as u32, 0 as u32, vk_desc.FMT_R32_SFLOAT, 12 as u32)
+        vk_desc.spec_attr(&esp, 2 as u32, 1 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 0 as u32)
+        vk_desc.spec_attr(&esp, 3 as u32, 1 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 16 as u32)
+        vk_desc.spec_attr(&esp, 4 as u32, 1 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 32 as u32)
+        esp.depth_test = true
+        esp.depth_write = true
+        (*b).pipe_ent = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &esp)
+        // model quads: float vertices (binding 0, stride MODEL_STRIDE: pos xyz | u v tile fk | sky block tint ao), same state as the voxel pass
+        var msp: vk_desc.PipeSpec = vk_desc.spec_new(vk_shaders.MODEL_VS.p as u64, vk_shaders.MODEL_VS.n, vk_shaders.MODEL_FS.p as u64, vk_shaders.MODEL_FS.n)
+        vk_desc.spec_bind(&msp, vk_shaders.MODEL_STRIDE as u32, false)
+        vk_desc.spec_attr(&msp, 0 as u32, 0 as u32, vk_desc.FMT_R32G32B32_SFLOAT, 0 as u32)
+        vk_desc.spec_attr(&msp, 1 as u32, 0 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 12 as u32)
+        vk_desc.spec_attr(&msp, 2 as u32, 0 as u32, vk_desc.FMT_R32G32B32A32_SFLOAT, 28 as u32)
+        msp.cull = 2 as u32
+        msp.depth_test = true
+        msp.depth_write = true
+        (*b).pipe_mod_op = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &msp)
+        msp.depth_write = false
+        msp.blend = vk_desc.BLEND_ALPHA
+        msp.wmask = 7 as u32
+        (*b).pipe_mod_tr = vk_desc.pipeline_make(&(*b).x, (*b).v.cache, (*b).rp, (*b).playout, &msp)
+        vk_quad.quad_open(&(*b).quads, &(*b).x, (*b).v.cache, (*b).rp, (*b).playout, vkb_state.NFR)
+        (*b).cube = vk_mem.buf_make(&(*b).x, vkb_state.CUBE_BYTES, vk_mem.U_VERTEX | vk_mem.U_INDEX, vk_mem.MEM_STAGING)
+        if (*b).cube.ok { cube_fill((*b).cube.ptr) }
+        if !(*b).pipe_op.ok || !(*b).pipe_tr.ok || !(*b).pipe_sky.ok || !(*b).pipe_tint.ok || !(*b).pipe_hud.ok || !(*b).pipe_hud_inv.ok || !(*b).pipe_ent.ok || !(*b).cube.ok {
+            (*b).step = 6
+            return false
+        }
+        (*b).mcap = 64
+        (*b).meshes = rt.heap_alloc((*b).mcap * vk_words.MW * 8)
+        rt.mem_set((*b).meshes, 0 as u8, (*b).mcap * vk_words.MW * 8)
+        (*b).dcap = 1024
+        (*b).dfr = rt.heap_alloc((*b).dcap * vkb_state.DW * 8)
+        (*b).push = rt.heap_alloc(64)
+        (*b).base = rt.heap_alloc(vk_shaders.FRAME_SIZE)
+        rt.mem_set((*b).base, 0 as u8, vk_shaders.FRAME_SIZE)
+        (*b).vb = rt.heap_alloc(32)
+        if !targets_make(b) {
+            (*b).step = 5
+            return false
+        }
+        (*b).ok = true
+        if xid != 0 { vkb_swapchain.sc_start(b) }
+        return true
+    }
+}
+
+fn vkbe_open_cache(w: i32, h: i32, cache_path: str) -> vkb_state.VkBackend {
+    var b: vkb_state.VkBackend = vkb_state.blank()
+    let ok: bool = vkbe_open_into(&b, w, h, cache_path)
+    return b
+}

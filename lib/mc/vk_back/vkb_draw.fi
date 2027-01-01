@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_back/vkb_draw.fi -- voxel draws: single meshes, pooled pages and draw lists.
+
+import std.rt
+import std.vec
+import mc.mc_backend
+import mc.mc_quad_sort
+import mc.vk_mc_order
+import mc.mc_drawlist
+import mc.draw.draw_cmds
+import mc.vk_draw.vk_words
+import mc.vk_draw.vk_pool
+import mc.vk_draw.vk_list
+import gpu.vk_mem
+import gpu.vk_desc
+import gpu.vk_frame
+import mc.vk_back.vkb_state
+import mc.vk_back.vkb_bind
+import mc.vk_back.vkb_frame
+
+export { be_draw, be_draw_list, be_set_pass, be_set_light, be_set_fade }
+
+// Draws a model slot (MESH_MODEL / MESH_MODEL_T) in submission order: own pipeline (float vertices), the same pass state as the voxel draws.
+fn draw_model(b: *mut vkb_state.VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
+    unsafe {
+        let q: usize = (h - 1) * vk_words.MW
+        let nq: usize = rt.ld64((*b).meshes, q + vk_words.M_NQ) as usize
+        if nq == 0 || !(*b).pipe_mod_op.ok || !(*b).pipe_mod_tr.ok {
+            return 0 as u64
+        }
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        if (*b).dirty {
+            vkb_frame.bake(b, cmd)
+        }
+        if (*b).trans {
+            vkb_bind.bind_pipe(b, cmd, (*b).pipe_mod_tr.pipe)
+        } else {
+            vkb_bind.bind_pipe(b, cmd, (*b).pipe_mod_op.pipe)
+        }
+        let p: u64 = (*b).push
+        vk_mem.wf(p, 0, ox - (*b).cx)
+        vk_mem.wf(p, 4, oy - (*b).cy)
+        vk_mem.wf(p, 8, oz - (*b).cz)
+        vk_mem.w32(p, 12, 0)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_PUSH, cmd, (*b).playout, 0x1, 0, vk_desc.PUSH_BYTES, p, 0, 0, 0, 0)
+        var first: u64 = 0 as u64
+        var base: u64 = 0 as u64
+        (*b).lists.meshes = (*b).meshes
+        vk_list.mesh_bind(&(*b).lists, &(*b).x, cmd, q, (*b).vb, &first, &base)
+        let ord: u64 = rt.ld64((*b).meshes, q + vk_words.M_ORD)
+        if ord != mc_quad_sort.QS_NONE {
+            var ib: u64 = rt.ld64((*b).meshes, q + vk_words.M_BUF)
+            var ioff: u64 = rt.ld64((*b).meshes, q + vk_words.M_IOFF)
+            vk_mc_order.ord_sync(&(*b).orders, rt.ld64((*b).meshes, q + vk_words.M_IB), &(*b).sorts, ord, (*b).cur,
+                (*b).cx - ox, (*b).cy - oy, (*b).cz - oz, &ib, &ioff)
+            vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_IB, cmd, ib, ioff, 1, 0, 0, 0, 0, 0, 0)
+        }
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, (nq * 6) as u64, 1, first, base, 0, 0, 0, 0, 0)
+        return (nq * 2) as u64
+    }
+}
+
+fn draw_mesh(b: *mut vkb_state.VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
+    unsafe {
+        let q: usize = (h - 1) * vk_words.MW
+        if rt.ld64((*b).meshes, q + vk_words.M_CLS) != 0 { return draw_model(b, h, ox, oy, oz) }
+        let nidx: u64 = rt.ld64((*b).meshes, q + vk_words.M_NIDX)
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        if (*b).dirty {
+            vkb_frame.bake(b, cmd)
+        }
+        vkb_bind.bind_pipe(b, cmd, vkb_bind.voxel_pipe(b))
+        let p: u64 = (*b).push
+        vk_mem.wf(p, 0, ox - (*b).cx)
+        vk_mem.wf(p, 4, oy - (*b).cy)
+        vk_mem.wf(p, 8, oz - (*b).cz)
+        vk_mem.w32(p, 12, 0) // u_pool: one draw per section
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_PUSH, cmd, (*b).playout, 0x1, 0, vk_desc.PUSH_BYTES, p, 0, 0, 0, 0)
+        var first: u64 = 0 as u64
+        var base: u64 = 0 as u64
+        (*b).lists.meshes = (*b).meshes
+        vk_list.mesh_bind(&(*b).lists, &(*b).x, cmd, q, (*b).vb, &first, &base)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, nidx, 1, first, base, 0, 0, 0, 0, 0)
+        return nidx / 3
+    }
+}
+
+fn be_draw(o: u64, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).in_frame || h < 1 || h > (*b).mcap {
+            return 0 as u64
+        }
+        if rt.ld64((*b).meshes, (h - 1) * vk_words.MW + vk_words.M_USED) == 0 {
+            return 0 as u64
+        }
+        let t: u64 = draw_mesh(b, h, ox, oy, oz)
+        (*b).draws = (*b).draws + 1 as u64
+        (*b).tris = (*b).tris + t
+        return t
+    }
+}
+
+// One multi draw over the sections of a pool page: their origins come from the table, not from push constants.
+fn draw_pooled(b: *mut vkb_state.VkBackend, c: *mut vk_list.VkCmdList, r: *mut draw_cmds.Run) {
+    unsafe {
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        var pipe: u64 = vkb_bind.voxel_pipe(b)
+        if (*r).kind == draw_cmds.RUN_MODEL {
+            if !(*b).pipe_mod_op.ok || !(*b).pipe_mod_tr.ok { return }
+            pipe = if (*b).trans { (*b).pipe_mod_tr.pipe } else { (*b).pipe_mod_op.pipe }
+        }
+        if (*b).dirty { vkb_frame.bake(b, cmd) }
+        vkb_bind.bind_pipe(b, cmd, pipe)
+        let p: u64 = (*b).push
+        vk_mem.wf(p, 0, (*b).lists.anchor.x - (*b).cx)
+        vk_mem.wf(p, 4, (*b).lists.anchor.y - (*b).cy)
+        vk_mem.wf(p, 8, (*b).lists.anchor.z - (*b).cz)
+        vk_mem.w32(p, 12, (1 as u32 + (*r).page * (vk_pool.GRANS_PER_PAGE as u32)) as u64)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_PUSH, cmd, (*b).playout, 0x1, 0, vk_desc.PUSH_BYTES, p, 0, 0, 0, 0)
+        vk_list.run_record(&(*b).lists, &(*b).x, cmd, c, r, (*b).cur, (*b).vb)
+    }
+}
+
+fn set_run_fade(b: *mut vkb_state.VkBackend, a: f64, inv: f64) {
+    unsafe {
+        if (*b).fade_a == a && (*b).fade_inv == inv { return }
+        (*b).fade_a = a
+        (*b).fade_inv = inv
+        (*b).dirty = true
+    }
+}
+
+fn be_draw_list(o: u64, list: u64) -> u64 {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).in_frame { return 0 as u64 }
+        (*b).lists.meshes = (*b).meshes
+        (*b).lists.mcap = (*b).mcap
+        let c: *mut vk_list.VkCmdList = vk_list.list_prepare(&(*b).lists, &(*b).x, list as *mut mc_drawlist.DrawList, (*b).cur,
+            (*b).cx, (*b).cy, (*b).cz)
+        let keep_a: f64 = (*b).fade_a
+        let keep_inv: f64 = (*b).fade_inv
+        var i: usize = 0
+        while i < vec.vec_len[draw_cmds.Run](&(*c).core.runs) {
+            let r: *mut draw_cmds.Run = vec.vec_elem_ptr[draw_cmds.Run](&(*c).core.runs, i)
+            if (*r).fade == mc_drawlist.FADE_NONE { set_run_fade(b, keep_a, keep_inv) }
+            else { set_run_fade(b, mc_drawlist.fade_a((*r).fade) as f64, mc_drawlist.fade_inv((*r).fade) as f64) }
+            if (*r).kind == draw_cmds.RUN_SINGLE {
+                let one: *mut draw_cmds.SortRef = vec.vec_elem_ptr[draw_cmds.SortRef](&(*c).core.singles, (*r).first as usize)
+                draw_mesh(b, (*one).slot as usize + 1, (*one).x, (*one).y, (*one).z)
+            } else {
+                draw_pooled(b, c, r)
+            }
+            i = i + 1
+        }
+        set_run_fade(b, keep_a, keep_inv)
+        (*b).draws = (*b).draws + (*c).core.draws
+        (*b).tris = (*b).tris + (*c).core.tris
+        return (*c).core.tris
+    }
+}
+
+fn be_set_pass(o: u64, pass: i32) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        if !(*b).in_frame {
+            return
+        }
+        let tr: bool = pass == mc_backend.PASS_TRANS
+        if tr == (*b).trans {
+            return
+        }
+        (*b).trans = tr
+        (*b).dirty = true
+    }
+}
+
+fn be_set_light(o: u64, day: i32, tr: i32, tg: i32, tb: i32) {
+    unsafe { vk_mc.vkbe_set_light(o as *mut vkb_state.VkBackend, day, tr, tg, tb) }
+}
+
+fn be_set_fade(o: u64, a: i32, inv: i32) {
+    unsafe {
+        let b: *mut vkb_state.VkBackend = o as *mut vkb_state.VkBackend
+        (*b).fade_a = a as f64
+        (*b).fade_inv = inv as f64
+        (*b).dirty = true
+    }
+}
