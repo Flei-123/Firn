@@ -12,8 +12,8 @@ adb install -r build/android/fui_galerie/fui_galerie.apk
 ```
 
 The entry file is the one that runs under X11. `build.sh` builds it from a
-shadow of its directory in which `window/backend.fi` points to
-`lib/window/android.fi`, compiles with `--pic` for arm64-v8a and x86_64,
+shadow of its directory without vendored window layers, so that the
+target picks `lib/@android/window/backend.fi`, compiles with `--pic` for arm64-v8a and x86_64,
 links a `.so` that exports only `firn_activity_create`, writes the manifest
 and signs with a key kept in `~/.firn/android.keystore` (keep it: an update
 needs the same key).

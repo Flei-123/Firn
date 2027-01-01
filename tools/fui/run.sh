@@ -220,6 +220,7 @@ mkdir -p "$W/themepick-home"
 FUI_THEME_DIR="$W/themepick-home" "$W/themepick"
 # The saved theme on Windows and Android.
 gate_or_skip tools/fui/themewine.sh
+gate_or_skip tools/fui/winbackend_gate.sh
 gate_or_skip tools/fui/themeandroid.sh
 # Partial repaint gives byte for byte the picture of a full repaint (with its own negative control).
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
@@ -606,8 +607,7 @@ echo "== 18h. DIE PLATTFORMSCHICHT OHNE BILDSCHIRM (X11 + WIRT) =="
 # Xvfb (testdata/x11/, tools/fui/x11_capture.py) and against xdpyinfo/
 # xmodmap, in addition the gallery9 page at scale 1000/1500/2000, the
 # operation via the host and the idle state (0 images without change).
-# `import window.backend` finds the X11 backend via the link
-# tools/fui/window/backend.fi.
+# `import window.backend` is the target's own: lib/@linux/window/backend.fi.
 build x11
 "$W/x11"
 
@@ -781,10 +781,7 @@ echo "== 18o2b. TOUCH FROM X11 AND WIN32 (r112) =="
 # win32.fi must build for the Windows target.
 build xinput
 XINPUT_BIN="$W/xinput" FIRNC="$FIRNC" W="$W" bash tools/fui/xinput.sh
-rm -rf "$W/wn"; mkdir -p "$W/wn/window"
-cp demos/x11demo/main.fi demos/x11demo/gallery9_main.fi "$W/wn/"
-ln -s "$PWD/lib/window/win32.fi" "$W/wn/window/backend.fi"
-"$FIRNC" --target=x86_64-windows -o "$W/wn/w.exe" "$W/wn/main.fi" \
+"$FIRNC" --target=x86_64-windows -o "$W/x11demo.exe" demos/x11demo/main.fi \
     && echo "  OK      the window layer builds for Windows (win32.fi)" \
     || { echo "  FAILED  win32.fi does not build"; exit 1; }
 
@@ -1489,8 +1486,7 @@ for f in tools/fui/*_main.fi demos/*/main.fi examples/*/main.fi; do
     fi
 done
 echo "  all tools/fui/*_main.fi, demos/*/main.fi and examples/*/main.fi compile  OK"
-# W37: programs in their OWN folder (tools/fui/<name>/main.fi). Directly under tools/fui a Windows build would pick up
-# tools/fui/window/backend.fi (X11) instead of the Win32 backend -- so the Windows-capable ones live in a subfolder.
+# W37: programs in their own folder (tools/fui/<name>/main.fi), built for both systems.
 for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi tools/fui/toastlive/main.fi; do
     "$FIRNC" --opt-level=dev -o "$W/baupruefung" "$f" >/dev/null
     "$FIRNC" --opt-level=dev --target=x86_64-windows -o "$W/baupruefung.exe" "$f" >/dev/null

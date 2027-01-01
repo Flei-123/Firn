@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 # tools/android/shadow.py -- the source tree of a Firn program as the Android
 # build sees it: a mirror of symlinks in which every PLATFORM WINDOW LAYER
-# (a directory `window` holding a `backend.fi`) is left out, and the entry's
-# directory gets window/backend.fi -> lib/window/android.fi.
+# (a directory `window` holding a `backend.fi`) is left out, so that the
+# target's own back end (lib/@android/window/backend.fi) is the one found.
 #
 # A project may also VENDOR copies of Firn library modules (vendor/std/...).
 # The compiler searches project sources before $FIRNLIB, so a copy of a module
@@ -18,12 +18,11 @@
 # vendor/window/{window,backend}.fi, an X11 copy). Rule 1 of the module
 # search ("next to the importing file") would pick that copy's backend.
 # Without the directory, `import window.window` falls through to
-# $FIRNLIB/window/window.fi, whose `window.backend` is found next to the
-# root file -- the Android one.
+# $FIRNLIB/window/window.fi, whose `window.backend` resolves to the Android one.
 #
-#   shadow.py <entry.fi> <out dir> <android backend .fi>   -> prints the root
+#   shadow.py <entry.fi> <out dir>   -> prints the root
 import os, sys
-entry, out, backend = (os.path.abspath(a) for a in sys.argv[1:4])
+entry, out = (os.path.abspath(a) for a in sys.argv[1:3])
 edir = os.path.dirname(entry)
 root = edir
 d = edir
@@ -83,10 +82,12 @@ def mirror(src, dst):
 
 mirror(root, out)
 rel = os.path.relpath(entry, root)
-wdir = os.path.join(out, os.path.dirname(rel), "window")
-os.makedirs(wdir, exist_ok=True)
-for name in (os.listdir(os.path.join(edir, "window")) if os.path.isdir(os.path.join(edir, "window")) else []):
-    if name != "backend.fi":
-        os.symlink(os.path.join(edir, "window", name), os.path.join(wdir, name))
-os.symlink(backend, os.path.join(wdir, "backend.fi"))
+# the other modules of the entry's own window folder stay reachable
+own = os.path.join(edir, "window")
+if platform_window(own):
+    wdir = os.path.join(out, os.path.dirname(rel), "window")
+    os.makedirs(wdir, exist_ok=True)
+    for name in os.listdir(own):
+        if name != "backend.fi":
+            os.symlink(os.path.join(own, name), os.path.join(wdir, name))
 print(os.path.join(out, rel))

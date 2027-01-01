@@ -100,7 +100,7 @@ Counted as lines that are neither empty nor a comment:
 |---|---:|---|
 | Python / tkinter (the program above) | 9 | -- |
 | Firn / `fui.app` (`examples/fui/hello_window.fi`) | **10** (12 with blank lines) | -- |
-| Firn / fUi before `fui.app` (`examples/fui/lowlevel/hello_lowlevel.fi`) | 81 | symlink `window/backend.fi -> lib/window/x11.fi` |
+| Firn / fUi before `fui.app` (`examples/fui/lowlevel/hello_lowlevel.fi`) | 81 | a back end link next to the program (no longer needed) |
 
 Where the lines go: Firn has no closures, so Close gets a named function
 (`close`, three lines with its braces) instead of tkinter's
@@ -297,7 +297,8 @@ the compiler looks into a **platform directory** of the library first
 
 `lib/@linux/window/backend.fi` links `lib/window/x11.fi`, so any native
 program that imports `window.window` gets X11 without a symlink of its own.
-A `window/backend.fi` next to the program still wins (search step 2).
+A `window/backend.fi` next to a program would still win (search step 2), so
+the tree carries none: `tools/fui/winbackend_gate.sh` refuses one.
 
 ## Standard controls
 

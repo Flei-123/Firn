@@ -150,14 +150,12 @@ if [ "$WHICH" = all ] || [ "$WHICH" = windows ]; then
         export WINEDEBUG=${WINEDEBUG:--all}
         . tools/fui/wineboot.sh && wine_boot || rc=1
         step "10. build the Windows programs (x86_64-windows; window programs through win32.fi)"
-        WB="$W/win"; mkdir -p "$WB/wn/window"
-        ln -s "$ROOT/lib/window/win32.fi" "$WB/wn/window/backend.fi"
+        WB="$W/win"; mkdir -p "$WB"
         for SRC in tray_main wintray_poke notify_main autostart_main sink_main audio_main clipboard_main; do
             build "--target=x86_64-windows --opt-level=dev-fast" "$WB/$SRC.exe" "tools/desktop/$SRC.fi" || true
         done
         for SRC in windrop_main clip_main winnotify_win_main; do
-            cp "tools/desktop/$SRC.fi" "$WB/wn/"
-            build "--target=x86_64-windows --opt-level=dev-fast" "$WB/$SRC.exe" "$WB/wn/$SRC.fi" || true
+            build "--target=x86_64-windows --opt-level=dev-fast" "$WB/$SRC.exe" "tools/desktop/$SRC.fi" || true
         done
         build "--target=x86_64-windows --opt-level=dev-fast" "$WB/dialog_main.exe" tools/dialog/dialog_main.fi || true
         build "--target=x86_64-windows --opt-level=dev-fast" "$WB/pilot.exe" tools/dialog/pilot_main.fi || true
