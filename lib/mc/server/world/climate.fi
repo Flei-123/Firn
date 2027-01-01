@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/world/climate.fi -- what kind of precipitation a biome has at a position. The values come from the registry
+// codec the server sends to its clients, so they need no data directory.
+
+import std.rt
+import std.io
+import std.bytes
+import std.hashfile
+import std.num
+import mc.mc_nbt
+import mc.gen.wgbio_temperature
+import mc.server.v763.sv_codec_v763
+
+export { NONE, RAIN, SNOW, precipitation_at, freezes_at, biome_id }
+
+const NONE: i32 = 0
+const RAIN: i32 = 1
+const SNOW: i32 = 2
+// Vanilla Biome.warmEnoughToRain.
+const RAIN_FROM: f32 = 0.15f
+const MAX_BIOMES: usize = 96
+const HEX_PREFIX: usize = 4
+const NAME_CAP: usize = 48
+
+struct Biome {
+    // Bytes, not a str: the table lives in raw heap memory the collector does not scan.
+    name: [u8; 48],
+    name_n: usize,
+    temperature: f32,
+    precipitation: bool,
+    frozen: bool,
+}
+
+struct Climate {
+    noise: wgbio_temperature.TempNoise,
+    biomes: [Biome; 96],
+}
+
+// Constant data read once; only the server's tick thread asks.
+static mut loaded: u64 = 0
+
+fn child(d: *mut mc_nbt.Doc, node: u32, name: str) -> u32 { return mc_nbt.nbt_get(d, node, name.p as u64, name.n) }
+
+fn is_frozen(d: *mut mc_nbt.Doc, element: u32) -> bool {
+    let n: u32 = child(d, element, "temperature_modifier")
+    if n == 0 as u32 { return false }
+    var len: usize = 0
+    let p: u64 = mc_nbt.nbt_str(d, n, &len)
+    return len == 6 && rt.mem_eq(p, "frozen".p as u64, 6)
+}
+
+fn keep_name(d: *mut mc_nbt.Doc, node: u32, b: *mut Biome) {
+    var len: usize = 0
+    let p: u64 = mc_nbt.nbt_str(d, node, &len)
+    if len > NAME_CAP { return }
+    unsafe {
+        rt.mem_copy((&(*b).name[0]) as u64, p, len)
+        (*b).name_n = len
+    }
+}
+
+fn read_biome(d: *mut mc_nbt.Doc, entry: u32, c: *mut Climate) {
+    let id: i64 = mc_nbt.nbt_i64(d, child(d, entry, "id"))
+    if id < 0 || id >= MAX_BIOMES as i64 { return }
+    let element: u32 = child(d, entry, "element")
+    unsafe {
+        let b: *mut Biome = &(*c).biomes[id as usize]
+        keep_name(d, child(d, entry, "name"), b)
+        (*b).temperature = num.bits_f32(mc_nbt.nbt_f32(d, child(d, element, "temperature")))
+        (*b).precipitation = mc_nbt.nbt_i64(d, child(d, element, "has_precipitation")) != 0
+        (*b).frozen = is_frozen(d, element)
+    }
+}
+
+fn read_codec(c: *mut Climate) -> bool {
+    let hex: str = sv_codec_v763.CODEC_VALUE
+    let n: usize = (hex.n - HEX_PREFIX) / 2
+    let raw: u64 = rt.heap_alloc(n)
+    let digits: str = hex.slice(HEX_PREFIX as i64, hex.n as i64)
+    var bb: bytes.Bytes = bytes.bytes_new()
+    if hashfile.hex_decode(digits, raw, n) == n as i64 {
+        var i: usize = 0
+        while i < n {
+            bytes.put_u8(&bb, rt.ld8(raw, i))
+            i += 1
+        }
+    }
+    rt.heap_free(raw, n)
+    bytes.bytes_set_pos(&bb, 0)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    let parsed: bool = mc_nbt.doc_parse(&d, &bb, false, false) catch false
+    if parsed {
+        let list: u32 = child(&d, child(&d, mc_nbt.doc_root(&d), "minecraft:worldgen/biome"), "value")
+        var k: u32 = 0 as u32
+        while k < mc_nbt.nbt_count(&d, list) {
+            read_biome(&d, mc_nbt.nbt_at(&d, list, k), c)
+            k += 1 as u32
+        }
+    }
+    mc_nbt.doc_free(&d)
+    bytes.bytes_free(&bb)
+    return parsed
+}
+
+fn climate() -> *mut Climate {
+    unsafe {
+        if loaded != 0 { return loaded as *mut Climate }
+        let c: *mut Climate = rt.heap_alloc(size_of[Climate]()) as *mut Climate
+        rt.mem_set(c as u64, 0 as u8, size_of[Climate]())
+        wgbio_temperature.temp_noise_init(&(*c).noise)
+        if !read_codec(c) { io.eprint_line("climate: the registry codec could not be read, no precipitation") }
+        loaded = c as u64
+        return c
+    }
+}
+
+#[allow_fp]
+fn warm(c: *mut Climate, biome: i32, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let b: *mut Biome = &(*c).biomes[biome as usize]
+        return wgbio_temperature.temperature_at(&(*c).noise, (*b).temperature, (*b).frozen, x, y, z) >= RAIN_FROM
+    }
+}
+
+// The registry id of a biome name, or `fallback` for an unknown or empty one.
+fn biome_id(name: str, fallback: i32) -> i32 {
+    if name.n == 0 { return fallback }
+    let c: *mut Climate = climate()
+    var i: i32 = 0
+    while i < MAX_BIOMES as i32 {
+        unsafe {
+            let b: *mut Biome = &(*c).biomes[i as usize]
+            if (*b).name_n == name.n && rt.mem_eq((&(*b).name[0]) as u64, name.p as u64, name.n) { return i }
+        }
+        i += 1
+    }
+    return fallback
+}
+
+// Cold enough to freeze water, whether or not the biome ever gets precipitation (vanilla shouldFreeze).
+fn freezes_at(biome: i32, x: i32, y: i32, z: i32) -> bool {
+    if biome < 0 || biome >= MAX_BIOMES as i32 { return false }
+    return !warm(climate(), biome, x, y, z)
+}
+
+// Vanilla Biome.getPrecipitationAt.
+fn precipitation_at(biome: i32, x: i32, y: i32, z: i32) -> i32 {
+    if biome < 0 || biome >= MAX_BIOMES as i32 { return NONE }
+    let c: *mut Climate = climate()
+    unsafe { if !(*c).biomes[biome as usize].precipitation { return NONE } }
+    if warm(c, biome, x, y, z) { return RAIN }
+    return SNOW
+}

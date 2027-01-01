@@ -18,4 +18,5 @@ Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_s
 
 Callers: `menu/` (windows), `sv_block_kinds.fi` (block hooks), `sv_persist.fi` (save). Gates: `tools/mc/server/box_run.sh`,
 `tools/mc/server/box_persist_run.sh` (restart).
+- `brushable.fi`: suspicious sand and gravel, swept by `use/use_brush.fi` (gate: `tools/mc/server/world_run.sh ground`).
 - `beacon.fi`: pyramid levels, open sky and effects of the beacon (gate: `tools/mc/server/stations_run.sh`).

@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/tool/bt_bonemeal_spread.fi -- bone meal that covers the ground around: grass, moss, nylium,
+// netherrack and the floor under water (vanilla GrassBlock, MossBlock, NyliumBlock, NetherrackBlock, BoneMealItem).
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.tool.bt_bonemeal_plants
+import mc.server.grow.gw_grow
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { feed_ground, feed_water }
+
+const FLAGS_ALL: i32 = 3
+const TRIES: i32 = 128
+// Vanilla walks one more random step for every sixteen tries.
+const TRIES_PER_STEP: i32 = 16
+const TALL_CHANCE: i32 = 10
+const FLOWER_CHANCE: i32 = 8
+const VINE_CHANCE: i32 = 8
+
+struct Spot { x: i32, y: i32, z: i32, reached: bool }
+
+// A random walk from the start; not reached when a step is refused by `ground` (0 = any) or a full block.
+fn wander(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, steps: i32, ground: str) -> Spot {
+    var at: Spot = Spot { x: x, y: y, z: z, reached: false }
+    var k: i32 = 0
+    while k < steps {
+        at.x += rs_core.rs_random(rs, 3) - 1
+        at.y += (rs_core.rs_random(rs, 3) - 1) * rs_core.rs_random(rs, 3) / 2
+        at.z += rs_core.rs_random(rs, 3) - 1
+        if ground.n > 0 && !bk_query.is_named(rs, rs_core.rs_get(rs, at.x, at.y - 1, at.z), ground) { return at }
+        if bk_query.full_cube(rs, rs_core.rs_get(rs, at.x, at.y, at.z)) { return at }
+        k += 1
+    }
+    at.reached = true
+    return at
+}
+
+// Flowers of the biome are not placed yet; their share of the tries stays empty.
+fn spread_grass(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) {
+    let short: i32 = bk_query.default_of(rs, "grass")
+    for i in 0..TRIES {
+        let at: Spot = wander(rs, x, y + 1, z, i / TRIES_PER_STEP, "grass_block")
+        if at.reached {
+            let state: i32 = rs_core.rs_get(rs, at.x, at.y, at.z)
+            if state == short && rs_core.rs_random(rs, TALL_CHANCE) == 0 {
+                bt_bonemeal_plants.grow_tall(rs, at.x, at.y, at.z, "tall_grass", false)
+            } else if bk_query.is_air(rs, state) && rs_core.rs_random(rs, FLOWER_CHANCE) != 0 &&
+            bk_query.survives_at(rs, at.x, at.y, at.z, short) {
+                rs_core.rs_set(rs, at.x, at.y, at.z, short, FLAGS_ALL)
+            }
+        }
+    }
+}
+
+fn spread_water(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) {
+    let seagrass: i32 = bk_query.default_of(rs, "seagrass")
+    for i in 0..TRIES {
+        let at: Spot = wander(rs, x, y, z, i / TRIES_PER_STEP, "")
+        if at.reached && bk_query.survives_at(rs, at.x, at.y, at.z, seagrass) {
+            let state: i32 = rs_core.rs_get(rs, at.x, at.y, at.z)
+            if bk_query.is_named(rs, state, "water") && bk_query.water_source_at(rs, at.x, at.y, at.z) {
+                rs_core.rs_set(rs, at.x, at.y, at.z, seagrass, FLAGS_ALL)
+            } else if state == seagrass && rs_core.rs_random(rs, TALL_CHANCE) == 0 {
+                bt_bonemeal_plants.grow_tall(rs, at.x, at.y, at.z, "tall_seagrass", true)
+            }
+        }
+    }
+}
+
+// True when water plants could be scattered: from the cell beside the clicked face, or from the cell itself for a
+// dispenser (face < 0).
+fn feed_water(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, face: i32) -> bool {
+    var wx: i32 = x
+    var wy: i32 = y
+    var wz: i32 = z
+    if face >= 0 {
+        if !bk_query.face_full(rs, rs_core.rs_get(rs, x, y, z), face) { return false }
+        wx += rs_dir.dir_dx(face)
+        wy += rs_dir.dir_dy(face)
+        wz += rs_dir.dir_dz(face)
+    }
+    if !bk_query.is_named(rs, rs_core.rs_get(rs, wx, wy, wz), "water") || !bk_query.water_source_at(rs, wx, wy, wz) { return false }
+    spread_water(rs, wx, wy, wz)
+    return true
+}
+
+fn nylium_near(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, name: str) -> bool {
+    for dx in 0..3 {
+        for dy in 0..3 {
+            for dz in 0..3 {
+                if bk_query.is_named(rs, rs_core.rs_get(rs, x + dx - 1, y + dy - 1, z + dz - 1), name) { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Netherrack next to nylium turns into it, if the sky side is open.
+fn turn_netherrack(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    if bk_query.full_cube(rs, rs_core.rs_get(rs, x, y + 1, z)) { return false }
+    let warped: bool = nylium_near(rs, x, y, z, "warped_nylium")
+    let crimson: bool = nylium_near(rs, x, y, z, "crimson_nylium")
+    if !warped && !crimson { return false }
+    var name: str = "crimson_nylium"
+    if warped && (!crimson || rs_core.rs_random(rs, 2) == 0) { name = "warped_nylium" }
+    rs_core.rs_set(rs, x, y, z, bk_query.default_of(rs, name), FLAGS_ALL)
+    return true
+}
+
+fn cover_nylium(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, crimson: bool) {
+    if crimson {
+        gw_grow.grow_feature_at(rs, "crimson_forest_vegetation_bonemeal", x, y + 1, z)
+        return
+    }
+    gw_grow.grow_feature_at(rs, "warped_forest_vegetation_bonemeal", x, y + 1, z)
+    gw_grow.grow_feature_at(rs, "nether_sprouts_bonemeal", x, y + 1, z)
+    if rs_core.rs_random(rs, VINE_CHANCE) == 0 { gw_grow.grow_feature_at(rs, "twisting_vines_bonemeal", x, y + 1, z) }
+}
+
+// True when the bone meal is used up; false also for blocks that are none of these grounds.
+fn feed_ground(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, family: i32) -> bool {
+    if bk_query.is_named(rs, state, "netherrack") { return turn_netherrack(rs, x, y, z) }
+    let open: bool = bk_query.is_air(rs, rs_core.rs_get(rs, x, y + 1, z))
+    if !open { return false }
+    if family == mc_bfamily.FAM_GRASS {
+        spread_grass(rs, x, y, z)
+        return true
+    }
+    if bk_query.is_named(rs, state, "moss_block") {
+        gw_grow.grow_feature_at(rs, "moss_patch_bonemeal", x, y + 1, z)
+        return true
+    }
+    if family == mc_bfamily.FAM_NYLIUM {
+        cover_nylium(rs, x, y, z, bk_query.is_named(rs, state, "crimson_nylium"))
+        return true
+    }
+    return false
+}

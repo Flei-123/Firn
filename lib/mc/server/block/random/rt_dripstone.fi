@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/random/rt_dripstone.fi -- a stalactite under water or lava fills the cauldron below it (vanilla
+// PointedDripstoneBlock.maybeTransferFluid and AbstractCauldronBlock.tick). Stalactites do not grow yet.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.random.rt_cauldron_fill
+import mc.server.block.random.rt_registry
+import mc.server.rs.rs_core
+
+export { dripstone_bind, drip }
+
+// Vanilla search length for root, tip and cauldron.
+const REACH: i32 = 11
+const WATER_CHANCE: f32 = 0.17578125f
+const LAVA_CHANCE: f32 = 0.05859375f
+const DRIP_DELAY: i32 = 50
+const EVENT_DRIP: i32 = 1504
+const EVENT_LAVA_FILLS: i32 = 1046
+const EVENT_WATER_FILLS: i32 = 1047
+const NOTHING: i32 = 0 - 1
+const NOT_FOUND: i32 = 0x7fffffff
+
+fn stalactite(rs: *mut rs_core.Rs, state: i32) -> bool {
+    return bk_query.family(rs, state) == mc_bfamily.FAM_POINTED_DRIPSTONE && bk_query.prop_is(rs, state, "vertical_direction", "down")
+}
+
+fn emit(rs: *mut rs_core.Rs, id: i32, x: i32, y: i32, z: i32) {
+    unsafe {
+        let event: fn(u64, i32, i32, i32, i32, i32) = (*rs).event
+        event((*rs).ctx, id, x, y, z, 0)
+    }
+}
+
+// The fluid that drips from the stalactite starting at `y`: what lies above the block it hangs from.
+fn fluid_above(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    let root: i32 = rs_core.rs_get(rs, x, y + 1, z)
+    if bk_query.family(rs, root) == mc_bfamily.FAM_POINTED_DRIPSTONE { return NOTHING }
+    if bk_query.water_at(rs, x, y + 2, z) { return rt_cauldron_fill.WATER }
+    if bk_query.is_named(rs, rs_core.rs_get(rs, x, y + 2, z), "lava") { return rt_cauldron_fill.LAVA }
+    return NOTHING
+}
+
+fn tip_below(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    var at: i32 = y
+    while at > y - REACH {
+        let state: i32 = rs_core.rs_get(rs, x, at, z)
+        if !stalactite(rs, state) { break }
+        if bk_query.prop_is(rs, state, "thickness", "tip") { return at }
+        at -= 1
+    }
+    return NOT_FOUND
+}
+
+fn cauldron_below(rs: *mut rs_core.Rs, x: i32, tip: i32, z: i32, what: i32) -> i32 {
+    var at: i32 = tip - 1
+    while at > tip - REACH {
+        let state: i32 = rs_core.rs_get(rs, x, at, z)
+        if rt_cauldron_fill.accepts(rs, state, what) { return at }
+        if bk_query.stops_rain(rs, x, at, z) { break }
+        at -= 1
+    }
+    return NOT_FOUND
+}
+
+// `roll` decides whether a drop forms at all, so that tests can force it.
+fn drip(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, roll: f32) {
+    if roll >= WATER_CHANCE || !stalactite(rs, rs_core.rs_get(rs, x, y, z)) { return }
+    let what: i32 = fluid_above(rs, x, y, z)
+    if what == NOTHING || (what == rt_cauldron_fill.LAVA && roll >= LAVA_CHANCE) { return }
+    let tip: i32 = tip_below(rs, x, y, z)
+    if tip == NOT_FOUND { return }
+    let cauldron: i32 = cauldron_below(rs, x, tip, z, what)
+    if cauldron == NOT_FOUND { return }
+    emit(rs, EVENT_DRIP, x, tip, z)
+    let kind: i32 = rs_core.rs_kind_of_state(rs, rs_core.rs_get(rs, x, cauldron, z))
+    rs_core.rs_schedule(rs, x, cauldron, z, kind, DRIP_DELAY + tip - cauldron, rs_core.PRIO_NORMAL)
+}
+
+fn tick_dripstone(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) { drip(rs, x, y, z, rs_core.rs_unit(rs)) }
+
+// The scheduled tick of the cauldron: the drop arrives.
+fn tick_cauldron(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    var at: i32 = y + 1
+    while at < y + REACH {
+        let above: i32 = rs_core.rs_get(rs, x, at, z)
+        if stalactite(rs, above) && bk_query.prop_is(rs, above, "thickness", "tip") { break }
+        if bk_query.stops_rain(rs, x, at, z) { return }
+        at += 1
+    }
+    var root: i32 = at
+    while root < at + REACH && stalactite(rs, rs_core.rs_get(rs, x, root, z)) { root += 1 }
+    if root == at { return }
+    let what: i32 = fluid_above(rs, x, root - 1, z)
+    if what == NOTHING || !rt_cauldron_fill.fill(rs, x, y, z, what) { return }
+    var event: i32 = EVENT_WATER_FILLS
+    if what == rt_cauldron_fill.LAVA { event = EVENT_LAVA_FILLS }
+    emit(rs, event, x, y, z)
+}
+
+fn dripstone_bind(rs: *mut rs_core.Rs) {
+    rt_registry.rt_register(rs, mc_bfamily.FAM_POINTED_DRIPSTONE, tick_dripstone)
+    var cauldron: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    cauldron.tick = tick_cauldron
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_CAULDRON, cauldron)
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_LAYERED_CAULDRON, cauldron)
+}

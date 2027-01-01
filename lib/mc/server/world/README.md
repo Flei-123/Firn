@@ -5,4 +5,5 @@
 - `block_light.fi`: the lamp light of one block, searched from there (no stored light map). The one lamp reading of the server: spawn rules use it directly, block rules through
   `rs_core.rs_lamp_light`. No search when no section in reach holds a lamp. `light_scratch.fi` is its working memory.
 - `section_facts.fi`: whether a section holds randomly ticking blocks or lamps, remembered until a block is written there.
+- `climate.fi`: rain, snow or nothing per biome, from the registry codec. Test: `tests/8320_mc_server_climate.fi`.
 - `ray.fi`: first block or fluid a line hits, by outline shapes (buckets, item use).
