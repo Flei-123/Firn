@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/stats/tables.fi -- the Blocks, Items and Mobs tabs of the statistics window: one row per thing that has a count.
+
+import std.rt
+import mc.client.cl_ctx
+import mc.client.forms.widgets
+import mc.client.stats.state
+import mc.mc_hud
+import mc.mc_inv_ui
+import mc.mc_raster
+import mc.mc_registry
+
+export { rows, draw_header, draw_row, ROW_BYTES }
+
+// A row is (kind << 32 | id): kind 0 block, 1 item, 2 mob.
+const ROW_BYTES: usize = 8
+const KIND_BLOCK: u64 = 0
+const KIND_ITEM: u64 = 1
+const KIND_MOB: u64 = 2
+const NAME_W: i32 = 130
+const COLUMN_W: i32 = 44
+const WHITE: u32 = 0xFFFFFFFF
+const YELLOW: u32 = 0xFF55FFFF
+
+fn push_row(out: *mut rt.Buf, kind: u64, id: i32) {
+    let v: u64 = (kind << 32) | id as u64
+    var i: usize = 0
+    while i < ROW_BYTES / 4 {
+        rt.buf_push_bytes(out, (&v) as u64 + (i * 4) as u64, 4)
+        i += 1
+    }
+}
+
+fn listed(out: *mut rt.Buf, kind: u64, id: i32) -> bool {
+    var i: usize = 0
+    while i < rt.buf_len(out) / ROW_BYTES {
+        if rt.ld64(rt.buf_ptr(out), i) == ((kind << 32) | id as u64) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Where a counted (category, id) belongs: mobs; blocks (also their item form); every other item.
+fn place(c: *mut cl_ctx.Ctx, category: i32, id: i32, kind: *mut u64) -> i32 {
+    unsafe {
+        if category >= state.CAT_KILLED { *kind = KIND_MOB; return id }
+        *kind = KIND_BLOCK
+        if category == state.CAT_MINED { return id }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&(*c).reg, id, &n)
+        let block: i32 = mc_registry.reg_block_by_name(&(*c).reg, p, n)
+        if block >= 0 { return block }
+        *kind = KIND_ITEM
+        return id
+    }
+}
+
+// The rows of `tab`, in the order the server counted them.
+fn rows(c: *mut cl_ctx.Ctx, tab: i32, out: *mut rt.Buf) -> usize {
+    var want: u64 = KIND_BLOCK
+    if tab == state.TAB_ITEMS { want = KIND_ITEM }
+    if tab == state.TAB_MOBS { want = KIND_MOB }
+    unsafe {
+        let s: *mut state.Stats = &(*c).st.stats
+        var i: usize = 0
+        while i < state.counted(s) {
+            let p: u64 = rt.buf_ptr(&(*s).counts)
+            var kind: u64 = 0
+            let id: i32 = place(c, rt.ld32(p, i * 3) as i32, rt.ld32(p, i * 3 + 1) as i32, &kind)
+            if kind == want && !listed(out, kind, id) { push_row(out, kind, id) }
+            i += 1
+        }
+    }
+    return rt.buf_len(out) / ROW_BYTES
+}
+
+fn registry_name(c: *mut cl_ctx.Ctx, kind: u64, id: i32) -> str {
+    var n: usize = 0
+    var p: u64 = 0
+    unsafe {
+        if kind == KIND_BLOCK { p = mc_registry.reg_block_name(&(*c).reg, id, &n) }
+        if kind == KIND_ITEM { p = mc_registry.reg_item_name(&(*c).reg, id, &n) }
+        if kind == KIND_MOB { p = mc_registry.reg_entity_name(&(*c).reg, mc_registry.reg_entity_find(&(*c).reg, id), &n) }
+    }
+    return str { p: p as *u8, n: n }
+}
+
+fn draw_name(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, kind: u64, id: i32) {
+    var prefix: str = "block.minecraft."
+    if kind == KIND_ITEM { prefix = "item.minecraft." }
+    if kind == KIND_MOB { prefix = "entity.minecraft." }
+    let name: str = registry_name(c, kind, id)
+    var key: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&key, prefix.p as u64, prefix.n)
+    rt.buf_push_bytes(&key, name.p as u64, name.n)
+    mc_inv_ui.iui_text(r, x, y, s, widgets.tr(c, str { p: key.ptr as *u8, n: key.len }, name), WHITE, true)
+    rt.buf_free(&key)
+}
+
+// The count of `category` for the row; item categories of a block row go through the block's item.
+fn row_count(c: *mut cl_ctx.Ctx, kind: u64, id: i32, category: i32) -> i32 {
+    unsafe {
+        var at: i32 = id
+        if kind == KIND_BLOCK && category != state.CAT_MINED {
+            let name: str = registry_name(c, kind, id)
+            at = mc_registry.reg_item_by_name(&(*c).reg, name.p as u64, name.n)
+        }
+        if at < 0 { return 0 }
+        return state.count_of(&(*c).st.stats, category, at)
+    }
+}
+
+fn categories(tab: i32, out: *mut [i32; 5]) -> usize {
+    unsafe {
+        if tab == state.TAB_MOBS {
+            (*out)[0] = state.CAT_KILLED
+            (*out)[1] = state.CAT_KILLED_BY
+            return 2
+        }
+        var first: i32 = state.CAT_MINED
+        if tab == state.TAB_ITEMS { first = state.CAT_BROKEN }
+        *out = [first, state.CAT_CRAFTED, state.CAT_USED, state.CAT_PICKED_UP, state.CAT_DROPPED]
+    }
+    return 5
+}
+
+fn heading(category: i32) -> str {
+    let names: [str; 8] = ["Mined", "Crafted", "Used", "Broken", "Picked", "Dropped", "Killed", "Deaths"]
+    return names[category as usize]
+}
+
+fn draw_header(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, tab: i32) {
+    var cats: [i32; 5] = [0; 5]
+    let n: usize = categories(tab, &cats)
+    var i: usize = 0
+    while i < n {
+        mc_inv_ui.iui_text(r, x + (NAME_W + i as i32 * COLUMN_W) * s, y, s, heading(cats[i]), YELLOW, true)
+        i += 1
+    }
+}
+
+fn draw_row(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, tab: i32, row: u64) {
+    let kind: u64 = row >> 32
+    let id: i32 = (row & 0xFFFFFFFF) as i32
+    draw_name(c, r, x, y, s, kind, id)
+    var cats: [i32; 5] = [0; 5]
+    let n: usize = categories(tab, &cats)
+    var value: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < n {
+        rt.buf_clear(&value)
+        mc_hud.hud_push_int(&value, row_count(c, kind, id, cats[i]) as i64)
+        mc_inv_ui.iui_text(r, x + (NAME_W + i as i32 * COLUMN_W) * s, y, s, str { p: value.ptr as *u8, n: value.len }, WHITE, true)
+        i += 1
+    }
+    rt.buf_free(&value)
+}

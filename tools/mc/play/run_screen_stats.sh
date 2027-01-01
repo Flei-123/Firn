@@ -13,6 +13,12 @@ for _ in 1 2; do
     cmd "kill $NAME"; sleep 3
     click_at $((WIN_W / 2)) 283; sleep 8 # the server shields a fresh respawn
 done
+# one thing for each further tab: a dropped block, a dropped item, a killed mob
+for thing in dirt stick; do
+    cmd "clear $NAME"; cmd "give $NAME minecraft:$thing 1"; sleep 1; key q
+done
+cmd "summon minecraft:iron_golem 6 -60 6"; sleep 1
+cmd "damage @e[type=iron_golem,limit=1] 1000 minecraft:player_attack by $NAME"
 key Escape
 sleep 1
 shot pause
@@ -25,4 +31,9 @@ said "the button opens the window" "mcplay: statistics screen"
 said "the server's death count arrives" "mcplay: statistics entries=[0-9]* deaths=2 "
 sleep 1
 shot statistics
+# the tab buttons: 70 GUI units wide, 72 apart, 22 above the bottom edge
+tab() { click_at $(( WIN_W / 2 + (($1 - 2) * 72 + 35) * GUI_S )) $((WIN_H - 12 * GUI_S)); said "$2 tab lists what was counted" "mcplay: statistics tab=$1 rows=1"; sleep 1; shot "statistics_$2"; }
+tab 1 blocks
+tab 2 items
+tab 3 mobs
 finish
