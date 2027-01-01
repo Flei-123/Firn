@@ -31,9 +31,13 @@ async function soaked(bot) {
 }
 
 async function infection(bot) {
+  const g = bot.state.ground
+  // A cell two blocks long, so the villager cannot run.
+  await bot.cmd(`fill 4 ${g} -1 7 ${g + 2} 1 minecraft:glass`, 400)
+  await bot.cmd(`fill 5 ${g} 0 6 ${g + 2} 0 minecraft:air`, 400)
   await summonAt(bot, 'villager', 5.5, 0.5)
   await summonAt(bot, 'zombie', 6.5, 0.5)
-  return { villagerRises: !!(await bot.until(() => bot.of('zombie_villager').find((z) => !z.gone), 400)) }
+  return { villagerRises: !!(await bot.until(() => bot.of('zombie_villager').find((z) => !z.gone), 1200)) }
 }
 
 async function cure(bot, seen) {
@@ -46,17 +50,13 @@ async function cure(bot, seen) {
     bot.interact(e)
     await bot.ticks(15)
   }
-  await bot.cmd('gamemode survival MobBot', 200)
-  await bot.cmd('effect give MobBot minecraft:resistance 120 4', 100)
   await apple()
   got.curedWithoutWeakness = curing()
-  await bot.cmd('gamemode creative MobBot', 300)
   await holdPotion(bot, 'splash_potion', 'weakness')
   bot.client.write('position_look', { ...bot.state.pos, x: e.x, z: e.z, yaw: 0, pitch: 90, onGround: true })
   await bot.ticks(2)
   bot.client.write('use_item', { hand: 0, sequence: 1 })
   await bot.ticks(30)
-  await bot.cmd('gamemode survival MobBot', 200)
   await apple()
   got.curedWhenWeak = curing()
   return got
@@ -76,7 +76,12 @@ async function enderman(bot, seen) {
   bot.client.write('position_look', { ...bot.state.pos, yaw: 90, pitch: 0, onGround: true })
   await bot.cmd('gamemode survival MobBot', 200)
   got.attacksUnprovoked = await hurtWithin(bot, 80)
-  got.attacksWhenStared = await hurtWithin(bot, 400, async () => lookAt(bot, e))
+  // A stared-at enderman stands still, so the bot looks long enough to anger it and then away.
+  let beats = 0
+  got.attacksWhenStared = await hurtWithin(bot, 600, async () => {
+    if (beats++ % 12 < 4) lookAt(bot, e)
+    else bot.client.write('position_look', { ...bot.state.pos, yaw: 90, pitch: 0, onGround: true })
+  })
   got.creepy = (seen.flags.get(e.id) || new Set()).size > 0
   return got
 }

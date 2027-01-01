@@ -10,6 +10,8 @@ ERR=0
 pair_run "$BOT" "$DIFFICULTY"
 node "$TOOLS/mob_judge.cjs" "$W/vanilla.json" "$W/firn.json" || ERR=1
 echo "negative control (a falsified fact must fail):"
-if node "$TOOLS/mob_judge.cjs" "$W/vanilla.json" "$W/firn.json" --falsify | grep 'FAIL .*falsified' >/dev/null; then echo "  ok    falsified value detected"
+# The judge exits 1 on the falsified fact, so its output is taken first.
+FALSIFIED=$(node "$TOOLS/mob_judge.cjs" "$W/vanilla.json" "$W/firn.json" --falsify)
+if grep 'FAIL .*falsified' >/dev/null <<< "$FALSIFIED"; then echo "  ok    falsified value detected"
 else echo "  FAIL  falsified value not detected"; ERR=1; fi
 exit $ERR

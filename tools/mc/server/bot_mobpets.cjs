@@ -63,10 +63,17 @@ async function cat(bot, seen) {
   return { health: e.health, tamed: await winOver(bot, seen, e, 'cod', STATUS_TAMED) }
 }
 
+// An ocelot only takes fish from somebody who stands still long enough for it to come up.
 async function ocelot(bot, seen) {
   await bot.hold('cod')
-  const e = await summonAt(bot, 'ocelot', 2.5, 0.5)
-  return { health: e.health, trusts: await winOver(bot, seen, e, 'cod', STATUS_TRUSTS) }
+  const e = await summonAt(bot, 'ocelot', 4.5, 0.5)
+  for (let i = 0; i < FEED_TRIES && !has(seen, e, STATUS_TRUSTS); i++) {
+    await bot.until(() => distance(e, bot.state.pos) < 2.8, 100)
+    await bot.hold('cod')
+    bot.interact(e)
+    await bot.ticks(10)
+  }
+  return { health: e.health, trusts: has(seen, e, STATUS_TRUSTS) }
 }
 
 async function creeperAndCat(bot) {
