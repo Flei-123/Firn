@@ -288,7 +288,10 @@ public class WgStructureBlockOracle {
         for (var entry : region.blockEntities.entrySet()) {
             BlockPos pos = entry.getKey();
             if (pos.getX() >> 4 != dump.cx || pos.getZ() >> 4 != dump.cz) continue;
-            if (!(entry.getValue() instanceof RandomizableContainerBlockEntity box)) continue;
+            var box = entry.getValue();
+            // Suspicious sand and gravel carry a loot table like a container.
+            if (!(box instanceof RandomizableContainerBlockEntity
+                    || box instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity)) continue;
             var tag = box.saveWithoutMetadata();
             if (!tag.contains("LootTable")) continue;
             want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + tag.getLong("LootTableSeed") + " "
