@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_item_look.fi -- what the data of a stack changes about its picture (banner and shield patterns). Every distinct
+// look is kept once and named by a small handle, so inventory slots, entity items and model caches share one key.
+// Text form: "<base dye or empty>;<pattern code>.<dye>,..." -- e.g. "14;cr.0,bo.3".
+
+import std.rt
+import mc.mc_nbt
+
+export { look_from_nbt, look_patterns, look_named, look_split, MAX_LOOKS }
+
+const MAX_LOOKS: usize = 1024
+const MAX_TEXT: usize = 200
+const ENTRY: usize = 204 // u32 length, then the text
+const TABLE_BYTES: usize = 208896 // MAX_LOOKS * ENTRY
+const MAX_PATTERNS: u32 = 16
+const SEPARATOR: u8 = 64 // '@' splits "<item name>@<look>"
+
+static mut TABLE: u64 = 0
+static mut COUNT: usize = 0
+
+fn intern(p: u64, n: usize) -> u32 {
+    if n == 0 || n > MAX_TEXT { return 0 }
+    unsafe {
+        if TABLE == 0 as u64 { TABLE = rt.heap_alloc(TABLE_BYTES) }
+        if TABLE == 0 as u64 { return 0 }
+        var i: usize = 0
+        while i < COUNT {
+            let at: u64 = TABLE + (i * ENTRY) as u64
+            if (*(at as *mut u32)) as usize == n && rt.mem_eq(at + 4, p, n) { return (i + 1) as u32 }
+            i = i + 1
+        }
+        if COUNT >= MAX_LOOKS { return 0 }
+        let at: u64 = TABLE + (COUNT * ENTRY) as u64
+        *(at as *mut u32) = n as u32
+        rt.mem_copy(at + 4, p, n)
+        COUNT = COUNT + 1
+        return COUNT as u32
+    }
+}
+
+// Appends ",code.dye" for every entry of the "Patterns" list of `data` (a banner's block entity data).
+#[allow_escape]
+fn look_patterns(d: *mut mc_nbt.Doc, data: u32, out: *mut rt.Buf) {
+    let list: u32 = mc_nbt.nbt_get(d, data, "Patterns".p as u64, 8)
+    if list == 0 as u32 { return }
+    var i: u32 = 0
+    while i < mc_nbt.nbt_count(d, list) && i < MAX_PATTERNS {
+        let one: u32 = mc_nbt.nbt_at(d, list, i)
+        let code: u32 = mc_nbt.nbt_get(d, one, "Pattern".p as u64, 7)
+        let colour: u32 = mc_nbt.nbt_get(d, one, "Color".p as u64, 5)
+        if code != 0 as u32 && colour != 0 as u32 {
+            var n: usize = 0
+            let p: u64 = mc_nbt.nbt_str(d, code, &n)
+            if i > 0 { rt.buf_push(out, 44 as u8) }
+            rt.buf_push_bytes(out, p, n)
+            rt.buf_push(out, 46 as u8)
+            rt.buf_push_dec_i64(out, mc_nbt.nbt_i64(d, colour) & 15)
+        }
+        i = i + 1
+    }
+}
+
+// The look of a stack whose tag compound is `root`, 0 = the plain item.
+fn look_from_nbt(d: *mut mc_nbt.Doc, root: u32) -> u32 {
+    let data: u32 = mc_nbt.nbt_get(d, root, "BlockEntityTag".p as u64, 14)
+    if data == 0 as u32 { return 0 }
+    var text: rt.Buf = rt.buf_new()
+    let base: u32 = mc_nbt.nbt_get(d, data, "Base".p as u64, 4)
+    if base != 0 as u32 { rt.buf_push_dec_i64(&text, mc_nbt.nbt_i64(d, base) & 15) }
+    rt.buf_push(&text, 59 as u8)
+    let head: usize = rt.buf_len(&text)
+    look_patterns(d, data, &text)
+    var look: u32 = 0
+    // a banner without patterns looks like its item; a shield with a base colour does not
+    if base != 0 as u32 || rt.buf_len(&text) > head { look = intern(rt.buf_ptr(&text), rt.buf_len(&text)) }
+    rt.buf_free(&text)
+    return look
+}
+
+// Appends `name`, and for a look '@' and its text.
+#[allow_escape]
+fn look_named(name: u64, n: usize, look: u32, out: *mut rt.Buf) {
+    rt.buf_push_bytes(out, name, n)
+    unsafe {
+        if look == 0 || look as usize > COUNT { return }
+        let at: u64 = TABLE + ((look - 1) as usize * ENTRY) as u64
+        rt.buf_push(out, SEPARATOR)
+        rt.buf_push_bytes(out, at + 4, (*(at as *mut u32)) as usize)
+    }
+}
+
+// Splits a name made by look_named: returns the length of the item name, `rest` and `rest_n` get the look text.
+fn look_split(p: u64, n: usize, rest: *mut u64, rest_n: *mut usize) -> usize {
+    var i: usize = 0
+    while i < n && rt.ld8(p, i) != SEPARATOR { i = i + 1 }
+    unsafe {
+        *rest = p + i as u64
+        *rest_n = 0
+        if i < n {
+            *rest = p + (i + 1) as u64
+            *rest_n = n - i - 1
+        }
+    }
+    return i
+}
