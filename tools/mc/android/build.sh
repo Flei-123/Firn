@@ -19,5 +19,5 @@ mv "$ASSETS/files.txt" "$ASSETS/pack/sounds/"
 
 bash "$ROOT/tools/android/build.sh" "$ROOT/demos/mcplay/main.fi" \
     --name mcplay --package org.firn.mcplay --abi "$ABI" --out "$OUT" \
-    --permission android.permission.INTERNET --permission android.permission.ACCESS_NETWORK_STATE --env-file "$HERE/env.txt" \
+    --permission android.permission.INTERNET --env-file "$HERE/env.txt" \
     --orientation sensorLandscape --fullscreen --assets "$ASSETS/pack"
