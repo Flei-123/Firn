@@ -18,6 +18,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
+"$REPO/tools/mc/server/check_one_lookup.sh" || exit 1
 . tools/testkit/firnc.sh
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}

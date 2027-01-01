@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/server/be/dispense.fi -- what a triggered dropper or dispenser does with one random stack (vanilla DropperBlock,
-// DispenserBlock and the DispenseItemBehaviors modelled: arrow, snowball, egg, buckets, TNT, else thrown out).
+// DispenserBlock). The behaviour per item lives in disp/; items without one are thrown out.
 
-import mc.server.sv_state
-import mc.server.item.stack
-import mc.server.ent.ent_table
-import mc.server.ent.ent_item
-import mc.server.mob.mob_items
-import mc.server.proj.proj_launch
-import mc.server.proj.proj_rec
-import mc.server.use.use_bucket
+import mc.server.be.be_access
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.disp.acts
+import mc.server.be.disp.mouth
+import mc.server.be.disp.shots
+import mc.server.be.transfer
 import mc.server.fluid.fl_state
-import mc.server.vitals.explosion.prime
+import mc.server.item.stack
+import mc.server.mob.mob_items
 import mc.server.rs.rs_core
 import mc.server.rs.rs_dir
 import mc.server.rs.rs_state
-import mc.server.be.be_kind
-import mc.server.be.be_store
-import mc.server.be.be_access
-import mc.server.be.transfer
+import mc.server.sv_state
 
 export { dispense }
 
@@ -26,28 +23,57 @@ const EVENT_CLICK: i32 = 1000
 const EVENT_FAIL: i32 = 1001
 const EVENT_LAUNCH: i32 = 1002
 const EVENT_SMOKE: i32 = 2000
-// Vanilla: items leave 0.7 from the centre, projectiles fly with power 1.1 and spread 6.
-const MOUTH: f64 = 0.7
-const SPREAD: f64 = 0.0172275
-const ITEM_SPREAD: f64 = 6.0
-const SHOT_POWER: f64 = 1.1
-const SHOT_SPREAD: f64 = 6.0
-const ARROW_DAMAGE: f64 = 2.0
 
-struct Mouth {
-    x: i32,
-    y: i32,
-    z: i32,
-    facing: i32,
+// The dispenser's own behaviours; returns the world event that goes with what happened.
+fn behave(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut mouth.Mouth) -> i32 {
+    var one: stack.Stack = stack.none()
+    unsafe { one = stack.with_count((*r).items[slot as usize], 1) }
+    let name: str = mob_items.item_name(srv, one.item)
+    let kind: i32 = shots.projectile_of(name)
+    if kind >= 0 {
+        shots.shoot(srv, m, kind, name, one)
+        mouth.use_up(r, slot)
+        return EVENT_LAUNCH
+    }
+    // These two do nothing at all when they cannot act; the others fall back to being thrown out.
+    if name == "flint_and_steel" {
+        if acts.strike_flint(srv, r, slot, m) { return EVENT_CLICK }
+        return EVENT_FAIL
+    }
+    if name == "shears" {
+        if acts.shear_hive(srv, r, slot, m) { return EVENT_CLICK }
+        return EVENT_FAIL
+    }
+    if name == "bone_meal" {
+        if acts.feed(srv, r, slot, m) { return EVENT_CLICK }
+        return EVENT_FAIL
+    }
+    if name == "water_bucket" && acts.pour_bucket(srv, r, slot, m, fl_state.WATER) { return EVENT_CLICK }
+    if name == "lava_bucket" && acts.pour_bucket(srv, r, slot, m, fl_state.LAVA) { return EVENT_CLICK }
+    if name == "bucket" && acts.fill_bucket(srv, r, slot, m) { return EVENT_CLICK }
+    if name == "glass_bottle" && acts.fill_bottle(srv, r, slot, m) { return EVENT_CLICK }
+    if name == "tnt" {
+        acts.prime_tnt(srv, r, slot, m)
+        return EVENT_CLICK
+    }
+    if acts.hatch(srv, r, slot, m, name) { return EVENT_CLICK }
+    mouth.throw_out(srv, m, one)
+    mouth.use_up(r, slot)
+    return EVENT_CLICK
 }
 
-fn rand(srv: *mut sv_state.Server) -> f64 {
-    unsafe { return ent_table.rng_unit(&(*srv).ents) }
-}
-
-// Vanilla RandomSource.triangle.
-fn triangle(srv: *mut sv_state.Server, mean: f64, deviation: f64) -> f64 {
-    return mean + deviation * (rand(srv) - rand(srv))
+// A dropper hands one item to the container it faces, else throws it out; a full container keeps the item where it is.
+fn drop_one(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut mouth.Mouth) -> i32 {
+    var one: stack.Stack = stack.none()
+    unsafe { one = stack.with_count((*r).items[slot as usize], 1) }
+    let to: transfer.Box = transfer.box_at(srv, mouth.front_x(m), mouth.front_y(m), mouth.front_z(m))
+    if transfer.found(to) {
+        unsafe { if stack.is_none(transfer.insert(srv, to, one, rs_dir.dir_opposite((*m).facing))) { mouth.use_up(r, slot) } }
+        return 0
+    }
+    mouth.throw_out(srv, m, one)
+    mouth.use_up(r, slot)
+    return EVENT_CLICK
 }
 
 // Every occupied slot is equally likely (vanilla getRandomSlot).
@@ -58,144 +84,13 @@ fn random_slot(srv: *mut sv_state.Server, r: *mut be_store.Record) -> i32 {
         for i in 0..be_kind.slots_of((*r).kind) {
             if stack.is_none((*r).items[i as usize]) { continue }
             seen = seen + 1
-            if (rand(srv) * (seen as f64)) as i32 == 0 { chosen = i as i32 }
+            if (mouth.rand(srv) * (seen as f64)) as i32 == 0 { chosen = i as i32 }
         }
     }
     return chosen
 }
 
-fn start_of(m: *mut Mouth) -> [f64; 3] {
-    unsafe {
-        return [(*m).x as f64 + 0.5 + MOUTH * (rs_dir.dir_dx((*m).facing) as f64),
-            (*m).y as f64 + 0.5 + MOUTH * (rs_dir.dir_dy((*m).facing) as f64),
-            (*m).z as f64 + 0.5 + MOUTH * (rs_dir.dir_dz((*m).facing) as f64)]
-    }
-}
-
-fn throw_out(srv: *mut sv_state.Server, m: *mut Mouth, one: stack.Stack) {
-    var p: [f64; 3] = start_of(m)
-    unsafe {
-        var sink: f64 = 0.15625
-        if rs_dir.dir_dy((*m).facing) != 0 { sink = 0.125 }
-        p[1] = p[1] - sink
-        let e: *mut ent_table.Entity = ent_item.item_spawn(srv, p[0], p[1], p[2], one)
-        if e as u64 == 0 as u64 { return }
-        let force: f64 = rand(srv) * 0.1 + 0.2
-        let d: f64 = SPREAD * ITEM_SPREAD
-        (*e).vx = triangle(srv, (rs_dir.dir_dx((*m).facing) as f64) * force, d)
-        (*e).vy = triangle(srv, 0.2, d)
-        (*e).vz = triangle(srv, (rs_dir.dir_dz((*m).facing) as f64) * force, d)
-    }
-}
-
-fn projectile_of(name: str) -> i32 {
-    if name == "arrow" { return proj_rec.KIND_ARROW }
-    if name == "snowball" { return proj_rec.KIND_SNOWBALL }
-    if name == "egg" { return proj_rec.KIND_EGG }
-    return 0 - 1
-}
-
-fn shoot(srv: *mut sv_state.Server, m: *mut Mouth, kind: i32) {
-    var damage: f64 = 0.0
-    if kind == proj_rec.KIND_ARROW { damage = ARROW_DAMAGE }
-    let shot: proj_rec.Shot = proj_rec.Shot { owner_eid: 0 - 1, damage: damage, critical: false, pickup: kind == proj_rec.KIND_ARROW,
-        stuck: false, stuck_ticks: 0, effect: 0, effect_ticks: 0 }
-    unsafe {
-        let dir: [f64; 3] = [rs_dir.dir_dx((*m).facing) as f64, (rs_dir.dir_dy((*m).facing) as f64) + 0.1, rs_dir.dir_dz((*m).facing) as f64]
-        proj_launch.launch(srv, kind, start_of(m), dir, SHOT_POWER, SHOT_SPREAD, shot)
-    }
-}
-
-// Puts `result` where the used item was: into its slot when that emptied, else into a free one, else out of the mouth.
-fn exchange(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut Mouth, result: stack.Stack) {
-    unsafe {
-        let used: stack.Stack = (*r).items[slot as usize]
-        (*r).items[slot as usize] = stack.with_count(used, used.count - 1)
-        if stack.is_none((*r).items[slot as usize]) {
-            (*r).items[slot as usize] = result
-            return
-        }
-    }
-    let left: stack.Stack = transfer.insert(srv, transfer.box_of(r), result, rs_dir.UP)
-    if !stack.is_none(left) { throw_out(srv, m, left) }
-}
-
-fn pour_bucket(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut Mouth, kind: i32) -> bool {
-    unsafe {
-        let x: i32 = (*m).x + rs_dir.dir_dx((*m).facing)
-        let y: i32 = (*m).y + rs_dir.dir_dy((*m).facing)
-        let z: i32 = (*m).z + rs_dir.dir_dz((*m).facing)
-        if !use_bucket.pour(&(*srv).rs, kind, x, y, z) { return false }
-    }
-    exchange(srv, r, slot, m, stack.of(mob_items.item_named(srv, "bucket"), 1))
-    return true
-}
-
-fn fill_bucket(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut Mouth) -> bool {
-    var kind: i32 = fl_state.NONE
-    unsafe {
-        kind = use_bucket.take_fluid(&(*srv).rs, (*m).x + rs_dir.dir_dx((*m).facing), (*m).y + rs_dir.dir_dy((*m).facing),
-            (*m).z + rs_dir.dir_dz((*m).facing))
-    }
-    var name: str = "water_bucket"
-    if kind == fl_state.LAVA { name = "lava_bucket" }
-    if kind != fl_state.WATER && kind != fl_state.LAVA { return false }
-    exchange(srv, r, slot, m, stack.of(mob_items.item_named(srv, name), 1))
-    return true
-}
-
-fn use_up(r: *mut be_store.Record, slot: i32) {
-    unsafe {
-        let st: stack.Stack = (*r).items[slot as usize]
-        (*r).items[slot as usize] = stack.with_count(st, st.count - 1)
-    }
-}
-
-// The dispenser's own behaviours; returns the world event that goes with what happened.
-fn behave(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut Mouth) -> i32 {
-    var one: stack.Stack = stack.none()
-    unsafe { one = stack.with_count((*r).items[slot as usize], 1) }
-    let name: str = mob_items.item_name(srv, one.item)
-    let kind: i32 = projectile_of(name)
-    if kind >= 0 {
-        shoot(srv, m, kind)
-        use_up(r, slot)
-        return EVENT_LAUNCH
-    }
-    if name == "water_bucket" && pour_bucket(srv, r, slot, m, fl_state.WATER) { return EVENT_CLICK }
-    if name == "lava_bucket" && pour_bucket(srv, r, slot, m, fl_state.LAVA) { return EVENT_CLICK }
-    if name == "bucket" && fill_bucket(srv, r, slot, m) { return EVENT_CLICK }
-    if name == "tnt" {
-        unsafe {
-            prime.prime_at(srv, ((*m).x + rs_dir.dir_dx((*m).facing)) as f64 + 0.5, ((*m).y + rs_dir.dir_dy((*m).facing)) as f64,
-                ((*m).z + rs_dir.dir_dz((*m).facing)) as f64 + 0.5, prime.FUSE_TICKS, 0 as u64)
-        }
-        use_up(r, slot)
-        return EVENT_CLICK
-    }
-    throw_out(srv, m, one)
-    use_up(r, slot)
-    return EVENT_CLICK
-}
-
-// A dropper hands one item to the container it faces, else throws it out; a full container keeps the item where it is.
-fn drop_one(srv: *mut sv_state.Server, r: *mut be_store.Record, slot: i32, m: *mut Mouth) -> i32 {
-    var one: stack.Stack = stack.none()
-    var to: transfer.Box = transfer.box_of(0 as *mut be_store.Record)
-    unsafe {
-        one = stack.with_count((*r).items[slot as usize], 1)
-        to = transfer.box_at(srv, (*m).x + rs_dir.dir_dx((*m).facing), (*m).y + rs_dir.dir_dy((*m).facing), (*m).z + rs_dir.dir_dz((*m).facing))
-    }
-    if transfer.found(to) {
-        if stack.is_none(transfer.insert(srv, to, one, rs_dir.dir_opposite((*m).facing))) { use_up(r, slot) }
-        return 0
-    }
-    throw_out(srv, m, one)
-    use_up(r, slot)
-    return EVENT_CLICK
-}
-
-fn tell(rs: *mut rs_core.Rs, id: i32, m: *mut Mouth, data: i32) {
+fn tell(rs: *mut rs_core.Rs, id: i32, m: *mut mouth.Mouth, data: i32) {
     unsafe { (*rs).event((*rs).ctx, id, (*m).x, (*m).y, (*m).z, data) }
 }
 
@@ -204,7 +99,7 @@ fn dispense(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32, dropp
     if dropper { want = be_kind.BE_DROPPER }
     let r: *mut be_store.Record = be_access.stored(srv, x, y, z, want)
     if r as u64 == 0 as u64 { return }
-    var m: Mouth = Mouth { x: x, y: y, z: z, facing: 0 }
+    var m: mouth.Mouth = mouth.Mouth { x: x, y: y, z: z, facing: 0 }
     unsafe { m.facing = rs_state.sdir(&(*srv).rs.reg, state, "facing") }
     var rs: *mut rs_core.Rs = 0 as *mut rs_core.Rs
     unsafe { rs = &(*srv).rs }
@@ -222,5 +117,6 @@ fn dispense(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32, dropp
     be_access.touch(r)
     if event == 0 { return }
     tell(rs, event, &m, 0)
+    if event == EVENT_FAIL { return }
     tell(rs, EVENT_SMOKE, &m, m.facing)
 }

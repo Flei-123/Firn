@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/potion/proj_cloud.fi -- the cloud a lingering potion leaves (vanilla AreaEffectCloud). Not saved.
+
+import std.math
+import std.rt
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.item.stack
+import mc.server.potion.effect_color
+import mc.server.potion.living_near
+import mc.server.potion.potion_apply
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+
+export { cloud_kind, cloud_spawn }
+
+const META_RADIUS: i32 = 8
+const META_COLOR: i32 = 9
+const META_WAITING: i32 = 10
+const HEIGHT: f64 = 0.5
+const START_RADIUS: f64 = 3.0
+const SHRINK_ON_USE: f64 = 0.5
+const SMALLEST: f64 = 0.5
+const WAIT_TICKS: i32 = 10
+const LIFE_TICKS: i32 = 600
+const EVERY: i32 = 5
+const AGAIN_AFTER: i32 = 20
+const INSTANT_STRENGTH: f64 = 0.5
+const DIVISOR: i32 = 4
+const RANGE_CHUNKS: i32 = 10
+const INTERVAL: i32 = 2147483647
+// A crowd beyond this size shares the last places.
+const VICTIMS: usize = 32
+
+struct Cloud {
+    radius: f64,
+    color: i32,
+    // Entity id and the tick from which it may be hit again.
+    ids: [i32; 32],
+    again: [i32; 32],
+    known: usize,
+}
+
+fn cloud_of(e: *mut ent_table.Entity) -> *mut Cloud { unsafe { return (*e).data as *mut Cloud } }
+
+fn cloud_released(e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).data == 0 as u64 { return }
+        rt.heap_free((*e).data, size_of[Cloud]())
+        (*e).data = 0
+    }
+}
+
+fn cloud_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    unsafe {
+        ent_meta.meta_float(m, META_RADIUS, (*cloud_of(e)).radius as f32)
+        ent_meta.meta_int(m, META_COLOR, (*cloud_of(e)).color)
+        ent_meta.meta_bool(m, META_WAITING, (*e).age < WAIT_TICKS)
+    }
+}
+
+// The place of `eid` in the list, adding it when new.
+fn place_of(c: *mut Cloud, eid: i32) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).known {
+            if (*c).ids[i] == eid { return i }
+            i = i + 1
+        }
+        if i == VICTIMS { i = VICTIMS - 1 } else { (*c).known = i + 1 }
+        (*c).ids[i] = eid
+        (*c).again[i] = 0
+        return i
+    }
+}
+
+fn shrink(e: *mut ent_table.Entity, by: f64) -> bool {
+    unsafe {
+        let c: *mut Cloud = cloud_of(e)
+        (*c).radius = (*c).radius - by
+        (*e).meta_dirty = true
+        if (*c).radius < SMALLEST { (*e).dead = true }
+        return !(*e).dead
+    }
+}
+
+fn soak(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let c: *mut Cloud = cloud_of(e)
+        var near: living_near.Area = living_near.living_in(srv, (*e).x, (*e).z, (*e).y, (*e).y + HEIGHT, (*c).radius)
+        while true {
+            let victim: *mut ent_table.Entity = living_near.next_living(srv, &near)
+            if victim as u64 == 0 as u64 { return }
+            let dx: f64 = (*victim).x - (*e).x
+            let dz: f64 = (*victim).z - (*e).z
+            if math.sqrt(dx * dx + dz * dz) > (*c).radius { continue }
+            let at: usize = place_of(c, (*victim).eid)
+            if (*e).age < (*c).again[at] { continue }
+            (*c).again[at] = (*e).age + AGAIN_AFTER
+            potion_apply.affect(srv, victim, e, (*e).stack, potion_apply.dose_new(INSTANT_STRENGTH, DIVISOR))
+            if !shrink(e, SHRINK_ON_USE) { return }
+        }
+    }
+}
+
+fn cloud_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        (*e).age = (*e).age + 1
+        if (*e).age >= WAIT_TICKS + LIFE_TICKS { (*e).dead = true }
+        if (*e).age == WAIT_TICKS { (*e).meta_dirty = true }
+        if (*e).dead || (*e).age < WAIT_TICKS || !shrink(e, START_RADIUS / LIFE_TICKS as f64) { return }
+        if (*e).age % EVERY == 0 { soak(srv, e) }
+    }
+}
+
+fn cloud_spawn(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, potion: stack.Stack) {
+    let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, proj_rec.KIND_CLOUD, x, y, z, 0.0f)
+    if e as u64 == 0 as u64 { return }
+    let p: u64 = rt.heap_alloc(size_of[Cloud]())
+    rt.mem_set(p, 0, size_of[Cloud]())
+    unsafe {
+        (*(p as *mut Cloud)).radius = START_RADIUS
+        (*(p as *mut Cloud)).color = effect_color.color_of(srv, potion)
+        (*e).data = p
+        (*e).stack = potion
+        (*e).meta_dirty = true
+    }
+}
+
+fn cloud_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, START_RADIUS * 2.0, HEIGHT)
+    k.range_chunks = RANGE_CHUNKS
+    k.interval = INTERVAL
+    k.sends_velocity = false
+    k.persist = false
+    k.blocks_building = false
+    k.tick = cloud_tick
+    k.meta = cloud_meta
+    k.released = cloud_released
+    return k
+}
