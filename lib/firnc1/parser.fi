@@ -372,6 +372,7 @@ struct Parser {
     lf: localfn.LocalFns,
     local_floor: usize,
     rp_floor: usize,
+    rp_auto: u32, // node + 1 of the last automatic dereference of a scalar reference
     local_name: u32,
     // module scope (scopednames.fi) for the tokens of f-string holes, 0 = none
     scope: u64,
@@ -476,7 +477,7 @@ fn par_new(lx: u64) -> Parser {
             gen: 0, mu: 0, feh: 0, time: false, gcr: 0, ifr: 0, nogc_pending: 0, int_pending: 0, ph_pending: 0, mc_pending: 0, lay_pending: 0,
             link_pending: 0, link_pending_set: false, export_pending: 0, tpoff: 0, sonr: -1, hgnr: -1, gtnr: -1, gunr: -1, zonr: -1,
             local: vec_new[u32](), llimit: vec_new[u32](),
-            lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, local_name: NONE, scope: 0, scope_file: 0,
+            lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, rp_auto: 0, local_name: NONE, scope: 0, scope_file: 0,
             hoist: vec_new[u32](),
             file: 0, esc_pending: 0, attrs_pending: 0, dep_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
             estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
@@ -1458,6 +1459,7 @@ fn rp_value(p: *mut Parser, e: u32) -> u32 {
             return e
         }
         let d: u32 = ast.expr_new(b, ast.E_UN, U_DEREF, e, 0, 0)
+        (*p).rp_auto = d + 1
         ast.expr_pos_set(b, d, ast.expr_pos(b, e))
         return d
     }
@@ -1465,14 +1467,14 @@ fn rp_value(p: *mut Parser, e: u32) -> u32 {
 
 // The write-through-`&T` check: is this place rooted in a read-only
 // reference parameter? A bare name is the business of the ordinary check.
-fn rp_readonly_write(p: *mut Parser, target: u32) -> bool {
+fn rp_readonly_root(p: *mut Parser, target: u32) -> u32 {
     unsafe {
         if vec_len[u32](&(*p).rp_name) == 0 {
-            return false
+            return NONE
         }
         let b: *mut ast.Tree = par_tree(p)
         if ast.e_kind(b, target) == ast.E_ID {
-            return false
+            return NONE
         }
         var x: u32 = target
         var guard: u32 = 0
@@ -1481,27 +1483,83 @@ fn rp_readonly_write(p: *mut Parser, target: u32) -> bool {
             let k: u32 = ast.e_kind(b, x)
             if k == ast.E_ID {
                 let i: i64 = rp_find(p, ast.e_a(b, x))
-                if i < 0 {
-                    return false
+                if i < 0 || (vec_at[u32](&(*p).rp_flag, i as usize) & 1) != 0 {
+                    return NONE
                 }
-                return (vec_at[u32](&(*p).rp_flag, i as usize) & 1) == 0
+                return ast.e_a(b, x)
             }
             if k == ast.E_FIELD || k == ast.E_IDX {
                 x = ast.e_a(b, x)
             } else if k == ast.E_UN && ast.e_a(b, x) == U_DEREF {
                 x = ast.e_b(b, x)
             } else {
-                return false
+                return NONE
             }
         }
-        return false
+        return NONE
+    }
+}
+
+fn rp_check_write(p: *mut Parser, target: u32) {
+    let root: u32 = rp_readonly_root(p, target)
+    if root != NONE {
+        var head: [u8; 54] = "cannot write through the read-only reference parameter"
+        rp_refuse(p, ast.expr_pos(par_tree(p), target), (&head[0]) as u64, 54, root)
+    }
+}
+
+// `head 'name' tail`, the shape of the reference parameter messages.
+fn rp_refuse(p: *mut Parser, pos: u64, head: u64, head_n: usize, name: u32) {
+    var q: [u8; 2] = " '"
+    var tail: [u8; 1] = "'"
+    rp_message(p, pos, head, head_n, (&q[0]) as u64, 2, name, (&tail[0]) as u64, 1)
+}
+
+fn rp_message(p: *mut Parser, pos: u64, head: u64, head_n: usize, open: u64, open_n: usize, name: u32,
+    tail: u64, tail_n: usize) {
+    unsafe {
+        if (*p).err == 0 {
+            let it: *mut intern.Interner = lexer.lex_names(lx(p))
+            rt.buf_clear(&(*p).dmsg)
+            rt.buf_push_bytes(&(*p).dmsg, head, head_n)
+            rt.buf_push_bytes(&(*p).dmsg, open, open_n)
+            rt.buf_push_bytes(&(*p).dmsg, intern.intern_ptr(it, name), intern.intern_length(it, name))
+            rt.buf_push_bytes(&(*p).dmsg, tail, tail_n)
+            report.pend_add(&(*p).pend, pos, 1, &(*p).dmsg)
+        }
+        (*p).err = (*p).err + 1
+    }
+}
+
+// A reference parameter used as a value of its own (`let y = x`, `x as u64`): it may
+// be read through, but not copied, stored or returned.
+fn rp_value_use(p: *mut Parser, e: u32) {
+    unsafe {
+        if vec_len[u32](&(*p).rp_name) == 0 || e == ast.NOTHING {
+            return
+        }
+        let b: *mut ast.Tree = par_tree(p)
+        var x: u32 = e
+        if (*p).rp_auto == e + 1 {
+            x = ast.e_b(b, e)
+        }
+        if ast.e_kind(b, x) != ast.E_ID || rp_find(p, ast.e_a(b, x)) < 0 {
+            return
+        }
+        var head: [u8; 23] = "the reference parameter"
+        var open: [u8; 2] = " '"
+        var tail: [u8; 38] = "' cannot be copied, stored or returned"
+        rp_message(p, ast.expr_pos(b, e), (&head[0]) as u64, 23, (&open[0]) as u64, 2, ast.e_a(b, x), (&tail[0]) as u64, 38)
     }
 }
 
 // A name that would hide a reference parameter is refused.
-fn rp_shadow(p: *mut Parser, nr: u32) {
+fn rp_shadow(p: *mut Parser, nr: u32, pos: u64) {
     if rp_find(p, nr) >= 0 {
-        complain(p)
+        var none: [u8; 1] = " "
+        var open: [u8; 1] = "'"
+        var tail: [u8; 55] = "' is a reference parameter and cannot be declared again"
+        rp_message(p, pos, (&none[0]) as u64, 0, (&open[0]) as u64, 1, nr, (&tail[0]) as u64, 55)
     }
 }
 
@@ -3400,6 +3458,7 @@ fn un_expr_inner(p: *mut Parser) -> u32 {
         let a: u32 = near(p, 0)
         // ROUND REF: `inout x` as an argument is the address of `x`.
         if at_inout(p) && next_starts_type(p) {
+            let inout_pos: u64 = at_pos(p, 0)
             next_bump(p)
             rp_keep_if_name(p)
             let io: u32 = un_expr(p)
@@ -3409,7 +3468,11 @@ fn un_expr_inner(p: *mut Parser) -> u32 {
                 if ri >= 0 {
                     // A reborrow. A read-only `&T` cannot be handed on as `inout`.
                     if (vec_at[u32](&(*p).rp_flag, ri as usize) & 1) == 0 {
-                        complain(p)
+                        var head: [u8; 41] = "cannot pass the read-only reference param"
+                        var open: [u8; 6] = "eter '"
+                        var tail: [u8; 12] = "' as 'inout'"
+                        rp_message(p, inout_pos, (&head[0]) as u64, 41, (&open[0]) as u64, 6, ast.e_a(ib, io),
+                            (&tail[0]) as u64, 12)
                     }
                     return io
                 }
@@ -3869,6 +3932,7 @@ fn postfix_from(p: *mut Parser, e0: u32, in_chain: bool) -> u32 {
                 if t == ast.NOTHING {
                     return e
                 }
+                rp_value_use(p, e)
                 e = ast.expr_new(par_tree(p), ast.E_AS, e, t, wrapping, 0)
                 pos_default(p, e, base_pos)
             } else {
@@ -4016,6 +4080,7 @@ fn struct_literal(p: *mut Parser, name0: u32) -> u32 {
             if value == ast.NOTHING {
                 break
             }
+            rp_value_use(p, value)
             vec_push[u32](&tmp, fname)
             vec_push[u32](&tmp, value)
             if !eat(p, A_COMMA) {
@@ -6357,9 +6422,7 @@ fn assign_places(p: *mut Parser, places: u32, tmp: u32) {
                 assign_places(p, place, inner)
                 continue
             }
-            if rp_readonly_write(p, place) {
-                complain(p)
-            }
+            rp_check_write(p, place)
             vec_push[u32](&(*p).after, ast.stmt_new(b, ast.S_ZUW, place, field, 0, 0))
         }
     }
@@ -6396,7 +6459,7 @@ fn tuple_bindings(p: *mut Parser, enc: *mut Vec[u32], cur: *mut usize, tmp: u32,
             if k == 0 {
                 *cur = *cur + 2
                 vec_push[u32](out, ast.stmt_new(par_tree(p), kind_s, v, ast.NOTHING, field, 0))
-                rp_shadow(p, v)
+                rp_shadow(p, v, at_pos(p, 0))
                 loc_add(p, v)
             } else {
                 let sub: u32 = tuple_temp_name(p, v as usize)
@@ -6474,7 +6537,7 @@ fn let_stmt(p: *mut Parser) -> u32 {
                 (&s2[0]) as u64, 41, NONE, 0, 0)
         }
         next_bump(p)
-        rp_shadow(p, name)
+        rp_shadow(p, name, kpos)
         var t: u32 = ast.NOTHING
         if eat(p, A_COLON) {
             // ROUND 79: `[T; _]` is allowed HERE and only here.
@@ -6497,6 +6560,7 @@ fn let_stmt(p: *mut Parser) -> u32 {
             }
         }
         let init: u32 = expr(p)
+        rp_value_use(p, init)
         end_stmt(p)
         // ROUND 79: `[T; _]` -- now that the initializer has been read, the
         // length is known. Only the OUTERMOST one; `[[u8; _]; 3]` stays an error.
@@ -6698,7 +6762,7 @@ fn for_name(p: *mut Parser, name: u32, source: u32, fpos: u64, npos: u64, comp: 
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
         // indexing=false: a marker walks its source where it is (`for x in a` means `*a`)
         let walked: u32 = rp_base(p, source, false)
-        rp_shadow(p, name)
+        rp_shadow(p, name, at_pos(p, 0))
         let item: u32 = fortree.item_read(b, it, 0, fpos, npos)
         let bind: u32 = fortree.let_stmt(b, ast.S_LET, name, item, npos)
         loc_on(p)
@@ -6724,7 +6788,7 @@ fn bind_pat(p: *mut Parser, enc: *mut Vec[u32], cur: *mut usize, init: u32, out:
         if k == 0 {
             *cur = *cur + 2
             vec_push[u32](out, ast.stmt_new(par_tree(p), ast.S_LET, v, ast.NOTHING, init, 0))
-            rp_shadow(p, v)
+            rp_shadow(p, v, at_pos(p, 0))
             loc_add(p, v)
             return
         }
@@ -6790,7 +6854,7 @@ fn for_pair(p: *mut Parser, fpos: u64, comp: bool) -> u32 {
         var si: usize = 0
         while si < vec_len[u32](&enc) {
             if vec_at[u32](&enc, si) == 0 {
-                rp_shadow(p, vec_at[u32](&enc, si + 1))
+                rp_shadow(p, vec_at[u32](&enc, si + 1), at_pos(p, 0))
             }
             si = si + 2
         }
@@ -6857,7 +6921,7 @@ fn for_named(p: *mut Parser, comp: bool, name: u32, fpos: u64, npos: u64, head: 
         if !expect_in(p, A_KWIN, (&cx22[0]) as u64, 19) {
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
         }
-        rp_shadow(p, name)
+        rp_shadow(p, name, at_pos(p, 0))
         let of: u32 = cond_expr(p)
         // ROUND REF4: `for x in array { .. }` -- no `..`, the body follows.
         if (!comp && actual(p, A_LBRACE)) || (comp && !actual(p, A_DOTDOT)) {
@@ -7450,10 +7514,14 @@ fn return_stmt(p: *mut Parser) -> u32 {
         }
         if has {
             // A function that gives out `&T` hands a reference parameter on as it is.
-            if returns_reference(p) {
+            let lends: bool = returns_reference(p)
+            if lends {
                 rp_keep_if_name(p)
             }
             value = expr(p)
+            if !lends {
+                rp_value_use(p, value)
+            }
         }
         end_stmt(p)
         let rs: u32 = ast.stmt_new(par_tree(p), ast.S_RET, value, 0, 0, 0)
@@ -7600,7 +7668,7 @@ fn with_stmt(p: *mut Parser) -> u32 {
             let name: u32 = tok_nr(p, 0)
             let npos: u64 = at_pos(p, 0)
             next_bump(p)
-            rp_shadow(p, name)
+            rp_shadow(p, name, at_pos(p, 0))
             var cx46: [u8; 36] = "after the name in a 'with' statement"
             if !expect_in(p, A_ASSIGN, (&cx46[0]) as u64, 36) {
                 break
@@ -7894,7 +7962,7 @@ fn stmt_inner(p: *mut Parser) -> u32 {
             next_bump(p)
             let cv: u32 = expr(p)
             end_stmt(p)
-            if rp_readonly_write(p, e) { complain(p) }
+            rp_check_write(p, e)
             return ast.stmt_new(par_tree(p), ast.S_ZUWOP, e, cv, cop, 0)
         }
         if actual(p, A_PLUSPLUS) || actual(p, A_MINUSMINUS) {
@@ -7904,7 +7972,7 @@ fn stmt_inner(p: *mut Parser) -> u32 {
             }
             next_bump(p)
             end_stmt(p)
-            if rp_readonly_write(p, e) { complain(p) }
+            rp_check_write(p, e)
             return ast.stmt_new(par_tree(p), ast.S_STEP, e, up, 0, 0)
         }
         if actual(p, A_ASSIGN) {
@@ -7959,7 +8027,8 @@ fn stmt_inner(p: *mut Parser) -> u32 {
                     return ast.stmt_new(par_tree(p), ast.S_EXPR, call5, 0, 0, 0)
                 }
             }
-            if rp_readonly_write(p, e) { complain(p) }
+            rp_check_write(p, e)
+            rp_value_use(p, v)
             return ast.stmt_new(par_tree(p), ast.S_ZUW, e, v, 0, 0)
         }
         end_stmt(p)
