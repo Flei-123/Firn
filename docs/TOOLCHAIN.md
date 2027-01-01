@@ -67,25 +67,18 @@ Test: `bash tools/fmt/premerge_check.sh` (temporary git repo: unformatted new/mo
 
 `bash tools/toolchain/run.sh` (temp dirs, trap cleanup): two+ fake versions, bootstrap over `file://` and `http://127.0.0.1`, shims, run/build, upgrade, list, project pins and ranges, stale-pin report, wrong hash, broken compiler (selftest), pin/unpin, use, floor/replayed manifest. With `WIN_FIRNC=<firnc.exe>` it also publishes a Windows archive and checks its content; it starts `tools/release/channels/server.py` and bootstraps through it (listing and path traversal give 404).
 
-## Plan: Certus and OrientOS on `firn upgrade` (not switched yet)
+## Plan: Certus and OrientOS on `firn upgrade`
 Inventory 03.11.2026:
 | project | compiler choice today | pin |
 |---|---|---|
-| Certus (`/root/certus-ui`, active repo) | 48 scripts `FIRNC=${FIRNC:-/root/firnc-gc/compiler/target/release/firnc}`, 2 hard-coded, `build-c073.sh` | none; fork binary |
-| Certus (`/root/certus`, old split repo) | `vendor/firn/COMMIT` 52a13e75 + `hole-firn.sh`; scripts use `compiler/target/release/firnc` | stale |
+| Certus (`/root/certus`) | `tools/firnc`: the installed release named in `firn.toolchain`, `FIRNC_GC_RUNTIME=certus` | exact version |
 | OrientOS (`osum`) | single point `vendor/firn/fetch-firnc.sh` builds `vendor/firn/bin/{firnc0,firnc1}` + `lib` from `vendor/firn/COMMIT` (b1e7f22c, 80 commits behind main 03.11.); check `tools/firnpin/check.sh [REF]` | commit |
-| OrientOS Certus app | `tools/certus/ensure.sh`, `kernel/user/certus/build.sh`: `CERTUS_FIRNC` default fork | fork |
-
-Fork `/root/firnc-gc` vs main: no source file only in the fork; Windows target, integrated assembler, `regalloc_a64`, inliner, ownership are on main
-(docs/CERTUS-COMPILER-MERGE.md). Fork-only: GC runtime rounds after the freeze (card verifier `gccards.fi` + `--gc-cards`, perm realm
-`gc_perm_seal`/`gc_perm_diag` (Certus `lib/js/gcperm.fi`, opt-in mode), `block_of` fast/slow split, 2 MiB chunk arena with `MADV_HUGEPAGE`, step hook, `gcpar.fi`), Windows seam
-0024 (poll over 256 sockets, F_GETFL) and 0025 (thread CPU clock); German census names (`tools/certus/gc_api_rename.sh`).
+| OrientOS Certus app | `tools/certus/ensure.sh`, `kernel/user/certus/build.sh`: `CERTUS_FIRNC`, default `$FIRNC` | OrientOS' |
 
 Steps:
-1. Port the fork-only GC rounds and seams to main (r68 rest), then the gate of docs/CERTUS-COMPILER-MERGE.md section 5.
-2. Certus: `firn.toolchain` with `firn >=<first merged version>`; scripts take `FIRNC` > `firnc` from PATH (shim) > fork as explicit fallback.
-3. OrientOS: bump `vendor/firn/COMMIT` after `tools/firnpin/check.sh origin/main` and its gates; then `fetch-firnc.sh` reuses an installed toolchain
+1. Certus: done (`firn.toolchain`, no fork).
+2. OrientOS: bump `vendor/firn/COMMIT` after `tools/firnpin/check.sh origin/main` and its gates; then `fetch-firnc.sh` reuses an installed toolchain
    whose `COMMIT` equals the pin (firnc1 is still built from `bin/firnc1.fi` of that commit).
-4. All consumers share one pin: `tools/pin/bump.sh VERSION` (docs/PIN-POLICY.md).
+3. All consumers share one pin: `tools/pin/bump.sh VERSION` (docs/PIN-POLICY.md).
 4. Server: installed in `/root/.firn` from `/root/firn-publish/channels` (nightly 0.1.4808 on 03.11.), PATH via `/etc/profile.d/firn.sh`; stable needs a
    green `tools/release/gate.sh` stamp. A run with `--stages` or `--no-fixpoint` writes `result=partial`, which does not open the channel.

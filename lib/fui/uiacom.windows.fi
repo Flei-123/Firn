@@ -13,8 +13,8 @@
 // tree is created on demand (Navigate) from the live scene.
 //
 // OBJECTS. One element = one entry of a fixed pool (NENT entries, never freed by the GC: `rt.heap_alloc`). An entry
-// has nine interface slots [vtable, entry index]: Simple, Fragment, FragmentRoot, Invoke, Toggle, Value, RangeValue,
-// ExpandCollapse, SelectionItem. `this` of every method is the address of a slot, so the entry is one load away. One
+// has one interface slot [vtable, entry index] per S_* constant (Simple, Fragment,
+// FragmentRoot and the patterns). `this` of every method is the address of a slot, so the entry is one load away. One
 // reference count per entry (all interfaces share it); a released entry is reused. The vtables are shared. The
 // methods are `#[win_callback]` functions (Win64 -> System V thunk), the vtable words are the thunk addresses
 // (`code_of4`, as in lib/window/win32.fi). Every Windows function other than the window procedure is reached with
@@ -44,7 +44,8 @@
 //       Value.Value) with UiaRaiseAutomationPropertyChangedEvent (old value VT_EMPTY), StructureChanged
 //       (ChildrenInvalidated) when the node count or a node's child count changes, and Invoke.Invoked (20009,
 //       queued by m_invoke, raised from the poll, never from inside the provider call). At most 64 events per tick.
-//   C4  Value pattern is read only (the text field's text through the a11y name); SetValue = NOTSUPPORTED.
+//   C4  Value.SetValue replaces the whole text of a writable text field. ScrollPattern (scroll containers, lists,
+//       tables) and TextPattern are modules of lib/@windows/fui/ that are installed here into their own slots.
 //   C5  Rows of virtual lists are reachable and readable, but offer no actions (like the AT-SPI bridge).
 //   C6  One window per process (the globals below).
 import std.rt
@@ -54,6 +55,8 @@ import fui.scene
 import fui.app
 import fui.uia
 import fui.a11y
+import fui.uiatextcom
+import fui.uiascrollcom
 import fui.control
 import fui.controls.ctl_widgetpart
 import fui.widget
@@ -65,14 +68,15 @@ export {
     attach, opened, enable_from_env, source_bind, source_attach, is_attached, root_interface, entry_count, test_attach, getobject_count,
     poll, event_count, event_at, force_listening, double_caller,
     S_SIMPLE, S_FRAGMENT, S_ROOT, S_INVOKE, S_TOGGLE, S_VALUE, S_RANGE, S_EXPAND, S_SELITEM,
-    S_SELECTION, S_GRID, S_TABLE, S_GRIDITEM, S_TABLEITEM, S_TEXT, S_TEXT2,
+    S_SELECTION, S_GRID, S_TABLE, S_GRIDITEM, S_TABLEITEM, S_TEXT, S_TEXT2, S_SCROLL,
     source_set_carets, text_available, text_caret, text_set_caret, provider, entry_of, el_of, give, bstr_big, utf8_of_bstr,
     bool_out, sa_vector, sa_put, vt_set, vt_set5, code_of4, code_of5, element_rect, NONE, S_OK, E_POINTER, E_FAIL, E_INVALIDARG, UIA_E_ELEMENTNOTAVAILABLE,
     UIA_E_NOTSUPPORTED, UIA_E_ELEMENTNOTENABLED,
+    vt_set_doubles, out_f64, f64_of, host_repaint, reveal, raise_prop, PK_R8,
 }
 
 const NENT: usize = 512
-const NSLOT: usize = 16
+const NSLOT: usize = 17
 const MW: usize = 6 // meta words per entry: used, kind, node, row, refs, pad
 
 const S_SIMPLE: usize = 0
@@ -91,6 +95,7 @@ const S_GRIDITEM: usize = 12
 const S_TABLEITEM: usize = 13
 const S_TEXT: usize = 14
 const S_TEXT2: usize = 15
+const S_SCROLL: usize = 16
 
 const NONE: usize = 4294967295
 
@@ -122,11 +127,10 @@ static mut G_OLD: u64 = 0 // the window procedure we replaced
 static mut G_POOL: u64 = 0 // NENT * NSLOT * 16 octets
 static mut G_META: u64 = 0 // NENT * MW words
 static mut G_VT: u64 = 0 // 14 vtables of 16 words
-static mut G_GUID: u64 = 0 // 15 GUIDs of 16 octets
+static mut G_GUID: u64 = 0 // 18 GUIDs of 16 octets
 static mut G_ROOT: usize = 4294967295 // the entry of the root (never released)
 static mut G_READY: bool = false
 static mut G_COUNT: u64 = 0 // WM_GETOBJECT answers
-static mut G_TEXT_ON: bool = false
 static mut G_WB: u64 = 0
 
 // dynamic Windows functions
@@ -154,7 +158,7 @@ static mut F_SYSFREE: u64 = 0 // SysFreeString
 
 // poll state (W23-c)
 const NSNAP: usize = 1024
-const SW: usize = 4 // words per node in the snapshot: state, name hash, range value, child count
+const SW: usize = 5 // words per node in the snapshot: state, name hash, range value, child count, scroll position
 const NLOG: usize = 64
 const TIMER_ID: u64 = 61601 // 0xF0A1
 static mut G_SNAP: u64 = 0
@@ -390,6 +394,20 @@ fn f64_of(b: u64) -> f64 {
     unsafe { return *((&t[0]) as *mut f64) }
 }
 
+// A scroll changed the model behind the app's back: ask its host for a new frame (screen sources draw their own).
+fn host_repaint() {
+    if G_SRC == 0 && G_APP != 0 {
+        fuiwirt.host_touch(app.app_host(G_APP as *mut app.App))
+    }
+}
+
+// Bring a node into view in every scroll container around it (TextRange.ScrollIntoView).
+fn reveal(node: usize) {
+    if a11y.a11y_reveal((*pv()).sc, node) {
+        host_repaint()
+    }
+}
+
 // Set a slider / progress / scrollbar node to `target` (0 .. a11y max) the way a mouse does: click on the
 // computed track position, measure, correct (the handle size is not known here). Last resort: write the value.
 fn set_range_node(node: usize, target: i64) -> bool {
@@ -545,6 +563,8 @@ fn m_qi(this: u64, riid: u64, ppv: u64, x: u64) -> u64 {
         if uia.el_has_pattern(pv(), el, uia.PAT_SELITEM) { s = S_SELITEM }
     } else if guid_is(riid, 10) {
         if uia.el_has_pattern(pv(), el, uia.PAT_SELECTION) && el.kind == 1 as u32 { s = S_SELECTION }
+    } else if guid_is(riid, 17) {
+        if uia.el_has_pattern(pv(), el, uia.PAT_SCROLL) { s = S_SCROLL }
     } else if guid_is(riid, 11) {
         if uia.el_has_pattern(pv(), el, uia.PAT_GRID) { s = S_GRID }
     } else if guid_is(riid, 12) {
@@ -634,6 +654,7 @@ fn m_getpattern(this: u64, pid: u64, out: u64, d: u64) -> u64 {
     if id == uia.pattern_id(uia.PAT_TABLE) && uia.el_has_pattern(pv(), el, uia.PAT_TABLE) { s = S_TABLE }
     if id == uia.pattern_id(uia.PAT_GRIDITEM) && uia.el_has_pattern(pv(), el, uia.PAT_GRIDITEM) { s = S_GRIDITEM }
     if id == uia.pattern_id(uia.PAT_TABLEITEM) && uia.el_has_pattern(pv(), el, uia.PAT_TABLEITEM) { s = S_TABLEITEM }
+    if id == uia.pattern_id(uia.PAT_SCROLL) && uia.el_has_pattern(pv(), el, uia.PAT_SCROLL) { s = S_SCROLL }
     if id == 10014 && text_available(el) { s = S_TEXT }
     if id == 10024 && text_available(el) { s = S_TEXT2 }
     if s == NONE {
@@ -707,6 +728,8 @@ fn m_getprop(this: u64, prop: u64, v: u64, d: u64) -> u64 {
             rt.buf_free(&ab)
         } else if p == 30004 {
             var_bstr(v, bstr_lit(uia.el_type_name(pv(), el)))
+        } else if p == 30034 {
+            var_bool(v, uia.el_has_pattern(pv(), el, uia.PAT_SCROLL))
         } else if p == 30040 || p == 30119 {
             var_bool(v, text_available(el))
         } else if p == 30010 {
@@ -1248,18 +1271,33 @@ fn m_setvalue_text(this: u64, bs: u64, c: u64, d: u64) -> u64 {
         if r != a11y.ROLE_TEXTBOX || uia.el_readonly(pv(), el) {
             return UIA_E_NOTSUPPORTED
         }
-        var buf: [u8; 2048] = [0 as u8; 2048]
+        // a UTF-16 unit is at most 3 bytes of UTF-8: the whole BSTR always fits
+        var cap: usize = 1
+        if bs != 0 {
+            cap = (rt.ld32(bs - 4, 0) as usize / 2) * 3 + 1
+        }
+        let buf: u64 = rt.heap_alloc(cap)
+        if buf == 0 { return E_FAIL }
         var n: usize = 0
         if bs != 0 {
-            n = utf8_of_bstr(bs, (&buf[0]) as u64, 2048)
+            n = utf8_of_bstr(bs, buf, cap)
         }
+        let ok: bool = put_text(el.node, str { p: buf as *mut u8, n: n })
+        rt.heap_free(buf, cap)
+        if !ok { return UIA_E_NOTSUPPORTED }
+        return S_OK
+    }
+}
+
+// app.set_text and a source's handler copy the text before they return.
+fn put_text(node: usize, text: str) -> bool {
+    unsafe {
         if G_SRC != 0 {
             let src: *mut Source = G_SRC as *mut Source
-            if !((*src).settext)((*src).ud, el.node, str { p: (&buf[0]) as *mut u8, n: n }) { return UIA_E_NOTSUPPORTED }
-            return S_OK
+            return ((*src).settext)((*src).ud, node, text)
         }
-        app.set_text(G_APP as *mut app.App, el.node, str { p: (&buf[0]) as *mut u8, n: n })
-        return S_OK
+        app.set_text(G_APP as *mut app.App, node, text)
+        return true
     }
 }
 
@@ -1836,6 +1874,7 @@ fn poll() -> usize {
             var nh: u64 = 0
             var rv: u64 = 0
             var kids: u64 = 0
+            var sp: u64 = 0
             if !uia.el_is_none(el) {
                 st = state_word(el)
                 nh = name_hash(el)
@@ -1845,6 +1884,7 @@ fn poll() -> usize {
                     rv = caret_word(el)
                 }
                 kids = uia.el_child_count(pv(), el) as u64
+                sp = uiascrollcom.scroll_word(el)
                 if (st & 64) != 0 && focus_now == 4294967295 {
                     focus_now = i
                 }
@@ -1880,6 +1920,9 @@ fn poll() -> usize {
                     } else if word(G_SNAP, b + 2) != rv && text_available(el) {
                         raise_event(el, 20014)
                     }
+                    if word(G_SNAP, b + 4) != sp {
+                        uiascrollcom.raise_scrolled(el, word(G_SNAP, b + 4), sp)
+                    }
                     if word(G_SNAP, b + 3) != kids {
                         raise_structure(el)
                     }
@@ -1889,6 +1932,7 @@ fn poll() -> usize {
             put_word(G_SNAP, i * SW + 1, nh)
             put_word(G_SNAP, i * SW + 2, rv)
             put_word(G_SNAP, i * SW + 3, kids)
+            put_word(G_SNAP, i * SW + 4, sp)
             i = i + 1
         }
         if have {
@@ -1942,6 +1986,18 @@ fn vt_set(k: usize, i: usize, f: fn(u64, u64, u64, u64) -> u64) {
     put_word(G_VT, k * 16 + i, code_of4(f))
 }
 
+// A method that takes doubles (`mask` as in stub_write) gets its own stub page; without one the slot stays empty.
+fn vt_set_doubles(k: usize, i: usize, f: fn(u64, u64, u64, u64) -> u64, mask: usize) {
+    let p: u64 = exec_alloc()
+    if p == 0 {
+        return
+    }
+    let n: usize = stub_write(p, 0, code_of4(f), mask, false)
+    if exec_seal(p) {
+        put_word(G_VT, k * 16 + i, p)
+    }
+}
+
 fn vt_unknown(k: usize) {
     vt_set(k, 0, m_qi)
     vt_set(k, 1, m_addref)
@@ -1973,6 +2029,7 @@ fn build_tables() {
     guid_set(14, 0x4d78771fb9734fa6, 0xcd4993991725909c)
     guid_set(15, 0x436763f33589c92c, 0xf27cb753a6adbb99)
     guid_set(16, 0x4bf13e160dc5e6ed, 0x95c18b8779a99a8f)
+    guid_set(17, 0x42a51fc3b38b8077, 0x5a0515220cd4ae8c) // IScrollProvider
     var k: usize = 0
     while k < NSLOT {
         vt_unknown(k)
@@ -2145,7 +2202,7 @@ fn setup_core(sc: *mut scene.Scene, ax: *mut a11y.A11y, title: str) -> bool {
     G_POOL = rt.heap_alloc(NENT * NSLOT * 16)
     G_META = rt.heap_alloc(NENT * MW * 8)
     G_VT = rt.heap_alloc(NSLOT * 16 * 8)
-    G_GUID = rt.heap_alloc(17 * 16)
+    G_GUID = rt.heap_alloc(18 * 16)
     G_PV = rt.heap_alloc(4096)
     G_SNAP = rt.heap_alloc(NSNAP * SW * 8)
     G_ELOG = rt.heap_alloc(NLOG * 3 * 8)
@@ -2157,6 +2214,10 @@ fn setup_core(sc: *mut scene.Scene, ax: *mut a11y.A11y, title: str) -> bool {
     }
     unsafe { *(G_PV as *mut uia.Provider) = uia.provider_new(sc, ax, title) }
     build_tables()
+    uiascrollcom.install()
+    if !uiatextcom.install() {
+        return false
+    }
     G_READY = true
     return true
 }
@@ -2273,13 +2334,12 @@ fn source_set_carets(getcaret: fn(u64, usize, *mut usize, *mut usize) -> bool, s
         let src: *mut Source = G_SRC as *mut Source
         (*src).getcaret = getcaret
         (*src).setcaret = setcaret
-        G_TEXT_ON = true
     }
 }
 
 fn text_caret(node: usize, caret: *mut usize, anchor: *mut usize) -> bool {
     unsafe {
-        if G_SRC == 0 || !G_TEXT_ON { return false }
+        if G_SRC == 0 { return app.text_caret(G_APP as *mut app.App, node, caret, anchor) }
         let src: *mut Source = G_SRC as *mut Source
         return ((*src).getcaret)((*src).ud, node, caret, anchor)
     }
@@ -2287,14 +2347,14 @@ fn text_caret(node: usize, caret: *mut usize, anchor: *mut usize) -> bool {
 
 fn text_set_caret(node: usize, anchor: usize, caret: usize) -> bool {
     unsafe {
-        if G_SRC == 0 || !G_TEXT_ON { return false }
+        if G_SRC == 0 { return app.set_text_caret(G_APP as *mut app.App, node, anchor, caret) }
         let src: *mut Source = G_SRC as *mut Source
         return ((*src).setcaret)((*src).ud, node, anchor, caret)
     }
 }
 
 fn text_available(el: uia.El) -> bool {
-    if !G_TEXT_ON || el.kind != 1 as u32 { return false }
+    if el.kind != 1 as u32 { return false }
     unsafe { if a11y.a11y_role((*pv()).sc, (*pv()).ax, el.node) != a11y.ROLE_TEXTBOX { return false } }
     unsafe { if a11y.a11y_is_secret((*pv()).sc, el.node) { return false } }
     var c: usize = 0

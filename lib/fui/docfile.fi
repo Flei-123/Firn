@@ -3,13 +3,14 @@ import std.rt
 import std.hash
 import services.svc
 import fui.services
+import fui.svcq
 import fui.editor
 import fui.uistr
 import fui.uiwords
 
 export {
-    CMD_NONE, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, ACT_NONE, ACT_LOADED, ACT_SAVED, ACT_FAILED,
-    init, command_of, mark, dirty, name, set_name, request_open, request_save, take, waiting, reset,
+    CMD_NONE, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, ACT_NONE, ACT_LOADED, ACT_SAVED, ACT_FAILED, ACT_CLOSE,
+    init, command_of, mark, dirty, name, set_name, path, unbind, request_open, request_save, request_close, take, waiting, reset,
 }
 
 const SLOTS: usize = 64
@@ -22,18 +23,23 @@ const ACT_NONE: u32 = 0
 const ACT_LOADED: u32 = 1
 const ACT_SAVED: u32 = 2
 const ACT_FAILED: u32 = 3
+const ACT_CLOSE: u32 = 4 // the user agreed to drop the changes: end the program
 const PENDING_NONE: u32 = 0
 const PENDING_OPEN: u32 = 1
 const PENDING_SAVE: u32 = 2
 const PENDING_DISCARD: u32 = 3 // asked "discard the changes?", the open follows a yes
+const PENDING_CLOSE: u32 = 4
 const LETTER_O: u32 = 111
 const LETTER_S: u32 = 115
 const CASE_GAP: u32 = 32
 const CTRL_LETTER_BASE: u32 = 96
+const SLASH: u8 = 47
+const BACKSLASH: u8 = 92
 
 static mut D_HASH: [u64; 64] = [0; 64]
 static mut D_MARKED: [bool; 64] = [false; 64]
 static mut D_NAME: [u64; 64] = [0; 64]
+static mut D_PATH: [u64; 64] = [0; 64] // the file a plain save writes; empty = ask
 static mut P_KIND: u32 = 0
 static mut P_SLOT: usize = 0
 static mut P_HASH: u64 = 0
@@ -53,6 +59,7 @@ fn reset() {
             if D_NAME[i] != 0 as u64 {
                 rt.buf_clear(D_NAME[i] as *mut rt.Buf)
             }
+            unbind(i)
             i = i + 1
         }
         P_KIND = PENDING_NONE
@@ -87,6 +94,17 @@ fn command_of(cp: u32, mods: u32) -> u32 {
     return CMD_SAVE
 }
 
+fn base_name(file: str) -> str {
+    var at: usize = file.n
+    while at > 0 {
+        var c: u8 = 0 as u8
+        unsafe { c = rt.ld8(file.p as u64, at - 1) }
+        if c == SLASH || c == BACKSLASH { break }
+        at = at - 1
+    }
+    unsafe { return str { p: (file.p as u64 + at as u64) as *mut u8, n: file.n - at } }
+}
+
 fn text_hash(text: str) -> u64 {
     unsafe {
         return hash.fnv1a64(text.p as u64, text.n)
@@ -112,34 +130,69 @@ fn dirty(slot: usize, text: str) -> bool {
     return D_HASH[slot] != text_hash(text)
 }
 
-fn cell(slot: usize) -> *mut rt.Buf {
+// the text buffer a table slot points at, made on first use
+fn text_cell(at: *mut u64) -> *mut rt.Buf {
     unsafe {
-        if D_NAME[slot] == 0 as u64 {
+        if *at == 0 as u64 {
             let b: *mut rt.Buf = rt.heap_alloc(CELL) as *mut rt.Buf
             *b = rt.buf_new()
-            D_NAME[slot] = b as u64
+            *at = b as u64
         }
-        return D_NAME[slot] as *mut rt.Buf
+        let raw: u64 = *at
+        return raw as *mut rt.Buf
     }
 }
 
+fn cell_str(at: u64) -> str {
+    unsafe {
+        if at == 0 as u64 { return "" }
+        return rt.buf_str(at as *mut rt.Buf)
+    }
+}
+
+fn cell_set(at: *mut u64, s: str) {
+    unsafe {
+        let b: *mut rt.Buf = text_cell(at)
+        rt.buf_clear(b)
+        rt.buf_push_bytes(b, s.p as u64, s.n)
+    }
+}
+
+// what to show for the document
 fn name(slot: usize) -> str {
     unsafe {
-        if !valid(slot) || D_NAME[slot] == 0 as u64 {
-            return ""
-        }
-        return rt.buf_str(D_NAME[slot] as *mut rt.Buf)
+        if !valid(slot) { return "" }
+        return cell_str(D_NAME[slot])
     }
 }
 
+fn path(slot: usize) -> str {
+    unsafe {
+        if !valid(slot) { return "" }
+        return cell_str(D_PATH[slot])
+    }
+}
+
+// A new name is a new document: a plain save asks again until a file is picked.
 fn set_name(slot: usize, file: str) {
     unsafe {
-        if !valid(slot) {
-            return
-        }
-        let b: *mut rt.Buf = cell(slot)
-        rt.buf_clear(b)
-        rt.buf_push_bytes(b, file.p as u64, file.n)
+        if !valid(slot) { return }
+        cell_set(&D_NAME[slot], file)
+        unbind(slot)
+    }
+}
+
+// For a program that refuses a loaded file (too large, wrong kind): saving must not overwrite it.
+fn unbind(slot: usize) {
+    unsafe {
+        if valid(slot) && D_PATH[slot] != 0 as u64 { rt.buf_clear(D_PATH[slot] as *mut rt.Buf) }
+    }
+}
+
+fn bind(slot: usize, ev: *mut services.SvcEvent) {
+    unsafe {
+        set_name(slot, rt.buf_str(&(*ev).name))
+        if valid(slot) { cell_set(&D_PATH[slot], rt.buf_str(&(*ev).path)) }
     }
 }
 
@@ -156,6 +209,16 @@ fn hold(into: *mut rt.Buf, s: str) {
     unsafe {
         rt.buf_clear(into)
         rt.buf_push_bytes(into, s.p as u64, s.n)
+    }
+}
+
+// the file is known: write it and report it like a picker's save, no second dialog
+fn save_direct(target: str, text: str) -> bool {
+    unsafe {
+        let ok: bool = services.write_path(target, text.p as u64, text.n)
+        var status: u32 = 0 as u32
+        if ok { status = 1 as u32 }
+        return svcq.push_file(svcq.EV_SAVED, status, base_name(target), target, 0, 0)
     }
 }
 
@@ -177,6 +240,18 @@ fn request_open(slot: usize, text: str, title: str, filters: str) -> bool {
     return true
 }
 
+// For a close guard: true = the window may close now. Otherwise the user is asked and take() answers ACT_CLOSE.
+fn request_close(unsaved: bool) -> bool {
+    unsafe {
+        if !unsaved { return true }
+        if P_KIND != PENDING_NONE { return false }
+        // without a way to ask, closing must stay possible
+        if !services.confirm(uistr.t("docfile.discard_title", "Unsaved changes"), uistr.t("docfile.discard_text", "Discard the unsaved changes?")) { return true }
+        P_KIND = PENDING_CLOSE
+        return false
+    }
+}
+
 fn take_discard(ev: *mut services.SvcEvent) {
     unsafe {
         P_KIND = PENDING_NONE
@@ -191,6 +266,7 @@ fn request_save(slot: usize, suggest: str, text: str, save_as: bool) -> bool {
         if P_KIND != PENDING_NONE || !valid(slot) {
             return false
         }
+        let known: str = path(slot)
         var target: str = name(slot)
         if save_as || target.n == 0 {
             target = suggest
@@ -198,7 +274,9 @@ fn request_save(slot: usize, suggest: str, text: str, save_as: bool) -> bool {
         P_KIND = PENDING_SAVE
         P_SLOT = slot
         P_HASH = text_hash(text)
-        if services.save_request(uiwords.save(), target, text.p as u64, text.n) {
+        if !save_as && known.n > 0 {
+            if save_direct(known, text) { return true }
+        } else if services.save_request(uiwords.save(), target, text.p as u64, text.n) {
             return true
         }
         P_KIND = PENDING_NONE
@@ -217,7 +295,7 @@ fn take_opened(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
             return ACT_FAILED
         }
         *slot = P_SLOT
-        set_name(P_SLOT, rt.buf_str(&(*ev).name))
+        bind(P_SLOT, ev)
         return ACT_LOADED
     }
 }
@@ -229,7 +307,7 @@ fn take_saved(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
         if (*ev).status == 0 as u32 {
             return ACT_FAILED
         }
-        set_name(at, rt.buf_str(&(*ev).name))
+        bind(at, ev)
         if valid(at) {
             D_HASH[at] = P_HASH
             D_MARKED[at] = true
@@ -247,6 +325,11 @@ fn take(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
         if (*ev).kind == services.EV_ANSWER && P_KIND == PENDING_DISCARD {
             take_discard(ev)
             return take(ev, slot)
+        }
+        if (*ev).kind == services.EV_ANSWER && P_KIND == PENDING_CLOSE {
+            P_KIND = PENDING_NONE
+            if (*ev).status == services.ANS_YES as u32 { return ACT_CLOSE }
+            return ACT_NONE
         }
         if (*ev).kind == services.EV_OPENED && P_KIND == PENDING_OPEN {
             return take_opened(ev, slot)

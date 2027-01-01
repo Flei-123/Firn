@@ -44,6 +44,11 @@ empty arrays; an error reply with name and text; an unknown method; the queue (a
 Firn call waits comes out afterwards). *Not supported*: file descriptor passing, big-endian peers, messages over
 16 MiB, TCP addresses, `doubles` other than as IEEE bits (`w_f64_bits`; there is no bit cast `f64`<->`u64` yet).
 
+## In a fUi program
+
+`fui.appshell` (lib/fui/appshell.fi) wraps the three modules below: `notify`, `tray_open`/`tray_item`/`tray_show`,
+`autostart_set`. Gate: `tools/fui/appshell_gate.sh`.
+
 ## desktop.tray
 
 ```firn

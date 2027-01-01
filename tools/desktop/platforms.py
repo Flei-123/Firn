@@ -10,6 +10,7 @@ files must export the same names with the same signatures:
     Android   lib/@android/desktop/<m>.fi  lib/@android/audio/dev.fi      (stubs)
     macOS     lib/desktop/<m>_macos.fi     lib/audio/dev_macos.fi          (UNTESTED stubs)
     OrientOS  lib/desktop/<m>_osum.fi      lib/audio/dev_osum.fi           (stubs)
+    web       lib/@web/desktop/<m>.fi (tray and autostart only, stubs)
 
 and every file has to TYPE-CHECK: a driver that calls every exported function once is compiled with
 `firnc --emit=asm` (no linking, so the Android, macOS and OrientOS files, which have nothing to link
@@ -25,6 +26,10 @@ sys.path.insert(0, os.path.join(ROOT, "tools/testkit"))
 import firnc  # noqa: E402
 
 # module -> (directory, [(platform, path, extra firnc flags, import name)], constructors for struct parameters)
+# a page has no D-Bus and no registry: its own stubs for these two
+WEB = {m: [("web", "lib/@web/desktop/%s.fi" % m, ["--target=wasm32-browser"], "desktop.%s" % m)]
+       for m in ("tray", "autostart")}
+
 def files(mod, base):
     d = "lib/" + base
     return [
@@ -33,6 +38,7 @@ def files(mod, base):
         ("android", "lib/@android/%s/%s.fi" % (base, mod), ["--target=x86_64-android", "--pic", "-c"], "%s.%s" % (base, mod)),
         ("macos", "%s/%s_macos.fi" % (d, mod), [], "%s.%s_macos" % (base, mod)),
         ("osum", "%s/%s_osum.fi" % (d, mod), [], "%s.%s_osum" % (base, mod)),
+        *WEB.get(mod, []),
     ]
 
 MODULES = {
