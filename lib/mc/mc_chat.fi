@@ -15,12 +15,12 @@ import std.rt
 import mc.mc_text
 import mc.mc_text_event
 import mc.mc_chat_links
-import mc.mc_fontmap
 import mc.mc_line_edit
 import mc.mc_text_glyphs
+import mc.font.utf8
 
 export {
-    Chat, chat_new, chat_free, chat_add_doc, chat_add_plain, chat_line_count, chat_clear, chat_line_link, chat_line_len, chat_line_ptr, chat_line_color, chat_line_flags, chat_line_colors_ptr, chat_line_flags_ptr, chat_line_time, chat_input_replace,
+    Chat, chat_new, chat_free, chat_add_doc, chat_add_plain, chat_line_count, chat_clear, chat_line_link, chat_line_len, chat_line_ptr, chat_line_utf8, chat_line_color, chat_line_flags, chat_line_colors_ptr, chat_line_flags_ptr, chat_line_time, chat_input_replace,
     chat_set_action, chat_action_len, chat_action_ptr, chat_action_color, chat_action_live,
     chat_input_char, chat_input_backspace, chat_input_delete, chat_input_left, chat_input_right, chat_input_home, chat_input_end,
     chat_input_clear, chat_input_set, chat_input_len, chat_input_ptr, chat_input_cursor,
@@ -68,7 +68,7 @@ fn chat_new() -> Chat {
         line: mc_line_edit.line_new(INPUT_MAX), action: rt.buf_new(), action_color: WHITE, action_t: 0 as u64, open: false, was_open: false, scroll: 0, guard: 0,
         regrab: false, received: 0 as u64, sent: 0 as u64,
         links: mc_chat_links.links_new(MAX_LINES, LINE_MAX) }
-    zero_fill(&ch.text, MAX_LINES * LINE_MAX)
+    zero_fill(&ch.text, MAX_LINES * LINE_MAX * 4)
     zero_fill(&ch.color, MAX_LINES * LINE_MAX * 4)
     zero_fill(&ch.style, MAX_LINES * LINE_MAX)
     zero_fill(&ch.lens, MAX_LINES * 4)
@@ -107,16 +107,16 @@ struct LineBuf {
 
 fn push_line(ch: *mut Chat, b: *mut LineBuf, events: *mut mc_text_event.Events, now: u64) {
     unsafe {
-        let n: usize = rt.buf_len(&(*b).text)
+        let n: usize = utf8.cp_count(&(*b).text)
         if n == 0 { return }
         let idx: usize = (*ch).head
-        let tb: u64 = rt.buf_ptr(&(*ch).text) + (idx * LINE_MAX) as u64
+        let tb: u64 = rt.buf_ptr(&(*ch).text) + (idx * LINE_MAX * 4) as u64
         let cb: u64 = rt.buf_ptr(&(*ch).color) + (idx * LINE_MAX * 4) as u64
         let fb: u64 = rt.buf_ptr(&(*ch).style) + (idx * LINE_MAX) as u64
         var i: usize = 0
         mc_chat_links.links_clear_line(&(*ch).links, idx)
         while i < n {
-            rt.st8(tb, i, rt.ld8(rt.buf_ptr(&(*b).text), i))
+            rt.st32(tb, i, utf8.cp_at(rt.buf_ptr(&(*b).text), i))
             rt.st32(cb, i, rt.ld32(rt.buf_ptr(&(*b).color), i))
             rt.st8(fb, i, rt.ld8(rt.buf_ptr(&(*b).style), i))
             mc_chat_links.links_set(&(*ch).links, idx, i, events, rt.ld8(rt.buf_ptr(&(*b).event), i) as u32)
@@ -140,9 +140,9 @@ fn flush_line(ch: *mut Chat, b: *mut LineBuf, events: *mut mc_text_event.Events,
     }
 }
 
-fn push_glyph(b: *mut LineBuf, c: u8, argb: u32, flags: u32, event: u32) {
+fn push_glyph(b: *mut LineBuf, cp: u32, argb: u32, flags: u32, event: u32) {
     unsafe {
-        rt.buf_push(&(*b).text, c)
+        utf8.push_cp(&(*b).text, cp)
         rt.buf_push(&(*b).style, flags as u8)
         rt.buf_push(&(*b).event, event as u8)
         let n: usize = rt.buf_len(&(*b).color)
@@ -154,7 +154,7 @@ fn push_glyph(b: *mut LineBuf, c: u8, argb: u32, flags: u32, event: u32) {
 fn chat_add_styled(ch: *mut Chat, spans: *mut mc_text.TextDoc, now: u64, argb: u32) {
     var b: LineBuf = LineBuf { text: rt.buf_new(), color: rt.buf_new(), style: rt.buf_new(), event: rt.buf_new() }
     var cur: mc_text_glyphs.Cursor = mc_text_glyphs.Cursor { at: 0, span: 0 }
-    var g: mc_text_glyphs.Glyph = mc_text_glyphs.Glyph { code: 0 as u8, newline: false, rgb: mc_text.NO_COLOR, flags: 0 as u32, event: 0 as u32 }
+    var g: mc_text_glyphs.Glyph = mc_text_glyphs.Glyph { code: 0, newline: false, rgb: mc_text.NO_COLOR, flags: 0 as u32, event: 0 as u32 }
     while mc_text_glyphs.glyph_next(spans, &cur, &g) {
         if g.newline {
             unsafe { flush_line(ch, &b, &(*spans).events, now) }
@@ -162,7 +162,7 @@ fn chat_add_styled(ch: *mut Chat, spans: *mut mc_text.TextDoc, now: u64, argb: u
             var col: u32 = argb
             if g.rgb >= 0 { col = argb_of(g.rgb) }
             push_glyph(&b, g.code, col, g.flags, g.event)
-            if rt.buf_len(&b.text) >= LINE_MAX { unsafe { flush_line(ch, &b, &(*spans).events, now) } }
+            if utf8.cp_count(&b.text) >= LINE_MAX { unsafe { flush_line(ch, &b, &(*spans).events, now) } }
         }
     }
     unsafe { flush_line(ch, &b, &(*spans).events, now) }
@@ -203,7 +203,17 @@ fn chat_line_len(ch: *mut Chat, k: usize) -> usize {
 }
 
 fn chat_line_ptr(ch: *mut Chat, k: usize) -> u64 {
-    unsafe { return rt.buf_ptr(&(*ch).text) + (line_index(ch, k) * LINE_MAX) as u64 }
+    unsafe { return rt.buf_ptr(&(*ch).text) + (line_index(ch, k) * LINE_MAX * 4) as u64 }
+}
+
+// The line's text as UTF-8, for logs.
+fn chat_line_utf8(ch: *mut Chat, k: usize, out: *mut rt.Buf) {
+    let p: u64 = chat_line_ptr(ch, k)
+    var i: usize = 0
+    while i < chat_line_len(ch, k) {
+        utf8.encode(utf8.cp_at(p, i), out)
+        i = i + 1
+    }
 }
 
 fn chat_line_color(ch: *mut Chat, k: usize, j: usize) -> u32 {
@@ -235,18 +245,17 @@ fn chat_set_action(ch: *mut Chat, p: u64, n: usize, argb: u32, now: u64) {
     unsafe {
         rt.buf_clear(&(*ch).action)
         var i: usize = 0
-        while i < n && rt.buf_len(&(*ch).action) < LINE_MAX {
-            var cpt: u32 = 0 as u32
-            let used: usize = mc_fontmap.fontmap_decode(p, n, i, &cpt)
-            if cpt >= 32 as u32 { rt.buf_push(&(*ch).action, mc_fontmap.fontmap_glyph(cpt) as u8) }
-            i = i + used
+        while i < n && utf8.cp_count(&(*ch).action) < LINE_MAX {
+            var cp: u32 = 0
+            i = i + utf8.decode(p, n, i, &cp)
+            if cp >= 32 { utf8.push_cp(&(*ch).action, cp) }
         }
         (*ch).action_color = argb
         (*ch).action_t = now
     }
 }
 
-fn chat_action_len(ch: *mut Chat) -> usize { unsafe { return rt.buf_len(&(*ch).action) } }
+fn chat_action_len(ch: *mut Chat) -> usize { unsafe { return utf8.cp_count(&(*ch).action) } }
 fn chat_action_ptr(ch: *mut Chat) -> u64 { unsafe { return rt.buf_ptr(&(*ch).action) } }
 fn chat_action_color(ch: *mut Chat) -> u32 { unsafe { return (*ch).action_color } }
 

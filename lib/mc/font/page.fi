@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/font/page.fi -- the glyphs of text in the world: a page of cells in the quad renderer's sprite sheet, filled when a
+// glyph is first drawn (the font has far more glyphs than any sheet holds).
+
+import std.rt
+import mc.mc_gui_tex
+import mc.quad.sheet
+import mc.font.store
+
+export { Cell, open, cell, solid }
+
+const NAME: str = "font:page"
+const SIDE: i32 = 512
+const SLOT: i32 = 16 // larger glyphs (high resolution packs) are sampled down
+const COLUMNS: i32 = 32
+const SLOTS: u32 = 1024
+const TABLE: usize = 2048 // open addressing, twice the slots
+const WHITE: u32 = 0xFFFFFFFF
+
+// Where a glyph sits in the sheet (texels) and how big it is in the text (pixels).
+struct Cell {
+    u: f64,
+    v: f64,
+    uw: f64,
+    vh: f64,
+    w: f64,
+    h: f64,
+    top: f64, // below the line's top
+}
+
+static mut KEYS: [u32; 2048] = [0 as u32; 2048] // code point + 1
+static mut VALUES: [u32; 2048] = [0 as u32; 2048]
+static mut USED: u32 = 0
+
+fn blank_tile(t: *mut mc_gui_tex.GuiTex, w: i32, h: i32) -> bool {
+    if !mc_gui_tex.gtex_blank(t, w, h) { return false }
+    var i: i32 = 0
+    while i < w * h {
+        mc_gui_tex.gtex_set(t, i % w, i / w, 0)
+        i = i + 1
+    }
+    return true
+}
+
+fn forget() {
+    unsafe {
+        var i: usize = 0
+        while i < TABLE {
+            KEYS[i] = 0
+            i = i + 1
+        }
+        USED = 1 // slot 0 is the solid white of underlines and strikes
+    }
+}
+
+fn add_page(sh: *mut sheet.Sheet) -> i32 {
+    var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+    if !blank_tile(&t, SIDE, SIDE) { return 0 - 1 }
+    var i: i32 = 0
+    while i < SLOT * SLOT {
+        mc_gui_tex.gtex_set(&t, i % SLOT, i / SLOT, WHITE)
+        i = i + 1
+    }
+    let at: i32 = sheet.sheet_add(sh, NAME, &t)
+    mc_gui_tex.gtex_free(&t)
+    forget()
+    return at
+}
+
+// False while no font is loaded or the sheet is full.
+fn open(sh: *mut sheet.Sheet) -> bool {
+    if !store.ready() { return false }
+    if sheet.sheet_lookup(sh, NAME) >= 0 { return true }
+    return add_page(sh) >= 0
+}
+
+fn paint_slot(sh: *mut sheet.Sheet, page: i32, slot: u32, g: &store.Glyph) {
+    var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+    if !blank_tile(&t, SLOT, SLOT) { return }
+    let w: i32 = shrunk(g.w)
+    let h: i32 = shrunk(g.h)
+    var y: i32 = 0
+    while y < h {
+        var x: i32 = 0
+        while x < w {
+            if store.bit(g, x * g.w / w, y * g.h / h) { mc_gui_tex.gtex_set(&t, x, y, WHITE) }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    sheet.sheet_blit(sh, page, (slot % COLUMNS as u32) as i32 * SLOT, (slot / COLUMNS as u32) as i32 * SLOT, &t)
+    mc_gui_tex.gtex_free(&t)
+}
+
+fn shrunk(v: i32) -> i32 {
+    if v > SLOT { return SLOT }
+    return v
+}
+
+// The slot of `cp`, painted on first use; a full page shows the missing box (slot 0 stays white).
+fn slot_of(sh: *mut sheet.Sheet, page: i32, cp: u32) -> u32 {
+    unsafe {
+        var at: usize = ((cp *% 2654435761) >> 21) as usize % TABLE
+        while KEYS[at] != 0 && KEYS[at] != cp + 1 { at = (at + 1) % TABLE }
+        if KEYS[at] != 0 { return VALUES[at] }
+        if USED >= SLOTS - 1 && cp != store.MAX_CP { return slot_of(sh, page, store.MAX_CP) }
+        let slot: u32 = USED
+        USED = USED + 1
+        KEYS[at] = cp + 1
+        VALUES[at] = slot
+        let g: store.Glyph = store.find(cp)
+        paint_slot(sh, page, slot, &g)
+        return slot
+    }
+}
+
+// The glyph of `cp`, false while there is no page.
+fn cell(sh: *mut sheet.Sheet, cp: u32, out: *mut Cell) -> bool {
+    let page: i32 = sheet.sheet_lookup(sh, NAME)
+    if page < 0 { return false }
+    let slot: u32 = slot_of(sh, page, cp)
+    let g: store.Glyph = store.find(cp)
+    let s: sheet.Sprite = sheet.sheet_get(sh, page)
+    let scale: f64 = g.num as f64 / g.den as f64
+    unsafe {
+        *out = Cell {
+            u: (s.x + (slot % COLUMNS as u32) as i32 * SLOT) as f64, v: (s.y + (slot / COLUMNS as u32) as i32 * SLOT) as f64,
+            uw: shrunk(g.w) as f64, vh: shrunk(g.h) as f64, w: g.w as f64 * scale, h: g.h as f64 * scale, top: g.top2 as f64 * 0.5,
+        }
+    }
+    return true
+}
+
+// A white patch for underlines, strikes and plates.
+fn solid(sh: *mut sheet.Sheet, out: *mut Cell) -> bool {
+    let page: i32 = sheet.sheet_lookup(sh, NAME)
+    if page < 0 { return false }
+    let s: sheet.Sprite = sheet.sheet_get(sh, page)
+    unsafe { *out = Cell { u: s.x as f64, v: s.y as f64, uw: 8.0, vh: 8.0, w: 1.0, h: 1.0, top: 0.0 } }
+    return true
+}
