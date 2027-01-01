@@ -29,3 +29,5 @@ and some imports are cyclic on purpose.
 Tests: `tools/fui/appctl_main.fi`, `appctl2_main.fi`, `appw*_main.fi`,
 `tablex_main.fi`, `appgrid_main.fi` and the other `tools/fui/*_main.fi` that import
 `fui.appctl` (all run from `tools/fui/run.sh`, stages 18q and following).
+
+Dialogs (`appctl_dialogs.fi`) draw their frame with `kit.modal_draw`; gate: `tools/fui/appdialog_main.fi`.

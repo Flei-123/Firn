@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/appdialog_main.fi -- an appctl dialog has its surface from the first frame and finishes
+// its fade while the program runs a slower timer of its own (r708).
+//
+//     firnc -o /tmp/appdialog tools/fui/appdialog_main.fi && /tmp/appdialog
+import std.rt
+import paint.canvas
+import font.metrics
+import fui.painter
+import fui.style
+import fui.theme
+import fui.render
+import fui.kit
+import plat.fuiwirt
+import plat.sysfont
+import fui.app
+import fui.appctl
+import fui.appctl.appctl_state
+import fui.appctl.appctl_tooltip
+
+const WIN_W: usize = 640
+const WIN_H: usize = 400
+// slower than the whole fade, like a program that polls for file changes
+const OWN_TIMER_MS: i64 = 500
+const FRAME_MS: i64 = 16
+// far past the fade
+const LATE_MS: i64 = 1000
+
+static mut BAD: usize = 0
+
+fn say(s: str) {
+    unsafe { rt.write_everything(1, s.p as u64, s.n) }
+}
+
+fn check(ok: bool, what: str) {
+    if ok {
+        say("  ok    ")
+    } else {
+        say("  WRONG ")
+        unsafe { BAD = BAD + 1 }
+    }
+    say(what)
+    say("\n")
+}
+
+fn own_tick(ud: u64, now: i64) -> bool { return false }
+
+fn own_wait(ud: u64, now: i64) -> i64 { return OWN_TIMER_MS }
+
+fn answered(a: *mut app.App, ans: u32) {}
+
+fn app_noop(a: *mut app.App) {}
+
+fn frame(a: *mut app.App) {
+    unsafe { app.app_paint(a as u64, WIN_W, WIN_H) }
+    fuiwirt.host_painted(app.app_host(a))
+    let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+}
+
+fn pixel(cv: *mut canvas.Canvas, x: f64, y: f64) -> u32 {
+    return canvas.canvas_get(cv, x as usize, y as usize) & 16777215 as u32
+}
+
+fn surface_colour(a: *mut app.App) -> u32 {
+    return theme.opaque(render.color_of(app.app_ctx(a), style.color_token(style.TOK_SURFACE))) & 16777215 as u32
+}
+
+// a point of the panel below the text and left of the buttons
+fn panel_pixel(a: *mut app.App, cv: *mut canvas.Canvas) -> u32 {
+    var ok: [f64; 4] = [0.0; 4]
+    if !appctl.dialog_rect(a, appctl.ANS_OK, &ok) { return 0 as u32 }
+    return pixel(cv, ok[0] - 100.0, ok[1] + ok[3] / 2.0)
+}
+
+fn main() -> i32 {
+    unsafe {
+        let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+        let cv: *mut canvas.Canvas = rt.heap_alloc(65536) as *mut canvas.Canvas
+        let z: *mut painter.Painter = rt.heap_alloc(65536) as *mut painter.Painter
+        *cv = canvas.canvas_new()
+        *z = painter.painter_new()
+        if !sysfont.sysfont_load(fs) || !canvas.canvas_init(cv, WIN_W, WIN_H) || !painter.painter_init(z, cv, WIN_W, WIN_H) {
+            return 9
+        }
+        painter.painter_set_font(z, fs as u64)
+        let a: *mut app.App = app.window("Dialog", WIN_W, WIN_H)
+        let b: usize = app.button(a, "Behind", app_noop)
+        app.set_extra_wake(a, 0 as u64, own_tick, own_wait)
+        app.app_attach(a as u64, z)
+        let w: *mut fuiwirt.Host = app.app_host(a)
+        fuiwirt.host_bind(w)
+        frame(a)
+        let page: u32 = pixel(cv, 4.0, WIN_H as f64 - 4.0)
+        var now: i64 = 1000
+        fuiwirt.host_tick(w, now)
+        check(appctl.confirm(a, "Unsaved changes", "Discard the unsaved changes?", answered), "the dialog opens")
+        frame(a)
+        check(panel_pixel(a, cv) == surface_colour(a), "first frame: the panel is there, opaque")
+        let ctl: u64 = appctl_state.st(a) as u64
+        var k: usize = 0
+        while k < 20 && appctl_tooltip.wake_wait(ctl, now) == FRAME_MS {
+            now = now + FRAME_MS
+            fuiwirt.host_tick(w, now)
+            frame(a)
+            k = k + 1
+        }
+        check(now >= 1160 as i64, "the fade keeps its frame pace beside a slower program timer")
+        check(pixel(cv, 4.0, WIN_H as f64 - 4.0) != page, "the scrim dims the page")
+        check(panel_pixel(a, cv) == surface_colour(a), "the panel stays the surface colour")
+        appctl.dialog_answer(a, appctl.ANS_CANCEL)
+        check(appctl.confirm(a, "Again", "A second question", answered), "a second dialog opens")
+        frame(a)
+        check(appctl_tooltip.wake_tick(ctl, now + LATE_MS), "a late timer still paints the last step of the fade")
+        if BAD != 0 { return 1 }
+        return 0
+    }
+}

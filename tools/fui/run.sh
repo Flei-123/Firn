@@ -2144,6 +2144,11 @@ if [ "$1" = "--images" ]; then
 fi
 
 echo
+echo "== AN APP DIALOG HAS ITS SURFACE FROM THE FIRST FRAME (r708) =="
+build appdialog
+"$W/appdialog"
+
+echo
 echo "== 18q. fui.appctl: THE STANDARD CONTROLS IN fui.app (checkbox, radio, toggle, slider, progress, spinbox, drop-down, tabs, expander) =="
 # lib/fui/appctl.fi: clicks, arrow keys, tab pages, the drop-down list and the accessibility audit,
 # driven through the same entry points the hosts call. Own section (not 19).
