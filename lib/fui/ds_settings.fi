@@ -26,6 +26,8 @@ const K_COMBO: u32 = 5
 const K_SLIDER: u32 = 6
 const K_BUTTON: u32 = 7
 const K_GROUP: u32 = 8
+const K_SEGMENT: u32 = 9
+const K_FIELD: u32 = 10
 const TOGGLE_CHANNEL: u32 = 933
 const TOGGLE_MS: i64 = 140
 
@@ -37,6 +39,7 @@ struct Panel {
     off: [u32; 48],
     ex: [u32; 48],
     o: [u64; 48],
+    fields: [u64; 48],
     on: [usize; 48],
     reg: [usize; 48],
     r: [f64; 192],
@@ -77,6 +80,7 @@ fn panel_new() -> *mut Panel {
             (*p).off[i] = 0 as u32
             (*p).ex[i] = 0 as u32
             (*p).o[i] = 0
+            (*p).fields[i] = 0
             (*p).on[i] = 0
             (*p).reg[i] = 0
             i = i + 1
@@ -151,6 +155,13 @@ fn y_end(p: *mut Panel) -> f64 { unsafe { return (*p).y } }
 
 fn advance(p: *mut Panel, dy: f64) { unsafe { (*p).y = (*p).y + dy } }
 
+// A heading between two groups of cards; adds its own space above and below.
+fn section(p: *mut Panel, c: *mut render.Ctx, title: str) {
+    advance(p, kit.ln(c, 16))
+    kit.draw_label(c, (*p).x, y_end(p), kit.ln(c, 20), kit.ln(c, 14), 600, kit.tokc(c, style.TOK_TEXT), title, 0.0)
+    advance(p, kit.ln(c, 28))
+}
+
 fn body_height(c: *mut render.Ctx, plain: usize, with_sub: usize) -> f64 {
     return ds_look.row_height(c, false) * (plain as f64) + ds_look.row_height(c, true) * (with_sub as f64)
 }
@@ -192,7 +203,7 @@ fn ctl(p: *mut Panel, id: usize, x: f64, y: f64, w: f64, h: f64) {
 }
 
 fn row_wide(kind: u32, chevron: bool) -> bool {
-    if kind == K_BUTTON || kind == K_SLIDER { return false }
+    if kind == K_BUTTON || kind == K_SLIDER || kind == K_SEGMENT || kind == K_FIELD { return false }
     if kind == K_VALUE { return chevron }
     return true
 }
@@ -228,6 +239,20 @@ fn ax_state(p: *mut Panel, id: usize, kind: u32) -> u32 {
         if kind == K_TOGGLE && (*p).v[id] != 0 { st = st | screenax.F_CHECKED }
         if kind == K_GROUP && (*p).ex[id] != 0 as u32 { st = st | screenax.F_CHECKED }
         return st
+    }
+}
+
+// Segment and field rows name their controls themselves (one node per choice, a text box).
+fn ax_note_row(p: *mut Panel, id: usize, kind: u32, title: str, sub: str, x: f64, y: f64, w: f64, h: f64) {
+    if kind == K_SEGMENT || kind == K_FIELD { return }
+    if sub.n > 0 {
+        screenax.note_join(ax_kind(kind), ax_state(p, id, kind), title, sub, x, y, w, h, ax_value(p, id, kind))
+    } else {
+        screenax.note(ax_kind(kind), ax_state(p, id, kind), title, x, y, w, h, ax_value(p, id, kind))
+    }
+    if kind == K_SLIDER {
+        screenax.bind_last(p as u64, id as u64)
+        screenax.set_num_handler(ax_num)
     }
 }
 
@@ -291,15 +316,7 @@ fn frame(p: *mut Panel, c: *mut render.Ctx, id: usize, kind: u32, icon: i64, tit
         if (*p).foc == id && (*p).kbd {
             ds_look.focus(c, ix, iy, iw, ih, rr)
         }
-        if sub.n > 0 {
-            screenax.note_join(ax_kind(kind), ax_state(p, id, kind), title, sub, x, y, w, rh, ax_value(p, id, kind))
-        } else {
-            screenax.note(ax_kind(kind), ax_state(p, id, kind), title, x, y, w, rh, ax_value(p, id, kind))
-        }
-        if kind == K_SLIDER {
-            screenax.bind_last(p as u64, id as u64)
-            screenax.set_num_handler(ax_num)
-        }
+        ax_note_row(p, id, kind, title, sub, x, y, w, rh)
         (*p).y = y + rh
         if (*p).group == NONE && kind != K_GROUP { (*p).y = (*p).y + ds_look.row_gap(c) }
         return hov
@@ -566,6 +583,40 @@ fn end(p: *mut Panel, c: *mut render.Ctx) {
     draw_end(p, c)
 }
 
+// Created on first use: most panels have no text field.
+fn field(p: *mut Panel, id: usize) -> *mut kit.Search {
+    unsafe {
+        if (*p).fields[id] == 0 { (*p).fields[id] = kitform.field_new() as u64 }
+        return (*p).fields[id] as *mut kit.Search
+    }
+}
+
+fn text_of(p: *mut Panel, id: usize) -> str { return kitform.field_text(field(p, id)) }
+
+fn set_text(p: *mut Panel, id: usize, t: str) { kit.search_set_text(field(p, id), t) }
+
+// The one place the focused row changes, so a text field never keeps the caret after it lost the focus.
+fn focus_to(p: *mut Panel, id: usize) {
+    unsafe {
+        let old: usize = (*p).foc
+        if old != NONE && old != id && (*p).k[old] == K_FIELD { kit.search_focus(field(p, old), false) }
+        (*p).foc = id
+        if id != NONE && (*p).k[id] == K_FIELD { kit.search_focus(field(p, id), true) }
+    }
+}
+
+fn segment_at(p: *mut Panel, id: usize, x: f64, y: f64) -> usize {
+    unsafe {
+        if !inside_rect(p, false, id, x, y) { return NONE }
+        let left: f64 = (*p).b[id * 4]
+        let w: f64 = (*p).b[id * 4 + 2]
+        let n: usize = kitform.parts(opts(p, id))
+        var i: usize = ((kit.rx(x, 0.0, left, w) - left) / (w / n as f64)) as usize
+        if i >= n { i = n - 1 }
+        return i
+    }
+}
+
 fn opts(p: *mut Panel, id: usize) -> str {
     unsafe {
         return str { p: (*p).o[id] as *mut u8, n: (*p).on[id] }
@@ -635,7 +686,7 @@ fn hit_row(p: *mut Panel, x: f64, y: f64) -> usize {
             if !inside_rect(p, true, id, x, y) { continue }
             let kind: u32 = (*p).k[id]
             if kind == K_VALUE && (*p).lo[id] == 0 { return NONE }
-            if kind == K_BUTTON || kind == K_SLIDER {
+            if kind == K_BUTTON || kind == K_SLIDER || kind == K_SEGMENT || kind == K_FIELD {
                 if !inside_rect(p, false, id, x, y) { return NONE }
             }
             return id
@@ -662,12 +713,17 @@ fn press(p: *mut Panel, x: f64, y: f64) -> usize {
         }
         let id: usize = hit_row(p, x, y)
         if id == NONE {
-            (*p).foc = NONE
+            focus_to(p, NONE)
             return NONE
         }
         if (*p).off[id] != 0 as u32 { return NONE }
-        (*p).foc = id
+        focus_to(p, id)
         (*p).down = id
+        if (*p).k[id] == K_SEGMENT { put(p, id, segment_at(p, id, x, y) as i64) }
+        if (*p).k[id] == K_FIELD {
+            let hit: bool = kitform.field_box_press(c, field(p, id), (*p).b[id * 4], (*p).b[id * 4 + 1], (*p).b[id * 4 + 2], (*p).b[id * 4 + 3], x, y, (render.ctx_input_time(c) * 1000) as u64)
+            (*p).down = NONE
+        }
         if (*p).k[id] == K_SLIDER {
             (*p).drag = id
             (*p).down = NONE
@@ -746,7 +802,7 @@ fn focus_step(p: *mut Panel, back: bool) -> bool {
             if focusable(p, (*p).reg[s]) {
                 (*p).open = NONE
                 (*p).mi = NONE
-                (*p).foc = (*p).reg[s]
+                focus_to(p, (*p).reg[s])
                 (*p).kbd = true
                 return true
             }
@@ -772,7 +828,7 @@ fn step(p: *mut Panel, id: usize, d: i64) {
             if st < 1 { st = 1 }
             clamp_set(p, id, (*p).v[id] + d * st)
         }
-        if kind == K_COMBO {
+        if kind == K_COMBO || kind == K_SEGMENT {
             var m: i64 = (*p).v[id] + d
             let last: i64 = kitform.parts(opts(p, id)) as i64 - 1
             if m < 0 { m = 0 }
@@ -799,6 +855,10 @@ fn menu_move(p: *mut Panel, d: i64) {
     }
 }
 
+fn steps(kind: u32) -> bool {
+    return kind != K_PLAIN && kind != K_CHEVRON && kind != K_BUTTON && kind != K_VALUE && kind != K_FIELD
+}
+
 fn key(p: *mut Panel, k: u32, mods: u32) -> bool {
     unsafe {
         if (*p).open != NONE {
@@ -817,6 +877,7 @@ fn key(p: *mut Panel, k: u32, mods: u32) -> bool {
         let id: usize = (*p).foc
         if id == NONE { return false }
         let kind: u32 = (*p).k[id]
+        if kind == K_FIELD && kit.search_key(field(p, id), k, mods) != editor.RES_PASS { return true }
         if k == editor.KEY_ENTER {
             activate(p, id)
             return true
@@ -831,11 +892,11 @@ fn key(p: *mut Panel, k: u32, mods: u32) -> bool {
         if k == editor.KEY_UP { return focus_step(p, true) }
         var across: u32 = k
         if kind == K_SLIDER { across = kit.scale_key(k) }
-        if across == editor.KEY_RIGHT && kind != K_PLAIN && kind != K_CHEVRON && kind != K_BUTTON && kind != K_VALUE {
+        if across == editor.KEY_RIGHT && steps(kind) {
             step(p, id, 1)
             return true
         }
-        if across == editor.KEY_LEFT && kind != K_PLAIN && kind != K_CHEVRON && kind != K_BUTTON && kind != K_VALUE {
+        if across == editor.KEY_LEFT && steps(kind) {
             step(p, id, 0 - 1)
             return true
         }
@@ -844,13 +905,20 @@ fn key(p: *mut Panel, k: u32, mods: u32) -> bool {
 }
 
 fn text(p: *mut Panel, cp: u32, mods: u32) -> bool {
+    unsafe {
+        let id: usize = (*p).foc
+        if id != NONE && (*p).k[id] == K_FIELD {
+            kit.search_char(field(p, id), cp, mods)
+            return true
+        }
+    }
     if cp == 32 as u32 { return key(p, editor.KEY_ENTER, mods) }
     return false
 }
 
 fn reset(p: *mut Panel) {
     unsafe {
-        (*p).foc = NONE
+        focus_to(p, NONE)
         (*p).open = NONE
         (*p).mi = NONE
         (*p).down = NONE
@@ -862,7 +930,7 @@ fn focus_id(p: *mut Panel) -> usize { unsafe { return (*p).foc } }
 
 fn set_focus(p: *mut Panel, id: usize) {
     unsafe {
-        (*p).foc = id
+        focus_to(p, id)
         (*p).kbd = id != NONE
     }
 }
