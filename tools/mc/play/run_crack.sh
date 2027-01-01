@@ -81,7 +81,9 @@ echo "tp CrackV $X.5 121 0.5" >&3
 for i in $(seq 1 600); do [ "$(prog CrackV ground)" != 0 ] && [ "$(prog CrackV ground)" != false ] && [ "$(prog CrackV y_mm)" = 121000 ] && break; sleep 0.1; done
 wait_ticks CrackV 10
 xdotool mousemove 320 180 2>/dev/null
-xdotool mousemove_relative -- 0 350; xdotool mousemove_relative -- 0 350; wait_ticks CrackV 20
+xdotool mousemove_relative -- 0 350; xdotool mousemove_relative -- 0 350
+# the recipe toast of a new player stays for five seconds and must not be part of the reference picture
+wait_ticks CrackV 120
 shot before; keep before
 xdotool mousedown 1
 wait_ticks CrackV 40
@@ -89,7 +91,8 @@ shot own1; keep own1
 wait_ticks CrackV 70
 shot own2; keep own2
 xdotool mouseup 1
-wait_ticks CrackV 20
+# block particles live up to 40 ticks
+wait_ticks CrackV 60
 shot own_after; keep own_after
 echo "  own overlay:"
 python3 -I tools/mc/play/crack_check.py own "$W/before.ppm" "$W/own1.ppm" "$W/own2.ppm" "$W/own_after.ppm" || ERR=1
