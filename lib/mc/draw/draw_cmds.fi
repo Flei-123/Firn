@@ -10,8 +10,8 @@ import mc.mc_drawlist
 import mc.draw.draw_faces
 
 export {
-    CmdList, Cmd, Run, SortRef, MeshRef, Source, CMD_BYTES, FACE_BUCKETS, RUN_VOXEL, RUN_MODEL, RUN_SINGLE,
-    cmds_new, cmds_free, cmds_current, cmds_compile,
+    CmdList, Cmd, Run, SortRef, Span, MeshRef, Source, CMD_BYTES, FACE_BUCKETS, RUN_VOXEL, RUN_MODEL, RUN_SINGLE,
+    cmds_new, cmds_free, cmds_current, cmds_compile, cmds_hidden, NO_SINGLE,
 }
 
 const RUN_VOXEL: u32 = 0
@@ -19,13 +19,24 @@ const RUN_MODEL: u32 = 1
 const RUN_SINGLE: u32 = 2 // a mesh the back end draws on its own (not in a pool page, or with its own index order)
 const FACE_BUCKETS: usize = 7
 const CMD_BYTES: usize = 20
+const NO_SINGLE: u32 = 4294967295
 
 // Layout of glMultiDrawElementsIndirect and of VkDrawIndexedIndirectCommand (they are identical).
 struct Cmd { count: u32, instances: u32, first: u32, base_vertex: u32, base_instance: u32 }
 
 struct Run { kind: u32, page: u32, fade: u32, first: u32, count: u32 } // RUN_SINGLE: first = index in `singles`
 
-struct SortRef { slot: u32, x: f64, y: f64, z: f64 } // a section (mesh handle - 1) and its origin
+struct SortRef { slot: u32, item: u32, x: f64, y: f64, z: f64 } // a section (mesh handle - 1), its list item and origin
+
+// What the compile made of one list item, so that its visibility can be patched later (mc.draw.draw_vis).
+struct Span {
+    first: u32, // first command
+    n: u32, // commands (0 for RUN_SINGLE and for items without a mesh)
+    single: u32, // index in `singles` or NO_SINGLE
+    off: u32, // the state the commands are in
+    tris: u32, // triangles of the mesh; 0 = the item has no mesh
+    sent: u32 // triangles of its commands
+}
 
 // What a back end knows about one mesh handle.
 struct MeshRef {
@@ -48,11 +59,20 @@ struct Source {
     facecull: bool
 }
 
+struct Found { key: u64, item: u32, m: MeshRef } // one list item with a mesh, during a grouped compile
+
+struct Group { key: u64, next: u32 }
+
 struct CmdList {
     runs: vec.Vec[Run],
     cmds: vec.Vec[Cmd],
     singles: vec.Vec[SortRef],
     sorted: vec.Vec[SortRef],
+    found: vec.Vec[Found], // scratch of emit_grouped, kept to avoid allocations per compile
+    groups: vec.Vec[Group],
+    order: vec.Vec[u32],
+    spans: vec.Vec[Span], // one per list item
+    vis_rev: u64,
     built: bool,
     ver: u64, // bumped by every compile (back ends copy `cmds` to the GPU once per version)
     list_rev: u64,
@@ -66,7 +86,8 @@ struct CmdList {
 
 fn cmds_new() -> CmdList {
     return CmdList { runs: vec.vec_new[Run](), cmds: vec.vec_new[Cmd](), singles: vec.vec_new[SortRef](),
-        sorted: vec.vec_new[SortRef](), built: false, ver: 0 as u64, list_rev: 0 as u64, layout_rev: 0 as u64,
+        sorted: vec.vec_new[SortRef](), found: vec.vec_new[Found](),
+        groups: vec.vec_new[Group](), order: vec.vec_new[u32](), spans: vec.vec_new[Span](), vis_rev: 0 as u64, built: false, ver: 0 as u64, list_rev: 0 as u64, layout_rev: 0 as u64,
         anchor_rev: 0 as u64, faces: draw_faces.faces_none(), draws: 0 as u64, tris: 0 as u64, submitted: 0 as u64 }
 }
 
@@ -76,6 +97,10 @@ fn cmds_free(c: *mut CmdList) {
         vec.vec_free[Cmd](&(*c).cmds)
         vec.vec_free[SortRef](&(*c).singles)
         vec.vec_free[SortRef](&(*c).sorted)
+        vec.vec_free[Found](&(*c).found)
+        vec.vec_free[Group](&(*c).groups)
+        vec.vec_free[u32](&(*c).order)
+        vec.vec_free[Span](&(*c).spans)
     }
 }
 
@@ -105,9 +130,27 @@ fn reset(c: *mut CmdList) {
     }
 }
 
+fn reset_spans(c: *mut CmdList, n: usize) {
+    unsafe {
+        vec.vec_clear[Span](&(*c).spans)
+        var i: usize = 0
+        while i < n {
+            vec.vec_push[Span](&(*c).spans, Span { first: 0 as u32, n: 0 as u32, single: NO_SINGLE, off: 0 as u32, tris: 0 as u32, sent: 0 as u32 })
+            i = i + 1
+        }
+    }
+}
+
+// Was the item left out when the commands were last written?
+fn cmds_hidden(c: *mut CmdList, item: u32) -> bool {
+    unsafe { return (*vec.vec_elem_ptr[Span](&(*c).spans, item as usize)).off != 0 as u32 }
+}
+
 fn cmds_compile(c: *mut CmdList, l: *mut mc_drawlist.DrawList, src: *mut Source, layout_rev: u64, anchor_rev: u64) {
     reset(c)
     unsafe {
+        reset_spans(c, mc_drawlist.dl_len(l))
+        (*c).vis_rev = (*l).vis_rev
         if (*l).ordered { emit_ordered(c, l, src) } else { emit_grouped(c, l, src) }
         (*c).built = true
         (*c).ver = (*c).ver + 1 as u64
@@ -145,57 +188,103 @@ fn emit_ordered(c: *mut CmdList, l: *mut mc_drawlist.DrawList, src: *mut Source)
     while i < n {
         let it: *mut mc_drawlist.DrawItem = mc_drawlist.dl_at(l, i)
         var m: MeshRef = no_mesh()
-        if lookup(src, it, &m) { unsafe { emit(c, src, run_key(&m, (*it).fade), it, &m) } }
+        if lookup(src, it, &m) { unsafe { emit(c, src, run_key(&m, (*it).fade), i as u32, it, &m) } }
         i = i + 1
     }
 }
 
-// Unordered lists are grouped: every run key once, in ascending order (voxel pages before model pages).
+// Unordered lists are grouped: every run key once, in ascending order (voxel pages before model pages), items of one
+// key in list order. One lookup per item and a counting sort: this runs in every frame in which the camera turned.
 fn emit_grouped(c: *mut CmdList, l: *mut mc_drawlist.DrawList, src: *mut Source) {
-    let n: usize = mc_drawlist.dl_len(l)
-    var keys: vec.Vec[u64] = vec.vec_new[u64]()
-    var groups: vec.Vec[u64] = vec.vec_new[u64]()
-    var i: usize = 0
-    while i < n {
-        let it: *mut mc_drawlist.DrawItem = mc_drawlist.dl_at(l, i)
-        var m: MeshRef = no_mesh()
-        var key: u64 = 0 as u64
-        if lookup(src, it, &m) { unsafe { key = run_key(&m, (*it).fade) } }
-        vec.vec_push[u64](&keys, key)
-        if key != 0 as u64 { group_add(&groups, key) }
-        i = i + 1
-    }
-    var g: usize = 0
-    while g < vec.vec_len[u64](&groups) {
-        let want: u64 = vec.vec_at[u64](&groups, g)
+    unsafe {
+        vec.vec_clear[Found](&(*c).found)
+        vec.vec_clear[Group](&(*c).groups)
+        collect(c, l, src)
+        let n: usize = vec.vec_len[Found](&(*c).found)
+        var at: u32 = 0 as u32
+        var g: usize = 0
+        while g < vec.vec_len[Group](&(*c).groups) {
+            let group: *mut Group = vec.vec_elem_ptr[Group](&(*c).groups, g)
+            let count: u32 = (*group).next
+            (*group).next = at
+            at = at + count
+            g = g + 1
+        }
+        vec.vec_clear[u32](&(*c).order)
+        var i: usize = 0
+        while i < n {
+            vec.vec_push[u32](&(*c).order, 0 as u32)
+            i = i + 1
+        }
         i = 0
         while i < n {
-            if vec.vec_at[u64](&keys, i) == want {
-                let it: *mut mc_drawlist.DrawItem = mc_drawlist.dl_at(l, i)
-                var m: MeshRef = no_mesh()
-                if lookup(src, it, &m) { emit(c, src, want, it, &m) }
+            let key: u64 = (*vec.vec_elem_ptr[Found](&(*c).found, i)).key
+            let group: *mut Group = vec.vec_elem_ptr[Group](&(*c).groups, group_of(&(*c).groups, key))
+            vec.vec_set[u32](&(*c).order, (*group).next as usize, i as u32)
+            (*group).next = (*group).next + 1 as u32
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            let f: *mut Found = vec.vec_elem_ptr[Found](&(*c).found, vec.vec_at[u32](&(*c).order, i) as usize)
+            emit(c, src, (*f).key, (*f).item, mc_drawlist.dl_at(l, (*f).item as usize), &(*f).m)
+            i = i + 1
+        }
+    }
+}
+
+// Looks every item up and counts the items per run key (`Group.next` = count until the counting sort turns it into the
+// write position).
+fn collect(c: *mut CmdList, l: *mut mc_drawlist.DrawList, src: *mut Source) {
+    unsafe {
+        let n: usize = mc_drawlist.dl_len(l)
+        var last: usize = 0 // neighbours in the list mostly share their page
+        var i: usize = 0
+        while i < n {
+            let it: *mut mc_drawlist.DrawItem = mc_drawlist.dl_at(l, i)
+            var m: MeshRef = no_mesh()
+            if lookup(src, it, &m) {
+                let key: u64 = run_key(&m, (*it).fade)
+                if last >= vec.vec_len[Group](&(*c).groups) || (*vec.vec_elem_ptr[Group](&(*c).groups, last)).key != key {
+                    last = group_add(&(*c).groups, key)
+                }
+                let group: *mut Group = vec.vec_elem_ptr[Group](&(*c).groups, last)
+                (*group).next = (*group).next + 1 as u32
+                vec.vec_push[Found](&(*c).found, Found { key: key, item: i as u32, m: m })
             }
             i = i + 1
         }
-        g = g + 1
     }
-    vec.vec_free[u64](&keys)
-    vec.vec_free[u64](&groups)
+}
+
+// First index in the sorted `groups` whose key is not below `key`.
+fn group_of(groups: *mut vec.Vec[Group], key: u64) -> usize {
+    var lo: usize = 0
+    var hi: usize = vec.vec_len[Group](groups)
+    while lo < hi {
+        let mid: usize = (lo + hi) / 2
+        unsafe {
+            if (*vec.vec_elem_ptr[Group](groups, mid)).key < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    return lo
 }
 
 // Keeps `groups` sorted and free of duplicates (a handful of entries: one per page).
-fn group_add(groups: *mut vec.Vec[u64], key: u64) {
-    let n: usize = vec.vec_len[u64](groups)
-    var at: usize = 0
-    while at < n && vec.vec_at[u64](groups, at) < key { at = at + 1 }
-    if at < n && vec.vec_at[u64](groups, at) == key { return }
-    vec.vec_push[u64](groups, key)
-    var i: usize = n
-    while i > at {
-        vec.vec_set[u64](groups, i, vec.vec_at[u64](groups, i - 1))
-        i = i - 1
+fn group_add(groups: *mut vec.Vec[Group], key: u64) -> usize {
+    let at: usize = group_of(groups, key)
+    let n: usize = vec.vec_len[Group](groups)
+    unsafe {
+        if at < n && (*vec.vec_elem_ptr[Group](groups, at)).key == key { return at }
+        vec.vec_push[Group](groups, Group { key: key, next: 0 as u32 })
+        var i: usize = n
+        while i > at {
+            *vec.vec_elem_ptr[Group](groups, i) = *vec.vec_elem_ptr[Group](groups, i - 1)
+            i = i - 1
+        }
+        *vec.vec_elem_ptr[Group](groups, at) = Group { key: key, next: 0 as u32 }
     }
-    vec.vec_set[u64](groups, at, key)
+    return at
 }
 
 // Appends `n` draws to the last run when it has the same key, else starts a new one.
@@ -219,7 +308,6 @@ fn run_add(c: *mut CmdList, key: u64, first: usize, n: usize) {
 fn push_cmd(c: *mut CmdList, count: u32, first: u32, base: u32) {
     unsafe {
         vec.vec_push[Cmd](&(*c).cmds, Cmd { count: count, instances: 1 as u32, first: first, base_vertex: base, base_instance: 0 as u32 })
-        (*c).submitted = (*c).submitted + (count / 3 as u32) as u64
     }
 }
 
@@ -259,14 +347,20 @@ fn emit_voxel(c: *mut CmdList, src: *mut Source, it: *mut mc_drawlist.DrawItem, 
     }
 }
 
-fn emit(c: *mut CmdList, src: *mut Source, key: u64, it: *mut mc_drawlist.DrawItem, m: *mut MeshRef) {
+fn emit(c: *mut CmdList, src: *mut Source, key: u64, item: u32, it: *mut mc_drawlist.DrawItem, m: *mut MeshRef) {
     unsafe {
-        let ref: SortRef = SortRef { slot: (*it).handle - 1 as u32, x: (*it).x, y: (*it).y, z: (*it).z }
+        let ref: SortRef = SortRef { slot: (*it).handle - 1 as u32, item: item, x: (*it).x, y: (*it).y, z: (*it).z }
+        let span: *mut Span = vec.vec_elem_ptr[Span](&(*c).spans, item as usize)
         if (*m).sorted { vec.vec_push[SortRef](&(*c).sorted, ref) }
-        (*c).draws = (*c).draws + 1 as u64
-        let model: bool = (*m).quads != 0 as u64
-        if model { (*c).tris = (*c).tris + (*m).quads * 2 as u64 } else { (*c).tris = (*c).tris + ((*m).count / 3 as u32) as u64 }
+        let tris: u32 = if (*m).quads != 0 as u64 { ((*m).quads * 2 as u64) as u32 } else { (*m).count / 3 as u32 }
+        (*span).tris = tris
+        (*span).off = (*it).off
+        if (*it).off == 0 as u32 {
+            (*c).draws = (*c).draws + 1 as u64
+            (*c).tris = (*c).tris + tris as u64
+        }
         if (*m).kind == RUN_SINGLE {
+            (*span).single = vec.vec_len[SortRef](&(*c).singles) as u32
             run_add(c, key, vec.vec_len[SortRef](&(*c).singles), 1)
             vec.vec_push[SortRef](&(*c).singles, ref)
             return
@@ -276,6 +370,24 @@ fn emit(c: *mut CmdList, src: *mut Source, key: u64, it: *mut mc_drawlist.DrawIt
         let first: usize = vec.vec_len[Cmd](&(*c).cmds)
         if (*m).kind == RUN_MODEL { push_cmd(c, (*m).count, (*m).first, (*m).base) } else { emit_voxel(c, src, it, m) }
         let added: usize = vec.vec_len[Cmd](&(*c).cmds) - first
+        (*span).first = first as u32
+        (*span).n = added as u32
+        finish_span(c, span)
         if added > 0 { run_add(c, key, first, added) }
+    }
+}
+
+// Counts the triangles of the item's commands and blanks the commands of a hidden item.
+fn finish_span(c: *mut CmdList, span: *mut Span) {
+    unsafe {
+        var k: usize = (*span).first as usize
+        let end: usize = k + (*span).n as usize
+        while k < end {
+            let cmd: *mut Cmd = vec.vec_elem_ptr[Cmd](&(*c).cmds, k)
+            (*span).sent = (*span).sent + (*cmd).count / 3 as u32
+            if (*span).off != 0 as u32 { (*cmd).instances = 0 as u32 }
+            k = k + 1
+        }
+        if (*span).off == 0 as u32 { (*c).submitted = (*c).submitted + (*span).sent as u64 }
     }
 }

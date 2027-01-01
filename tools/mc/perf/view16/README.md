@@ -9,6 +9,7 @@ Frame rate of mcplay at three fixed places (village, mountain, coast) with a ful
   `C:\mchz\PresentMon.exe`. Copy all files of this folder to one folder there.
 - `run.ps1`: one run (helpers: `rcon.ps1`, `window.ps1`, `world.ps1`).
 - `summarize.ps1`: one line per run and spot.
+- The client profile keeps only the last 16384 frames: to profile turning alone, run one spot (`-Spots`) with `-Secs 45`.
 
 Rules: a run counts only when the log has no `INVALID` line and `vis`/`tris` match between the builds compared.
 `world.ps1` waits for the full view instead of a fixed time; a fixed time measured partial worlds.

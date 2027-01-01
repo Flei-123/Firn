@@ -3,7 +3,7 @@
 # $Base\$Client\mcplay-bench.exe is the build under test; results go to $Base\out.
 param([string]$Client, [string]$Gfx = 'gl', [int]$Radius = 16, [string]$Tag, [int]$Secs = 12,
   [string]$Base = 'C:\mchz', [string]$ServerHost, [int]$Port = 25611, [string]$RconPassword,
-  [int]$MinColumns = 1021, [int]$WaitLimit = 240, [string]$Extra = '', [switch]$Shots)
+  [int]$MinColumns = 1021, [int]$WaitLimit = 240, [string]$Extra = '', [string]$Spots = 'spots.txt', [switch]$Shots)
 $ErrorActionPreference = 'Stop'
 $out = "$Base\out"; New-Item -ItemType Directory -Force $out | Out-Null
 $id = "${Client}_${Gfx}_r${Radius}_$Tag"; $log = "$out\$id.log"; $clientLog = "$out\$id.out"
@@ -30,7 +30,7 @@ L "pid $($proc.Id) joined, window $($window.Width)x$($window.Height)"
 
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $status = 0
-foreach ($spot in (Get-Content "$PSScriptRoot\spots.txt")) {
+foreach ($spot in (Get-Content "$PSScriptRoot\$Spots")) {
   $sn, $x, $y, $z = $spot.Split(' ')
   $before = (Get-Progress $clientLog).chunks
   Invoke-Rcon "tp $name $x $y $z 0 15" | Out-Null
