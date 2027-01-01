@@ -4,6 +4,8 @@ const { run } = require('./mob_kit.cjs')
 const { reset, summonAt } = require('./mob_watch.cjs')
 
 const DATA_KEY = 18
+const POSE_KEY = 6
+const SLEEPING = 2
 const HOTBAR_SLOT = 36
 const RESULT_SLOT = 2
 const SHIFT_CLICK = 1
@@ -11,9 +13,12 @@ const PROFESSIONS = { none: 0, cartographer: 3, mason: 10 }
 
 // Keeps what the server says about villagers and the trading window.
 function observe(bot) {
-  const seen = { data: new Map(), offers: null, window: 0, slots: new Map() }
+  const seen = { data: new Map(), offers: null, window: 0, slots: new Map(), pose: new Map() }
   bot.client.on('entity_metadata', (d) => {
-    for (const m of d.metadata) if (m.key === DATA_KEY && m.value && m.value.villagerProfession !== undefined) seen.data.set(d.entityId, m.value)
+    for (const m of d.metadata) {
+      if (m.key === DATA_KEY && m.value && m.value.villagerProfession !== undefined) seen.data.set(d.entityId, m.value)
+      if (m.key === POSE_KEY) seen.pose.set(d.entityId, m.value)
+    }
   })
   bot.client.on('open_window', (d) => { seen.window = d.windowId; seen.slots.clear() })
   bot.client.on('trade_list', (d) => { seen.offers = d })
@@ -158,7 +163,23 @@ async function reload(bot, seen) {
   return got
 }
 
-const SCENARIOS = { professions, lostJob, career, grudge, reload }
+// At night a villager lies down in the bed next to it and gets up in the morning.
+async function bed(bot, seen) {
+  await reset(bot)
+  await bot.cmd('time set 3000', 300)
+  const g = bot.state.ground
+  await bot.cmd(`setblock 4 ${g} 0 minecraft:red_bed[part=foot,facing=east]`, 300)
+  await bot.cmd(`setblock 5 ${g} 0 minecraft:red_bed[part=head,facing=east]`, 300)
+  const e = await summonAt(bot, 'villager', 2.5, 0.5)
+  await bot.ticks(120)
+  await bot.cmd('time set 13000', 300)
+  const got = { sleeps: !!(await bot.until(() => seen.pose.get(e.id) === SLEEPING, 600)) }
+  await bot.cmd('time set 1000', 300)
+  got.wakes = !!(await bot.until(() => seen.pose.get(e.id) !== SLEEPING, 200))
+  return got
+}
+
+const SCENARIOS = { professions, lostJob, career, grudge, reload, bed }
 
 run(async (bot, facts) => {
   const seen = observe(bot)
@@ -166,4 +187,4 @@ run(async (bot, facts) => {
   for (const [group, scenario] of Object.entries(SCENARIOS)) {
     if (!only || only === group) facts[group] = await scenario(bot, seen)
   }
-}, 600000)
+}, 900000)
