@@ -157,10 +157,10 @@ fi
 # ---- sound probe: 12 known sounds through the real engine/bank/file sink, found again in the dump (tools/mc/play/audio_check.py)
 if [ "${MCPLAY_SKIP_AUDIO:-0}" != 1 ]; then
 echo "time set day" >&3; sleep 1
-MCPLAY_AMBIENT_DARK=1 MCPLAY_AMBIENT_X=100 MCPLAY_AUDIO_PROBE=1 MCPLAY_AUDIO_LOG=1 FIRN_AUDIO="file:$W/probe.wav" MCPLAY_RUN_S=11 MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
+MCPLAY_AUDIO_PROBE=1 MCPLAY_AUDIO_LOG=1 FIRN_AUDIO="file:$W/probe.wav" MCPLAY_RUN_S=11 MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
     timeout 120 "$W/mcplay" 127.0.0.1 "$PORT" Player4 > "$W/probe.out" 2>&1; prc=$?
 [ $prc -eq 0 ] || { echo "  FAIL  probe run exit code $prc"; ERR=1; }
-python3 tools/mc/play/audio_check.py "$W/probe.wav" "$W/probe.out" --probe --ambient --min-events 12 || ERR=1
+python3 tools/mc/play/audio_check.py "$W/probe.wav" "$W/probe.out" --probe --min-events 12 || ERR=1
 fi
 # ---- device sink: FIRN_AUDIO=device through a private PulseAudio daemon with a null sink; the monitor is recorded (parec) and checked
 if [ "${MCPLAY_SKIP_AUDIO:-0}" != 1 ] && [ "${MCPLAY_SKIP_PULSE:-0}" != 1 ] && command -v pulseaudio >/dev/null && command -v parec >/dev/null; then

@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/voice.fi -- one long sound decoded while it plays: OGG Vorbis -> audio.ring -> engine stream.
+// The audio thread reads the ring until the engine reports the stream ended, so a stopped voice is freed only then.
+
+import audio.engine
+import audio.ring
+import media.audio.ogg_vorbis
+import media.audio.source
+import std.rt
+
+export {
+    Voice, voice_new, voice_start, voice_feed, voice_stop, voice_set, voice_busy, voice_free, voice_sounding,
+}
+
+const RING_FRAMES: usize = 131072 // about 3 s at 44.1 kHz: covers a stalled picture while chunks arrive
+const STEP_FRAMES: usize = 1024
+const FLOAT_BYTES: usize = 8192 // STEP_FRAMES stereo f32
+const PCM_BYTES: usize = 4096 // STEP_FRAMES stereo s16
+
+struct Voice {
+    used: bool, // resources are held
+    stopping: bool,
+    eof: bool,
+    looping: bool,
+    handle: u32,
+    channels: usize,
+    data: rt.Buf, // the OGG file; the decoder points into it
+    src: source.AudioSource,
+    pcm: ring.Ring,
+    frames: u64, // decoded so far
+}
+
+fn voice_new() -> Voice {
+    return Voice { used: false, stopping: false, eof: false, looping: false, handle: 0 as u32, channels: 0, data: rt.buf_new(),
+        src: source.AudioSource { codec: source.registry_new().codecs[0], handle: 0 as u64, info: source.info_empty(), pos: 0 as u64,
+            ended: true }, pcm: ring.Ring { blk: 0 }, frames: 0 as u64 }
+}
+
+fn open_source(v: *mut Voice) -> bool {
+    unsafe {
+        var reg: source.Registry = source.registry_new()
+        ogg_vorbis.register(&reg)
+        if !source.source_open_as(&reg, source.FMT_VORBIS, rt.buf_ptr(&(*v).data), rt.buf_len(&(*v).data), &(*v).src) { return false }
+        let info: source.AudioInfo = source.source_info(&(*v).src)
+        (*v).channels = info.channels as usize
+        if (*v).channels < 1 || (*v).channels > 2 {
+            source.source_close(&(*v).src)
+            return false
+        }
+        (*v).pcm = ring.ring_new(RING_FRAMES, info.channels)
+        if ring.ring_blk(&(*v).pcm) == 0 {
+            source.source_close(&(*v).src)
+            return false
+        }
+        return true
+    }
+}
+
+fn to_s16(from: u64, to: u64, samples: usize) {
+    var i: usize = 0
+    while i < samples {
+        unsafe {
+            var x: f32 = *((from + (i * 4) as u64) as *mut f32)
+            if x > (1.0 as f32) { x = (1.0 as f32) }
+            if x < -(1.0 as f32) { x = -(1.0 as f32) }
+            *((to + (i * 2) as u64) as *mut i16) = (x * (32767.0 as f32)) as i16
+        }
+        i = i + 1
+    }
+}
+
+// Decodes into the free room of the ring; a loop starts over at the end.
+fn voice_feed(v: *mut Voice) {
+    unsafe {
+        if !(*v).used || (*v).stopping || (*v).eof { return }
+        let wide: u64 = rt.heap_alloc(FLOAT_BYTES)
+        let short: u64 = rt.heap_alloc(PCM_BYTES)
+        var rewound: bool = false
+        while ring.ring_space(&(*v).pcm) >= STEP_FRAMES {
+            let got: i64 = source.source_read_f32(&(*v).src, wide, STEP_FRAMES)
+            if got > 0 {
+                to_s16(wide, short, got as usize * (*v).channels)
+                ring.ring_write(&(*v).pcm, short, got as usize)
+                (*v).frames = (*v).frames + got as u64
+                rewound = false
+            } else if (*v).looping && !rewound && source.source_seek(&(*v).src, 0 as u64) {
+                rewound = true
+            } else {
+                (*v).eof = true
+                ring.ring_close_write(&(*v).pcm)
+                break
+            }
+        }
+        rt.heap_free(wide, FLOAT_BYTES)
+        rt.heap_free(short, PCM_BYTES)
+    }
+}
+
+// Takes over `data` (the caller's buffer is empty afterwards). false: not playable, nothing is held.
+fn voice_start(v: *mut Voice, e: *mut engine.Engine, data: rt.Buf, bus: str, looping: bool, volume: f32, pan: f32, pitch: f32) -> bool {
+    unsafe {
+        voice_free(v)
+        (*v).data = data
+        if !open_source(v) {
+            rt.buf_free(&(*v).data)
+            return false
+        }
+        (*v).used = true
+        (*v).eof = false
+        (*v).stopping = false
+        (*v).looping = looping
+        (*v).frames = 0 as u64
+        voice_feed(v)
+        let info: source.AudioInfo = source.source_info(&(*v).src)
+        // the engine has no pitch for streams: a different source rate is the same thing
+        let rate: u32 = ((info.rate as f32) * pitch) as u32
+        (*v).handle = engine.engine_play_stream(e, &(*v).pcm, rate, engine.engine_bus_id(e, bus), volume, pan)
+        if (*v).handle == 0 as u32 {
+            voice_free(v)
+            return false
+        }
+        return true
+    }
+}
+
+fn voice_set(v: *mut Voice, e: *mut engine.Engine, volume: f32, pan: f32) {
+    unsafe {
+        if (*v).used && !(*v).stopping { engine.engine_stream_set(e, (*v).handle, volume, pan) }
+    }
+}
+
+fn voice_stop(v: *mut Voice, e: *mut engine.Engine) {
+    unsafe {
+        if !(*v).used || (*v).stopping { return }
+        (*v).stopping = true
+        engine.engine_stream_stop(e, (*v).handle, (0.0 as f32))
+    }
+}
+
+// Still audible (not stopped, not run out). Frees the voice once the engine is done with it.
+fn voice_sounding(v: *mut Voice, e: *mut engine.Engine) -> bool {
+    unsafe {
+        if !(*v).used { return false }
+        if engine.engine_stream_playing(e, (*v).handle) { return !(*v).stopping }
+        voice_free(v)
+        return false
+    }
+}
+
+// Resources still held (a stopped voice until the engine let go).
+fn voice_busy(v: &Voice) -> bool { return v.used }
+
+// Only when the engine no longer reads the ring: after it reported the end, or with the audio thread stopped.
+fn voice_free(v: *mut Voice) {
+    unsafe {
+        if !(*v).used { return }
+        source.source_close(&(*v).src)
+        ring.ring_free(&(*v).pcm)
+        rt.buf_free(&(*v).data)
+        (*v).used = false
+    }
+}

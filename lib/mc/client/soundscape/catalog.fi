@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/catalog.fi -- the sound lists of the packs' sounds.json, for the long sounds the event bank
+// does not hold (music, records, ambient loops): weighted pick, references to other events followed.
+
+import std.json
+import std.rt
+import std.str
+
+export { Catalog, Pick, CATALOG_PACKS, catalog_new, catalog_free, catalog_add, catalog_pick }
+
+const CATALOG_PACKS: usize = 8
+// event references may not loop for ever
+const MAX_REFS: i32 = 4
+
+struct Catalog {
+    docs: [json.Json; 8], // top pack first
+    n: usize,
+}
+
+struct Pick {
+    found: bool,
+    file: str.Span, // path below assets/minecraft/sounds/, without ".ogg"
+    volume: f64,
+    pitch: f64,
+}
+
+fn no_pick() -> Pick { return Pick { found: false, file: str.span_empty(), volume: 1.0, pitch: 1.0 } }
+
+fn catalog_new() -> Catalog { return Catalog { docs: [json.json_new(); 8], n: 0 } }
+
+fn catalog_free(c: *mut Catalog) {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            json.json_free(&(*c).docs[i])
+            i = i + 1
+        }
+        (*c).n = 0
+    }
+}
+
+// `p`, `n`: the text of one sounds.json. Add the top pack first.
+fn catalog_add(c: *mut Catalog, p: u64, n: usize) -> bool {
+    unsafe {
+        if (*c).n >= CATALOG_PACKS { return false }
+        let slot: usize = (*c).n
+        (*c).docs[slot] = json.json_new()
+        let ok: bool = json.json_parse(&(*c).docs[slot], p, n) catch false
+        if !ok {
+            json.json_free(&(*c).docs[slot])
+            return false
+        }
+        (*c).n = slot + 1
+        return true
+    }
+}
+
+fn member(d: *mut json.Json, obj: u32, key: str) -> u32 { return json.json_get(d, obj, key.p as u64, key.n) }
+
+fn number_of(d: *mut json.Json, obj: u32, key: str, fallback: f64) -> f64 {
+    if json.json_kind(d, obj) != json.JSON_OBJECT { return fallback }
+    let v: u32 = member(d, obj, key)
+    if v == json.JSON_NONE || json.json_kind(d, v) != json.JSON_NUMBER { return fallback }
+    return json.json_number(d, v)
+}
+
+fn weight_of(d: *mut json.Json, entry: u32) -> u64 {
+    let w: f64 = number_of(d, entry, "weight", 1.0)
+    if w < 1.0 { return 1 as u64 }
+    return w as u64
+}
+
+fn entry_name(d: *mut json.Json, entry: u32) -> str.Span {
+    if json.json_kind(d, entry) == json.JSON_STRING { return json.json_string(d, entry) }
+    if json.json_kind(d, entry) != json.JSON_OBJECT { return str.span_empty() }
+    let v: u32 = member(d, entry, "name")
+    if v == json.JSON_NONE || json.json_kind(d, v) != json.JSON_STRING { return str.span_empty() }
+    return json.json_string(d, v)
+}
+
+fn is_reference(d: *mut json.Json, entry: u32) -> bool {
+    if json.json_kind(d, entry) != json.JSON_OBJECT { return false }
+    let v: u32 = member(d, entry, "type")
+    if v == json.JSON_NONE || json.json_kind(d, v) != json.JSON_STRING { return false }
+    let t: str.Span = json.json_string(d, v)
+    return t.n == 5 && rt.mem_eq(t.p as u64, "event".p as u64, 5)
+}
+
+fn without_namespace(s: str.Span) -> str.Span {
+    let ns: str = "minecraft:"
+    if s.n < ns.n || !rt.mem_eq(s.p as u64, ns.p as u64, ns.n) { return s }
+    unsafe { return str.Span { p: (s.p as u64 + ns.n as u64) as *mut u8, n: s.n - ns.n } }
+}
+
+// `roll` is any random number; the same roll gives the same file.
+fn pick_entry(d: *mut json.Json, list: u32, roll: u64) -> u32 {
+    let cnt: usize = json.json_count(d, list)
+    var total: u64 = 0 as u64
+    var i: usize = 0
+    while i < cnt {
+        total = total + weight_of(d, json.json_child_at(d, list, i))
+        i = i + 1
+    }
+    if total == 0 as u64 { return json.JSON_NONE }
+    var left: u64 = roll % total
+    i = 0
+    while i < cnt {
+        let e: u32 = json.json_child_at(d, list, i)
+        let w: u64 = weight_of(d, e)
+        if left < w { return e }
+        left = left - w
+        i = i + 1
+    }
+    return json.JSON_NONE
+}
+
+fn sound_list(d: *mut json.Json, event: str) -> u32 {
+    let root: u32 = json.json_root(d)
+    if root == json.JSON_NONE || json.json_kind(d, root) != json.JSON_OBJECT { return json.JSON_NONE }
+    let ev: u32 = member(d, root, event)
+    if ev == json.JSON_NONE || json.json_kind(d, ev) != json.JSON_OBJECT { return json.JSON_NONE }
+    let list: u32 = member(d, ev, "sounds")
+    if list == json.JSON_NONE || json.json_kind(d, list) != json.JSON_ARRAY { return json.JSON_NONE }
+    return list
+}
+
+fn pick_from(c: *mut Catalog, event: str, roll: u64, depth: i32) -> Pick {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            let d: *mut json.Json = &(*c).docs[i]
+            let list: u32 = sound_list(d, event)
+            if list != json.JSON_NONE {
+                let e: u32 = pick_entry(d, list, roll)
+                if e == json.JSON_NONE { return no_pick() }
+                let nm: str.Span = without_namespace(entry_name(d, e))
+                if nm.n == 0 { return no_pick() }
+                let volume: f64 = number_of(d, e, "volume", 1.0)
+                let pitch: f64 = number_of(d, e, "pitch", 1.0)
+                if !is_reference(d, e) { return Pick { found: true, file: nm, volume: volume, pitch: pitch } }
+                if depth >= MAX_REFS { return no_pick() }
+                var inner: Pick = pick_from(c, str { p: nm.p, n: nm.n }, roll / 7 as u64, depth + 1)
+                inner.volume = inner.volume * volume
+                inner.pitch = inner.pitch * pitch
+                return inner
+            }
+            i = i + 1
+        }
+        return no_pick()
+    }
+}
+
+fn catalog_pick(c: *mut Catalog, event: str, roll: u64) -> Pick { return pick_from(c, event, roll, 0) }
