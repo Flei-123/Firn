@@ -171,7 +171,7 @@ wj("settings.json", {
     "pages": ["General", "Appearance", "Account", "Network", "Advanced"],
     "general": {"language": "English", "autostart": True, "notifications": True, "auto_update": False,
                 "languages": ["English", "Deutsch", "Francais", "Espanol"]},
-    "appearance": {"theme": "dark", "accent": "#3ddc84", "font_size": 14, "animations": True, "scale_pct": 100},
+    "appearance": {"theme": "dark", "accent": "green", "font_size": 14, "animations": True, "scale_pct": 100},
     "account": {"username": "justin", "email": "justin@example.com", "display_name": "Justin"},
     "network": {"proxy_enabled": False, "proxy_host": "127.0.0.1", "proxy_port": "8080", "mode": "auto",
                 "modes": ["auto", "manual", "offline"]},

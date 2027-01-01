@@ -394,6 +394,8 @@ pub(super) fn unsupported_basic(f: &Func) -> Option<String> {
                         crate::simd::SimdKind::Crc32U8
                             | crate::simd::SimdKind::Crc32U64
                             | crate::simd::SimdKind::Ctz64
+                            | crate::simd::SimdKind::Clz64
+                            | crate::simd::SimdKind::MulHi64
                             | crate::simd::SimdKind::CpuFeatures
                             | crate::simd::SimdKind::HasAvx2
                             | crate::simd::SimdKind::ZeroUpper

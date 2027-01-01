@@ -26,4 +26,5 @@ One row per deprecated item of the stable surface: what, since which release, wh
 
 | item | since | instead |
 |---|---|---|
-| (none) | | |
+| `u64_bitlen` in `std.num`, `std.core` | 0.1.0 | `bit_length` (also in `std.math`) |
+| `mul64` in `std.num`, `std.core` | 0.1.0 | `mul_hi` for the upper half, `a *% b` for the lower one |

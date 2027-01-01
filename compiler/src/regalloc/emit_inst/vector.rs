@@ -291,10 +291,12 @@ pub(super) fn emit_vector_to_scalar(
             e.line("crc32 rax, rcx");
             ra.store_dst(e, d, "rax");
         }
-        crate::simd::SimdKind::Ctz64 => {
-            let d = i.dst.ok_or("internal error: ctz without target")?;
-            ra.load_full(e, "rax", args[0]);
-            crate::simd::emit_ctz64(e);
+        crate::simd::SimdKind::Ctz64 | crate::simd::SimdKind::Clz64 | crate::simd::SimdKind::MulHi64 => {
+            let d = i.dst.ok_or("internal error: scalar intrinsic without target")?;
+            for (reg, arg) in ["rax", "rcx"].iter().zip(args) {
+                ra.load_full(e, reg, *arg);
+            }
+            crate::simd_scalar::emit(e, kind);
             ra.store_dst(e, d, "rax");
         }
         crate::simd::SimdKind::CpuFeatures => {

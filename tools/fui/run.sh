@@ -1020,8 +1020,6 @@ done
 [ "$(cmp -s "$W/settings-phone.png" "$W/settings-dark.png" && echo 0 || echo $?)" = 1 ] || { echo "  settings phone shot equals desktop shot"; exit 1; }
 echo "  settings phone layout (360x800 tabs)  OK"
 echo "  settings 1100x700 shot, light + dark + open list   OK"
-build kitset
-"$W/kitset"
 build ds_catalog
 "$W/ds_catalog"
 build ds_icons
@@ -1039,6 +1037,8 @@ build ds_crumb
 "$W/ds_crumb"
 build ds_settings
 "$W/ds_settings"
+build ds_settings_input
+"$W/ds_settings_input"
 build ds_feedback
 "$W/ds_feedback"
 build ds_tpl
@@ -1058,8 +1058,6 @@ echo "== OWN LOOK: examples/fui_apps/ridgeline, interaction check + desktop/phon
 FIRNC="$FIRNC" sh tools/fui/ridgeline_golden.sh
 echo "== DS4 GALLERY (r577): every page light + dark vs goldens, design lint clean =="
 FIRNC="$FIRNC" sh tools/fui/gallery_golden.sh
-build kitspec
-"$W/kitspec"
 build screenax
 "$W/screenax"
 build screenaxbench

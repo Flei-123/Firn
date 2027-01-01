@@ -203,6 +203,8 @@ pub(super) fn inst_clobbers(i: &Inst) -> RegMask {
         // itself). See `is_cpuid`: it counts as a call, which is what round 87
         // already decided after tests/1613_crypto.fi died of it.
         Op::Simd { .. } if is_cpuid(&i.op) => M_CALL,
+        // The one operand `mul` of `__mulhi64`.
+        Op::Simd { kind: crate::simd::SimdKind::MulHi64, .. } => M_RDX,
         // `rep movsb` / `rep stosb`.
         Op::CopyMem { .. } | Op::SecureZero { .. } | Op::MemCopy { .. } => M_MEMOP,
         // `cqo`/`cdq` + `div`/`idiv`: the remainder register.
