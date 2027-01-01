@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/repaintarea_page.fi -- the page, the cases and the area bounds of the repaint area measurement.
+//
+// Shared by repaintarea_main.fi (a live window on X11, Wine, the browser, Android) and repaintarea_gate_main.fi (headless,
+// also compares the pixels). Input goes through the host calls a window makes for real input.
+import std.rt
+import fui.app
+import fui.appctl
+import fui.lay
+import fui.scene
+import fui.vlist
+import plat.fuiwirt
+
+export {
+    Probe, PROBE_BYTES, WIN_W, WIN_H, CASE_FIRST, CASE_END, probe_new, build, act, case_name, bound_px, window_px,
+}
+
+const WIN_W: usize = 800
+const WIN_H: usize = 600
+const ROWS: usize = 1000
+const PAGE_LINES: usize = 20
+const PROBE_BYTES: usize = 256
+const EDGE_PX: f64 = 4.0
+
+const CASE_FIRST: usize = 1
+const CASE_IDLE: usize = 1
+const CASE_HOVER: usize = 2
+const CASE_PRESS: usize = 3
+const CASE_RELEASE: usize = 4
+const CASE_TOGGLE: usize = 5
+const CASE_SPIN_START: usize = 6
+const CASE_SPIN: usize = 7
+const CASE_SPIN_STOP: usize = 8
+const CASE_AIM_LIST: usize = 9
+const CASE_WHEEL_LIST: usize = 10
+const CASE_AIM_TEXT: usize = 11
+const CASE_WHEEL_TEXT: usize = 12
+const CASE_AIM_PAGE: usize = 13
+const CASE_WHEEL_PAGE: usize = 14
+const CASE_END: usize = 15
+
+struct Probe {
+    a: *mut app.App,
+    first: usize,
+    second: usize,
+    toggle: usize,
+    spinner: usize,
+    list: usize,
+    text: usize,
+    page: usize,
+    step: usize,
+    ticks: usize,
+}
+
+fn clicked(a: *mut app.App) {}
+
+fn switched(a: *mut app.App, id: usize) {}
+
+fn row_of(ud: u64, i: usize, out: *mut vlist.VRow) {
+    if (i & 1) == 0 {
+        vlist.vrow_text(out, "even row of the measured list")
+    } else {
+        vlist.vrow_text(out, "odd row")
+    }
+}
+
+fn build(p: *mut Probe) {
+    unsafe {
+        let a: *mut app.App = (*p).a
+        let title: usize = app.label(a, "Repaint area probe", 20)
+        let buttons: usize = app.row(a)
+        (*p).first = app.button(a, "First", clicked)
+        (*p).second = app.button(a, "Second", clicked)
+        (*p).toggle = appctl.toggle(a, "Switch", false, switched)
+        (*p).spinner = appctl.spinner(a, "busy", 32)
+        appctl.spinner_on(a, (*p).spinner, false)
+        app.end(a)
+        (*p).list = app.vlist_new(a, "rows", 360, 150, ROWS, row_of, 0)
+        (*p).text = app.textarea(a, "notes", 3)
+        app.set_text(a, (*p).text, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve")
+        (*p).page = lay.scroll_v(a)
+        for i in 0..PAGE_LINES {
+            let line: usize = app.label(a, "a line of the scrolling page", 14)
+        }
+        app.end(a)
+    }
+}
+
+// A probe with its own window and page; 0 = no window.
+fn probe_new(title: str) -> *mut Probe {
+    unsafe {
+        let a: *mut app.App = app.window(title, WIN_W, WIN_H)
+        if a as u64 == 0 { return 0 as *mut Probe }
+        let p: *mut Probe = rt.heap_alloc(PROBE_BYTES) as *mut Probe
+        if p as u64 == 0 { return p }
+        (*p).a = a
+        (*p).step = 0
+        (*p).ticks = 0
+        build(p)
+        return p
+    }
+}
+
+fn center_x(p: *mut Probe, node: usize) -> f64 {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*p).a)
+        return scene.node_x(sc, node) + scene.node_w(sc, node) / 2.0
+    }
+}
+
+fn center_y(p: *mut Probe, node: usize) -> f64 {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*p).a)
+        let mid: f64 = scene.node_y(sc, node) + scene.node_h(sc, node) / 2.0
+        // a scaled window may cut the last box: aim at the part that is inside
+        let lowest: f64 = scene.node_h(sc, app.root((*p).a)) - EDGE_PX
+        if mid > lowest { return lowest }
+        return mid
+    }
+}
+
+// The root is laid out over the whole window.
+fn window_px(p: *mut Probe) -> usize {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*p).a)
+        let root: usize = app.root((*p).a)
+        return (scene.node_w(sc, root) * scene.node_h(sc, root)) as usize
+    }
+}
+
+// What the widget can touch: its box with the reach of shadow and focus ring.
+fn ink_px(p: *mut Probe, node: usize) -> usize {
+    unsafe {
+        var r: [f64; 4] = [0.0; 4]
+        if !scene.scene_ink_rect(app.app_scene((*p).a), node, &r) { return 0 }
+        return ((r[2] - r[0]) * (r[3] - r[1])) as usize
+    }
+}
+
+// Widgets the program draws itself: the scene comparison cannot see their state, so a frame after an activation repaints them.
+fn self_drawn_px(p: *mut Probe) -> usize {
+    unsafe { return ink_px(p, (*p).list) + ink_px(p, (*p).text) + ink_px(p, (*p).spinner) }
+}
+
+fn bound_px(p: *mut Probe, step: usize) -> usize {
+    unsafe {
+        let buttons: usize = ink_px(p, (*p).first) + ink_px(p, (*p).second)
+        if step == CASE_HOVER || step == CASE_PRESS { return buttons }
+        if step == CASE_RELEASE { return buttons + self_drawn_px(p) }
+        if step == CASE_TOGGLE { return ink_px(p, (*p).toggle) + ink_px(p, (*p).second) + self_drawn_px(p) }
+        if step == CASE_SPIN { return ink_px(p, (*p).spinner) }
+        if step == CASE_WHEEL_LIST { return ink_px(p, (*p).list) }
+        if step == CASE_WHEEL_TEXT { return ink_px(p, (*p).text) }
+        if step == CASE_WHEEL_PAGE { return ink_px(p, (*p).page) }
+        return 0
+    }
+}
+
+fn move_to(p: *mut Probe, node: usize) {
+    unsafe {
+        let c: u32 = fuiwirt.host_pointer_move(app.app_host((*p).a), center_x(p, node), center_y(p, node))
+    }
+}
+
+fn button_at(p: *mut Probe, node: usize, button: u32, down: bool) {
+    unsafe {
+        let h: *mut fuiwirt.Host = app.app_host((*p).a)
+        if down {
+            let c: u32 = fuiwirt.host_pointer_down(h, center_x(p, node), center_y(p, node), button)
+        } else {
+            let c: u32 = fuiwirt.host_pointer_up(h, center_x(p, node), center_y(p, node), button)
+        }
+    }
+}
+
+// The input of one step.
+fn act(p: *mut Probe, step: usize) {
+    unsafe {
+        if step == CASE_HOVER { move_to(p, (*p).second) }
+        if step == CASE_PRESS { button_at(p, (*p).second, fuiwirt.BTN_LEFT, true) }
+        if step == CASE_RELEASE { button_at(p, (*p).second, fuiwirt.BTN_LEFT, false) }
+        if step == CASE_TOGGLE {
+            move_to(p, (*p).toggle)
+            button_at(p, (*p).toggle, fuiwirt.BTN_LEFT, true)
+            button_at(p, (*p).toggle, fuiwirt.BTN_LEFT, false)
+        }
+        if step == CASE_SPIN_START { appctl.spinner_on((*p).a, (*p).spinner, true) }
+        if step == CASE_SPIN_STOP { appctl.spinner_on((*p).a, (*p).spinner, false) }
+        if step == CASE_AIM_LIST { move_to(p, (*p).list) }
+        if step == CASE_WHEEL_LIST { button_at(p, (*p).list, fuiwirt.BTN_WHEEL_DOWN, true) }
+        if step == CASE_AIM_TEXT { move_to(p, (*p).text) }
+        if step == CASE_WHEEL_TEXT { button_at(p, (*p).text, fuiwirt.BTN_WHEEL_DOWN, true) }
+        if step == CASE_AIM_PAGE { move_to(p, (*p).page) }
+        if step == CASE_WHEEL_PAGE { button_at(p, (*p).page, fuiwirt.BTN_WHEEL_DOWN, true) }
+    }
+}
+
+// The name of a measured case; "" for the steps that only set one up.
+fn case_name(step: usize) -> str {
+    if step == CASE_IDLE { return "idle" }
+    if step == CASE_HOVER { return "hover" }
+    if step == CASE_PRESS { return "press" }
+    if step == CASE_RELEASE { return "release" }
+    if step == CASE_TOGGLE { return "toggle" }
+    if step == CASE_SPIN { return "spinner" }
+    if step == CASE_WHEEL_LIST { return "wheel_list" }
+    if step == CASE_WHEEL_TEXT { return "wheel_text" }
+    if step == CASE_WHEEL_PAGE { return "wheel_page" }
+    return ""
+}

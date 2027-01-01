@@ -10,3 +10,4 @@ Android builds (`build.sh`) and device gates on the x86_64 emulator.
   input. The app reports what arrived; lost or distorted inputs are repeated, wrong results are not.
 - Callers: `tools/fui/run.sh`.
 - `clipshare_check.sh`: copy and paste between two apps (the program of `tools/fui/clipshare/`).
+- `repaintarea.sh`: the same areas on the emulator (measurement, no verdict).

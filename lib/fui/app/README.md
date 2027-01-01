@@ -53,3 +53,5 @@ tools/doc/fui_controls.spec.
 Tests: tools/fui/app_main.fi, vlistapp_main.fi, app*_main.fi (all registered
 in tools/fui/run.sh). Partial repaint against full repaint, pixel for pixel:
 tools/fui/scenerepaint_main.fi.
+How much of the window each kind of frame touches (hover, press, animation, wheel): tools/fui/repaintarea_gate_main.fi;
+in a real window on X11 / Wine / browser / Android: tools/fui/repaintarea_main.fi (counters: lib/fui/framearea.fi).

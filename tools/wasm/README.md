@@ -20,3 +20,4 @@ Node and headless-Chromium test harnesses for `--target=wasm32-browser`.
 
 ## Related docs
 - `docs/wasm-host-abi.md`: Binding host ABI contract shared by browsers, Node (`run.mjs`), and OrientOS `wasm-host`.
+- `repaintarea.sh` (`repaintarea.py`): painted and presented area per frame of `tools/fui/repaintarea_main.fi` in Chromium (measurement, no verdict).
