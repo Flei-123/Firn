@@ -4,3 +4,4 @@ keys (`MobDump.java`; calls that differ per version in `vNNN/MobApi.java`) into 
 Reader: `lib/mc/mc_mobdata.fi`. Test: `tests/6663_mc_mobdata.fi`.
 `gen_spawns.py` (run by `gen.sh`) writes the natural spawn lists per biome into `lib/mc/vNNN/mc_spawndata_vNNN.fi`;
 reader: `lib/mc/server/mob/spawn/spawn_data.fi`.
+`gen_barter.py <server.jar> <out.fi>` writes `lib/mc/server/mob/piglin/barter_table.fi`.

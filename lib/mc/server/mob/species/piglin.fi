@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/piglin.fi -- the piglin (vanilla 1.20.1 Piglin, without its brain): fights players who wear no gold,
+// barters, and turns undead outside the nether. Not simulated: hunting hoglins, fleeing, dancing, guarding chests and gold.
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.alert
+import mc.server.mob.ai.goal.hunt
+import mc.server.mob.ai.goal.idle
+import mc.server.mob.ai.goal.shoot
+import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear
+import mc.server.mob.gear.gear_spawn
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.piglin.barter
+import mc.server.mob.piglin.gold
+import mc.server.mob.spawn.spawn_rules
+import mc.server.mob.zombify
+import mc.server.sv_state
+
+export { piglin }
+
+const BABY_ONE_IN: i32 = 5
+const ARMOR_ONE_IN: i32 = 10
+const HOSTILE_RANGE: f64 = 16.0
+
+fn armor_piece(srv: *mut sv_state.Server, e: *mut ent_table.Entity, slot: usize, name: str) {
+    if sense.chance(srv, ARMOR_ONE_IN) { gear.wear_named(srv, e, slot, name) }
+}
+
+fn init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { (*mob_rec.mob_of(e)).picks_up = gear_spawn.may_pick_up(srv) }
+    if sense.chance(srv, BABY_ONE_IN) {
+        mob_spawn.set_age(e, 0 - 1)
+        return
+    }
+    var weapon: str = "golden_sword"
+    if sense.chance(srv, 2) { weapon = "crossbow" }
+    gear.wear_named(srv, e, gear.SLOT_MAINHAND, weapon)
+    armor_piece(srv, e, gear.SLOT_HEAD, "golden_helmet")
+    armor_piece(srv, e, gear.SLOT_CHEST, "golden_chestplate")
+    armor_piece(srv, e, gear.SLOT_LEGS, "golden_leggings")
+    armor_piece(srv, e, gear.SLOT_FEET, "golden_boots")
+}
+
+fn disliked(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    if sense.is_player(srv, e) { return sense.is_prey(srv, e) && !gold.wears_gold(srv, e) }
+    return mob_rec.is_mob(e) && (*mob_world.species_of(e)).name == "wither_skeleton"
+}
+
+// A baby never picks a fight, and nobody does while admiring gold.
+fn may_fight(e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*mob_rec.mob_of(e)).grow_age >= 0 && !barter.admiring(e) }
+}
+
+fn spots(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    if !may_fight(e) { return false }
+    unsafe {
+        let p: *mut ent_table.Entity = sense.nearest_entity(srv, e, (*g).range, disliked)
+        if p as u64 == 0 as u64 || !sense.sees(srv, e, p) { return false }
+        (*g).eid = (*p).eid
+        return true
+    }
+}
+
+fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let a: *mut st.Ai = st.ai_of(e)
+    selector.add_goal(a, 0, idle.float_goal())
+    // The bow goal shoots for crossbow piglins; without one of the two it fights hand to hand.
+    selector.add_goal(a, 4, shoot.bow_goal(1.0))
+    selector.add_goal(a, 4, hunt.melee_goal(1.0))
+    selector.add_goal(a, 7, idle.wander_goal(0.6))
+    selector.add_goal(a, 8, idle.watch_player_goal())
+    selector.add_goal(a, 8, idle.look_around_goal())
+    selector.add_target(a, 1, hunt.retaliate_goal())
+    var hostile: st.Goal = hunt.foe_goal(disliked, HOSTILE_RANGE)
+    hostile.can_use = spots
+    selector.add_target(a, 2, hostile)
+}
+
+fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    if zombify.zombify_tick(srv, e, "zombified_piglin") { return }
+    barter.admire_tick(srv, e)
+    barter.take_dropped(srv, e)
+}
+
+fn interact(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, slot: i32) -> bool {
+    return barter.offer(srv, s, e, slot)
+}
+
+fn hurt_by(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, attacker: *mut ent_table.Entity) {
+    barter.interrupt(srv, e)
+    if attacker as u64 == 0 as u64 { return }
+    unsafe { alert.alert_kin(srv, e, (*attacker).eid) }
+}
+
+fn on_floor(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool { return spawn_rules.on_ground_ok(srv, x, y, z) }
+
+fn piglin() -> mob_species.Species {
+    var sp: mob_species.Species = mob_species.species_default("piglin")
+    sp.xp_base = 5
+    sp.xp_spread = 1
+    sp.init = init
+    sp.goals = goals
+    sp.tick = tick
+    sp.interact = interact
+    sp.hurt_by = hurt_by
+    sp.spawn_rule = on_floor
+    sp.spawner_rule = on_floor
+    return sp
+}

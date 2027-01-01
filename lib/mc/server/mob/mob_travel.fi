@@ -17,7 +17,7 @@ import mc.server.mob.mob_world
 import mc.server.sv_blocks
 import mc.server.sv_state
 
-export { travel_step, settle_velocity, jump_step, in_water, in_lava, block_feet_class, box_is_free }
+export { travel_step, settle_velocity, jump_step, in_water, in_lava, block_feet_class, box_is_free, is_lava, is_water }
 
 // The float constants of vanilla, widened the way Java widens them.
 const GRAVITY: f64 = 0.08
@@ -38,6 +38,9 @@ const LEAVE_WATER_LIFT: f64 = 0.6000000238418579
 const STILL: f64 = 0.003
 const SHALLOW_EYE: f64 = 0.4
 const JUMP_PAUSE: i32 = 10
+const LAVA_STAND: f64 = 0.5
+const SWIM_DRAG: f64 = 0.9
+const SWIM_SINK: f64 = 0.0005
 
 fn mob_of(e: *mut ent_table.Entity) -> *mut mob_rec.Mob { return mob_rec.mob_of(e) }
 
@@ -47,6 +50,21 @@ fn in_lava(e: *mut ent_table.Entity) -> bool { unsafe { return (*e).lava_depth >
 
 fn state_at(srv: *mut sv_state.Server, x: f64, y: f64, z: f64) -> i32 {
     return sv_blocks.block_get(srv, math.floor(x) as i32, math.floor(y) as i32, math.floor(z) as i32)
+}
+
+// Whether this state is lava, by the block classes the mobs walk by.
+fn is_lava(srv: *mut sv_state.Server, state: i32) -> bool {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        return (mob_blocks.class_of(&(*w).classes, block_of(srv, state)) & mob_blocks.CL_LAVA) != 0 as u32
+    }
+}
+
+fn is_water(srv: *mut sv_state.Server, state: i32) -> bool {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        return (mob_blocks.class_of(&(*w).classes, block_of(srv, state)) & mob_blocks.CL_WATER) != 0 as u32
+    }
 }
 
 fn block_of(srv: *mut sv_state.Server, state: i32) -> i32 {
@@ -270,6 +288,52 @@ fn travel_ground(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64,
     }
 }
 
+// No gravity; water and lava only brake harder (vanilla FlyingMob.travel).
+fn travel_fly(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64, xx: f64, zz: f64) -> f32 {
+    unsafe {
+        var drag: f64 = AIR_FRICTION as f64
+        if in_water(e) { drag = WATER_SLOWDOWN as f64 } else if in_lava(e) { drag = 0.5 }
+        move_relative(e, FLYING_SPEED, xx, zz)
+        move_body(srv, e, step)
+        (*e).vx = (*e).vx * drag
+        (*e).vy = (*e).vy * drag
+        (*e).vz = (*e).vz * drag
+        (*mob_of(e)).fall_distance = 0.0f
+        return 0.0f
+    }
+}
+
+// The upper half of the topmost lava block carries like ground; deeper down the mob rises (vanilla Strider.floatStrider).
+fn travel_on_lava(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64, xx: f64, zz: f64) -> f32 {
+    unsafe {
+        let buried: bool = is_lava(srv, state_at(srv, (*e).x, (*e).y + 1.0, (*e).z))
+        if buried || (*e).y - math.floor((*e).y) < LAVA_STAND {
+            (*e).vy = (*e).vy * 0.5 + 0.05
+        } else {
+            (*e).vy = 0.0
+            (*e).on_ground = true
+        }
+        move_relative(e, (*mob_of(e)).speed, xx, zz)
+        move_body(srv, e, step)
+        (*e).vx = (*e).vx * 0.5
+        (*e).vz = (*e).vz * 0.5
+        (*mob_of(e)).fall_distance = 0.0f
+        return 0.0f
+    }
+}
+
+// Swimmers hang in the water and only sink a little (vanilla AbstractFish.travel).
+fn travel_swim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, step: f64) -> f32 {
+    unsafe {
+        move_body(srv, e, step)
+        (*e).vx = (*e).vx * SWIM_DRAG
+        (*e).vy = (*e).vy * SWIM_DRAG - SWIM_SINK
+        (*e).vz = (*e).vz * SWIM_DRAG
+        (*mob_of(e)).fall_distance = 0.0f
+        return 0.0f
+    }
+}
+
 // One movement tick from the input in the record. Returns the distance of a fall that ended in this tick.
 fn travel_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, sp: *mut mob_species.Species, eye: f64) -> f32 {
     unsafe {
@@ -280,10 +344,13 @@ fn travel_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, sp: *mut mob
         let zz: f64 = (*m).zza as f64
         var gravity: f64 = GRAVITY
         if ((*sp).flags & mob_species.SP_NO_GRAVITY) != 0 as u32 { gravity = 0.0 }
+        if ((*sp).flags & mob_species.SP_FLYING) != 0 as u32 { return travel_fly(srv, e, (*sp).step, xx, zz) }
+        if ((*sp).flags & mob_species.SP_AQUATIC) != 0 as u32 && in_water(e) { return travel_swim(srv, e, (*sp).step) }
         if in_water(e) {
             (*m).fall_distance = 0.0f
             return travel_water(srv, e, (*sp).step, gravity, xx, zz)
         }
+        if ((*sp).flags & mob_species.SP_WALKS_ON_LAVA) != 0 as u32 && in_lava(e) { return travel_on_lava(srv, e, (*sp).step, xx, zz) }
         if in_lava(e) { return travel_lava(srv, e, (*sp).step, gravity, eye, xx, zz) }
         return travel_ground(srv, e, (*sp).step, gravity, xx, zz)
     }

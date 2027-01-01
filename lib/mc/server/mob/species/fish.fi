@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/fish.fi -- cod, salmon, tropical fish and pufferfish (vanilla 1.20.1). Not simulated: schooling and
+// catching them in a bucket.
+
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.species.water_animal
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.effects.effect_fx
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effects
+
+export { cod, salmon, tropical_fish, pufferfish }
+
+// Body colours, pattern colours and shapes that a tropical fish mixes (vanilla TropicalFish.packVariant).
+const DYES: i32 = 16
+const SHAPES: i32 = 6
+const ALARM_RANGE: f64 = 2.0
+const FULL_AFTER: i32 = 40
+const DEFLATE_AFTER: i32 = 100
+const STING_PAUSE: i32 = 20
+const POISON_PER_PUFF: i32 = 60
+const PLAYER_TOUCH: f64 = 1.0
+const MOB_TOUCH: f64 = 0.3
+
+fn init_colors(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let shape: i32 = sense.roll(srv, 2) | (sense.roll(srv, SHAPES) << 8)
+    unsafe { (*mob_rec.mob_of(e)).variant = shape | (sense.roll(srv, DYES) << 16) | (sense.roll(srv, DYES) << 24) }
+}
+
+fn colors(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe { mob_meta.put_int(e, list, "DATA_ID_TYPE_VARIANT", (*mob_rec.mob_of(e)).variant, 0) }
+}
+
+fn frightens(srv: *mut sv_state.Server, other: *mut ent_table.Entity) -> bool {
+    if sense.is_player(srv, other) { return sense.is_prey(srv, other) }
+    return mob_rec.is_mob(other) && ((*mob_world.species_of(other)).flags & mob_species.SP_AQUATIC) == 0 as u32
+}
+
+// A player touches whatever is within a block of him (vanilla Player.aiStep), a mob only what nearly overlaps the fish.
+fn touching(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) -> bool {
+    unsafe {
+        var grow: f64 = MOB_TOUCH
+        if sense.is_player(srv, victim) { grow = PLAYER_TOUCH }
+        let side: f64 = ((*e).width + (*victim).width) * 0.5 + grow
+        let dx: f64 = (*victim).x - (*e).x
+        let dy: f64 = (*victim).y - (*e).y
+        let dz: f64 = (*victim).z - (*e).z
+        return dx <= side && dx >= 0.0 - side && dz <= side && dz >= 0.0 - side && dy <= (*e).height && dy >= 0.0 - (*victim).height
+    }
+}
+
+fn sting(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity, puff: i32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).attack_cooldown > 0 || !touching(srv, e, victim) { return }
+        if !ent_hurt.hurt_entity(srv, victim, damage_kind.MOB_ATTACK, (1 + puff) as f32, e) { return }
+        (*m).attack_cooldown = STING_PAUSE
+        let s: *mut sv_state.Session = sense.player_session(srv, victim)
+        if s as u64 != 0 as u64 { effects.apply(srv, s, effect_state.POISON, POISON_PER_PUFF * puff, 0, effect_fx.FLAGS_SHOWN) }
+    }
+}
+
+fn set_puff(e: *mut ent_table.Entity, puff: i32) {
+    unsafe {
+        if (*mob_rec.mob_of(e)).state == puff { return }
+        (*mob_rec.mob_of(e)).state = puff
+        (*e).meta_dirty = true
+    }
+}
+
+// `variant` counts how long it has been alarmed (positive) or calm again (negative); `state` is the puff step.
+fn puff_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    water_animal.flop(srv, e)
+    let near: *mut ent_table.Entity = sense.nearest_entity(srv, e, ALARM_RANGE, frightens)
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if near as u64 != 0 as u64 {
+            if (*m).variant < 0 { (*m).variant = 0 }
+            (*m).variant = (*m).variant + 1
+            var puff: i32 = 1
+            if (*m).variant > FULL_AFTER { puff = 2 }
+            set_puff(e, puff)
+            sting(srv, e, near, puff)
+        } else if (*m).state > 0 {
+            if (*m).variant > 0 { (*m).variant = 0 }
+            (*m).variant = (*m).variant - 1
+            if (*m).variant < 0 - DEFLATE_AFTER { set_puff(e, 0) }
+        }
+    }
+}
+
+fn puff_meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe { mob_meta.put_int(e, list, "PUFF_STATE", (*mob_rec.mob_of(e)).state, 0) }
+}
+
+fn fish(name: str) -> mob_species.Species {
+    var sp: mob_species.Species = water_animal.water_species(name)
+    sp.tick = water_animal.flop
+    return sp
+}
+
+fn cod() -> mob_species.Species { return fish("cod") }
+
+fn salmon() -> mob_species.Species { return fish("salmon") }
+
+fn tropical_fish() -> mob_species.Species {
+    var sp: mob_species.Species = fish("tropical_fish")
+    sp.init = init_colors
+    sp.meta = colors
+    return sp
+}
+
+fn pufferfish() -> mob_species.Species {
+    var sp: mob_species.Species = fish("pufferfish")
+    sp.tick = puff_tick
+    sp.meta = puff_meta
+    return sp
+}

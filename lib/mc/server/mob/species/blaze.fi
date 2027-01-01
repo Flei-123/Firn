@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/blaze.fi -- the blaze (vanilla 1.20.1 Blaze): hovers after its victim and shoots small fireballs in
+// bursts of three. `state` 1 while it glows before and during a burst.
+
+import std.math
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.alert
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.goal.hunt
+import mc.server.mob.ai.goal.idle
+import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_attack
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.spawn.spawn_rules
+import mc.server.proj.proj_fireball
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+
+export { blaze }
+
+const CHARGE_TICKS: i32 = 60
+const SHOT_PAUSE: i32 = 6
+const REST_TICKS: i32 = 100
+const SHOTS_PER_BURST: i32 = 3
+const MELEE_SQ: f64 = 4.0
+const MELEE_PAUSE: i32 = 20
+const UNSEEN_LIMIT: i32 = 5
+const AIM_SPREAD: f64 = 2.297
+const FALL_BRAKE: f64 = 0.6
+const LIFT: f64 = 0.3
+// How far above its own eyes the victim's may be before it climbs; redrawn every so often.
+const HOVER_MEAN: f64 = 0.5
+const HOVER_SPREAD: f64 = 6.891
+const HOVER_REDRAW: i64 = 100
+
+fn victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) }
+}
+
+fn has_victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    return victim(srv, e) as u64 != 0 as u64
+}
+
+fn glow(e: *mut ent_table.Entity, on: i32) {
+    unsafe {
+        if (*mob_rec.mob_of(e)).state == on { return }
+        (*mob_rec.mob_of(e)).state = on
+        (*e).meta_dirty = true
+    }
+}
+
+// `timer` ticks to the next step, `eid` the step of the burst, `range` ticks the victim was out of sight.
+fn start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { unsafe { (*g).eid = 0 } }
+
+fn stop(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { (*g).range = 0.0 }
+    glow(e, 0)
+}
+
+fn spread(srv: *mut sv_state.Server, mean: f64, deviation: f64) -> f64 {
+    return mean + deviation * (sense.unit(srv) - sense.unit(srv))
+}
+
+fn shoot(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity, distance_sq: f64) {
+    unsafe {
+        let wide: f64 = math.sqrt(math.sqrt(distance_sq)) * 0.5 * AIM_SPREAD
+        let from: [f64; 3] = [(*e).x, (*e).y + (*e).height * 0.5 + 0.5, (*e).z]
+        let dy: f64 = (*t).y + (*t).height * 0.5 - ((*e).y + (*e).height * 0.5)
+        proj_fireball.throw_fireball(srv, proj_rec.KIND_SMALL_FIREBALL, e, from,
+            [spread(srv, (*t).x - (*e).x, wide), dy, spread(srv, (*t).z - (*e).z, wide)])
+    }
+}
+
+fn next_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, t: *mut ent_table.Entity, distance_sq: f64) {
+    unsafe {
+        (*g).eid = (*g).eid + 1
+        if (*g).eid == 1 {
+            (*g).timer = CHARGE_TICKS
+            glow(e, 1)
+        } else if (*g).eid <= SHOTS_PER_BURST + 1 {
+            (*g).timer = SHOT_PAUSE
+        } else {
+            (*g).timer = REST_TICKS
+            (*g).eid = 0
+            glow(e, 0)
+        }
+        if (*g).eid > 1 { shoot(srv, e, t, distance_sq) }
+    }
+}
+
+fn close_in(e: *mut ent_table.Entity, t: *mut ent_table.Entity) {
+    unsafe { controls.move_to_point(st.ai_of(e), (*t).x, (*t).y, (*t).z, 1.0) }
+}
+
+fn attack(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = (*g).timer - 1
+        let t: *mut ent_table.Entity = victim(srv, e)
+        if t as u64 == 0 as u64 { return }
+        let seen: bool = sense.sees(srv, e, t)
+        if seen { (*g).range = 0.0 } else { (*g).range = (*g).range + 1.0 }
+        let dx: f64 = (*t).x - (*e).x
+        let dy: f64 = (*t).y - (*e).y
+        let dz: f64 = (*t).z - (*e).z
+        let distance_sq: f64 = dx * dx + dy * dy + dz * dz
+        let follow: f64 = (*mob_rec.mob_of(e)).attrs.follow_range
+        if distance_sq < MELEE_SQ {
+            if !seen { return }
+            if (*g).timer <= 0 {
+                (*g).timer = MELEE_PAUSE
+                mob_attack.strike(srv, e, t)
+            }
+            close_in(e, t)
+        } else if distance_sq < follow * follow && seen {
+            if (*g).timer <= 0 { next_step(srv, e, g, t, distance_sq) }
+            controls.look_at(st.ai_of(e), (*t).x, sense.eye_of(srv, t), (*t).z)
+        } else if (*g).range < UNSEEN_LIMIT as f64 {
+            close_in(e, t)
+        }
+    }
+}
+
+fn attack_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, has_victim)
+    g.start = start
+    g.stop = stop
+    g.tick = attack
+    g.every_tick = true
+    return g
+}
+
+fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let a: *mut st.Ai = st.ai_of(e)
+    selector.add_goal(a, 4, attack_goal())
+    selector.add_goal(a, 7, idle.wander_goal(1.0))
+    selector.add_goal(a, 8, idle.watch_player_goal())
+    selector.add_goal(a, 8, idle.look_around_goal())
+    selector.add_target(a, 1, hunt.retaliate_goal())
+    selector.add_target(a, 2, hunt.target_player_goal())
+}
+
+// Falls slowly, and rises while the victim is well above it. `variant` holds the height it tolerates, in thousandths.
+fn hover(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if !(*e).on_ground && (*e).vy < 0.0 { (*e).vy = (*e).vy * FALL_BRAKE }
+        if ((*srv).game_time + (*e).eid as i64) % HOVER_REDRAW == 0 { (*m).variant = (spread(srv, HOVER_MEAN, HOVER_SPREAD) * 1000.0) as i32 }
+        let t: *mut ent_table.Entity = victim(srv, e)
+        if t as u64 == 0 as u64 || sense.eye_of(srv, t) <= sense.eye_of(srv, e) + (*m).variant as f64 / 1000.0 { return }
+        (*e).vy = (*e).vy + (LIFT - (*e).vy) * LIFT
+        (*e).impulse = true
+    }
+}
+
+fn hurt_by(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, attacker: *mut ent_table.Entity) {
+    if attacker as u64 == 0 as u64 { return }
+    unsafe { alert.alert_kin(srv, e, (*attacker).eid) }
+}
+
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe { mob_meta.put_byte(e, list, "DATA_FLAGS_ID", (*mob_rec.mob_of(e)).state, 0) }
+}
+
+fn anywhere(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool { return spawn_rules.on_ground_ok(srv, x, y, z) }
+
+fn blaze() -> mob_species.Species {
+    var sp: mob_species.Species = mob_species.species_default("blaze")
+    sp.xp_base = 10
+    sp.xp_spread = 1
+    sp.flags = mob_species.SP_HOSTILE | mob_species.SP_WATER_SENSITIVE | mob_species.SP_NO_FALL_DAMAGE
+    sp.goals = goals
+    sp.tick = hover
+    sp.meta = meta
+    sp.hurt_by = hurt_by
+    sp.spawn_rule = anywhere
+    sp.spawner_rule = anywhere
+    return sp
+}
