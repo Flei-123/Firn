@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/client/blockent/spawner.fi -- the small spinning mob inside a monster spawner (vanilla SpawnerRenderer and the
-// client side of BaseSpawner). The entity models are skinned records, so they go to the back end next to the entities.
+// client side of BaseSpawner). It is posed and drawn by the same model path as the mobs of the world.
 
 import std.math
 import std.rt
 import mc.mc_nbt
-import mc.mc_backend
-import mc.mc_emodel
-import mc.mc_emodel_pose
 import mc.mc_registry
+import mc.entity_models.table
+import mc.entity_models.pose
 import mc.client.cl_ctx
 import mc.client.cl_env
+import mc.client.world_env
+import mc.client.mob_models.feature as mob_models
 import mc.client.blockent.spots
 import mc.client.blockent.store
 
@@ -23,7 +24,6 @@ const SPIN_TIMES: f64 = 10.0 // SpawnerRenderer draws ten times the stored spin
 const BASE_SCALE: f64 = 0.53125
 const TILT: f64 = -0.5235987755982988 // -30 degrees
 const DEG: f64 = 0.017453292519943295
-const REC_FLOATS: usize = 28
 
 struct Spawner {
     delay: i32,
@@ -132,9 +132,9 @@ fn place_record(rec: u64, spin: f64, at: [f64; 3]) {
     let st: f64 = math.sin(TILT)
     // spin about y after tilt about x
     let m: [f64; 9] = [cy, sy * st, sy * ct, 0.0, ct, 0.0 - st, 0.0 - sy, cy * st, cy * ct]
-    var old: [f64; REC_FLOATS] = [0.0; REC_FLOATS]
+    var old: [f64; 30] = [0.0; 30]
     var i: usize = 0
-    while i < REC_FLOATS {
+    while i < pose.PART_FLOATS {
         old[i] = field(rec, i)
         i = i + 1
     }
@@ -143,12 +143,12 @@ fn place_record(rec: u64, spin: f64, at: [f64; 3]) {
         let a: f64 = m[row * 3]
         let b: f64 = m[row * 3 + 1]
         let d: f64 = m[row * 3 + 2]
-        set_field(rec, mc_emodel_pose.SK_CX + row,
-            at[row] + a * old[mc_emodel_pose.SK_CX] + b * old[mc_emodel_pose.SK_CX + 1] + d * old[mc_emodel_pose.SK_CX + 2])
+        set_field(rec, pose.P_CX + row,
+            at[row] + a * old[pose.P_CX] + b * old[pose.P_CX + 1] + d * old[pose.P_CX + 2])
         var col: usize = 0
         while col < 3 {
-            let r: usize = mc_emodel_pose.SK_R + col
-            set_field(rec, mc_emodel_pose.SK_R + row * 3 + col, a * old[r] + b * old[r + 3] + d * old[r + 6])
+            let r: usize = pose.P_R + col
+            set_field(rec, pose.P_R + row * 3 + col, a * old[r] + b * old[r + 3] + d * old[r + 6])
             col = col + 1
         }
         row = row + 1
@@ -161,41 +161,50 @@ fn emit(c: *mut cl_ctx.Ctx, out: *mut rt.Buf, p: Spawner, x: i32, y: i32, z: i32
     unsafe {
         var nl: usize = 0
         let np: u64 = mc_registry.reg_entity_name(&(*c).reg, ri, &nl)
-        let mob: i32 = mc_emodel.emodel_find(&(*c).entl.models, np, nl)
+        let mob: i32 = table.emodel_find(&(*c).entl.models, np, nl)
         if mob < 0 { return false }
-        var pose: mc_emodel_pose.Pose = mc_emodel_pose.pose_new()
-        pose.scale = scale_of(c, ri)
-        pose.age = (cl_env.now_ms() as f64) * 0.02
+        let model: table.MobModel = (*c).entl.models.mobs[mob as usize]
+        var stance: pose.Pose = pose.pose_new()
+        stance.scale = scale_of(c, ri) * model.scale
+        stance.age = (cl_env.now_ms() as f64) * 0.02
         let from: usize = rt.buf_len(out)
-        mc_emodel_pose.emodel_emit(&(*c).entl.models, mob, &pose, 0.0, 0.0, 0.0, 0.0, out)
+        pose.emit(&(*c).entl.models, mob, &stance, model.layers[0].texture, [0.0, 0.0, 0.0], 0.0, out)
         let spin: f64 = (p.prev + (p.spin - p.prev) * partial) * SPIN_TIMES * DEG
         // 0.4 up to the spin axis, 0.2 down again along it
         let at: [f64; 3] = [x as f64 + 0.5, y as f64 + 0.2, z as f64 + 0.5]
         var o: usize = from
-        while o + mc_emodel_pose.SK_BYTES <= rt.buf_len(out) {
+        while o + pose.PART_BYTES <= rt.buf_len(out) {
             place_record(rt.buf_ptr(out) + o as u64, spin, at)
-            o = o + mc_emodel_pose.SK_BYTES
+            o = o + pose.PART_BYTES
         }
     }
     return true
 }
 
-fn spawners_draw(c: *mut cl_ctx.Ctx, s: *mut Spawners, b: *mut mc_backend.Backend, partial: f64) {
+fn spawners_draw(c: *mut cl_ctx.Ctx, s: *mut Spawners, partial: f64) {
     unsafe {
-        // without skins the entity path draws boxes only; the cage then stays empty
-        if !(*c).entl.skin_ok || (*c).entl.skin_px == 0 as u64 { return }
+        // without models the entity path draws boxes only; the cage then stays empty
+        if !(*c).entl.models_on { return }
         rt.buf_clear(&(*s).records)
+        var env: world_env.Env = world_env.env_new(c, 0 - 1)
         var drawn: usize = 0
         var i: usize = 0
         while i < (*s).spots.n {
-            if emit(c, &(*s).records, (*s).list[i], (*s).spots.x[i], (*s).spots.y[i], (*s).spots.z[i], partial) { drawn = drawn + 1 }
+            let x: i32 = (*s).spots.x[i]
+            let y: i32 = (*s).spots.y[i]
+            let z: i32 = (*s).spots.z[i]
+            let from: usize = rt.buf_len(&(*s).records) / pose.PART_BYTES
+            if emit(c, &(*s).records, (*s).list[i], x, y, z, partial) {
+                let light: f64 = world_env.env_brightness(&env, x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5)
+                mob_models.records_quads(c, &(*s).records, from, rt.buf_len(&(*s).records) / pose.PART_BYTES, light)
+                drawn = drawn + 1
+            }
             i = i + 1
         }
-        let n: usize = rt.buf_len(&(*s).records) / mc_emodel_pose.SK_BYTES
-        if n > 0 { (*b).draw_skinned((*b).ent_obj, rt.buf_ptr(&(*s).records), n) }
         if drawn != (*s).drawn {
             (*s).drawn = drawn
-            cl_env.say(f"mcplay: spawner mobs={drawn} parts={n}\n")
+            let parts: usize = rt.buf_len(&(*s).records) / pose.PART_BYTES
+            cl_env.say(f"mcplay: spawner mobs={drawn} parts={parts}\n")
         }
     }
 }
