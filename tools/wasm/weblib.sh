@@ -3,8 +3,7 @@
 
 WEB_PAGE_FONTS="Inter-Regular.ttf,Inter-Medium.ttf,Inter-SemiBold.ttf,Inter-Bold.ttf,DejaVuSansMono.ttf"
 WEB_SYSTEM_FONT_DIR=/usr/share/fonts/truetype/dejavu
-WEB_SERVER_PID=""
-WEB_PORT=""
+WEB_TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WEB_ASSETS=""
 
 web_site_prepare() {
@@ -40,22 +39,8 @@ web_page_write() {
 HTML
 }
 
-web_serve_start() {
-    local site=$1
-    WEB_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-    python3 -m http.server -d "$site" -b 127.0.0.1 "$WEB_PORT" >/dev/null 2>&1 &
-    WEB_SERVER_PID=$!
-    sleep 1
-}
-
-web_serve_stop() {
-    [ -z "$WEB_SERVER_PID" ] || kill "$WEB_SERVER_PID" 2>/dev/null
-    WEB_SERVER_PID=""
-}
-
+# web_shot SITE PAGE OUT W H LOG -- serves SITE, waits for the page's ready signal; fails on a blank picture.
 web_shot() {
-    local page=$1 out=$2 w=$3 h=$4 log=$5
-    chromium --headless=new --no-sandbox --disable-gpu --hide-scrollbars --force-color-profile=srgb \
-        --window-size="$w,$h" --virtual-time-budget=15000 --screenshot="$out" \
-        "http://127.0.0.1:$WEB_PORT/$page?w=$w&h=$h" >"$log" 2>&1
+    local site=$1 page=$2 out=$3 w=$4 h=$5 log=$6
+    python3 -I "$WEB_TOOLS/shot.py" "$site" "$page?w=$w&h=$h" "$out" "$w" "$h" >"$log" 2>&1
 }

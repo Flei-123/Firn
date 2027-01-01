@@ -12,7 +12,8 @@
 // URL parameters, for tests: ?w=1240&h=720 fixes the size (CSS pixels),
 // ?theme=light|dark overrides the system preference, ?wasm= and ?font=
 // load other files (defaults: data-wasm / data-font of the <script> tag).
-// `window.firnFrames` counts the pictures presented.
+// `window.firnFrames` counts the pictures presented; `body[data-ready]`
+// says that one was painted after fonts and assets had arrived.
 'use strict';
 
 const firnTag = document.currentScript;
@@ -160,10 +161,11 @@ self.onmessage = (ev) => {
     // only while the module answers FRAME_AGAIN (bit 1) or set a timer --
     // a page that sits still costs nothing, not even a call per frame. A
     // module without firn_web_clock gets the old loop.
-    let raf = 0, wakeT = 0, wakeAt = 0, onDemand = false;
+    let raf = 0, wakeT = 0, wakeAt = 0, onDemand = false, started = false;
     const tick = (t) => {
         raf = 0;
         const r = x.firn_web_frame(t);
+        if (started && window.firnFrames) document.body.dataset.ready = 'yes';
         if (!onDemand || (r & 2)) frame();
     };
     const frame = () => { if (!raf) raf = requestAnimationFrame(tick); };
@@ -865,6 +867,7 @@ self.onmessage = (ev) => {
 
 
     // The first frame; every later one is asked for (THE FRAME CLOCK above).
+    started = true;
     frame();
     // as a native window: the keys arrive at once, not only after a first Tab or click
     if (document.activeElement === document.body) canvas.focus({ preventScroll: true });

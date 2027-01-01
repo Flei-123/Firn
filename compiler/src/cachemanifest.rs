@@ -3,6 +3,7 @@
 //! it probed. As long as all of that still holds, the last result is valid.
 use crate::buildcache;
 use crate::disk::{self, Seen};
+use crate::filememo::FileMemo;
 use crate::keyhash::digest_hex;
 use std::path::{Path, PathBuf};
 
@@ -82,14 +83,14 @@ pub enum Lookup {
 
 /// `None` if the file list can be another one now, else the input as it is today and whether
 /// its text is the same.
-fn as_of_now(s: &Seen) -> Option<(Seen, bool)> {
+fn as_of_now(s: &Seen, memo: &FileMemo) -> Option<(Seen, bool)> {
     match s {
         Seen::File { path, sha } => {
-            let now = digest_hex(&std::fs::read(path).ok()?);
+            let now = memo.digest(path)?;
             let is_same = now == *sha;
             Some((Seen::File { path: path.clone(), sha: now }, is_same))
         }
-        Seen::Probe { path, exists } => (disk::look(path) == *exists).then(|| (s.clone(), true)),
+        Seen::Probe { path, exists } => (memo.exists(path) == *exists).then(|| (s.clone(), true)),
     }
 }
 
@@ -97,11 +98,11 @@ fn manifest_path(dir: &Path, mkey: &str) -> PathBuf {
     buildcache::objects_dir(dir).join(format!("{}.rm", mkey))
 }
 
-pub fn lookup(dir: &Path, mkey: &str) -> Lookup {
+pub fn lookup(dir: &Path, mkey: &str, memo: &FileMemo) -> Lookup {
     let p = manifest_path(dir, mkey);
     let Some((key, before)) = std::fs::read(&p).ok().and_then(|b| decode(&b)) else { return Lookup::Unknown };
     // Thousands of files are read and hashed here on every run, so on several threads.
-    let now: Option<Vec<(Seen, bool)>> = crate::parfn::map_slice(&before, as_of_now).into_iter().collect();
+    let now: Option<Vec<(Seen, bool)>> = crate::parfn::map_slice(&before, |s| as_of_now(s, memo)).into_iter().collect();
     let Some(now) = now else { return Lookup::Unknown };
     buildcache::touch(&p);
     if now.iter().all(|(_, is_same)| *is_same) {
@@ -144,17 +145,17 @@ mod tests {
             Seen::Probe { path: ghost.display().to_string(), exists: false },
         ];
         assert!(store_seen(&d, "m1", "keyA", &seen));
-        let is_same = || matches!(lookup(&d, "m1"), Lookup::Same(key) if key == "keyA");
+        let is_same = || matches!(lookup(&d, "m1", &FileMemo::default()), Lookup::Same(key) if key == "keyA");
         assert!(is_same());
         std::fs::write(&ghost, "x").unwrap();
-        assert!(matches!(lookup(&d, "m1"), Lookup::Unknown));
+        assert!(matches!(lookup(&d, "m1", &FileMemo::default()), Lookup::Unknown));
         std::fs::remove_file(&ghost).unwrap();
         assert!(is_same());
         std::fs::write(&f, "two").unwrap();
-        let Lookup::Edited(seen) = lookup(&d, "m1") else { panic!("the text differs") };
+        let Lookup::Edited(seen) = lookup(&d, "m1", &FileMemo::default()) else { panic!("the text differs") };
         assert!(matches!(&seen[0], Seen::File { sha, .. } if *sha == digest_hex(b"two")));
         std::fs::remove_file(&f).unwrap();
-        assert!(matches!(lookup(&d, "m1"), Lookup::Unknown));
+        assert!(matches!(lookup(&d, "m1", &FileMemo::default()), Lookup::Unknown));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -178,7 +179,7 @@ mod tests {
         let n = b.len();
         b[n - 3] ^= 1;
         std::fs::write(&p, &b).unwrap();
-        assert!(matches!(lookup(&d, "m2"), Lookup::Unknown));
+        assert!(matches!(lookup(&d, "m2", &FileMemo::default()), Lookup::Unknown));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
