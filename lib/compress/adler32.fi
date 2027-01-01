@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/adler32.fi -- Adler-32 (RFC 1950). std.deflate re-exports it.
+//
+// Two paths with the same result: 32 octets a step with SAD and multiply-add where the processor
+// has SSSE3 (or NEON), and eight octets a step in general registers for the rest and the tail.
+import std.cpu
+import std.rt
+
+export { adler32_more }
+
+const MODULUS: u64 = 65521
+// The largest number of octets the sums take before they have to be reduced.
+const CHUNK: usize = 5552
+const BLOCK: usize = 32
+
+// Both running sums, not yet reduced.
+struct Sums {
+    a: u64,
+    b: u64,
+}
+
+fn lane_sum(v: v128) -> u64 {
+    unsafe {
+        let low: u64 = __v128_get_u32(v, 0) as u64 + __v128_get_u32(v, 1) as u64
+        return low + __v128_get_u32(v, 2) as u64 + __v128_get_u32(v, 3) as u64
+    }
+}
+
+// Weighted sum of 16 octets: each times its weight, added up in 32 bit lanes.
+fn weigh(octets: v128, weights: v128) -> v128 {
+    unsafe {
+        let ones: v128 = __v128_from_u64(0x0001000100010001, 0x0001000100010001)
+        return __v128_maddwd(__v128_maddubs(octets, weights), ones)
+    }
+}
+
+// `n` is a multiple of BLOCK and at most CHUNK, so no 32 bit lane overflows.
+fn blocks(s: Sums, p: u64, n: usize) -> Sums {
+    unsafe {
+        // the octet at offset k of a block counts 32 - k times in `b`
+        let first: v128 = __v128_from_u64(0x191a1b1c1d1e1f20, 0x1112131415161718)
+        let second: v128 = __v128_from_u64(0x090a0b0c0d0e0f10, 0x0102030405060708)
+        let zero: v128 = __v128_zero()
+        var a: v128 = zero
+        var b: v128 = zero
+        // sum of `a` as it was before each block
+        var earlier: v128 = zero
+        var i: usize = 0
+        while i < n {
+            let low: v128 = __v128_load((p + i as u64) as *u8)
+            let high: v128 = __v128_load((p + i as u64 + 16) as *u8)
+            earlier = __v128_add32(earlier, a)
+            a = __v128_add32(a, __v128_add32(__v128_sad_u8(low, zero), __v128_sad_u8(high, zero)))
+            b = __v128_add32(b, __v128_add32(weigh(low, first), weigh(high, second)))
+            i += BLOCK
+        }
+        let carried: u64 = s.a * n as u64 + lane_sum(earlier) * BLOCK as u64
+        return Sums { a: s.a + lane_sum(a), b: s.b + carried + lane_sum(b) }
+    }
+}
+
+// Eight octets at once: in four 16 bit lanes, a multiply leaves the (weighted) lane sum in the
+// top lane without any carry.
+fn words(s: Sums, p: u64, n: usize) -> Sums {
+    var a: u64 = s.a
+    var b: u64 = s.b
+    var i: usize = 0
+    while i + 8 <= n {
+        let w: u64 = rt.ld64(p + i as u64, 0)
+        let even: u64 = w & 0x00FF00FF00FF00FF
+        let odd: u64 = (w >> 8) & 0x00FF00FF00FF00FF
+        let sum: u64 = ((even + odd) *% 0x0001000100010001) >> 48
+        let weighted: u64 = ((even *% 0x0008000600040002) >> 48) + ((odd *% 0x0007000500030001) >> 48)
+        b = b + a * 8 + weighted
+        a = a + sum
+        i = i + 8
+    }
+    while i < n {
+        a = a + rt.ld8(p, i) as u64
+        b = b + a
+        i = i + 1
+    }
+    return Sums { a: a, b: b }
+}
+
+fn adler32_more(start: u32, p: u64, n: usize) -> u32 {
+    var s: Sums = Sums { a: (start & 65535 as u32) as u64, b: (start >> 16) as u64 }
+    let wide: bool = n >= BLOCK && cpu.has_cached(cpu.FEAT_SSSE3)
+    var i: usize = 0
+    while i < n {
+        var chunk: usize = n - i
+        if chunk > CHUNK {
+            chunk = CHUNK
+        }
+        var done: usize = 0
+        if wide {
+            done = chunk - chunk % BLOCK
+            s = blocks(s, p + i as u64, done)
+        }
+        s = words(s, p + i as u64 + done as u64, chunk - done)
+        s = Sums { a: s.a % MODULUS, b: s.b % MODULUS }
+        i += chunk
+    }
+    return ((s.b << 16) | s.a) as u32
+}

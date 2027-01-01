@@ -1685,6 +1685,8 @@ fn sse_table(m: &str) -> Option<(u8, u8, u8, SseForm)> {
         "pmulhw" => (0x66, 0, 0xE5, Rm),
         "packusdw" => (0x66, 0x38, 0x2B, Rm),
         "pshufb" => (0x66, 0x38, 0x00, Rm),
+        "psadbw" => (0x66, 0, 0xF6, Rm),
+        "pmaddubsw" => (0x66, 0x38, 0x04, Rm),
         "ptest" => (0x66, 0x38, 0x17, Rm),
         // --- with an immediate -------------------------------------
         "pshufd" => (0x66, 0, 0x70, RmI),
@@ -2021,6 +2023,9 @@ mod tests {
             ("pcmpeqb xmm1, xmm2", "66 0f 74 ca"),
             ("pcmpeqw xmm1, xmm2", "66 0f 75 ca"),
             ("pmulhw xmm1, xmm2", "66 0f e5 ca"),
+            ("psadbw xmm1, xmm2", "66 0f f6 ca"),
+            ("pmaddubsw xmm1, xmm2", "66 0f 38 04 ca"),
+            ("pmaddubsw xmm9, xmm12", "66 45 0f 38 04 cc"),
         ];
         for (src, want) in cases {
             assert_eq!(&text_of(src), want, "{}", src);

@@ -1,0 +1,85 @@
+// expect_out: checksums ok
+// crc32 and adler32 of std.deflate against bit by bit references, over lengths around every block
+// boundary of the vector paths, unaligned starts, split input and all-0xFF (the overflow bound).
+import std.deflate
+import std.io
+import std.rt
+
+const SIZE: usize = 20000
+
+fn ref_crc32(p: u64, n: usize) -> u32 {
+    var v: u32 = 0xFFFFFFFF
+    var i: usize = 0
+    while i < n {
+        v = v ^ rt.ld8(p, i) as u32
+        var k: usize = 0
+        while k < 8 {
+            if (v & 1) != 0 { v = (v >> 1) ^ 0xEDB88320 } else { v = v >> 1 }
+            k += 1
+        }
+        i += 1
+    }
+    return v ^ 0xFFFFFFFF
+}
+
+fn ref_adler32(p: u64, n: usize) -> u32 {
+    var a: u64 = 1
+    var b: u64 = 0
+    var i: usize = 0
+    while i < n {
+        a = (a + rt.ld8(p, i) as u64) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    return ((b << 16) | a) as u32
+}
+
+fn same(p: u64, n: usize, tab: *mut deflate.CrcTable) -> bool {
+    let crc: u32 = ref_crc32(p, n)
+    let sum: u32 = ref_adler32(p, n)
+    if deflate.crc32(p, n) != crc || deflate.adler32(p, n) != sum { return false }
+    // the same in two pieces, cut inside a block
+    let cut: usize = n / 3
+    let first: u32 = deflate.crc32_more(tab, 0, p, cut)
+    if deflate.crc32_more(tab, first, p + cut as u64, n - cut) != crc { return false }
+    let head: u32 = deflate.adler32(p, cut)
+    return deflate.adler32_more(head, p + cut as u64, n - cut) == sum
+}
+
+fn all_lengths(p: u64, tab: *mut deflate.CrcTable) -> bool {
+    var n: usize = 0
+    while n < 300 {
+        if !same(p + (n % 17) as u64, n, tab) { return false }
+        n += 1
+    }
+    return same(p, 5535, tab) && same(p, 5552, tab) && same(p + 1, 5553, tab) && same(p + 3, SIZE - 8, tab)
+}
+
+fn fill(b: *mut rt.Buf, value: u64) {
+    rt.buf_clear(b)
+    var seed: u64 = 12345
+    var i: usize = 0
+    while i < SIZE {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        var x: u64 = seed >> 56
+        if value < 256 { x = value }
+        rt.buf_push(b, x as u8)
+        i += 1
+    }
+}
+
+fn main() -> i32 {
+    var data: rt.Buf = rt.buf_new()
+    var tab: deflate.CrcTable = deflate.crc_table()
+    fill(&data, 256)
+    var ok: bool = false
+    unsafe { ok = all_lengths(rt.buf_ptr(&data), &tab) }
+    fill(&data, 255)
+    unsafe { ok = ok && all_lengths(rt.buf_ptr(&data), &tab) }
+    if !ok {
+        io.print_line("checksums FAILED")
+        return 1
+    }
+    io.print_line("checksums ok")
+    return 0
+}

@@ -28,6 +28,8 @@
 
 #![allow(dead_code)]
 
+mod vector_sums;
+
 use crate::a64enc::{self as A, Buf, FixKind};
 use crate::fx::HashMap;
 
@@ -1927,6 +1929,9 @@ impl Asm {
 
 impl Asm {
     fn try_simd(&mut self, m: &str, ops: &[String]) -> Result<Option<()>, String> {
+        if let Some(()) = self.try_vector_sums(m, ops)? {
+            return Ok(Some(()));
+        }
         // AES/SHA: `aese v0.16b, v1.16b`
         if let Some(base) = match m {
             "aese" => Some(0x4E28_4800u32),
@@ -2186,6 +2191,28 @@ mod tests {
 
     /// The words `as` produces (objdump of the same lines), checked in by hand
     /// once: the floating point operations of the `v128` type.
+    #[test]
+    fn vector_sum_instructions_match_as() {
+        let cases: &[(&str, u32)] = &[
+            ("uabd v19.16b, v16.16b, v17.16b", 0x6e317613),
+            ("uaddlp v19.8h, v19.16b", 0x6e202a73),
+            ("uaddlp v19.4s, v19.8h", 0x6e602a73),
+            ("uaddlp v19.2d, v19.4s", 0x6ea02a73),
+            ("smull v19.4s, v16.4h, v17.4h", 0x0e71c213),
+            ("smull2 v20.4s, v16.8h, v17.8h", 0x4e71c214),
+            ("addp v19.4s, v19.4s, v20.4s", 0x4eb4be73),
+            ("uxtl v19.8h, v16.8b", 0x2f08a613),
+            ("sxtl v20.8h, v17.8b", 0x0f08a634),
+            ("uxtl2 v20.8h, v16.16b", 0x6f08a614),
+            ("sxtl2 v21.8h, v17.16b", 0x4f08a635),
+            ("mul v19.8h, v19.8h, v20.8h", 0x4e749e73),
+            ("sqadd v19.8h, v21.8h, v20.8h", 0x4e740eb3),
+        ];
+        for (src, want) in cases {
+            assert_eq!(words_of(src), vec![*want], "{}", src);
+        }
+    }
+
     #[test]
     fn vector_floating_point_operations_match_as() {
         let cases: &[(&str, u32)] = &[

@@ -78,6 +78,8 @@
 //!
 //! `x12` stays what it is everywhere else in this backend: addresses only.
 
+mod sums;
+
 use crate::codegen_a64::{at, imm_into, load_full, mem_operand, store_dst, uniq, w, Frame, A, B};
 use crate::codegen_x86::Emitter;
 use crate::fir::{FTy, Inst, Op, Val};
@@ -849,6 +851,17 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::CpuFeatures => {
             let d = need(dst)?;
             emit_cpu_features(e);
+            store_dst(e, fr, d, A);
+        }
+        SimdKind::SadU8 => sums::sad_u8(e, fr, need(dst)?, args[0], args[1]),
+        SimdKind::MaddWd => sums::madd_wd(e, fr, need(dst)?, args[0], args[1]),
+        SimdKind::MaddUbs => sums::madd_ubs(e, fr, need(dst)?, args[0], args[1]),
+        SimdKind::Ctz64 => {
+            let d = need(dst)?;
+            load_full(e, fr, A, args[0]);
+            // `rbit` + `clz`: A64 has no count-trailing-zeros; 0 gives 64 as required.
+            e.line(&format!("rbit {}, {}", A, A));
+            e.line(&format!("clz {}, {}", A, A));
             store_dst(e, fr, d, A);
         }
         SimdKind::MoveMaskF64

@@ -44,6 +44,11 @@ handle the check call. The prover runs between them: `contractprove` (entry) -> 
 `contracteffect` / `contractcond` -> `contractterm` -> `contractenv` -> `contractlinear` over `int128`;
 `contractctx` holds the walk state. Gate: `tools/contracts/run.sh`.
 
+Vector and crypto intrinsics: `simdtable.fi` is the table (names, operand kinds, x86-64 text), `simd.fi` reads it;
+`sema.fi` checks a call, `lower.fi` makes `O_SIMD`, `codegen.fi` loads the operands. `v128` is a
+built-in struct (`types.fi::v128_ty`). Tests: `tests/1614_simd_ops.fi`, `tests/7992_simd_sums.fi`,
+`tests/neg/simd_*.fi`.
+
 Effects (`needs` / `assumes`, twin of `compiler/src/effects/`): `parser.fi` reads
 the clause, `effectclauses` takes it off, `effectrequire` is `--require-needs`,
 `effectgraph` / `effectorigin` / `effectsums` / `effectsolve` compute the sets,
