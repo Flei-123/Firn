@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/outline/shape.fi -- the boxes that make up the picked block's outline: the collision boxes (cut to one block
+// of height, fences collide higher than they look), own boxes for blocks without collision that are drawn as entity models,
+// else the bounds of the block model.
+
+import std.math
+import std.rt
+import mc.mc_math
+import mc.mc_registry
+import mc.mc_model_pick
+import mc.mc_input
+import mc.client.cl_ctx
+import mc.client.block_props
+import mc.client.signs.sign_kind
+import mc.client.dye
+
+export { Boxes, boxes_new, boxes_of, MAX_BOXES }
+
+const MAX_BOXES: usize = 16
+const PARTIAL_CODE: u16 = 128 // codes of the solid table below this are 0 = no collision, 1 = full cube
+
+struct Boxes {
+    list: [mc_model_pick.MpBox; 16], // world coordinates
+    n: usize,
+    x: i32, y: i32, z: i32, // the block they belong to
+}
+
+fn none() -> mc_model_pick.MpBox { return mc_model_pick.MpBox { x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0 } }
+
+fn boxes_new() -> Boxes { return Boxes { list: [none(); 16], n: 0, x: 0, y: 0, z: 0 } }
+
+// A box given in sixteenths of the block.
+fn add(c: *mut cl_ctx.Ctx, out: *mut Boxes, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+    unsafe {
+        if (*out).n >= MAX_BOXES { return }
+        let x: f64 = (*out).x as f64
+        let y: f64 = (*out).y as f64
+        let z: f64 = (*out).z as f64
+        (*out).list[(*out).n] = mc_model_pick.MpBox { x0: x + x0 / 16.0, y0: y + y0 / 16.0, z0: z + z0 / 16.0,
+            x1: x + x1 / 16.0, y1: y + y1 / 16.0, z1: z + z1 / 16.0 }
+        (*out).n = (*out).n + 1
+    }
+}
+
+// A board of thickness 2 against the side opposite to "facing", from height y0 to y1.
+fn against_wall(c: *mut cl_ctx.Ctx, out: *mut Boxes, state: i32, y0: f64, y1: f64) {
+    var dx: f64 = 0.0
+    var dz: f64 = 0.0
+    unsafe { block_props.facing(&(*c).reg, state, &dx, &dz) }
+    if dz < 0.0 { add(c, out, 0.0, y0, 14.0, 16.0, y1, 16.0) }
+    else if dz > 0.0 { add(c, out, 0.0, y0, 0.0, 16.0, y1, 2.0) }
+    else if dx > 0.0 { add(c, out, 0.0, y0, 0.0, 2.0, y1, 16.0) }
+    else { add(c, out, 14.0, y0, 0.0, 16.0, y1, 16.0) }
+}
+
+fn hanging(c: *mut cl_ctx.Ctx, out: *mut Boxes, state: i32, wall: bool) {
+    var north_south: bool = false
+    var cardinal: bool = true
+    unsafe {
+        if wall {
+            north_south = block_props.prop_is(&(*c).reg, state, "facing", "north") || block_props.prop_is(&(*c).reg, state, "facing", "south")
+        } else {
+            let turn: i32 = block_props.prop_int(&(*c).reg, state, "rotation")
+            cardinal = turn % 4 == 0
+            north_south = turn % 8 == 0
+        }
+    }
+    if !cardinal {
+        add(c, out, 3.0, 0.0, 3.0, 13.0, 16.0, 13.0)
+        return
+    }
+    if north_south { add(c, out, 1.0, 0.0, 7.0, 15.0, 10.0, 9.0) } else { add(c, out, 7.0, 0.0, 1.0, 9.0, 10.0, 15.0) }
+    if !wall { return }
+    if north_south { add(c, out, 0.0, 14.0, 6.0, 16.0, 16.0, 10.0) } else { add(c, out, 6.0, 14.0, 0.0, 10.0, 16.0, 16.0) }
+}
+
+fn ends_with(p: u64, n: usize, s: str) -> bool { return n > s.length() && rt.mem_eq(p + (n - s.length()) as u64, s.p as u64, s.length()) }
+
+// Signs, banners and the end portal have no collision shape; false for every other block.
+fn entity_outline(c: *mut cl_ctx.Ctx, out: *mut Boxes, state: i32) -> bool {
+    var n: usize = 0
+    var p: u64 = 0
+    unsafe {
+        let block: i32 = mc_registry.reg_block_of_state(&(*c).reg, state)
+        if block < 0 { return false }
+        p = mc_registry.reg_block_name(&(*c).reg, block, &n)
+    }
+    let kind: sign_kind.Kind = sign_kind.kind_of(p, n)
+    if kind.wood_n > 0 {
+        if kind.hanging { hanging(c, out, state, ends_with(p, n, "_wall_hanging_sign")) }
+        else if ends_with(p, n, "_wall_sign") { against_wall(c, out, state, 4.5, 12.5) }
+        else { add(c, out, 4.0, 0.0, 4.0, 12.0, 16.0, 12.0) }
+        return true
+    }
+    if ends_with(p, n, "_wall_banner") { against_wall(c, out, state, 0.0, 12.5) }
+    else if ends_with(p, n, "_banner") { add(c, out, 4.0, 0.0, 4.0, 12.0, 16.0, 12.0) }
+    else if n == 10 && rt.mem_eq(p, "end_portal".p as u64, n) { add(c, out, 0.0, 6.0, 0.0, 16.0, 12.0, 16.0) }
+    else { return false }
+    return true
+}
+
+fn collision(c: *mut cl_ctx.Ctx, out: *mut Boxes, state: i32) -> bool {
+    var code: u16 = 0 as u16
+    unsafe {
+        if state < 0 || (state as usize) >= (*c).itb.n { return false }
+        code = rt.ld16((*c).itb.solid, state as usize)
+    }
+    if code < PARTIAL_CODE { return false }
+    var i: i32 = 0
+    while i < mc_math.shape_count(code as i32) {
+        var a: mc_math.Aabb = mc_math.Aabb { x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0 }
+        unsafe { mc_math.shape_box_at(code as i32, i, (*out).x, (*out).z, &a) }
+        add(c, out, a.x0 * 16.0, a.y0 * 16.0, a.z0 * 16.0, a.x1 * 16.0, math.fmin(a.y1, 1.0) * 16.0, a.z1 * 16.0)
+        i = i + 1
+    }
+    return true
+}
+
+// The outline boxes of the block of state `state` at x y z.
+fn boxes_of(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32, state: i32, out: *mut Boxes) {
+    unsafe {
+        (*out).n = 0
+        (*out).x = x
+        (*out).y = y
+        (*out).z = z
+    }
+    if entity_outline(c, out, state) || collision(c, out, state) { return }
+    unsafe {
+        if !(*c).models_on {
+            add(c, out, 0.0, 0.0, 0.0, 16.0, 16.0, 16.0)
+            return
+        }
+        var pk: mc_input.Pick = (*c).pk
+        pk.x = x
+        pk.y = y
+        pk.z = z
+        pk.id = state
+        mc_model_pick.mp_pick_box(&(*c).ms, &pk, &(*out).list[0])
+        (*out).n = 1
+    }
+}
