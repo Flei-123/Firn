@@ -1,43 +1,280 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/cmd/cmd_snbt.fi -- structural SNBT compound skipper (balanced brackets, quoted strings) for selector nbt filters.
+// lib/mc/cmd/cmd_snbt.fi -- SNBT text to binary NBT (vanilla TagParser), read from a brigadier reader.
+
+import std.bytes
+import std.nbt
+import brigadier.bmem as m
 import brigadier.text as tx
 import brigadier.exc as ex
 import brigadier.reader as rd
+import brigadier.javanum as jn
+import mc.cmd.cmd_fail as cf
 
-export { snbt_skip_compound }
+export { snbt_read_compound }
 
 const CH_OPEN_BRACE: u32 = 123
 const CH_CLOSE_BRACE: u32 = 125
 const CH_OPEN_SQUARE: u32 = 91
 const CH_CLOSE_SQUARE: u32 = 93
+const CH_COLON: u32 = 58
+const CH_SEMICOLON: u32 = 59
+const CH_COMMA: u32 = 44
+const CH_DOT: u32 = 46
+const MAX_DEPTH: i32 = 128
 
-fn snbt_skip_compound(r: *mut rd.Reader, err: *mut ex.Exc) -> bool {
-    if !rd.can_read(r) || rd.peek(r) != CH_OPEN_BRACE {
-        return rd.expect_char(r, CH_OPEN_BRACE, err)
+// Writes the compound under the cursor to `out` as a named root with an empty name.
+fn snbt_read_compound(r: *mut rd.Reader, out: *mut bytes.Bytes, err: *mut ex.Exc) -> bool {
+    rd.skip_whitespace(r)
+    bytes.put_u8(out, nbt.TAG_COMPOUND)
+    bytes.put_u16(out, 0 as u16)
+    return compound(r, out, err, 0)
+}
+
+// True when the next non-blank character is `c`, which is consumed.
+fn took(r: *mut rd.Reader, c: u32) -> bool {
+    rd.skip_whitespace(r)
+    if !rd.can_read(r) || rd.peek(r) != c { return false }
+    rd.skip(r)
+    return true
+}
+
+fn need(r: *mut rd.Reader, c: u32, err: *mut ex.Exc) -> bool {
+    rd.skip_whitespace(r)
+    return rd.expect_char(r, c, err)
+}
+
+fn compound(r: *mut rd.Reader, out: *mut bytes.Bytes, err: *mut ex.Exc, depth: i32) -> bool {
+    if !need(r, CH_OPEN_BRACE, err) { return false }
+    while !took(r, CH_CLOSE_BRACE) {
+        if !entry(r, out, err, depth) { return false }
+        if !took(r, CH_COMMA) {
+            if !need(r, CH_CLOSE_BRACE, err) { return false }
+            break
+        }
     }
-    var depth: i32 = 0
-    while true {
-        if !rd.can_read(r) {
-            return rd.expect_char(r, CH_CLOSE_BRACE, err)
-        }
-        let c: u32 = rd.peek(r)
-        if rd.is_quoted_start(c) {
-            rd.skip(r)
-            var t: tx.U16 = tx.u16_empty()
-            if !rd.read_string_until(r, c, &t, err) {
-                return false
-            }
-            continue
-        }
+    bytes.put_u8(out, nbt.TAG_END)
+    return true
+}
+
+fn entry(r: *mut rd.Reader, out: *mut bytes.Bytes, err: *mut ex.Exc, depth: i32) -> bool {
+    rd.skip_whitespace(r)
+    var key: tx.U16 = tx.u16_empty()
+    if !rd.read_string(r, &key, err) { return false }
+    if key.n == 0 { return rd.expect_char(r, CH_OPEN_BRACE, err) }
+    if !need(r, CH_COLON, err) { return false }
+    var body: bytes.Bytes = bytes.bytes_new()
+    var tag: u8 = 0 as u8
+    let ok: bool = value(r, &body, &tag, err, depth + 1)
+    if ok {
+        bytes.put_u8(out, tag)
+        unsafe { put_text(out, tx.u16_to_str((*r).a, key)) }
+        bytes.put_bytes(out, &body)
+    }
+    bytes.bytes_free(&body)
+    return ok
+}
+
+// NBT string: 16 bit length, then the octets.
+fn put_text(out: *mut bytes.Bytes, s: str) {
+    bytes.put_u16(out, s.n as u16)
+    bytes.put_raw(out, s.p as u64, s.n)
+}
+
+fn value(r: *mut rd.Reader, out: *mut bytes.Bytes, tag: *mut u8, err: *mut ex.Exc, depth: i32) -> bool {
+    rd.skip_whitespace(r)
+    if depth > MAX_DEPTH || !rd.can_read(r) { return rd.expect_char(r, CH_CLOSE_BRACE, err) }
+    let c: u32 = rd.peek(r)
+    if c == CH_OPEN_BRACE {
+        unsafe { *tag = nbt.TAG_COMPOUND }
+        return compound(r, out, err, depth)
+    }
+    if c == CH_OPEN_SQUARE { return sequence(r, out, tag, err, depth) }
+    return scalar(r, out, tag, err)
+}
+
+// `[...]`: a typed array when it starts with `B;`, `I;` or `L;`, else a list.
+fn sequence(r: *mut rd.Reader, out: *mut bytes.Bytes, tag: *mut u8, err: *mut ex.Exc, depth: i32) -> bool {
+    rd.skip(r)
+    rd.skip_whitespace(r)
+    if rd.can_read_n(r, 2) && rd.peek_at(r, 1) == CH_SEMICOLON && !rd.is_quoted_start(rd.peek(r)) {
+        let letter: u32 = rd.read_char(r)
         rd.skip(r)
-        if c == CH_OPEN_BRACE || c == CH_OPEN_SQUARE {
-            depth = depth + 1
-        } else if c == CH_CLOSE_BRACE || c == CH_CLOSE_SQUARE {
-            depth = depth - 1
-            if depth == 0 {
-                return true
-            }
+        return typed_array(r, out, tag, err, letter)
+    }
+    var items: bytes.Bytes = bytes.bytes_new()
+    var elem: u8 = nbt.TAG_END
+    var count: i32 = 0
+    var ok: bool = true
+    while ok && !took(r, CH_CLOSE_SQUARE) {
+        var one: u8 = 0 as u8
+        ok = value(r, &items, &one, err, depth + 1)
+        // Vanilla refuses a list that mixes types.
+        if ok && count > 0 && one != elem { ok = rd.expect_char(r, CH_CLOSE_SQUARE, err) }
+        elem = one
+        count = count + 1
+        if ok && !took(r, CH_COMMA) {
+            ok = need(r, CH_CLOSE_SQUARE, err)
+            break
+        }
+    }
+    unsafe { *tag = nbt.TAG_LIST }
+    bytes.put_u8(out, elem)
+    bytes.put_i32(out, count)
+    bytes.put_bytes(out, &items)
+    bytes.bytes_free(&items)
+    return ok
+}
+
+// The element type of a `[B;`, `[I;` or `[L;` array, TAG_END for another letter.
+fn array_elem(letter: u32) -> u8 {
+    if letter == 66 { return nbt.TAG_BYTE }
+    if letter == 73 { return nbt.TAG_INT }
+    if letter == 76 { return nbt.TAG_LONG }
+    return nbt.TAG_END
+}
+
+fn array_tag(elem: u8) -> u8 {
+    if elem == nbt.TAG_BYTE { return nbt.TAG_BYTE_ARRAY }
+    if elem == nbt.TAG_INT { return nbt.TAG_INT_ARRAY }
+    return nbt.TAG_LONG_ARRAY
+}
+
+fn typed_array(r: *mut rd.Reader, out: *mut bytes.Bytes, tag: *mut u8, err: *mut ex.Exc, letter: u32) -> bool {
+    let elem: u8 = array_elem(letter)
+    if elem == nbt.TAG_END { return rd.expect_char(r, CH_CLOSE_SQUARE, err) }
+    unsafe { *tag = array_tag(elem) }
+    var items: bytes.Bytes = bytes.bytes_new()
+    var count: i32 = 0
+    var ok: bool = true
+    while ok && !took(r, CH_CLOSE_SQUARE) {
+        var one: u8 = 0 as u8
+        rd.skip_whitespace(r)
+        ok = scalar(r, &items, &one, err)
+        if ok && one != elem { ok = rd.expect_char(r, CH_CLOSE_SQUARE, err) }
+        count = count + 1
+        if ok && !took(r, CH_COMMA) {
+            ok = need(r, CH_CLOSE_SQUARE, err)
+            break
+        }
+    }
+    bytes.put_i32(out, count)
+    bytes.put_bytes(out, &items)
+    bytes.bytes_free(&items)
+    return ok
+}
+
+fn scalar(r: *mut rd.Reader, out: *mut bytes.Bytes, tag: *mut u8, err: *mut ex.Exc) -> bool {
+    unsafe {
+        if rd.can_read(r) && rd.is_quoted_start(rd.peek(r)) {
+            var q: tx.U16 = tx.u16_empty()
+            if !rd.read_quoted(r, &q, err) { return false }
+            *tag = nbt.TAG_STRING
+            put_text(out, tx.u16_to_str((*r).a, q))
+            return true
+        }
+        let word: tx.U16 = rd.read_unquoted(r)
+        if word.n == 0 { return rd.expect_char(r, CH_CLOSE_BRACE, err) }
+        if boolean(word, out, tag) || number((*r).a, word, out, tag) { return true }
+        *tag = nbt.TAG_STRING
+        put_text(out, tx.u16_to_str((*r).a, word))
+        return true
+    }
+}
+
+fn boolean(word: tx.U16, out: *mut bytes.Bytes, tag: *mut u8) -> bool {
+    let yes: bool = cf.is_ascii_eq(word, "true")
+    if !yes && !cf.is_ascii_eq(word, "false") { return false }
+    unsafe { *tag = nbt.TAG_BYTE }
+    var v: u8 = 0 as u8
+    if yes { v = 1 as u8 }
+    bytes.put_u8(out, v)
+    return true
+}
+
+// Digits with an optional sign, no leading zero (vanilla's integer patterns).
+fn is_integer(t: tx.U16) -> bool {
+    var i: usize = 0
+    if t.n > 0 && (tx.u16_at(t, 0) == 43 || tx.u16_at(t, 0) == 45) { i = 1 }
+    if i >= t.n || (tx.u16_at(t, i) == 48 && i + 1 < t.n) { return false }
+    while i < t.n {
+        let c: u32 = tx.u16_at(t, i)
+        if c < 48 || c > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Digits, signs, one optional point and exponent; `point` reports whether there is a '.'.
+fn is_decimal(t: tx.U16, point: *mut bool) -> bool {
+    var digits: i32 = 0
+    var i: usize = 0
+    unsafe { *point = false }
+    while i < t.n {
+        let c: u32 = tx.u16_at(t, i)
+        if c >= 48 && c <= 57 {
+            digits = digits + 1
+        } else if c == CH_DOT {
+            unsafe { *point = true }
+        } else if c != 43 && c != 45 && c != 101 && c != 69 {
+            return false
+        }
+        i = i + 1
+    }
+    return digits > 0
+}
+
+fn integer(word: tx.U16, suffix: u32, out: *mut bytes.Bytes, tag: *mut u8) -> bool {
+    var v: i64 = 0
+    if !is_integer(word) || !jn.parse_long(word, &v) { return false }
+    unsafe {
+        if suffix == 98 && v >= 0 - 128 && v <= 127 {
+            *tag = nbt.TAG_BYTE
+            bytes.put_i8(out, v as i8)
+        } else if suffix == 115 && v >= 0 - 32768 && v <= 32767 {
+            *tag = nbt.TAG_SHORT
+            bytes.put_i16(out, v as i16)
+        } else if suffix == 108 {
+            *tag = nbt.TAG_LONG
+            bytes.put_i64(out, v)
+        } else if suffix == 0 && v >= 0 - 2147483648 && v <= 2147483647 {
+            *tag = nbt.TAG_INT
+            bytes.put_i32(out, v as i32)
+        } else {
+            return false
         }
     }
     return true
+}
+
+fn decimal(a: *mut m.BumpArena, word: tx.U16, suffix: u32, out: *mut bytes.Bytes, tag: *mut u8) -> bool {
+    var point: bool = false
+    var v: f64 = 0.0
+    if !is_decimal(word, &point) || (suffix == 0 && !point) || !jn.parse_double(a, word, &v) { return false }
+    unsafe {
+        if suffix == 102 {
+            *tag = nbt.TAG_FLOAT
+            bytes.put_f32(out, v as f32)
+        } else {
+            *tag = nbt.TAG_DOUBLE
+            bytes.put_f64(out, v)
+        }
+    }
+    return true
+}
+
+// The suffix letter in lower case, 0 for none.
+fn suffix_of(word: tx.U16) -> u32 {
+    var c: u32 = tx.u16_at(word, word.n - 1)
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c == 98 || c == 115 || c == 108 || c == 102 || c == 100 { return c }
+    return 0 as u32
+}
+
+fn number(a: *mut m.BumpArena, word: tx.U16, out: *mut bytes.Bytes, tag: *mut u8) -> bool {
+    let suffix: u32 = suffix_of(word)
+    var body: tx.U16 = word
+    if suffix != 0 { body = tx.u16_sub(word, 0, word.n - 1) }
+    if suffix == 102 || suffix == 100 { return decimal(a, body, suffix, out, tag) }
+    if integer(body, suffix, out, tag) { return true }
+    return suffix == 0 && decimal(a, body, suffix, out, tag)
 }

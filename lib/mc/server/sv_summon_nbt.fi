@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_summon_nbt.fi -- the entity tags /summon applies (vanilla Entity.load and its subclasses).
+
+import std.bytes
+import mc.mc_nbt
+import mc.cmd.cmd_snbt
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.vitals.explosion.prime
+import brigadier.bmem as m
+import brigadier.text as tx
+import brigadier.exc as ex
+import brigadier.reader as rd
+
+export { nbt_apply }
+
+// A double of a list of doubles, or `dflt` when the list is shorter.
+fn list_f64(d: *mut mc_nbt.Doc, list: u32, i: u32, dflt: f64) -> f64 {
+    if list == 0 as u32 || mc_nbt.nbt_count(d, list) <= i { return dflt }
+    var bits: u64 = mc_nbt.nbt_f64(d, mc_nbt.nbt_at(d, list, i))
+    unsafe { return *((&bits) as *mut u64 as u64 as *mut f64) }
+}
+
+fn list_f32(d: *mut mc_nbt.Doc, list: u32, i: u32, dflt: f32) -> f32 {
+    if list == 0 as u32 || mc_nbt.nbt_count(d, list) <= i { return dflt }
+    var bits: u32 = mc_nbt.nbt_f32(d, mc_nbt.nbt_at(d, list, i))
+    unsafe { return *((&bits) as *mut u32 as u64 as *mut f32) }
+}
+
+fn tag_of(d: *mut mc_nbt.Doc, name: str) -> u32 {
+    return mc_nbt.nbt_get(d, mc_nbt.doc_root(d), name.p as u64, name.n)
+}
+
+fn apply_motion(d: *mut mc_nbt.Doc, e: *mut ent_table.Entity) {
+    let motion: u32 = tag_of(d, "Motion")
+    let turn: u32 = tag_of(d, "Rotation")
+    unsafe {
+        (*e).vx = list_f64(d, motion, 0, (*e).vx)
+        (*e).vy = list_f64(d, motion, 1, (*e).vy)
+        (*e).vz = list_f64(d, motion, 2, (*e).vz)
+        (*e).yaw = list_f32(d, turn, 0, (*e).yaw)
+        (*e).head_yaw = (*e).yaw
+        (*e).pitch = list_f32(d, turn, 1, (*e).pitch)
+    }
+}
+
+// A missing Fuse reads as 0 in vanilla: plain `/summon tnt` explodes on its first tick.
+fn defaults(e: *mut ent_table.Entity) {
+    unsafe { if (*e).kind == prime.KIND_TNT { (*e).counter = 0 } }
+}
+
+fn apply_kind_tags(d: *mut mc_nbt.Doc, e: *mut ent_table.Entity) {
+    unsafe {
+        let fuse: u32 = tag_of(d, "Fuse")
+        if (*e).kind == prime.KIND_TNT && fuse != 0 as u32 { (*e).counter = mc_nbt.nbt_i64(d, fuse) as i32 }
+        let health: u32 = tag_of(d, "Health")
+        if health != 0 as u32 && mob_rec.is_mob(e) {
+            var bits: u32 = mc_nbt.nbt_f32(d, health)
+            (*mob_rec.mob_of(e)).health = *((&bits) as *mut u32 as u64 as *mut f32)
+        }
+    }
+}
+
+fn read_doc(text: tx.U16, d: *mut mc_nbt.Doc) -> bool {
+    var arena: m.BumpArena = m.arena_new()
+    var reader: rd.Reader = rd.reader_new(&arena, text)
+    var failure: ex.Exc = ex.exc_none()
+    var raw: bytes.Bytes = bytes.bytes_new()
+    var ok: bool = cmd_snbt.snbt_read_compound(&reader, &raw, &failure)
+    if ok { ok = mc_nbt.doc_parse(d, &raw, false, true) catch false }
+    bytes.bytes_free(&raw)
+    m.arena_free(&arena)
+    return ok
+}
+
+// Applies the tags in `text` to a freshly summoned entity; empty text means the command had no NBT.
+fn nbt_apply(text: tx.U16, e: *mut ent_table.Entity) {
+    defaults(e)
+    if text.n == 0 { return }
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if read_doc(text, &d) {
+        apply_motion(&d, e)
+        apply_kind_tags(&d, e)
+    }
+    mc_nbt.doc_free(&d)
+}
