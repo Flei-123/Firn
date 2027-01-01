@@ -15,8 +15,10 @@ import mc.server.sv_ver
 import mc.server.sv_be
 import mc.server.be.spawner_sync
 import mc.server.ent.ent_worldgen
+import mc.server.session.relay
+import mc.server.column_cache
 
-export { chunks_init, chunks_stream, chunks_send_center, chunks_sent_count, chunk_of }
+export { chunks_init, chunks_stream, chunks_send_center, chunks_sent_count, chunks_forget, chunk_of }
 
 const COORD_LIMIT: f64 = 30000000.0
 
@@ -60,6 +62,17 @@ fn chunks_init(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
     }
 }
 
+// The client dropped its world (respawn, other dimension): everything around it has to be sent again.
+fn chunks_forget(s: *mut sv_state.Session) {
+    unsafe {
+        if (*s).chunks != 0 {
+            rt.mem_set((*s).chunks, 0 as u8, ((*s).chunks_w * (*s).chunks_w) as usize * 8)
+        }
+        (*s).sent_chunks = 0
+        (*s).window_full = false
+    }
+}
+
 fn chunks_sent_count(s: *mut sv_state.Session) -> u64 { unsafe { return (*s).sent_chunks } }
 
 fn chunks_send_center(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
@@ -77,25 +90,50 @@ fn build_tail(srv: *mut sv_state.Server, col: *mut sv_world.Column) {
     }
 }
 
-fn send_column(srv: *mut sv_state.Server, s: *mut sv_state.Session, cx: i32, cz: i32) -> bool {
+fn load_column(srv: *mut sv_state.Server, cx: i32, cz: i32) -> bool {
     unsafe {
-        if !(*srv).world.uniform || !(*srv).tail_ready || sv_edits.edits_total(&(*srv).edits) > 0 {
-            if !sv_world.world_fill(&(*srv).world, cx, cz, &(*srv).column) { return false }
-            sv_edits.edits_apply_column(&(*srv).edits, cx, cz, (*srv).world.min_y, (*srv).world.height, (*srv).column.blocks)
-            sv_blocks.blocks_keep(srv, cx, cz, &(*srv).column)
-            ent_worldgen.worldgen_entities(srv, cx, cz)
-            sv_be.be_drop_edited(&(*srv).column, &(*srv).edits)
-            spawner_sync.column_spawners(srv, cx, cz, &(*srv).column)
-            build_tail(srv, &(*srv).column)
-            (*srv).tail_ready = true
-        }
+        if (*srv).world.uniform && (*srv).tail_ready && sv_edits.edits_total(&(*srv).edits) == 0 { return true }
+        if !sv_world.world_fill(&(*srv).world, cx, cz, &(*srv).column) { return false }
+        sv_edits.edits_apply_column(&(*srv).edits, cx, cz, (*srv).world.min_y, (*srv).world.height, (*srv).column.blocks)
+        sv_blocks.blocks_keep(srv, cx, cz, &(*srv).column)
+        ent_worldgen.worldgen_entities(srv, cx, cz)
+        sv_be.be_drop_edited(&(*srv).column, &(*srv).edits)
+        spawner_sync.column_spawners(srv, cx, cz, &(*srv).column)
+        build_tail(srv, &(*srv).column)
+        (*srv).tail_ready = true
+        return true
+    }
+}
+
+// Encodes and compresses the column into the relay session and remembers the packet.
+fn build_packet(srv: *mut sv_state.Server, cx: i32, cz: i32, revision: u64) -> bool {
+    unsafe {
+        if !load_column(srv, cx, cz) { return false }
         var v: rt.Buf = rt.buf_new()
         mc_encode.vals_i64(&v, "x", cx as i64)
         mc_encode.vals_i64(&v, "z", cz as i64)
         rt.buf_push_bytes(&v, rt.buf_ptr(&(*srv).tail), rt.buf_len(&(*srv).tail))
-        let ok: bool = sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_MAP_CHUNK, &v)
+        let r: *mut sv_state.Session = relay.relay_begin(srv)
+        let ok: bool = sv_send.send_vals(srv, r, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_MAP_CHUNK, &v)
         rt.buf_free(&v)
+        if ok { column_cache.cache_put(&(*srv).columns, cx, cz, revision, mc_codec.wire_recorded_ptr(&(*r).wire), mc_codec.wire_recorded_len(&(*r).wire)) }
         return ok
+    }
+}
+
+fn send_column(srv: *mut sv_state.Server, s: *mut sv_state.Session, cx: i32, cz: i32) -> bool {
+    unsafe {
+        if (*s).closing { return false }
+        let revision: u64 = sv_edits.edits_revision(&(*srv).edits, cx, cz)
+        var packet: *mut rt.Buf = column_cache.cache_find(&(*srv).columns, cx, cz, revision)
+        if packet as u64 == 0 as u64 {
+            if !build_packet(srv, cx, cz, revision) { return false }
+            packet = column_cache.cache_find(&(*srv).columns, cx, cz, revision)
+        }
+        let n: usize = rt.buf_len(packet)
+        let sent: usize = mc_codec.wire_send_framed(&(*s).wire, rt.buf_ptr(packet), n) catch 0 as usize
+        if sent != n { (*s).closing = true }
+        return sent == n
     }
 }
 
@@ -149,10 +187,12 @@ fn chunks_stream(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
     unsafe {
         // A client that does not read gets no more columns until its backlog has drained.
         if !(*s).joined || (*s).chunks == 0 || mc_codec.wire_backlog(&(*s).wire) > CHUNK_BACKLOG { return }
+        if (*s).window_full && (*s).full_cx == (*s).cx && (*s).full_cz == (*s).cz { return }
         unload_outside(srv, s)
         let batches: bool = mc_version.version_has(&(*srv).ver, mc_version.FLAG_CHUNK_BATCHES)
         let sent_before: u64 = (*s).sent_chunks
         var batch_open: bool = false
+        var failed: bool = false
         var budget: i32 = (*srv).cfg.chunks_per_tick
         var d: i32 = 0
         while d <= (*s).view && budget > 0 {
@@ -176,6 +216,8 @@ fn chunks_stream(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
                             if send_column(srv, s, cx, cz) {
                                 rt.st64((*s).chunks, slot, key_of(cx, cz))
                                 (*s).sent_chunks = (*s).sent_chunks + 1
+                            } else {
+                                failed = true
                             }
                             budget = budget - 1
                         }
@@ -187,5 +229,9 @@ fn chunks_stream(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
             d = d + 1
         }
         if batch_open { send_batch_finished(srv, s, (*s).sent_chunks - sent_before) }
+        // Budget left over: the pass saw every column of the window.
+        (*s).window_full = budget > 0 && !failed
+        (*s).full_cx = (*s).cx
+        (*s).full_cz = (*s).cz
     }
 }
