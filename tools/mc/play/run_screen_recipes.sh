@@ -10,7 +10,7 @@ PW=176; PH=166
 screen_click() { click_at $(( $1 * GUI_S )) $(( $2 * GUI_S )); }
 panel_click() { gui_click $PW $PH $(( $1 + ${SHIFT:-0} )) $2; }
 # the newest recipe book line of the client must match
-book_says() { local i; for i in $(seq 1 100); do grep 'mcplay: recipe book=' "$W/client.out" | tail -1 | grep -qE -- "$2" && { ok "$1"; return; }; sleep 0.2; done; bad "$1 (client said: $(grep 'mcplay: recipe book' "$W/client.out" | tail -1))"; }
+book_says() { local i; for i in $(seq 1 100); do grep 'mcplay: recipe book=' "$W/client.out" | tail -1 | grep -cE -- "$2" >/dev/null && { ok "$1"; return; }; sleep 0.2; done; bad "$1 (client said: $(grep 'mcplay: recipe book' "$W/client.out" | tail -1))"; }
 start_server
 start_client
 cmd "setblock 0 -60 2 minecraft:crafting_table"

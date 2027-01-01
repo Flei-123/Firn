@@ -52,6 +52,8 @@ ERLAUBT = {'lang', 'kernel', 'start', 'core', 'min', 'max', 'lib', 'bin', 'src',
            # "attribut". The checker cannot tell them apart, and renaming the
            # file is not on the table -- so it is named here.
            'gitattributes',
+           # English words again: attributes, listen, bed (the furniture).
+           'attributes', 'listen', 'bed',
            # `der` is the ASN.1 encoding (lib/tls/the.fi), `mit` is the MIT
            # license (LICENSES/MIT.old.txt) -- not German words here.
            'der', 'mit',

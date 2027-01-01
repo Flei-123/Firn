@@ -43,7 +43,7 @@ start 60 manage
 singleplayer; shot "$WIN" list_one
 click "$WIN" 190 444; click "$WIN" 426 110; erase 9; typed "Renamed"
 click "$WIN" 426 180; shot "$WIN" edit
-ls "$W/game/backups" 2>/dev/null | grep -q '_GateWorld$' || bad "edit: no backup folder"
+ls "$W/game/backups" 2>/dev/null | grep -c '_GateWorld$' >/dev/null || bad "edit: no backup folder"
 click "$WIN" 324 276; shot "$WIN" list_renamed
 python3 -I -c 'import sys,gzip; sys.exit(0 if b"Renamed" in gzip.open(sys.argv[1]).read() else 1)' "$SAVE/level.dat" || bad "edit: LevelName not changed"
 cp -r "$SAVE" "$W/vanilla_copy"

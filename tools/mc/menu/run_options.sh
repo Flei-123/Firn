@@ -71,7 +71,7 @@ for i in $(seq 1 120); do grep -q 'Solo joined the game' "$W/server.log" && brea
 grep -q 'Solo joined the game' "$W/server.log" || fail "client did not join"
 sleep 8; WIN=$(win) || fail "no client window"; xdotool windowfocus "$WIN" 2>/dev/null
 last_seen() { grep '^seen ' "$W/bot.out" | tail -1; }
-last_seen | grep -qx 'seen parts=62 hand=0' || bad "join: the server did not get the saved skin ($(last_seen))"
+[ "$(last_seen)" = 'seen parts=62 hand=0' ] || bad "join: the server did not get the saved skin ($(last_seen))"
 say_chat() { xdotool key t; sleep 1; typed "$1"; xdotool key Return; sleep 2; }
 say_chat hello-before
 grep -q '<Solo> hello-before' "$W/server.log" || bad "chat: no message before the change"
@@ -79,7 +79,7 @@ grep -q '<Solo> hello-before' "$W/server.log" || bad "chat: no message before th
 xdotool key Escape; sleep 1; click "$WIN" 320 300; click "$WIN" $L $ROW1
 [ "${OPT_NEG:-0}" = 1 ] || click "$WIN" $R $ROW0
 shot "$WIN" pause_skin; sleep 1
-last_seen | grep -qx 'seen parts=60 hand=0' || bad "pause: the server did not get the changed skin ($(last_seen))"
+[ "$(last_seen)" = 'seen parts=60 hand=0' ] || bad "pause: the server did not get the changed skin ($(last_seen))"
 xdotool key Escape; sleep 0.6
 click "$WIN" $R $ROW3; click "$WIN" $L $ROW0; click "$WIN" $L $ROW0; shot "$WIN" pause_chat
 xdotool key Escape; sleep 0.6; xdotool key Escape; sleep 0.6; xdotool key Escape; sleep 1

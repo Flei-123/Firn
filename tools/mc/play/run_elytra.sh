@@ -37,7 +37,7 @@ if wait_count "elytra open" 1 10; then
     sleep 3
     read -r STEP SINK <<< "$(stats "$M")"; shot glide
     echo "  glide: top 5-tick step ${STEP} mm, fastest sink ${SINK} mm/tick"
-    tail -n +"$N" "$W/server.log" | grep -q "entity data: 1b" || bad "elytra: the server does not see the player gliding"
+    tail -n +"$N" "$W/server.log" | grep -c "entity data: 1b" >/dev/null || bad "elytra: the server does not see the player gliding"
     [ "$STEP" -ge 2000 ] || bad "elytra: glided only $STEP mm per 5 ticks"
     M=$(mark)
     xdotool click 3
