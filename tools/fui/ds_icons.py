@@ -48,9 +48,29 @@ ICONS = [
     ("cursor", "Cursor Click"), ("apps_list", "Apps List"),
     ("lan", "Network Adapter"), ("mic_off", "Mic Off"), ("battery_saver", "Battery Saver"),
     ("battery_plug", LOCAL),
+    ("dismiss_circle", "Dismiss Circle"), ("more_vertical", "More Vertical"), ("number_symbol", "Number Symbol"),
+    ("layer", "Layer"), ("library", "Library"), ("lightbulb", "Lightbulb"), ("navigation", "Navigation"),
+    ("box", "Box"), ("puzzle_piece", "Puzzle Piece"), ("send", "Send"), ("server", "Server"), ("options", "Options"),
+    ("camera_switch", "Camera Switch"), ("timer", "Timer"), ("timer_off", "Timer Off"), ("people", "People"),
+    ("wrench", "Wrench"), ("flash", "Flash"), ("flash_off", "Flash Off"), ("task_list", "Task List LTR"),
+    ("select_all", "Select All On"), ("arrow_move", "Arrow Move"), ("resize", "Resize"), ("pin_off", "Pin Off"),
+    ("minimize", "Arrow Minimize"), ("attach", "Attach"), ("spinner", "Spinner iOS"),
+    ("loader_fabric", LOCAL), ("loader_forge", LOCAL), ("loader_quilt", LOCAL), ("loader_vanilla", LOCAL),
 ]
 
 CORE = ("back", "list", "chevron_up", "chevron_down", "checkmark")
+
+# What lib/fui controls draw on their own. Linked into every program that uses ds_icons, so that a
+# control never needs an app-side install; only the 20 px glyph to keep that cost small.
+BASE_SIZE = 20
+BASE = (
+    "forward", "up", "down", "close", "chevron_left", "chevron_right", "folder", "folder_open", "image",
+    "document_text", "link", "box", "home", "display", "install", "library", "play", "hard_drive", "add",
+    "refresh", "search", "success", "warning", "dismiss_circle", "info", "error", "timer", "flash",
+    "remove", "maximize", "wrench", "lightbulb", "star", "undo", "redo", "cut", "copy", "paste", "trash",
+    "select_all", "task_list", "edit", "minimize", "arrow_move", "resize", "pin", "pin_off", "more",
+)
+BASE_FILLED = ("star", "success", "warning", "error", "info")
 
 TOKEN = re.compile(r"([MmLlHhVvCcSsQqTtAaZz])|(-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
 ARGS = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "T": 2, "A": 7, "Z": 0}
@@ -176,7 +196,7 @@ def emit(out_dir, icons, data):
     for size in SIZES:
         for style in STYLES:
             core += "\nfn %s%d(id: i64) -> str {\n" % (style, size)
-            core += variants(icons, data, size, style, True)
+            core += variants(icons, data, size, style)
             core += '    return ""\n}\n'
     open(os.path.join(out_dir, "ds_icons_core.fi"), "w").write(core)
     for size in SIZES:
@@ -187,7 +207,7 @@ def data_module(head, icons, data, size):
     funcs = []
     for style in STYLES:
         for n, _ in icons:
-            if n not in CORE and data.get((n, size, style)):
+            if not in_core(n, size, style) and data.get((n, size, style)):
                 funcs.append((style, n))
     exports = ["regular", "filled"] + [fn_name(st, n) for st, n in funcs]
     o = head + "\nexport {\n" + ",\n".join("    " + ", ".join(exports[i:i + 6]) for i in range(0, len(exports), 6)) + ",\n}\n"
@@ -211,10 +231,16 @@ def open_module(head, name):
     return head + "\nexport { %s }\n" % exports
 
 
-def variants(icons, data, size, style, core):
+def in_core(name, size, style):
+    if name in CORE:
+        return True
+    return name in BASE and size == BASE_SIZE and (style == "regular" or name in BASE_FILLED)
+
+
+def variants(icons, data, size, style):
     o = ""
     for i, (n, f) in enumerate(icons):
-        if (n in CORE) != core:
+        if not in_core(n, size, style):
             continue
         d = data.get((n, size, style))
         if d:
@@ -247,18 +273,21 @@ def resplit(out_dir):
     emit(out_dir, icons, load_existing(out_dir, icons))
 
 
-# Adds the icons_local glyphs without refetching Fluent: upstream assets drift,
+# Adds glyphs that are new in ICONS without refetching the others: upstream assets drift,
 # so a full run would also rewrite unrelated glyphs.
-def add_local(out_dir):
+def add_missing(out_dir, cache):
     names = re.findall(r'if id == \d+ \{ return "([^"]*)" \}', open(os.path.join(out_dir, "ds_icons_names.fi")).read())
-    icons = [(n, "") for n in names] + [(n, f) for n, f in ICONS if f == LOCAL and n not in names]
+    new = [(n, f) for n, f in ICONS if n not in names]
+    icons = [(n, "") for n in names] + new
     data = load_existing(out_dir, icons)
-    for n, f in icons[len(names):]:
-        for size in SIZES:
-            for style in STYLES:
-                d = asset((n, f, size, style), None)[1]
-                if d:
-                    data[(n, size, style)] = d
+    os.makedirs(cache, exist_ok=True)
+    for n, f in new:
+        found = [asset((n, f, size, style), cache) for size in SIZES for style in STYLES]
+        if not any(d for _, d in found):
+            sys.exit("NO ASSET: %s" % n)
+        for job, d in found:
+            if d:
+                data[(n, job[2], job[3])] = d
     emit(out_dir, icons, data)
 
 
@@ -266,8 +295,8 @@ def main():
     if sys.argv[1] == "--resplit":
         resplit(sys.argv[2])
         return
-    if sys.argv[1] == "--add-local":
-        add_local(sys.argv[2])
+    if sys.argv[1] == "--add":
+        add_missing(sys.argv[2], sys.argv[3])
         return
     out_dir = sys.argv[1]
     cache = sys.argv[2]

@@ -43,11 +43,10 @@ any more.
   origin was added. This lets fUi (which imports `svg.*`) be used inside
   GPL-3.0-or-later programs such as OpenPlan.
 
-* 24 September 2026: `lib/fui/lucide.fi` carries path data of the Lucide
-  icon set (ISC; the icons Lucide took from Feather are MIT). It is the one
-  file under a licence of its own; its header says so, the texts stand in
-  `LICENSES/Lucide-ISC.txt`, and `THIRD_PARTY.md` lists it. Both licences
-  are permissive and ask only for the notice to travel with the data.
+* 24 September 2026: fUi carried path data of the Lucide icon set
+  (`LICENSES/Lucide-ISC.txt`). Since 1 January 2027 its one icon set is
+  Fluent System Icons (MIT, `LICENSES/Fluent-System-Icons-MIT.txt`);
+  Lucide data only remains in the prebuilt demos (`THIRD_PARTY.md`).
 
 * 29 September 2026: TLS and the cryptography under it came over from the
   Firn branch `dns-pic` (commit `dd9d62e1`, round B5): `lib/tls/`

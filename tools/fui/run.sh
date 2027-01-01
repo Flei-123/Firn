@@ -300,11 +300,9 @@ build icon
 "$W/icon"
 
 echo
-echo "== 7b. THE LUCIDE ICONS AND THE GRADIENT AT THE PIXEL =="
-# lib/fui/icons.fi draws lib/fui/lucide.fi (ISC, LICENSES/Lucide-ISC.txt)
-# as stroked paths: every icon puts ink down, the stroke is 2 units, the
-# colour arrives per channel, the outline is rastered at the drawn size,
-# the canvas clip holds, and painter.round_rect_grad ramps as asked.
+echo "== 7b. THE ICON SET AND THE GRADIENT AT THE PIXEL =="
+# lib/fui/ds_icons.fi over icons.fi: control glyphs draw without install, every icon puts
+# ink down, colour arrives per channel, the clip holds, round_rect_grad ramps as asked.
 build icons
 "$W/icons"
 
@@ -1978,7 +1976,7 @@ if [ "$1" = "--images" ]; then
     # icon, label with image and icon toolbar, the same SVG per size
     # RE-rasterised (12..64) including currentColor=TOK_ACCENT beside it, image with
     # transparency over four backgrounds, tabs/menu/tile.
-    # THE LUCIDE SET: every icon at 16, 24 and 32 (tools/fui/icons_main.fi)
+    # THE ICON SET: every icon at 16, 24 and 32 (tools/fui/icons_main.fi)
     "$W/icons" "$Z/fui-icons.png" > /dev/null
     build artshow
     chain_check artshow 900
@@ -2375,6 +2373,7 @@ echo
 echo "== DESIGN LINT (r578): lint self-test + examples/fui_apps must be clean =="
 if command -v python3 >/dev/null 2>&1; then
     python3 -I tools/fui/designlint_test/run.py
+    python3 -I tools/fui/iconset_gate.py
     python3 -I tools/fui/designlint.py examples/fui_apps
     echo "  design lint clean     OK"
 else

@@ -160,7 +160,7 @@ A push button; `on_click(a)` runs on a click, on Enter and on the space bar whil
 
 ### `fn list(a: *mut App) -> usize`
 
-A LIST OF ROWS. The rows after this stand one below the other, until `end`: app.list(a) app.list_item(a, "folder", "Documents", "12 items", "3", open_docs) app.list_item(a, "pencil", "notes.txt", "2 KB", "", open_notes) app.end(a) Every row has a symbol on the left (the name of a Lucide icon, "" = none), its text, and on the right an optional detail text and badge ("" = none). A click on a row chooses it (one at a time) and runs its handler; the row under the mouse is highlighted (lib/fui/listrow.fi describes the look and the keys). Every row takes several of the scene.SCENE_MAX nodes; long lists use vlist_new.
+A LIST OF ROWS. The rows after this stand one below the other, until `end`: app.list(a) app.list_item(a, "folder", "Documents", "12 items", "3", open_docs) app.list_item(a, "edit", "notes.txt", "2 KB", "", open_notes) app.end(a) Every row has a symbol on the left (a fui.ds_icons name, "" = none), its text, and on the right an optional detail text and badge ("" = none). A click on a row chooses it (one at a time) and runs its handler; the row under the mouse is highlighted (lib/fui/listrow.fi describes the look and the keys). Every row takes several of the scene.SCENE_MAX nodes; long lists use vlist_new.
 
 ### `fn list_item(a: *mut App, icon: str, text: str, detail: str, badge: str, on_pick: fn(*mut App)) -> usize`
 

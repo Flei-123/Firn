@@ -20,7 +20,7 @@ down here what it needs beyond it (see "Open").
 
 The rows are ordinary nodes: they measure, align, scale (dpi) and are styled
 by a `sheet.Sheet` like everything else. Nothing is painted by hand except
-the symbol (a Lucide icon in the text colour).
+the symbol (an icon in the text colour).
 
 ## Scene-tree API (`import fui.listrow`)
 
@@ -30,7 +30,7 @@ listrow.listrow_rules(&sh)                       // once; later rules of the app
 
 let list: usize = listrow.listrow_list(&sc, parent)   // a column; parent = scene.SCENE_NONE for root
 var r: listrow.Row = listrow.row_new(1, "Documents")  // key >= 1, text
-r.icon     = listrow.icon_named("folder")        // a Lucide name; ICON_NONE = no symbol
+r.icon     = ds_icons.find("folder")             // a ds_icons name; ICON_NONE = no symbol
 r.detail   = "12 items"                          // "" = none
 r.badge    = "3"                                 // "" = none
 r.selected = false                               // start chosen
@@ -107,7 +107,7 @@ audit; the browser draws the same picture (`tools/wasm/appcheck.py`, files.wasm)
 * More than one chosen row (Ctrl / Shift click), rename in place.
 * Long lists: needs the pane box (`scene` viewport) with row virtualisation;
   today a list is limited by the node count.
-* Symbols other than Lucide (file-type icons, bitmaps): set `ICON_NONE` and
+* Symbols outside ds_icons (file-type icons, bitmaps): set `ICON_NONE` and
   hang an image node (`scene.node_set_image`) in the row, or give the row a
   painter of its own (`node_set_draw`).
 * A mixed list (some rows without symbol) does not align the texts; give every

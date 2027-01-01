@@ -16,13 +16,18 @@ _SET_FILE = "ds_icons_set.fi"
 _IGNORED_NAMES = {"COUNT"}
 
 
+# Names that draw without an install: the full core set and the control glyphs (BASE).
 def core_names():
     try:
         with open(_GENERATOR, encoding="utf-8") as fh:
-            m = re.search(r"^CORE\s*=\s*\(([^)]*)\)", fh.read(), re.M)
+            src = fh.read()
     except OSError:
         return set()
-    return set(re.findall(r"[a-z0-9_]+", m.group(1))) if m else set()
+    names = set()
+    for group in ("CORE", "BASE"):
+        m = re.search(r"^%s\s*=\s*\(([^)]*)\)" % group, src, re.M)
+        names |= set(re.findall(r"[a-z0-9_]+", m.group(1))) if m else set()
+    return names
 
 
 def installer_modules():
