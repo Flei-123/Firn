@@ -24,9 +24,10 @@ import mc.mc_chat_types
 import mc.mc_play
 import mc.mc_pkt_field
 
-export { ChatNet, chat_net_new, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, field_of, component_plain, NBT_PROTOCOL }
+export { ChatNet, chat_net_new, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, chat_net_load_registry, field_of, component_plain, NBT_PROTOCOL }
 
 const NBT_PROTOCOL: i32 = 765
+const TYPE_HOLDER_PROTOCOL: i32 = 767 // 1.21: the chat type is a holder, registry id + 1 (0 = spelled out in the packet)
 const COLOR_ACTION: u32 = 0xFFFFFFFF
 
 struct ChatNet {
@@ -66,6 +67,10 @@ fn chat_net_set_language(net: *mut ChatNet, p: u64, n: usize) -> bool {
 
 fn chat_net_load_types(net: *mut ChatNet, codec: *mut bytes.Bytes) -> bool {
     unsafe { return mc_chat_types.chat_types_load(&(*net).types, codec) }
+}
+
+fn chat_net_load_registry(net: *mut ChatNet, body: *mut bytes.Bytes, protocol: i32) -> bool {
+    unsafe { return mc_chat_types.chat_types_load_registry(&(*net).types, body, protocol) }
 }
 
 fn field_of(cl: *mut mc_client.Client, id: i32, name: str, p: *mut u64, n: *mut usize) -> bool {
@@ -126,8 +131,8 @@ fn add_component(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Cl
     return ok
 }
 
-// An optional string arrives as presence octet (0 / 1), then length and text; JSON never starts with either octet.
-fn unwrap_option(p: *mut u64, n: *mut usize) {
+// An optional component arrives as presence octet (0 / 1), then the NBT or length and text; neither JSON nor NBT text starts with either octet.
+fn unwrap_option(p: *mut u64, n: *mut usize, nbt: bool) {
     unsafe {
         if *n == 0 || rt.ld8(*p, 0) > 1 as u8 { return }
         if rt.ld8(*p, 0) == 0 as u8 {
@@ -135,8 +140,10 @@ fn unwrap_option(p: *mut u64, n: *mut usize) {
             return
         }
         var skip: usize = 1
-        while skip < *n && rt.ld8(*p, skip) >= 128 as u8 { skip += 1 }
-        skip += 1
+        if !nbt {
+            while skip < *n && rt.ld8(*p, skip) >= 128 as u8 { skip += 1 }
+            skip += 1
+        }
         if skip > *n { skip = *n }
         *p = *p + skip as u64
         *n = *n - skip
@@ -148,10 +155,12 @@ fn json_field(net: *mut ChatNet, cl: *mut mc_client.Client, id: i32, name: str, 
     var p: u64 = 0
     var n: usize = 0
     if !field_of(cl, id, name, &p, &n) { return }
-    unwrap_option(&p, &n)
+    var nbt: bool = false
+    unsafe { nbt = (*cl).ver.protocol >= NBT_PROTOCOL }
+    unwrap_option(&p, &n, nbt)
     if n == 0 { return }
     unsafe {
-        if (*cl).ver.protocol >= NBT_PROTOCOL {
+        if nbt {
             mc_text_nbt.nbt_field_to_json(p, n, out)
         } else {
             rt.buf_push_bytes(out, p, n)
@@ -165,6 +174,7 @@ fn add_decorated(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Cl
     var line: rt.Buf = rt.buf_new()
     mc_pkt_field.pkt_varint(cl, id, "type", &kind)
     unsafe {
+        if (*cl).ver.protocol >= TYPE_HOLDER_PROTOCOL { kind = kind - 1 }
         if !mc_chat_types.chat_types_json(&(*net).types, kind, sender, target, content, &line) {
             fallback_json(sender, content, &line)
         }

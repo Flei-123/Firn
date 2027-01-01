@@ -6,7 +6,9 @@ const fail = (m) => { console.log('  FAIL  ' + m); process.exit(1) }
 if (kind === 'firn') {
   if (a.errors.length) fail('bot errors ' + a.errors.join(';'))
   if (a.expect.length !== 7) fail('no expectations')
-  if (a.acks.length < 9) fail('acks ' + a.acks.length + ' < 9')
+  // like vanilla one ack per tick, for the newest of the edits that arrived in it
+  const acked = Math.max(0, ...a.acks)
+  if (acked < 9) fail('newest ack ' + acked + ' < 9')
   const stone = a.changes.filter((c) => c.x === a.expect[3].x && c.z === a.expect[3].z && c.y === a.expect[3].y)
   if (stone.length === 0) fail('no block_change for the placed stone')
   console.log('  ok    firn edits: ' + a.changes.length + ' block_change, ' + a.acks.length + ' acks')

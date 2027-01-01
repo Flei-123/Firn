@@ -83,6 +83,7 @@ struct Client {
     pos_dz: f64,
     ench_keys: u64, // u32 [ENCH_MAX]: hash (mc_hash) of the registry key string of every minecraft:enchantment entry, index = registry id (hashed stacks)
     ench_n: i32,
+    chat_types: rt.Buf, // body of the Registry Data packet with the chat types (1.20.2+), empty before
     ench_names: rt.Buf, // registry keys of minecraft:enchantment, one per line, index = registry id
     enchant_eff: i32, // registry id of minecraft:efficiency from the Registry Data (1.21+), -1 = not seen
     pos_reply: bool, // client_auto_reply answers Synchronize Player Position with a position packet too (default); false = Teleport Confirm only (r197)
@@ -105,7 +106,7 @@ fn client_new(conn: net.Conn, ver: mc_version.Version) -> Client {
     return Client { w: mc_codec.wire_open(conn), ver: ver, state: mc_version.ST_HANDSHAKE,
         body: bytes.bytes_new(), teleports: 0, keepalives: 0, detail: 0,
         pos_set: false, pos_x: 0.0, pos_y: 0.0, pos_z: 0.0, pos_yaw: 0.0f, pos_pitch: 0.0f,
-        pos_flags: 0, pos_dx: 0.0, pos_dy: 0.0, pos_dz: 0.0, ench_keys: 0, ench_n: 0, ench_names: rt.buf_new(), enchant_eff: 0 - 1, pos_reply: true, prefs: mc_client_prefs.prefs_default() }
+        pos_flags: 0, pos_dx: 0.0, pos_dy: 0.0, pos_dz: 0.0, ench_keys: 0, ench_n: 0, ench_names: rt.buf_new(), chat_types: rt.buf_new(), enchant_eff: 0 - 1, pos_reply: true, prefs: mc_client_prefs.prefs_default() }
 }
 
 // The last position the server sent (Synchronize Player Position) as an ABSOLUTE position: the relative flags are resolved against the
@@ -175,6 +176,23 @@ fn client_enchant_names(c: *mut Client, out_n: *mut usize) -> u64 {
     unsafe { return rt.buf_ptr(&(*c).ench_names) }
 }
 
+// Registry Data (configuration): one codec with all registries up to 1.20.4, one packet per registry since.
+fn keep_chat_types(c: *mut Client) {
+    unsafe {
+        let b: *mut bytes.Bytes = client_body(c)
+        let start: usize = bytes.bytes_pos(b)
+        if (*c).ver.protocol >= mc_version.PROTO_REGISTRY_PER_PACKET {
+            var n: usize = 0
+            let name: u64 = bytes.get_string(b, &n) catch 0
+            let wanted: bool = name != 0 && bytes.bytes_span_eq(name, n, "minecraft:chat_type".p as u64, "minecraft:chat_type".n)
+            bytes.bytes_set_pos(b, start)
+            if !wanted { return }
+        }
+        rt.buf_clear(&(*c).chat_types)
+        rt.buf_push_bytes(&(*c).chat_types, bytes.bytes_ptr(b) + start as u64, bytes.bytes_remaining(b))
+    }
+}
+
 // Registry Data (configuration, 1.21+: one packet per registry): remembers the index of minecraft:efficiency in minecraft:enchantment.
 fn scan_registry_data(c: *mut Client) {
     unsafe {
@@ -218,6 +236,7 @@ fn scan_registry_data(c: *mut Client) {
 fn client_free(c: *mut Client) {
     unsafe { if (*c).ench_keys != 0 { rt.heap_free((*c).ench_keys, ENCH_MAX * 4); (*c).ench_keys = 0 } }
     unsafe { rt.buf_free(&(*c).ench_names) }
+    unsafe { rt.buf_free(&(*c).chat_types) }
     unsafe { mc_codec.wire_close(&(*c).w) }
 }
 
@@ -644,6 +663,7 @@ fn login(c: *mut Client, name: u64, acct: *mut OnlineAccount, max_waits: i32) ->
                     return CL_KICKED
                 } else if client_is(c, id, mc_sem.SEM_CONFIG_S2C_REGISTRY_DATA) {
                     scan_registry_data(c)
+                    keep_chat_types(c)
                 }
                 // registry data, tags, feature flags, custom payloads ... are not needed to join
             } else {
