@@ -328,6 +328,9 @@ public class WgSurfaceOracle {
             n += "[axis=" + st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.AXIS).getSerializedName() + "]";
         } else if (st.getBlock() instanceof net.minecraft.world.level.block.PinkPetalsBlock) {
             n += "[facing=" + st.getValue(net.minecraft.world.level.block.PinkPetalsBlock.FACING).getSerializedName() + ",flower_amount=" + st.getValue(net.minecraft.world.level.block.PinkPetalsBlock.AMOUNT) + "]";
+        } else if (st.getBlock() instanceof net.minecraft.world.level.block.ChestBlock) {
+            // Dungeons turn their chests away from the wall; the facing is part of the comparison.
+            n += "[facing=" + st.getValue(net.minecraft.world.level.block.ChestBlock.FACING).getSerializedName() + ",type=single,waterlogged=" + waterlogged + "]";
         } else if (waterlogged) {
             n += "[waterlogged=true]";
         }
