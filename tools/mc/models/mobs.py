@@ -5,17 +5,38 @@ A layer is (model layer of LayerDefinitions, texture below textures/entity, flag
 classes. Names are matched against the part names of the model.
 """
 
-DYE = 1
-WOOL = 2
 EMISSIVE = 4
 TRANSLUCENT = 8
+OVERLAY = 16
+
+# Layer rules of lib/mc/entity_models/decor.fi. A layer with a rule lists its textures in the order the rule counts.
+(PIG_SADDLE, STRIDER_SADDLE, HORSE_ARMOR, WOLF_COLLAR, CAT_COLLAR, VILLAGER_TYPE, VILLAGER_PROFESSION, VILLAGER_LEVEL,
+ ZOMBIE_TYPE, ZOMBIE_PROFESSION, ZOMBIE_LEVEL, LLAMA_CARPET, TRADER_CARPET, SHEEP_WOOL) = range(1, 15)
+
+VILLAGER_TYPES = ("desert", "jungle", "plains", "savanna", "snow", "swamp", "taiga")
+PROFESSIONS = ("armorer", "butcher", "cartographer", "cleric", "farmer", "fisherman", "fletcher", "leatherworker",
+               "librarian", "mason", "nitwit", "shepherd", "toolsmith", "weaponsmith")
+LEVELS = ("stone", "iron", "gold", "emerald", "diamond")
+DYES = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple",
+        "blue", "brown", "green", "red", "black")
+
+
+def clothes(layer, folder, first_rule):
+    lists = ([folder + "/type/" + t for t in VILLAGER_TYPES], [folder + "/profession/" + p for p in PROFESSIONS],
+             [folder + "/profession_level/" + l for l in LEVELS])
+    return tuple((layer, textures, 0, first_rule + i) for i, textures in enumerate(lists))
+
+
+HORSE_ARMOR_LAYER = ("horse_armor", ["horse/armor/horse_armor_" + n for n in ("leather", "iron", "gold", "diamond")], 0,
+                     HORSE_ARMOR)
+CARPETS = ["llama/decor/" + c for c in DYES]
 
 HUMANOID = "humanoid"  # wears armour
 ZOMBIE_ARMS = "zombie_arms"
 SIZE_SCALE = "size_scale"  # metadata index 16 scales the whole mob (slimes, phantom)
 
 # Parts the renderer only shows in a state the client does not model (saddled, chested, baby legs, capes).
-HIDDEN = ("saddle", "baby", "cloak", "chest", "deadmau")
+HIDDEN = ("baby", "cloak", "deadmau")
 
 
 def mob(layers, scale=1.0, flags=(), hide=(), rot=None, repeat=None):
@@ -51,7 +72,6 @@ def spider(texture, scale=1.0):
 # EnderDragonRenderer repeats the neck and tail segment; (count, start, step) in model pixels, drawn straight.
 DRAGON_REPEAT = {"head": (1, (0, 20, -62), (0, 0, 0)), "neck": (5, (0, 20, -12), (0, 0, -10)), "tail": (12, (0, 10, 60), (0, 0, 10))}
 
-ILLAGER_CROSSED = ("right_arm", "left_arm")
 WOLF_ROT = {"tail": (0.6283185, 0.0, 0.0)}
 
 MOBS = {
@@ -60,7 +80,8 @@ MOBS = {
     "drowned": humanoid("drowned", "zombie/drowned", zombie=True,
                         extra=[("drowned#outer", "zombie/drowned_outer_layer", 0)]),
     "giant": humanoid("giant", "zombie/zombie", 6.0, zombie=True),
-    "zombie_villager": humanoid("zombie_villager", "zombie_villager/zombie_villager", zombie=True),
+    "zombie_villager": humanoid("zombie_villager", "zombie_villager/zombie_villager", zombie=True,
+                                extra=clothes("zombie_villager", "zombie_villager", ZOMBIE_TYPE)),
     "zombified_piglin": humanoid("zombified_piglin", "piglin/zombified_piglin", zombie=True),
     "skeleton": humanoid("skeleton", "skeleton/skeleton"),
     "stray": humanoid("stray", "skeleton/stray", extra=[("stray#outer", "skeleton/stray_overlay", 0)]),
@@ -68,17 +89,17 @@ MOBS = {
     "piglin": humanoid("piglin", "piglin/piglin"),
     "piglin_brute": humanoid("piglin_brute", "piglin/piglin_brute"),
     "creeper": one("creeper", "creeper/creeper"),
-    "pig": one("pig", "pig/pig"),
+    "pig": mob([("pig", "pig/pig", 0), ("pig#saddle", "pig/pig_saddle", 0, PIG_SADDLE)]),
     "cow": one("cow", "cow/cow"),
     "mooshroom": one("mooshroom", "cow/red_mooshroom"),
-    "sheep": mob([("sheep", "sheep/sheep", 0), ("sheep#fur", "sheep/sheep_fur", DYE | WOOL)]),
+    "sheep": mob([("sheep", "sheep/sheep", 0), ("sheep#fur", "sheep/sheep_fur", 0, SHEEP_WOOL)]),
     "chicken": one("chicken", "chicken"),
-    "villager": one("villager", "villager/villager", scale=0.9375),
+    "villager": mob([("villager", "villager/villager", 0), *clothes("villager", "villager", VILLAGER_TYPE)], scale=0.9375),
     "wandering_trader": one("wandering_trader", "wandering_trader", scale=0.9375),
     "witch": one("witch", "witch", scale=0.9375),
-    "evoker": one("evoker", "illager/evoker", scale=0.9375, hide=ILLAGER_CROSSED + ("hat",)),
-    "illusioner": one("illusioner", "illager/illusioner", scale=0.9375, hide=ILLAGER_CROSSED),
-    "vindicator": one("vindicator", "illager/vindicator", scale=0.9375, hide=("arms", "hat")),
+    "evoker": one("evoker", "illager/evoker", scale=0.9375, hide=("hat",)),
+    "illusioner": one("illusioner", "illager/illusioner", scale=0.9375),
+    "vindicator": one("vindicator", "illager/vindicator", scale=0.9375, hide=("hat",)),
     "pillager": one("pillager", "illager/pillager", scale=0.9375, hide=("arms", "hat")),
     "vex": one("vex", "illager/vex"),
     "ravager": one("ravager", "illager/ravager"),
@@ -89,8 +110,8 @@ MOBS = {
     "silverfish": one("silverfish", "silverfish"),
     "iron_golem": one("iron_golem", "iron_golem/iron_golem"),
     "snow_golem": one("snow_golem", "snow_golem"),
-    "wolf": one("wolf", "wolf/wolf", rot=WOLF_ROT),
-    "cat": one("cat", "cat/black", scale=0.8),
+    "wolf": mob([("wolf", "wolf/wolf", 0), ("wolf", "wolf/wolf_collar", 0, WOLF_COLLAR)], rot=WOLF_ROT),
+    "cat": mob([("cat", "cat/black", 0), ("cat#collar", "cat/cat_collar", 0, CAT_COLLAR)], scale=0.8),
     "ocelot": one("ocelot", "cat/ocelot"),
     "fox": one("fox", "fox/fox"),
     "polar_bear": one("polar_bear", "bear/polarbear", scale=1.2),
@@ -99,7 +120,7 @@ MOBS = {
     "goat": one("goat", "goat/goat"),
     "frog": one("frog", "frog/temperate_frog"),
     "tadpole": one("tadpole", "tadpole/tadpole"),
-    "turtle": one("turtle", "turtle/big_sea_turtle", hide=("egg_belly",)),
+    "turtle": one("turtle", "turtle/big_sea_turtle"),
     "axolotl": one("axolotl", "axolotl/axolotl_lucy"),
     "bee": one("bee", "bee/bee"),
     "bat": one("bat", "bat", scale=0.35),
@@ -107,9 +128,10 @@ MOBS = {
     "allay": one("allay", "allay/allay"),
     "camel": one("camel", "camel/camel"),
     "sniffer": one("sniffer", "sniffer/sniffer"),
-    "llama": one("llama", "llama/creamy"),
-    "trader_llama": one("trader_llama", "llama/creamy"),
-    "horse": one("horse", "horse/horse_white", scale=1.1),
+    "llama": mob([("llama", "llama/creamy", 0), ("llama#decor", CARPETS, 0, LLAMA_CARPET)]),
+    "trader_llama": mob([("trader_llama", "llama/creamy", 0),
+                         ("llama#decor", CARPETS + ["llama/decor/trader_llama"], 0, TRADER_CARPET)]),
+    "horse": mob([("horse", "horse/horse_white", 0), HORSE_ARMOR_LAYER], scale=1.1),
     "donkey": one("donkey", "horse/donkey", scale=0.87),
     "mule": one("mule", "horse/mule", scale=0.92),
     "skeleton_horse": one("skeleton_horse", "horse/horse_skeleton"),
@@ -129,7 +151,7 @@ MOBS = {
     "slime": mob([("slime", "slime/slime", 0), ("slime#outer", "slime/slime", TRANSLUCENT)], flags=(SIZE_SCALE,)),
     "phantom": mob([("phantom", "phantom", 0), ("phantom", "phantom_eyes", EMISSIVE)], flags=(SIZE_SCALE,)),
     "shulker": one("shulker", "shulker/shulker"),
-    "strider": one("strider", "strider/strider"),
+    "strider": mob([("strider", "strider/strider", 0), ("strider#saddle", "strider/strider_saddle", 0, STRIDER_SADDLE)]),
     "hoglin": one("hoglin", "hoglin/hoglin"),
     "zoglin": one("zoglin", "hoglin/zoglin"),
     "wither": one("wither", "wither/wither", scale=2.0),

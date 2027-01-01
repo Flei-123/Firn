@@ -10,10 +10,13 @@ trap 'rm -rf "$W"' EXIT
 mkdir "$W/lib" "$W/cls"
 # the server bundle carries the libraries the client classes need to initialise
 unzip -qoj "$BUNDLE" 'META-INF/libraries/*.jar' -d "$W/lib"
-CP="$JAR:$(printf '%s:' "$W"/lib/*.jar)"
-"$JDK/bin/javac" -d "$W/cls" -cp "$CP" DumpModels.java
+# the animation builder uses commons-compress, which only the client's library folder carries
+COMPRESS=${MC_COMMONS_COMPRESS:-/root/.w5/vanref/libs/org/apache/commons/commons-compress/1.21/commons-compress-1.21.jar}
+CP="$JAR:$COMPRESS:$(printf '%s:' "$W"/lib/*.jar)"
+"$JDK/bin/javac" -d "$W/cls" -cp "$CP" DumpModels.java DumpAnimations.java
 (cd "$W" && "$JDK/bin/java" -cp "$CP$W/cls" DumpModels > dump.txt 2> java.err) || { tail "$W/java.err"; exit 1; }
-PYTHONDONTWRITEBYTECODE=1 python3 gen_models.py "$W/dump.txt"
+(cd "$W" && "$JDK/bin/java" -cp "$CP$W/cls" DumpAnimations > anim.txt 2> java.err) || { tail "$W/java.err"; exit 1; }
+PYTHONDONTWRITEBYTECODE=1 python3 gen_models.py "$W/dump.txt" "$W/anim.txt"
 # the tables must pass the format gate as generated
 "${FIRNC:?set FIRNC}" --opt-level=release-fast ../../fmt/firnfmt.fi -o "$W/firnfmt"
 "$W/firnfmt" -w ../../../lib/mc/entity_models/data_*.fi

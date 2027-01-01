@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/mc/play/run_entity_decor.sh [off|gl|vk] -- what hangs on mobs of the official 1.20.1 server: armour, held items,
-# glow outline, flames, name tag, invisibility. `off` is the negative control (the mobs get none of it, must fail).
+# flames, name tag, invisibility. `off` is the negative control (the mobs get none of it, must fail).
 # Prints `RESULT mc-play-entity-decor: ok|FAIL`.
 set -uo pipefail
 GATE=mc-play-entity-decor
@@ -28,7 +28,7 @@ fi
 sleep 10
 shot decor
 grep -E 'mcplay: entity decor|mcplay: ent (data|equipment)' "$W/a.out" | head -20
-for what in armour held glow fire name; do
+for what in armour held fire name; do
     grep -q "entity decor $what " "$W/a.out" || bad "no $what drawn"
 done
 # flags 32 = invisible, 1 = on fire

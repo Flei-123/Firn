@@ -7,7 +7,13 @@ import mc.client.cl_ctx
 import mc.client.cl_env
 import mc.client.cl_feature
 import mc.client.world_env
+import mc.client.block_props
 import mc.mc_backend
+import mc.mc_client
+import mc.mc_entity
+import mc.mc_pkt_field
+import mc.mc_sem
+import mc.entity_data.motion
 import mc.mc_entity_draw
 import mc.quad.quad_list
 import mc.quad.sheet
@@ -21,14 +27,16 @@ export { MobModelsState, mob_models_state_new, records_quads, install }
 
 struct MobModelsState {
     // sheet sprite + 1 of each texture, 0 = not asked for yet
-    sprites: [i32; 160],
+    sprites: [i32; 320],
     most: usize, // most mobs drawn in one frame so far (the gate reads the log line)
+    water: i32, // block id of water, for the swimming animations
 }
 
-fn mob_models_state_new() -> MobModelsState { return MobModelsState { sprites: [0; 160], most: 0 } }
+fn mob_models_state_new() -> MobModelsState { return MobModelsState { sprites: [0; 320], most: 0, water: 0 - 1 } }
 
 fn on_open(c: *mut cl_ctx.Ctx) {
     unsafe {
+        (*c).st.mob_models.water = block_props.block_named(&(*c).reg, "water")
         if !(*c).st.quads.ready || !cl_env.env_flag("MCPLAY_ENTITY_SKINS", true) { return }
         mc_entity_draw.entlist_enable_models(&(*c).entl)
     }
@@ -45,6 +53,7 @@ fn sprite_of(c: *mut cl_ctx.Ctx, texture: usize) -> sheet.Sprite {
                 i = 0
             }
             (*st).sprites[texture] = i + 1
+            if cl_env.env_flag("MCPLAY_ENT_LOG", false) { cl_env.say(f"mcplay: mob texture {data_textures.path(texture)}\n") }
         }
         return sheet.sheet_get(&(*c).st.quads.sheet, (*st).sprites[texture] - 1)
     }
@@ -68,14 +77,37 @@ fn records_quads(c: *mut cl_ctx.Ctx, records: *mut rt.Buf, from: usize, to: usiz
     }
 }
 
+// Entity events drive the client side animations (attack, grazing, ramming ...).
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        if !mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_ENTITY_STATUS) { return }
+        var ent: i32 = 0
+        var status: i32 = 0
+        if !mc_pkt_field.pkt_i32(cl, id, "entityId", &ent) || !mc_pkt_field.pkt_i8(cl, id, "entityStatus", &status) { return }
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, ent)
+        if e as u64 == 0 as u64 { return }
+        (*e).data.motion = motion.on_status(&(*e).data.motion, status, (*c).entl.now_ms)
+    }
+}
+
+// Whether the entity of a drawn run swims; the animators read it in the next frame.
+fn note_water(c: *mut cl_ctx.Ctx, env: *mut world_env.Env, run: &place.ModelRun) {
+    unsafe {
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, run.entity)
+        if e as u64 != 0 as u64 { (*e).data.motion.in_water = world_env.env_water(env, run.x, run.y + 0.1, run.z) }
+    }
+}
+
 fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
     unsafe {
         if !(*c).ents_on || !(*c).entl.models_on { return }
-        var env: world_env.Env = world_env.env_new(c, 0 - 1)
+        var env: world_env.Env = world_env.env_new(c, (*c).st.mob_models.water)
         let n: usize = rt.buf_len(&(*c).entl.runs) / place.RUN_BYTES
         var i: usize = 0
         while i < n {
             var run: place.ModelRun = place.run_at(&(*c).entl.runs, i)
+            note_water(c, &env, &run)
             records_quads(c, &(*c).entl.sk, run.from as usize, run.to as usize, world_env.env_brightness(&env, run.x, run.y + 0.25, run.z))
             i = i + 1
         }
@@ -90,5 +122,6 @@ fn install(c: *mut cl_ctx.Ctx) {
     var f: cl_feature.Feature = cl_feature.feature_new()
     f.open = on_open
     f.world = on_world
+    f.packet = on_packet
     unsafe { cl_feature.features_add(&(*c).feats, f) }
 }

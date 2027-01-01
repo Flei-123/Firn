@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/glow/mask.fi -- the screen silhouette of one glowing entity: its boxes projected and filled into a
+// bitmap, then the pixels just outside it painted. Screen space, so it shows through walls and works on every back end.
+
+import std.rt
+import std.math
+import mc.mc_camera
+import mc.mc_math
+import mc.mc_hud
+import mc.mc_raster
+import mc.mc_texture
+
+export { Mask, mask_new, mask_free, mask_begin, mask_box, mask_paint }
+
+const CORNERS: usize = 8
+const EMPTY: i32 = 1000000
+
+struct Mask {
+    bits: rt.Buf, // one byte per screen pixel
+    w: i32,
+    h: i32,
+    x0: i32, // bounds of what is set
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+fn mask_new() -> Mask { return Mask { bits: rt.buf_new(), w: 0, h: 0, x0: EMPTY, y0: EMPTY, x1: 0, y1: 0 } }
+
+fn mask_free(m: *mut Mask) { unsafe { rt.buf_free(&(*m).bits) } }
+
+// Clears what the last entity set.
+fn mask_begin(m: *mut Mask, w: i32, h: i32) {
+    unsafe {
+        if (*m).w != w || (*m).h != h {
+            rt.buf_clear(&(*m).bits)
+            var i: i32 = 0
+            while i < w * h {
+                rt.buf_push(&(*m).bits, 0 as u8)
+                i = i + 1
+            }
+            (*m).w = w
+            (*m).h = h
+        } else {
+            var y: i32 = (*m).y0
+            while y < (*m).y1 {
+                rt.mem_set(rt.buf_ptr(&(*m).bits) + (y * w + (*m).x0) as u64, 0 as u8, ((*m).x1 - (*m).x0) as usize)
+                y = y + 1
+            }
+        }
+        (*m).x0 = EMPTY
+        (*m).y0 = EMPTY
+        (*m).x1 = 0
+        (*m).y1 = 0
+    }
+}
+
+fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// The span of the convex hull of the points on the scan line y: every segment between two corners counts, the hull's
+// edges among them bound it.
+fn span(px: &[f64; 8], py: &[f64; 8], y: f64, out: *mut [f64; 2]) {
+    var i: usize = 0
+    while i < CORNERS {
+        var j: usize = i + 1
+        while j < CORNERS {
+            if (py[i] <= y && py[j] >= y) || (py[j] <= y && py[i] >= y) {
+                var x: f64 = px[i]
+                if py[i] != py[j] { x = px[i] + (px[j] - px[i]) * (y - py[i]) / (py[j] - py[i]) }
+                unsafe {
+                    if x < (*out)[0] { (*out)[0] = x }
+                    if x > (*out)[1] { (*out)[1] = x }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn fill_hull(m: *mut Mask, px: &[f64; 8], py: &[f64; 8]) {
+    var top: f64 = py[0]
+    var bottom: f64 = py[0]
+    var i: usize = 1
+    while i < CORNERS {
+        if py[i] < top { top = py[i] }
+        if py[i] > bottom { bottom = py[i] }
+        i = i + 1
+    }
+    unsafe {
+        var y: i32 = clamp(math.floor(top) as i32, 0, (*m).h)
+        let end: i32 = clamp(math.floor(bottom) as i32 + 1, 0, (*m).h)
+        while y < end {
+            var range: [f64; 2] = [1000000.0, 0.0 - 1000000.0]
+            span(px, py, (y as f64) + 0.5, &range)
+            let lo: f64 = range[0]
+            let hi: f64 = range[1]
+            if hi >= lo {
+                let a: i32 = clamp(math.floor(lo) as i32, 0, (*m).w)
+                let b: i32 = clamp(math.floor(hi) as i32 + 1, 0, (*m).w)
+                if b > a {
+                    rt.mem_set(rt.buf_ptr(&(*m).bits) + (y * (*m).w + a) as u64, 1 as u8, (b - a) as usize)
+                    if a < (*m).x0 { (*m).x0 = a }
+                    if b > (*m).x1 { (*m).x1 = b }
+                    if y < (*m).y0 { (*m).y0 = y }
+                    if y + 1 > (*m).y1 { (*m).y1 = y + 1 }
+                }
+            }
+            y = y + 1
+        }
+    }
+}
+
+// A box given by its centre and three half axes. Boxes reaching behind the camera are left out.
+fn mask_box(m: *mut Mask, cam: *mut mc_camera.Camera, c: [f64; 3], a: [f64; 3], b: [f64; 3], d: [f64; 3]) {
+    var px: [f64; 8] = [0.0; 8]
+    var py: [f64; 8] = [0.0; 8]
+    var i: usize = 0
+    while i < CORNERS {
+        var sa: f64 = 0.0 - 1.0
+        var sb: f64 = 0.0 - 1.0
+        var sd: f64 = 0.0 - 1.0
+        if (i & 1) != 0 { sa = 1.0 }
+        if (i & 2) != 0 { sb = 1.0 }
+        if (i & 4) != 0 { sd = 1.0 }
+        var out: mc_math.Vec3 = mc_math.v3(0.0, 0.0, 0.0)
+        if !mc_camera.camera_project(cam, c[0] + a[0] * sa + b[0] * sb + d[0] * sd, c[1] + a[1] * sa + b[1] * sb + d[1] * sd,
+            c[2] + a[2] * sa + b[2] * sb + d[2] * sd, &out) {
+            return
+        }
+        unsafe {
+            // the camera's picture and the HUD raster may differ in size
+            px[i] = out.x * ((*m).w as f64) / ((*cam).width as f64)
+            py[i] = out.y * ((*m).h as f64) / ((*cam).height as f64)
+        }
+        i = i + 1
+    }
+    fill_hull(m, &px, &py)
+}
+
+fn set(m: *mut Mask, x: i32, y: i32) -> bool {
+    unsafe {
+        if x < 0 || y < 0 || x >= (*m).w || y >= (*m).h { return false }
+        return rt.ld8(rt.buf_ptr(&(*m).bits), (y * (*m).w + x) as usize) != 0 as u8
+    }
+}
+
+fn edge(m: *mut Mask, x: i32, y: i32, width: i32) -> bool {
+    if set(m, x, y) { return false }
+    return set(m, x - width, y) || set(m, x + width, y) || set(m, x, y - width) || set(m, x, y + width)
+}
+
+// Paints the rim in `rgb`; runs of one row become one rectangle. Returns the pixels painted.
+fn mask_paint(m: *mut Mask, r: *mut mc_raster.Raster, rgb: i32, width: i32) -> usize {
+    let colour: u32 = mc_texture.pack_pixel(((rgb >> 16) & 255) as u32, ((rgb >> 8) & 255) as u32, (rgb & 255) as u32, 255 as u32)
+    var painted: usize = 0
+    unsafe {
+        var y: i32 = (*m).y0 - width
+        while y < (*m).y1 + width {
+            var x: i32 = (*m).x0 - width
+            while x < (*m).x1 + width {
+                var n: i32 = 0
+                while edge(m, x + n, y, width) { n = n + 1 }
+                if n > 0 {
+                    mc_hud.hud_rect(r, x, y, n, 1, colour)
+                    painted = painted + n as usize
+                    x = x + n
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return painted
+}

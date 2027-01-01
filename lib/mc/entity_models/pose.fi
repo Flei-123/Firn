@@ -6,9 +6,13 @@ import std.rt
 import std.math
 import mc.entity_models.table
 import mc.entity_models.data_mobs
+import mc.entity_models.data_names
+import mc.entity_models.decor
+import mc.entity_models.anim.input
+import mc.entity_models.anim.registry
 
 export {
-    Pose, pose_new, emit, PART_FLOATS, PART_BYTES, ROLE_HEAD, ROLE_ARM_R, ROLE_ARM_L, ROLE_ZARM_R, ROLE_ZARM_L, ROLE_LEG_A,
+    Pose, pose_new, emit, posed_part, layer_part, PART_FLOATS, PART_BYTES, ROLE_HEAD, ROLE_ARM_R, ROLE_ARM_L, ROLE_ZARM_R, ROLE_ZARM_L, ROLE_LEG_A,
     ROLE_LEG_B, ROLE_BODY,
     P_CX, P_SX, P_R, P_U, P_V, P_W, P_H, P_D, P_TEXTURE, P_MIRROR, P_TINT, P_ROLE, P_FLAGS, P_UNIT,
 }
@@ -53,6 +57,7 @@ const F_INFLATE: usize = 10
 const F_PIVOT: usize = 11
 const F_ROT: usize = 14
 const F_MIRROR: usize = 17
+const F_PART: usize = 18 // name id * INDEX_SPAN + number, what the animators match on
 const FIXED: f64 = 0.0001
 
 const DEG: f64 = 0.017453292519943295
@@ -70,15 +75,13 @@ struct Pose {
     tr: f64,
     tg: f64,
     tb: f64,
-    dye_r: f64,
-    dye_g: f64,
-    dye_b: f64,
-    sheared: bool,
+    anim: i32, // animator family of the mob, 0 = none
+    state: input.In,
 }
 
 fn pose_new() -> Pose {
     return Pose { swing: 0.0, amount: 0.0, age: 0.0, head_yaw: 0.0, head_pitch: 0.0, death: 0.0, scale: 1.0,
-        tr: 255.0, tg: 255.0, tb: 255.0, dye_r: 255.0, dye_g: 255.0, dye_b: 255.0, sheared: false }
+        tr: 255.0, tg: 255.0, tb: 255.0, anim: 0, state: input.in_new() }
 }
 
 fn mat_zyx(o: *mut [f64; 9], rx: f64, ry: f64, rz: f64) {
@@ -212,6 +215,7 @@ fn value3(row: usize, field: usize) -> [f64; 3] { return [value(row, field), val
 struct Chain {
     rot: [f64; 1152],
     pos: [f64; 384],
+    hidden: [bool; 128],
 }
 
 // The frame all rows of one mob hang in.
@@ -236,12 +240,32 @@ fn frame_of(p: *mut Pose, at: [f64; 3], yaw_deg: f64) -> Frame {
     }
 }
 
+// A row's part exactly as the model layer defines it.
+fn layer_part(row: usize) -> input.Part {
+    let code: i32 = data_mobs.row_value(row, F_PART)
+    let pivot: [f64; 3] = value3(row, F_PIVOT)
+    let r: [f64; 3] = value3(row, F_ROT)
+    return input.Part { name: code / data_names.INDEX_SPAN, index: code % data_names.INDEX_SPAN,
+        x: pivot[0], y: pivot[1], z: pivot[2], rx: r[0], ry: r[1], rz: r[2], hidden: false }
+}
+
+// The layer pose of a row with the swings and the family's animation applied.
+fn posed_part(p: *mut Pose, row: usize) -> input.Part {
+    unsafe {
+        var part: input.Part = layer_part(row)
+        if !registry.own_pose((*p).anim) { role_rot(p, data_mobs.row_value(row, F_ROLE), &part.rx, &part.ry, &part.rz) }
+        if part.name != 0 { part = registry.apply((*p).anim, &(*p).state, &part) }
+        return part
+    }
+}
+
 // Walks row `row` (number `i` of its layer): fills its rotation and pivot in the chain.
 fn pose_row(ch: *mut Chain, p: *mut Pose, row: usize, i: usize) {
     unsafe {
         let parent: i32 = data_mobs.row_value(row, F_PARENT)
-        var r: [f64; 3] = value3(row, F_ROT)
-        role_rot(p, data_mobs.row_value(row, F_ROLE), &r[0], &r[1], &r[2])
+        let part: input.Part = posed_part(p, row)
+        var r: [f64; 3] = [part.rx, part.ry, part.rz]
+        (*ch).hidden[i] = part.hidden || (parent >= 0 && (*ch).hidden[parent as usize])
         var local: [f64; 9] = [0.0; 9]
         mat_zyx(&local, r[0], r[1], r[2])
         var pa: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
@@ -254,7 +278,7 @@ fn pose_row(ch: *mut Chain, p: *mut Pose, row: usize, i: usize) {
                 k = k + 1
             }
         }
-        let pivot: [f64; 3] = value3(row, F_PIVOT)
+        let pivot: [f64; 3] = [part.x, part.y, part.z]
         var moved: [f64; 3] = [0.0; 3]
         mat_vec(&pa, pivot[0], pivot[1], pivot[2], &moved)
         var full: [f64; 9] = [0.0; 9]
@@ -309,12 +333,9 @@ fn record(ch: *mut Chain, f: *mut Frame, row: usize, i: usize, rec: *mut [f32; 3
     return true
 }
 
-fn paint(p: *mut Pose, layer: &table.Layer, texture: i32, rec: *mut [f32; 30]) {
+fn paint(p: *mut Pose, layer: &table.Layer, choice: &decor.Pick, texture: i32, rec: *mut [f32; 30]) {
     unsafe {
-        var t: [f64; 3] = [(*p).tr, (*p).tg, (*p).tb]
-        if (layer.flags & table.F_DYE) != 0 {
-            t = [t[0] * (*p).dye_r / 255.0, t[1] * (*p).dye_g / 255.0, t[2] * (*p).dye_b / 255.0]
-        }
+        let t: [f64; 3] = [(*p).tr * choice.tint[0], (*p).tg * choice.tint[1], (*p).tb * choice.tint[2]]
         wf(rec, P_TINT, t[0])
         wf(rec, P_TINT + 1, t[1])
         wf(rec, P_TINT + 2, t[2])
@@ -326,23 +347,24 @@ fn paint(p: *mut Pose, layer: &table.Layer, texture: i32, rec: *mut [f32; 30]) {
 // Appends the records of `mob` standing at `at`; `texture` replaces the first layer's texture. Returns how many.
 fn emit(m: *mut table.EModels, mob: i32, p: *mut Pose, texture: i32, at: [f64; 3], yaw_deg: f64, out: *mut rt.Buf) -> usize {
     var f: Frame = frame_of(p, at, yaw_deg)
-    var ch: Chain = Chain { rot: [0.0; 1152], pos: [0.0; 384] }
+    var ch: Chain = Chain { rot: [0.0; 1152], pos: [0.0; 384], hidden: [false; 128] }
     var emitted: usize = 0
     var n: usize = 0
     unsafe {
         while n < (*m).mobs[mob as usize].n {
             let layer: table.Layer = (*m).mobs[mob as usize].layers[n]
-            var used: i32 = layer.texture
+            let choice: decor.Pick = decor.pick(layer.rule, &(*p).state)
+            var used: i32 = layer.texture + choice.texture
             if n == 0 { used = texture }
             n = n + 1
-            if (layer.flags & table.F_WOOL) != 0 && (*p).sheared { continue }
+            if choice.texture < 0 { continue }
             var i: usize = 0
             while i < (layer.count as usize) && i < MAX_PARTS {
                 let row: usize = (layer.first as usize) + i
                 pose_row(&ch, p, row, i)
                 var rec: [f32; 30] = [0.0 as f32; 30]
-                if record(&ch, &f, row, i, &rec) {
-                    paint(p, &layer, used, &rec)
+                if !ch.hidden[i] && record(&ch, &f, row, i, &rec) {
+                    paint(p, &layer, &choice, used, &rec)
                     rt.buf_push_bytes(out, (&rec[0]) as u64, PART_BYTES)
                     emitted = emitted + 1
                 }
