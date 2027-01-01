@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/armor_stand/stand_hurt.fi -- hits on a stand: two quick punches break it, what it wore drops.
+
+import mc.server.ent.armor_stand.stand_rec
+import mc.server.ent.ent_item
+import mc.server.ent.ent_player
+import mc.server.ent.ent_table
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.mob_fx
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.vitals.damage_kind
+import mc.server.vitals.gamerules
+
+export { stand_hurt }
+
+// Entity event that makes the client wobble the stand.
+const STATUS_HIT: i32 = 32
+// A second punch within this many ticks breaks it.
+const WOBBLE_TICKS: i32 = 5
+
+fn drop_at(srv: *mut sv_state.Server, e: *mut ent_table.Entity, up: f64, it: stack.Stack) {
+    if stack.is_none(it) { return }
+    unsafe {
+        if !gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.DO_TILE_DROPS) { return }
+        ent_item.item_spawn(srv, (*e).x, (*e).y + up, (*e).z, it)
+    }
+}
+
+fn break_sound(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { sv_effects.point_sound(srv, "entity.armor_stand.break", sv_effects.SOUND_NEUTRAL, (*e).x, (*e).y, (*e).z, 1.0f, 1.0f) }
+}
+
+// brokenByAnything: the pieces drop a block above the feet, the stand itself does not.
+fn spill(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let s: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    break_sound(srv, e)
+    var i: usize = 0
+    while i < stand_rec.GEAR_SLOTS {
+        unsafe {
+            drop_at(srv, e, 1.0, (*s).gear[i])
+            (*s).gear[i] = stack.none()
+        }
+        i = i + 1
+    }
+}
+
+fn gone(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        (*e).dead = true
+        (*srv).ent_dirty = true
+    }
+}
+
+fn adventurer(srv: *mut sv_state.Server, by: *mut ent_table.Entity) -> bool {
+    unsafe {
+        if by as u64 == 0 as u64 || (*by).kind != ent_table.KIND_PLAYER { return false }
+        return (*sv_state.session_at(srv, (*by).owner as usize)).gamemode == sv_ver.GM_ADVENTURE
+    }
+}
+
+// A punch or an arrow; the first punch only wobbles.
+fn struck(srv: *mut sv_state.Server, e: *mut ent_table.Entity, arrow: bool, by: *mut ent_table.Entity) {
+    let s: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    if ent_player.creative_player(srv, by) {
+        break_sound(srv, e)
+        gone(srv, e)
+        return
+    }
+    unsafe {
+        let now: i32 = (*e).age
+        if !arrow && ((*s).last_hit == 0 || now - (*s).last_hit > WOBBLE_TICKS) {
+            mob_fx.status(srv, e, STATUS_HIT)
+            (*s).last_hit = now
+            return
+        }
+    }
+    drop_at(srv, e, 0.0, stack.of(equip.item_named(srv, "armor_stand"), 1))
+    spill(srv, e)
+    gone(srv, e)
+}
+
+fn stand_hurt(ctx: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let s: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    unsafe {
+        if (*e).dead { return false }
+        if kind == damage_kind.GENERIC_KILL || kind == damage_kind.OUT_OF_WORLD {
+            gone(srv, e)
+            return false
+        }
+        if (*e).invulnerable || (*s).invisible || ((*s).flags & stand_rec.FLAG_MARKER) != 0 { return false }
+        if damage_kind.is_explosion(kind) {
+            spill(srv, e)
+            gone(srv, e)
+            return false
+        }
+        if (kind != damage_kind.PLAYER_ATTACK && kind != damage_kind.ARROW) || adventurer(srv, by) { return false }
+        struck(srv, e, kind == damage_kind.ARROW, by)
+        return true
+    }
+}

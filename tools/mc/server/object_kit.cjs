@@ -17,7 +17,8 @@ function open (host, port) {
   // The spawn packet's direction and angles, which the shared entity record leaves out.
   watcher.c.on('spawn_entity', (d) => Object.assign(watcher.entities.get(d.entityId), { data: d.objectData, yaw: d.yaw, pitch: d.pitch }))
   // Neutral sounds only: frames and paintings, without the noise of pickups and mobs.
-  watcher.c.on('sound_effect', (d) => sounds.push(d.soundCategory + ':' + JSON.stringify(d.sound)))
+  // Without the player's own attack sounds, which no gate here is about.
+  watcher.c.on('sound_effect', (d) => { if (d.soundCategory !== 'player') sounds.push(d.soundCategory + ':' + JSON.stringify(d.sound)) })
 
   const prop = (x, y, z, name) => {
     const id = states.get(`${x},${y},${z}`)

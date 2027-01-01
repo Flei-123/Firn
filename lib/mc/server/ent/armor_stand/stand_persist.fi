@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/armor_stand/stand_persist.fi -- a stand as a record of the entity file (caller: ent/ent_record.fi).
+
+import std.rt
+import mc.server.ent.armor_stand.stand_rec
+import mc.server.ent.ent_codec as codec
+import mc.server.ent.ent_table
+import mc.server.item.stack
+import mc.server.sv_state
+
+export { stand_saved, stand_write, stand_restore, is_stand_record }
+
+// The record starts like every other one: a name, then the position (x at word 4, z at word 6).
+const NAME: str = "@stand"
+const NAME_WORDS: usize = 4
+const POS_SCALE: f64 = 4096.0
+const ANGLE_SCALE: f64 = 4096.0
+const POSE_AT: usize = 9
+const GEAR_AT: usize = 27
+const INVISIBLE: i32 = 256
+const INVULNERABLE: i32 = 512
+
+fn stand_saved(e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*e).used && !(*e).dead && (*e).kind == stand_rec.KIND_ARMOR_STAND }
+}
+
+fn is_stand_record(p: u64, at: usize) -> bool {
+    let name: str = NAME
+    let start: u64 = p + (at * 8) as u64
+    return rt.mem_eq(start, name.p as u64, name.n) && rt.ld8(start, name.n) == 0 as u8
+}
+
+fn stand_write(out: u64, at: usize, e: *mut ent_table.Entity) {
+    let name: str = NAME
+    rt.mem_copy(out + (at * 8) as u64, name.p as u64, name.n)
+    let s: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    let a: usize = at + NAME_WORDS
+    unsafe {
+        var flags: i32 = (*s).flags
+        if (*s).invisible { flags = flags | INVISIBLE }
+        if (*e).invulnerable { flags = flags | INVULNERABLE }
+        rt.st64(out, a, codec.enc_fixed((*e).x, POS_SCALE))
+        rt.st64(out, a + 1, codec.enc_fixed((*e).y, POS_SCALE))
+        rt.st64(out, a + 2, codec.enc_fixed((*e).z, POS_SCALE))
+        rt.st64(out, a + 3, codec.enc_fixed((*e).yaw as f64, ANGLE_SCALE))
+        rt.st64(out, a + 4, codec.pack(flags, (*s).disabled))
+        rt.st64(out, a + 5, (*e).uuid_hi)
+        rt.st64(out, a + 6, (*e).uuid_lo)
+        var i: usize = 0
+        while i < stand_rec.POSE_PARTS * 3 {
+            rt.st64(out, a + POSE_AT + i, codec.enc_fixed((*s).pose[i] as f64, ANGLE_SCALE))
+            i = i + 1
+        }
+        i = 0
+        while i < stand_rec.GEAR_SLOTS {
+            let it: stack.Stack = (*s).gear[i]
+            rt.st64(out, a + GEAR_AT + i * 2, codec.pack(it.item, it.count))
+            rt.st64(out, a + GEAR_AT + i * 2 + 1, codec.pack(it.damage, it.tag))
+            i = i + 1
+        }
+    }
+}
+
+fn read_gear(p: u64, a: usize, s: *mut stand_rec.Stand) {
+    var i: usize = 0
+    while i < stand_rec.GEAR_SLOTS {
+        let first: u64 = rt.ld64(p, a + GEAR_AT + i * 2)
+        let second: u64 = rt.ld64(p, a + GEAR_AT + i * 2 + 1)
+        var it: stack.Stack = stack.of(codec.unpack_high(first), codec.unpack_low(first))
+        it.damage = codec.unpack_high(second)
+        it.tag = codec.unpack_low(second)
+        unsafe { (*s).gear[i] = it }
+        i = i + 1
+    }
+}
+
+// False when there is no room for the entity now.
+fn stand_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
+    let a: usize = at + NAME_WORDS
+    let e: *mut ent_table.Entity = stand_rec.stand_new(srv, codec.dec_fixed(rt.ld64(p, a), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE),
+        codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 3), ANGLE_SCALE) as f32)
+    if e as u64 == 0 as u64 { return false }
+    let s: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    unsafe {
+        let flags: i32 = codec.unpack_high(rt.ld64(p, a + 4))
+        (*s).disabled = codec.unpack_low(rt.ld64(p, a + 4))
+        (*s).flags = flags % INVISIBLE
+        (*s).invisible = (flags & INVISIBLE) != 0
+        (*e).invulnerable = (flags & INVULNERABLE) != 0
+        (*e).uuid_hi = rt.ld64(p, a + 5)
+        (*e).uuid_lo = rt.ld64(p, a + 6)
+        var i: usize = 0
+        while i < stand_rec.POSE_PARTS * 3 {
+            (*s).pose[i] = codec.dec_fixed(rt.ld64(p, a + POSE_AT + i), ANGLE_SCALE) as f32
+            i = i + 1
+        }
+    }
+    read_gear(p, a, s)
+    stand_rec.stand_resize(e)
+    return true
+}
