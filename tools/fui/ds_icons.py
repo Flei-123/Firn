@@ -70,7 +70,7 @@ BASE = (
     "remove", "maximize", "wrench", "lightbulb", "star", "undo", "redo", "cut", "copy", "paste", "trash",
     "select_all", "task_list", "edit", "minimize", "arrow_move", "resize", "pin", "pin_off", "more",
 )
-BASE_FILLED = ("star",)
+BASE_FILLED = ("star", "success", "warning", "error", "info")
 
 TOKEN = re.compile(r"([MmLlHhVvCcSsQqTtAaZz])|(-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
 ARGS = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "T": 2, "A": 7, "Z": 0}
