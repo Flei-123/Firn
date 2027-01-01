@@ -47,6 +47,8 @@ async function button(a, bot, id) {
 }
 
 async function lectern(a, bot, out) {
+  // drops are counted from here on: earlier cases leave items of their own behind
+  bot.seen = { spawned: new Map(), meta: new Map(), events: [] }
   await a.command('gamemode creative')
   await a.command(`setblock ~ ~ ~${Z} lectern[facing=south]`)
   await a.command(`setblock ~ ~ ~${Z + 1} comparator[facing=north]`)
