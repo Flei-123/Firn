@@ -17,8 +17,8 @@ for i in $(seq 1 10); do
     before=$(wc -l < "$W/server.log")
     cmd "data get entity $NAME Health"; sleep 0.7
     health=$(tail -n +$((before + 1)) "$W/server.log" | grep 'has the following' | head -1)
-    echo "$health" | grep -q ': 20.0f' && break
+    echo "$health" | grep >/dev/null -c ': 20.0f' && break
 done
-echo "$health" | grep -q ': 20.0f' && ok "the player is alive again without a click" || bad "the player is still dead (server said: ${health:-nothing})"
+echo "$health" | grep >/dev/null -c ': 20.0f' && ok "the player is alive again without a click" || bad "the player is still dead (server said: ${health:-nothing})"
 shot respawn
 finish
