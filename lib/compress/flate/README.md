@@ -9,6 +9,7 @@ fast loop with a careful fallback at chunk, input and output borders.
 | `flate_tables.fi` | code lengths to decode table, validity rules of zlib |
 | `flate_symbols.fi` | the symbols of one Huffman block |
 | `flate_stream.fi` | block headers, stored blocks, `flate_run` |
+| `flate_bitwriter.fi` | bit output of the compressor in `std.deflate` |
 
 Callers: `std.deflate` (whole buffer; zlib and gzip framing), `compress.gzip`
 (streaming). `std.deflate` must stay translatable by firnc1, so nothing here may

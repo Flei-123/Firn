@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/jpeg/jpeg_upsample.fi -- a component plane brought to full image size.
+//
+// libjpeg's upsampling: "fancy" (triangular, jdsample.c) for 2:1 horizontally and/or
+// vertically, replication otherwise.
+
+import std.rt
+
+export { Shape, upsample }
+
+// Sizes of the image and of one component: sampling factors `h_samp` of `h_max`.
+struct Shape {
+    w: u32,
+    h: u32,
+    stride: u32, // octets per row of the component plane
+    h_samp: u32,
+    v_samp: u32,
+    h_max: u32,
+    v_max: u32,
+}
+
+// The input row that is nearer to output row `y` than its own (edge rows repeated).
+fn neighbour_row(y: u32, rows: u32) -> u32 {
+    let iy: u32 = y / 2
+    if y % 2 == 0 {
+        if iy > 0 {
+            return iy - 1
+        }
+        return iy
+    }
+    if iy + 1 < rows {
+        return iy + 1
+    }
+    return iy
+}
+
+fn put_px(dst: u64, x: u32, w: u32, v: i32) {
+    if x < w {
+        rt.st8(dst, x as usize, v as u8)
+    }
+}
+
+// Two neighbouring output octets at once. WHY unchecked by width: callers pass only
+// columns left of the last input column, and those always lie inside the image.
+fn put_pair(dst: u64, x: u32, left: i32, right: i32) {
+    unsafe {
+        *((dst + (x * 2) as u64) as *mut u16) = (left | (right << 8)) as u16
+    }
+}
+
+// h2v1 fancy; needs dw > 2.
+fn h2v1_row(src: u64, dst: u64, dw: u32, w: u32) {
+    var inv: i32 = rt.ld8(src, 0) as i32
+    put_px(dst, 0, w, inv)
+    put_px(dst, 1, w, (inv * 3 + rt.ld8(src, 1) as i32 + 2) >> 2)
+    var x: u32 = 1
+    while x + 1 < dw {
+        inv = rt.ld8(src, x as usize) as i32 * 3
+        put_pair(dst, x, (inv + rt.ld8(src, (x - 1) as usize) as i32 + 1) >> 2,
+            (inv + rt.ld8(src, (x + 1) as usize) as i32 + 2) >> 2)
+        x = x + 1
+    }
+    inv = rt.ld8(src, x as usize) as i32
+    put_px(dst, x * 2, w, (inv * 3 + rt.ld8(src, (x - 1) as usize) as i32 + 1) >> 2)
+    put_px(dst, x * 2 + 1, w, inv)
+}
+
+fn column_sum(r0: u64, r1: u64, x: u32) -> i32 {
+    return rt.ld8(r0, x as usize) as i32 * 3 + rt.ld8(r1, x as usize) as i32
+}
+
+// h2v2 fancy of one output row from its input row `r0` and the nearer neighbour `r1`.
+fn h2v2_row(r0: u64, r1: u64, dst: u64, dw: u32, w: u32) {
+    var here: i32 = column_sum(r0, r1, 0)
+    var next: i32 = column_sum(r0, r1, 1)
+    put_px(dst, 0, w, (here * 4 + 8) >> 4)
+    put_px(dst, 1, w, (here * 3 + next + 7) >> 4)
+    var last: i32 = here
+    here = next
+    var x: u32 = 1
+    while x + 1 < dw {
+        next = column_sum(r0, r1, x + 1)
+        put_pair(dst, x, (here * 3 + last + 8) >> 4, (here * 3 + next + 7) >> 4)
+        last = here
+        here = next
+        x = x + 1
+    }
+    put_px(dst, x * 2, w, (here * 3 + last + 8) >> 4)
+    put_px(dst, x * 2 + 1, w, (here * 4 + 7) >> 4)
+}
+
+// h1v2 fancy (libjpeg-turbo): vertical triangle
+fn h1v2_row(r0: u64, r1: u64, dst: u64, bias: i32, w: u32) {
+    var x: u32 = 0
+    while x < w {
+        rt.st8(dst, x as usize, ((column_sum(r0, r1, x) + bias) >> 2) as u8)
+        x = x + 1
+    }
+}
+
+fn replicate_row(src: u64, dst: u64, s: &Shape) {
+    var x: u32 = 0
+    while x < s.w {
+        rt.st8(dst, x as usize, rt.ld8(src, (x * s.h_samp / s.h_max) as usize))
+        x = x + 1
+    }
+}
+
+// `plane` has `s.stride` octets per row, `full` receives w x h samples.
+fn upsample(s: &Shape, plane: u64, full: u64) {
+    let hx: u32 = s.h_max / s.h_samp
+    let vx: u32 = s.v_max / s.v_samp
+    let dw: u32 = (s.w * s.h_samp + s.h_max - 1) / s.h_max // downsampled size
+    let dh: u32 = (s.h * s.v_samp + s.v_max - 1) / s.v_max
+    let exact: bool = hx * s.h_samp == s.h_max && vx * s.v_samp == s.v_max
+    let fancy_h: bool = exact && hx == 2 && dw > 2
+    var y: u32 = 0
+    while y < s.h {
+        let dst: u64 = full + (y * s.w) as u64
+        if exact && hx == 1 && vx == 1 {
+            rt.mem_copy(dst, plane + (y * s.stride) as u64, s.w as usize)
+        } else if fancy_h && vx == 1 {
+            h2v1_row(plane + (y * s.stride) as u64, dst, dw, s.w)
+        } else if fancy_h && vx == 2 {
+            h2v2_row(plane + (y / 2 * s.stride) as u64, plane + (neighbour_row(y, dh) * s.stride) as u64, dst, dw, s.w)
+        } else if exact && hx == 1 && vx == 2 {
+            var bias: i32 = 1
+            if y % 2 != 0 {
+                bias = 2
+            }
+            h1v2_row(plane + (y / 2 * s.stride) as u64, plane + (neighbour_row(y, dh) * s.stride) as u64, dst, bias, s.w)
+        } else {
+            replicate_row(plane + (y * s.v_samp / s.v_max * s.stride) as u64, dst, s)
+        }
+        y = y + 1
+    }
+}
