@@ -5,6 +5,7 @@
 #   screen apps: click, type, wheel, Tab focus, right click      (screeninput.py)
 #   context menus: right click, long press, keyboard             (menucheck.py)
 #   services demo: open, save, copy, paste, message, confirm     (servicecheck.py)
+#   text fields: copy, cut, paste with the late read             (clipcheck.py, probe/)
 #   phone and modifiers: soft keyboard focus, Shift/Ctrl+click   (phonecheck.py, probe/)
 #   counter-probes: a loader that drops the right button, the modifier keys or the
 #   release of a finger must turn the check that watches it red
@@ -23,7 +24,7 @@ PAGES="settings:examples/fui_apps/settings/main.fi notes:examples/fui_apps/notes
 dash:examples/fui_apps/dash/main.fi chat:examples/fui_apps/chat/main.fi form:examples/fui_apps/form/main.fi
 gallery:examples/fui_apps/gallery/main.fi
 svcdemo:examples/fui_apps/svcdemo/main.fi context:examples/fui/context.fi
-mods_app:tools/wasm/probe/mods_app.fi mods_screen:tools/wasm/probe/mods_screen.fi"
+mods_app:tools/wasm/probe/mods_app.fi clip_app:tools/wasm/probe/clip_app.fi mods_screen:tools/wasm/probe/mods_screen.fi"
 
 web_site_prepare "$OUT/site" examples/fui_apps/data
 for page in $PAGES; do
@@ -33,7 +34,7 @@ for page in $PAGES; do
 done
 
 fail=0
-for check in screeninput menucheck servicecheck phonecheck; do
+for check in screeninput menucheck servicecheck phonecheck clipcheck; do
     echo "== $check =="
     python3 -I "tools/wasm/$check.py" "$OUT/site" "$OUT/shots" || fail=1
 done

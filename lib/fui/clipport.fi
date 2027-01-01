@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/clipport.fi -- THE ONE CLIPBOARD every text field copies to and pastes from.
+//
+// The host of a program connects the system clipboard once (`connect`: lib/plat/fuiwin.fi for native windows,
+// lib/@web/fui/webclipboard.fi for the browser). Without a host, or when the system refuses a copy, the text stays
+// inside the program so that its own fields still work together. UTF-8, text only.
+import std.rt
+
+export { PENDING, connect, copy, paste, waiting, answer, answered, forget }
+
+// What a reader returns when the text only comes later (the browser): the host then calls `answer`.
+const PENDING: usize = 0xFFFFFFFF
+
+static mut CONNECTED: bool = false
+static mut READ: fn(u64, usize) -> usize = 0 as fn(u64, usize) -> usize
+static mut WRITE: fn(u64, usize) -> bool = 0 as fn(u64, usize) -> bool
+// the text of the last copy the system did not take
+static mut OWN: u64 = 0
+static mut OWN_CAP: usize = 0
+static mut OWN_N: usize = 0
+// a paste that waits for the system: who asked, and what came
+static mut WAITER: u64 = 0
+static mut HAS_ANSWER: bool = false
+static mut ANSWER_P: u64 = 0
+static mut ANSWER_N: usize = 0
+
+fn connect(read: fn(u64, usize) -> usize, write: fn(u64, usize) -> bool) {
+    unsafe {
+        READ = read
+        WRITE = write
+        CONNECTED = true
+    }
+}
+
+fn copy(p: u64, n: usize) -> bool {
+    unsafe {
+        if CONNECTED {
+            let write: fn(u64, usize) -> bool = WRITE
+            if write(p, n) {
+                OWN_N = 0
+                return true
+            }
+        }
+        if n > OWN_CAP {
+            let grown: u64 = rt.heap_alloc(n)
+            if grown == 0 {
+                return false
+            }
+            if OWN != 0 {
+                rt.heap_free(OWN, OWN_CAP)
+            }
+            OWN = grown
+            OWN_CAP = n
+        }
+        rt.mem_copy(OWN, p, n)
+        OWN_N = n
+        return true
+    }
+}
+
+fn take(p: u64, cap: usize, from: u64, n: usize) -> usize {
+    var k: usize = n
+    if k > cap {
+        k = cap
+    }
+    if k > 0 {
+        unsafe { rt.mem_copy(p, from, k) }
+    }
+    return k
+}
+
+// Up to `cap` octets for the field `target`; 0 = nothing to paste (yet). A cut may split a character.
+fn paste(target: u64, p: u64, cap: usize) -> usize {
+    unsafe {
+        if HAS_ANSWER {
+            // the answer belongs to the field that asked; any other gets nothing
+            if target != WAITER {
+                return 0
+            }
+            if ANSWER_N > 0 {
+                return take(p, cap, ANSWER_P, ANSWER_N)
+            }
+        } else if CONNECTED {
+            let read: fn(u64, usize) -> usize = READ
+            let n: usize = read(p, cap)
+            if n == PENDING {
+                WAITER = target
+                return 0
+            }
+            if n > 0 {
+                return n
+            }
+        }
+        return take(p, cap, OWN, OWN_N)
+    }
+}
+
+fn waiting() -> bool {
+    unsafe { return WAITER != 0 }
+}
+
+// The system's text arrived (n = 0: it had none). The host now repeats the paste, then calls `answered`; `p` only
+// has to live until then.
+fn answer(p: u64, n: usize) {
+    unsafe {
+        HAS_ANSWER = true
+        ANSWER_P = p
+        ANSWER_N = n
+    }
+}
+
+fn answered() {
+    unsafe {
+        HAS_ANSWER = false
+        WAITER = 0
+    }
+}
+
+// A field that now holds other content (a reused editor) must not get an older request's text.
+fn forget(target: u64) {
+    unsafe {
+        if WAITER == target {
+            WAITER = 0
+        }
+    }
+}
