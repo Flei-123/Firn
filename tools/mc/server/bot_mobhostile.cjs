@@ -89,7 +89,10 @@ async function enderman(bot, seen) {
 async function endermanBlocks(bot, seen) {
   const g = bot.state.ground
   await bot.goto(-6, -6)
-  await bot.cmd(`fill 1 ${g} -6 12 ${g} 6 minecraft:dandelion`, 400)
+  // A flowered pen, so the enderman cannot wander away from what it may take.
+  await bot.cmd(`fill 2 ${g} -2 6 ${g + 2} 2 minecraft:glass`, 400)
+  await bot.cmd(`fill 3 ${g} -1 5 ${g + 2} 1 minecraft:air`, 400)
+  await bot.cmd(`fill 3 ${g} -1 5 ${g} 1 minecraft:dandelion`, 400)
   const e = await summonAt(bot, 'enderman', 4.5, 0.5)
   return { carries: !!(await bot.until(() => seen.blocks.get(e.id), 2400)) }
 }
