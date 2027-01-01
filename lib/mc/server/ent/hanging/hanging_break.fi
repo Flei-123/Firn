@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/hanging/hanging_break.fi -- hits, falling off and the drops (vanilla HangingEntity, ItemFrame, Painting).
+
+import mc.server.ent.ent_item
+import mc.server.ent.ent_player
+import mc.server.ent.ent_table
+import mc.server.ent.hanging.hanging_rec
+import mc.server.ent.hanging.hanging_support
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.rs.rs_comparator
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.gamerules
+
+export { hanging_hurt, hanging_tick, hanging_sound, frame_changed }
+
+// HangingEntity checks its support only every 101st tick.
+const CHECK_TICKS: i32 = 100
+const DROP_OUT: f64 = 0.15
+
+fn hanging_sound(srv: *mut sv_state.Server, e: *mut ent_table.Entity, what: str) {
+    var name: str = "entity.painting.break"
+    unsafe {
+        let kind: i32 = (*e).kind
+        if kind == hanging_rec.KIND_PAINTING {
+            if what == "place" { name = "entity.painting.place" }
+        } else if kind == hanging_rec.KIND_GLOW_FRAME {
+            name = "entity.glow_item_frame.break"
+            if what == "place" { name = "entity.glow_item_frame.place" }
+            if what == "add" { name = "entity.glow_item_frame.add_item" }
+            if what == "rotate" { name = "entity.glow_item_frame.rotate_item" }
+            if what == "remove" { name = "entity.glow_item_frame.remove_item" }
+        } else {
+            name = "entity.item_frame.break"
+            if what == "place" { name = "entity.item_frame.place" }
+            if what == "add" { name = "entity.item_frame.add_item" }
+            if what == "rotate" { name = "entity.item_frame.rotate_item" }
+            if what == "remove" { name = "entity.item_frame.remove_item" }
+        }
+        sv_effects.point_sound(srv, name, sv_effects.SOUND_NEUTRAL, (*e).x, (*e).y, (*e).z, 1.0f, 1.0f)
+    }
+}
+
+// Comparators read frames, and everything shown or held is saved with the world.
+fn frame_changed(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        (*e).meta_dirty = true
+        (*srv).ent_dirty = true
+        let h: *mut hanging_rec.Hanging = hanging_rec.hanging_of(e)
+        if (*srv).rs.enabled { rs_comparator.output_changed(&(*srv).rs, (*h).px, (*h).py, (*h).pz) }
+    }
+}
+
+fn drops_allowed(srv: *mut sv_state.Server) -> bool {
+    unsafe { return gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.DO_ENTITY_DROPS) }
+}
+
+fn spit(srv: *mut sv_state.Server, e: *mut ent_table.Entity, st: stack.Stack) {
+    if stack.is_none(st) { return }
+    let h: *mut hanging_rec.Hanging = hanging_rec.hanging_of(e)
+    unsafe {
+        var x: f64 = (*e).x
+        var z: f64 = (*e).z
+        if (*h).dir == 4 { x = x - DROP_OUT }
+        if (*h).dir == 5 { x = x + DROP_OUT }
+        if (*h).dir == 2 { z = z - DROP_OUT }
+        if (*h).dir == 3 { z = z + DROP_OUT }
+        ent_item.item_spawn(srv, x, (*e).y, z, st)
+    }
+}
+
+fn own_item(srv: *mut sv_state.Server, kind: i32) -> stack.Stack {
+    var name: str = "painting"
+    if kind == hanging_rec.KIND_FRAME { name = "item_frame" }
+    if kind == hanging_rec.KIND_GLOW_FRAME { name = "glow_item_frame" }
+    return stack.of(equip.item_named(srv, name), 1)
+}
+
+// What leaves the wall: the thing itself when `whole`, and what a frame holds.
+fn drop_parts(srv: *mut sv_state.Server, e: *mut ent_table.Entity, by: *mut ent_table.Entity, whole: bool) {
+    let h: *mut hanging_rec.Hanging = hanging_rec.hanging_of(e)
+    unsafe {
+        let held: stack.Stack = (*e).stack
+        if !stack.is_none(held) {
+            (*e).stack = stack.none()
+            frame_changed(srv, e)
+        }
+        if !drops_allowed(srv) || ent_player.creative_player(srv, by) { return }
+        if whole { spit(srv, e, own_item(srv, (*e).kind)) }
+        if ent_table.rng_unit(&(*srv).ents) < (*h).drop_chance as f64 { spit(srv, e, held) }
+    }
+}
+
+fn knock_off(srv: *mut sv_state.Server, e: *mut ent_table.Entity, by: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).kind != hanging_rec.KIND_PAINTING || drops_allowed(srv) { hanging_sound(srv, e, "break") }
+        drop_parts(srv, e, by, true)
+        (*e).dead = true
+        (*srv).ent_dirty = true
+    }
+}
+
+// A frame with something in it gives that up first; /kill and the void remove without drops.
+fn hanging_hurt(ctx: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let h: *mut hanging_rec.Hanging = hanging_rec.hanging_of(e)
+    unsafe {
+        if (*e).dead { return false }
+        let bypass: bool = kind == damage_kind.GENERIC_KILL || kind == damage_kind.OUT_OF_WORLD
+        let creative: bool = ent_player.creative_player(srv, by)
+        if ((*h).fixed || (*e).invulnerable) && !bypass && !creative { return false }
+        if bypass {
+            (*e).dead = true
+            (*srv).ent_dirty = true
+            return true
+        }
+        if hanging_rec.is_frame((*e).kind) && !damage_kind.is_explosion(kind) && !stack.is_none((*e).stack) {
+            drop_parts(srv, e, by, false)
+            hanging_sound(srv, e, "remove")
+            return true
+        }
+        knock_off(srv, e, by)
+        return true
+    }
+}
+
+fn hanging_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        if hanging_rec.hanging_moved(e) && !(*hanging_rec.hanging_of(e)).fixed {
+            knock_off(srv, e, 0 as *mut ent_table.Entity)
+            return
+        }
+        (*e).counter = (*e).counter + 1
+        if (*e).counter <= CHECK_TICKS { return }
+        (*e).counter = 0
+        if !hanging_support.survives(srv, e) { knock_off(srv, e, 0 as *mut ent_table.Entity) }
+    }
+}
