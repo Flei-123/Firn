@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_store/apply.fi -- what spawn, move and destroy packets do to the store.
+
+import std.rt
+import std.bytes
+import mc.mc_version
+import mc.entity_data.read
+import mc.mc_entity
+import mc.entity_store.tab
+import mc.entity_store.wire
+
+export { ent_spawn, apply_tail, spawn_orb, ent_update, do_destroy }
+
+fn ent_spawn(s: *mut mc_entity.Store, f: *mut wire.Fields, kind: i32) {
+    unsafe {
+        var p: u64 = tab.tab_find(&(*s).ents, ((*f).id as i64) as u64, 0 as u64)
+        if p == 0 as u64 {
+            if (*s).ents.used >= mc_entity.MAX_ENTITIES {
+                (*s).dropped = (*s).dropped + 1 as u64
+                return
+            }
+            p = rt.heap_alloc(mc_entity.ent_size())
+            if p == 0 as u64 {
+                (*s).dropped = (*s).dropped + 1 as u64
+                return
+            }
+            *(p as *mut mc_entity.Entity) = mc_entity.ent_empty()
+            (*(p as *mut mc_entity.Entity)).k0 = ((*f).id as i64) as u64
+            if !tab.tab_insert(&(*s).ents, p) {
+                rt.heap_free(p, mc_entity.ent_size())
+                (*s).dropped = (*s).dropped + 1 as u64
+                return
+            }
+        } else {
+            *(p as *mut mc_entity.Entity) = mc_entity.ent_empty()
+            (*(p as *mut mc_entity.Entity)).k0 = ((*f).id as i64) as u64
+        }
+        let e: *mut mc_entity.Entity = p as *mut mc_entity.Entity
+        (*e).id = (*f).id
+        (*e).kind = kind
+        (*e).type_id = (*f).type_id
+        (*e).has_uuid = (*f).has_uuid
+        (*e).uuid_hi = (*f).uuid_hi
+        (*e).uuid_lo = (*f).uuid_lo
+        (*e).x = (*f).x
+        (*e).y = (*f).y
+        (*e).z = (*f).z
+        (*e).yaw = (*f).yaw
+        (*e).pitch = (*f).pitch
+        if (*f).has_uuid {
+            var nl: usize = 0
+            let np: u64 = mc_entity.store_player_name(s, (*f).uuid_hi, (*f).uuid_lo, &nl)
+            if np != 0 as u64 {
+                var i: usize = 0
+                while i < nl {
+                    (*e).name[i] = rt.ld8(np, i)
+                    i = i + 1
+                }
+                (*e).name_len = nl
+            }
+        }
+        (*s).spawns = (*s).spawns + 1 as u64
+    }
+}
+
+fn apply_tail(s: *mut mc_entity.Store, id: i32, tail: &read.SpawnTail) {
+    unsafe {
+        let e: *mut mc_entity.Entity = mc_entity.store_get(s, id)
+        if (e as u64) == 0 as u64 { return }
+        (*e).data.object_data = tail.data
+        (*e).vx = tail.vx
+        (*e).vy = tail.vy
+        (*e).vz = tail.vz
+    }
+}
+
+// add_experience_orb: id, position, i16 value. Its type id stays -1: the packet names none.
+fn spawn_orb(s: *mut mc_entity.Store, b: *mut bytes.Bytes) {
+    let p0: usize = bytes.bytes_pos(b)
+    var f: wire.Fields = wire.fields_empty()
+    if wire.parse_layout("EvXdYdZd", b, &f) && bytes.bytes_remaining(b) >= 2 {
+        let value: i16 = bytes.get_i16(b) catch (0 as i16)
+        f.type_id = 0 - 1
+        ent_spawn(s, &f, mc_entity.KIND_ORB)
+        unsafe {
+            let e: *mut mc_entity.Entity = mc_entity.store_get(s, f.id)
+            if (e as u64) != 0 as u64 { (*e).data.object_data = value as i32 }
+        }
+    }
+    bytes.bytes_set_pos(b, p0)
+}
+
+// move / look / teleport / sync of a known entity
+fn ent_update(s: *mut mc_entity.Store, f: *mut wire.Fields) {
+    unsafe {
+        let e: *mut mc_entity.Entity = mc_entity.store_get(s, (*f).id)
+        if (e as u64) == 0 as u64 {
+            (*s).misses = (*s).misses + 1 as u64
+            return
+        }
+        if (*f).has_pos {
+            // entity_teleport 1.21.2+: a set flag bit makes the value relative to the position the tracker knows (live: `tp @e[...] ~4 ~ ~4` = flags 0xff)
+            var fl: i32 = 0
+            if (*f).has_flags {
+                fl = (*f).flags
+            }
+            if (fl & 1) != 0 {
+                (*e).x = (*e).x + (*f).x
+            } else {
+                (*e).x = (*f).x
+            }
+            if (fl & 2) != 0 {
+                (*e).y = (*e).y + (*f).y
+            } else {
+                (*e).y = (*f).y
+            }
+            if (fl & 4) != 0 {
+                (*e).z = (*e).z + (*f).z
+            } else {
+                (*e).z = (*f).z
+            }
+            if (fl & 8) != 0 {
+                (*e).yaw = (*e).yaw + (*f).yaw
+                (*f).has_yaw = false
+            }
+            if (fl & 16) != 0 {
+                (*e).pitch = (*e).pitch + (*f).pitch
+                (*f).has_pitch = false
+            }
+        }
+        if (*f).has_rel {
+            (*e).x = (*e).x + (*f).x
+            (*e).y = (*e).y + (*f).y
+            (*e).z = (*e).z + (*f).z
+        }
+        if (*f).has_yaw {
+            (*e).yaw = (*f).yaw
+        }
+        if (*f).has_pitch {
+            (*e).pitch = (*f).pitch
+        }
+        if (*f).has_ground {
+            (*e).on_ground = (*f).on_ground
+        }
+    }
+}
+
+fn do_destroy(s: *mut mc_entity.Store, v: *mut mc_version.Version, b: *mut bytes.Bytes, single: bool) -> bool {
+    unsafe {
+        if single {
+            // 1.17.0 (755): exactly one varint entity id, no count
+            let one: i32 = bytes.get_varint(b) catch mc_entity.BAD
+            if one == mc_entity.BAD {
+                return false
+            }
+            let q: u64 = tab.tab_remove(&(*s).ents, (one as i64) as u64, 0 as u64)
+            if q != 0 as u64 {
+                rt.heap_free(q, mc_entity.ent_size())
+            }
+            (*s).destroys = (*s).destroys + 1 as u64
+            return true
+        }
+        // the ids are read twice: validate everything first, then remove
+        let p0: usize = bytes.bytes_pos(b)
+        let cnt: i32 = bytes.get_varint(b) catch mc_entity.BAD
+        if cnt == mc_entity.BAD || cnt < 0 || (cnt as usize) > bytes.bytes_remaining(b) {
+            return false
+        }
+        var i: i32 = 0
+        while i < cnt {
+            let id: i32 = bytes.get_varint(b) catch mc_entity.BAD
+            if id == mc_entity.BAD {
+                return false
+            }
+            i = i + 1
+        }
+        bytes.bytes_set_pos(b, p0)
+        let c2: i32 = bytes.get_varint(b) catch mc_entity.BAD
+        i = 0
+        while i < c2 {
+            let id: i32 = bytes.get_varint(b) catch mc_entity.BAD
+            let p: u64 = tab.tab_remove(&(*s).ents, (id as i64) as u64, 0 as u64)
+            if p != 0 as u64 {
+                rt.heap_free(p, mc_entity.ent_size())
+            }
+            i = i + 1
+        }
+        (*s).destroys = (*s).destroys + 1 as u64
+        return true
+    }
+}
+
+// ---------------------------------------------------------------------------- player info
