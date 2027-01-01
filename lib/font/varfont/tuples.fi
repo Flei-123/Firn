@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/varfont/tuples.fi -- the octets of one glyph's variation data in
+// `gvar`: the tuple headers with their scalars, and the run length coded point
+// numbers and deltas, read as streams (no arrays, no allocation).
+
+import font.sfnt.sfntread
+import font.varfont.varmath
+
+export {
+    Points, Deltas, Tuples, Tuple,
+    tuples_open, tuples_next, points_next, deltas_next,
+}
+
+const SHARED_POINTS: u32 = 0x8000
+const TUPLE_COUNT: u32 = 0x0FFF
+const EMBEDDED_PEAK: u32 = 0x8000
+const INTERMEDIATE: u32 = 0x4000
+const PRIVATE_POINTS: u32 = 0x2000
+const TUPLE_INDEX: u32 = 0x0FFF
+const RUN_BYTES: u32 = 0
+const RUN_WORDS: u32 = 1
+const RUN_ZERO: u32 = 2
+const RUN_LONGS: u32 = 3
+
+// The point numbers a tuple names; `all` means every point of the glyph.
+struct Points {
+    at: usize,
+    count: usize,
+    run: usize,
+    words: bool,
+    last: u32,
+    all: bool,
+}
+
+struct Deltas {
+    at: usize,
+    run: usize,
+    kind: u32,
+}
+
+struct Tuples {
+    left: usize,
+    header: usize,
+    serial: usize, // the data of the next tuple
+    shared: usize, // the shared point numbers, 0 = none
+    peaks: usize,  // the shared tuples of the table
+    axes: usize,
+}
+
+// One tuple that applies at the asked coordinates.
+struct Tuple {
+    scalar: i64,    // 16.16
+    points: Points,
+    x: Deltas,
+    y: Deltas,
+}
+
+#[no_gc]
+fn points_open(data: *mut u8, len: usize, at: usize, all_points: usize) -> Points {
+    let first: u32 = sfntread.rd8(data, len, at)
+    if first == 0 as u32 {
+        return Points { at: at + 1, count: all_points, run: 0, words: false, last: 0, all: true }
+    }
+    var count: usize = first as usize
+    var p: usize = at + 1
+    if (first & 128 as u32) != 0 as u32 {
+        count = (((first & 127 as u32) as usize) << 8) | (sfntread.rd8(data, len, p) as usize)
+        p = p + 1
+    }
+    return Points { at: p, count: count, run: 0, words: false, last: 0, all: false }
+}
+
+// The next point number; the caller asks at most `count` times, and not at all with `all`.
+#[no_gc]
+fn points_next(data: *mut u8, len: usize, s: *mut Points) -> u32 {
+    unsafe {
+        if (*s).run == 0 {
+            let control: u32 = sfntread.rd8(data, len, (*s).at)
+            (*s).at = (*s).at + 1
+            (*s).run = ((control & 127 as u32) as usize) + 1
+            (*s).words = (control & 128 as u32) != 0 as u32
+        }
+        var step: u32 = 0
+        if (*s).words {
+            step = sfntread.rd16(data, len, (*s).at)
+            (*s).at = (*s).at + 2
+        } else {
+            step = sfntread.rd8(data, len, (*s).at)
+            (*s).at = (*s).at + 1
+        }
+        (*s).run = (*s).run - 1
+        (*s).last = (*s).last + step
+        return (*s).last
+    }
+}
+
+// The offset behind the point numbers that start at `s`.
+#[no_gc]
+fn points_end(data: *mut u8, len: usize, s: Points) -> usize {
+    if s.all {
+        return s.at
+    }
+    var walk: Points = s
+    var i: usize = 0
+    while i < walk.count {
+        points_next(data, len, &walk)
+        i = i + 1
+    }
+    return walk.at
+}
+
+#[no_gc]
+fn deltas_next(data: *mut u8, len: usize, s: *mut Deltas) -> i64 {
+    unsafe {
+        if (*s).run == 0 {
+            let control: u32 = sfntread.rd8(data, len, (*s).at)
+            (*s).at = (*s).at + 1
+            (*s).run = ((control & 63 as u32) as usize) + 1
+            (*s).kind = RUN_BYTES
+            if (control & 192 as u32) == 192 as u32 {
+                (*s).kind = RUN_LONGS
+            } else if (control & 128 as u32) != 0 as u32 {
+                (*s).kind = RUN_ZERO
+            } else if (control & 64 as u32) != 0 as u32 {
+                (*s).kind = RUN_WORDS
+            }
+        }
+        (*s).run = (*s).run - 1
+        let p: usize = (*s).at
+        if (*s).kind == RUN_ZERO {
+            return 0
+        }
+        if (*s).kind == RUN_WORDS {
+            (*s).at = p + 2
+            return sfntread.rds16(data, len, p) as i64
+        }
+        if (*s).kind == RUN_LONGS {
+            (*s).at = p + 4
+            return varmath.rds32(data, len, p)
+        }
+        (*s).at = p + 1
+        let v: i64 = sfntread.rd8(data, len, p) as i64
+        if v >= 128 {
+            return v - 256
+        }
+        return v
+    }
+}
+
+// The tuples of `gid` in the `gvar` table at `gvar`; none for a glyph without data.
+#[no_gc]
+fn tuples_open(data: *mut u8, len: usize, gvar: usize, gid: u32) -> Tuples {
+    var t: Tuples = Tuples { left: 0, header: 0, serial: 0, shared: 0, peaks: 0, axes: 0 }
+    if gvar == 0 || gid >= sfntread.rd16(data, len, gvar + 12) {
+        return t
+    }
+    var a: usize = 0
+    var b: usize = 0
+    if (sfntread.rd16(data, len, gvar + 14) & 1 as u32) != 0 as u32 {
+        a = sfntread.rd32(data, len, gvar + 20 + (gid as usize) * 4) as usize
+        b = sfntread.rd32(data, len, gvar + 20 + (gid as usize) * 4 + 4) as usize
+    } else {
+        a = (sfntread.rd16(data, len, gvar + 20 + (gid as usize) * 2) as usize) * 2
+        b = (sfntread.rd16(data, len, gvar + 20 + (gid as usize) * 2 + 2) as usize) * 2
+    }
+    if b <= a {
+        return t
+    }
+    let base: usize = gvar + sfntread.rd32(data, len, gvar + 16) as usize + a
+    let packed: u32 = sfntread.rd16(data, len, base)
+    t.left = (packed & TUPLE_COUNT) as usize
+    t.header = base + 4
+    t.serial = base + sfntread.rd16(data, len, base + 2) as usize
+    t.peaks = gvar + sfntread.rd32(data, len, gvar + 8) as usize
+    t.axes = sfntread.rd16(data, len, gvar + 4) as usize
+    if (packed & SHARED_POINTS) != 0 as u32 {
+        t.shared = t.serial
+        t.serial = points_end(data, len, points_open(data, len, t.serial, 0))
+    }
+    return t
+}
+
+// The scalar of the region of one tuple header. `start`/`end` are 0 without an
+// intermediate region; the region then reaches from the default to the peak.
+#[no_gc]
+fn tuple_scalar(data: *mut u8, len: usize, peak: usize, start: usize, end: usize, coords: *mut i64,
+    axes: usize) -> i64 {
+    var scalar: i64 = varmath.ONE
+    var i: usize = 0
+    while i < axes && scalar != 0 {
+        let p: i64 = sfntread.rds16(data, len, peak + i * 2) as i64
+        var lo: i64 = 0
+        var hi: i64 = p
+        if p < 0 {
+            lo = p
+            hi = 0
+        }
+        if start != 0 {
+            lo = sfntread.rds16(data, len, start + i * 2) as i64
+            hi = sfntread.rds16(data, len, end + i * 2) as i64
+        }
+        var c: i64 = 0
+        unsafe { c = *((coords as u64 + (i * 8) as u64) as *mut i64) }
+        scalar = varmath.region_factor(scalar, c, lo, p, hi)
+        i = i + 1
+    }
+    return scalar
+}
+
+// Reads one header and moves past it and its data; returns its scalar, the
+// index word in `flags` and where its data starts in `at`.
+#[no_gc]
+fn take_header(data: *mut u8, len: usize, t: *mut Tuples, coords: *mut i64, flags: *mut u32,
+    at: *mut usize) -> i64 {
+    unsafe {
+        var h: usize = (*t).header
+        let size: usize = sfntread.rd16(data, len, h) as usize
+        let index: u32 = sfntread.rd16(data, len, h + 2)
+        h = h + 4
+        var peak: usize = (*t).peaks + ((index & TUPLE_INDEX) as usize) * (*t).axes * 2
+        if (index & EMBEDDED_PEAK) != 0 as u32 {
+            peak = h
+            h = h + (*t).axes * 2
+        }
+        var start: usize = 0
+        var end: usize = 0
+        if (index & INTERMEDIATE) != 0 as u32 {
+            start = h
+            end = h + (*t).axes * 2
+            h = h + (*t).axes * 4
+        }
+        (*t).header = h
+        *flags = index
+        *at = (*t).serial
+        (*t).serial = (*t).serial + size
+        (*t).left = (*t).left - 1
+        return tuple_scalar(data, len, peak, start, end, coords, (*t).axes)
+    }
+}
+
+// The next tuple that contributes at `coords`. `all_points` is the number of
+// points of the glyph including its four phantom points.
+#[no_gc]
+fn tuples_next(data: *mut u8, len: usize, t: *mut Tuples, coords: *mut i64, all_points: usize,
+    out: *mut Tuple) -> bool {
+    unsafe {
+        while (*t).left > 0 {
+            var flags: u32 = 0
+            var at: usize = 0
+            let scalar: i64 = take_header(data, len, t, coords, &flags, &at)
+            if scalar == 0 {
+                continue
+            }
+            var named: usize = (*t).shared
+            if (flags & PRIVATE_POINTS) != 0 as u32 {
+                named = at
+            }
+            var points: Points = Points { at: at, count: all_points, run: 0, words: false, last: 0, all: true }
+            if named != 0 {
+                points = points_open(data, len, named, all_points)
+            }
+            var deltas: usize = at
+            if (flags & PRIVATE_POINTS) != 0 as u32 {
+                deltas = points_end(data, len, points)
+            }
+            var x: Deltas = Deltas { at: deltas, run: 0, kind: RUN_BYTES }
+            var y: Deltas = x
+            var i: usize = 0
+            while i < points.count {
+                deltas_next(data, len, &y)
+                i = i + 1
+            }
+            (*out).scalar = scalar
+            (*out).points = points
+            (*out).x = x
+            (*out).y = y
+            return true
+        }
+    }
+    return false
+}

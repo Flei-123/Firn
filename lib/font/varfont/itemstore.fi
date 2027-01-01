@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/varfont/itemstore.fi -- the ItemVariationStore and the
+// DeltaSetIndexMap: the per item deltas that HVAR, MVAR and GDEF carry.
+
+import font.sfnt.sfntread
+import font.varfont.varmath
+
+export {
+    store_delta, map_index,
+}
+
+const LONG_WORDS: u32 = 0x8000
+const WORD_COUNT: u32 = 0x7FFF
+
+// The scalar (16.16) of region `ridx` of the region list at `rl`.
+#[no_gc]
+fn region_scalar(data: *mut u8, len: usize, rl: usize, ridx: usize, coords: *mut i64, ncoords: usize) -> i64 {
+    let axes: usize = sfntread.rd16(data, len, rl) as usize
+    if ridx >= sfntread.rd16(data, len, rl + 2) as usize {
+        return 0
+    }
+    let rec: usize = rl + 4 + ridx * axes * 6
+    var scalar: i64 = varmath.ONE
+    var i: usize = 0
+    while i < axes && i < ncoords && scalar != 0 {
+        var c: i64 = 0
+        unsafe { c = *((coords as u64 + (i * 8) as u64) as *mut i64) }
+        scalar = varmath.region_factor(scalar, c,
+            sfntread.rds16(data, len, rec + i * 6) as i64,
+            sfntread.rds16(data, len, rec + i * 6 + 2) as i64,
+            sfntread.rds16(data, len, rec + i * 6 + 4) as i64)
+        i = i + 1
+    }
+    return scalar
+}
+
+// Delta `k` of a row: `words` wide entries come first, narrow ones behind.
+#[no_gc]
+fn row_delta(data: *mut u8, len: usize, row: usize, k: usize, words: usize, long: bool) -> i64 {
+    if long {
+        if k < words {
+            return varmath.rds32(data, len, row + k * 4)
+        }
+        return sfntread.rds16(data, len, row + words * 4 + (k - words) * 2) as i64
+    }
+    if k < words {
+        return sfntread.rds16(data, len, row + k * 2) as i64
+    }
+    let v: i64 = sfntread.rd8(data, len, row + words * 2 + (k - words)) as i64
+    if v >= 128 {
+        return v - 256
+    }
+    return v
+}
+
+// The delta of item (outer, inner) of the store at `store` for these normalised
+// coordinates, as a 16.16 sum that the caller rounds once.
+#[no_gc]
+fn store_delta(data: *mut u8, len: usize, store: usize, outer: usize, inner: usize, coords: *mut i64,
+    ncoords: usize) -> i64 {
+    if outer >= sfntread.rd16(data, len, store + 6) as usize {
+        return 0
+    }
+    let regions_of: usize = store + sfntread.rd32(data, len, store + 2) as usize
+    let table: usize = store + sfntread.rd32(data, len, store + 8 + outer * 4) as usize
+    let word_field: u32 = sfntread.rd16(data, len, table + 2)
+    let regions: usize = sfntread.rd16(data, len, table + 4) as usize
+    let long: bool = (word_field & LONG_WORDS) != 0 as u32
+    let words: usize = (word_field & WORD_COUNT) as usize
+    if inner >= sfntread.rd16(data, len, table) as usize || words > regions {
+        return 0
+    }
+    var row_size: usize = words * 2 + (regions - words)
+    if long {
+        row_size = words * 4 + (regions - words) * 2
+    }
+    let row: usize = table + 6 + regions * 2 + inner * row_size
+    var sum: i64 = 0
+    var k: usize = 0
+    while k < regions {
+        let delta: i64 = row_delta(data, len, row, k, words, long)
+        if delta != 0 {
+            let ridx: usize = sfntread.rd16(data, len, table + 6 + k * 2) as usize
+            sum = sum + delta * region_scalar(data, len, regions_of, ridx, coords, ncoords)
+        }
+        k = k + 1
+    }
+    return sum
+}
+
+// (outer, inner) of `item` through the DeltaSetIndexMap at `map`; the last
+// entry repeats. false for an empty map.
+#[no_gc]
+fn map_index(data: *mut u8, len: usize, map: usize, item: usize, outer: *mut usize, inner: *mut usize) -> bool {
+    let format: u32 = sfntread.rd8(data, len, map)
+    let entry: u32 = sfntread.rd8(data, len, map + 1)
+    var count: usize = sfntread.rd16(data, len, map + 2) as usize
+    var head: usize = 4
+    if format != 0 as u32 {
+        count = sfntread.rd32(data, len, map + 2) as usize
+        head = 6
+    }
+    if count == 0 {
+        return false
+    }
+    var idx: usize = item
+    if idx >= count {
+        idx = count - 1
+    }
+    let size: usize = (((entry & 0x30 as u32) >> 4) as usize) + 1
+    let inner_bits: usize = ((entry & 15 as u32) as usize) + 1
+    var v: usize = 0
+    var b: usize = 0
+    while b < size {
+        v = (v << 8) | (sfntread.rd8(data, len, map + head + idx * size + b) as usize)
+        b = b + 1
+    }
+    unsafe {
+        *outer = v >> inner_bits
+        *inner = v & ((1 << inner_bits) - 1)
+    }
+    return true
+}

@@ -53,6 +53,8 @@ import font.sfnt.sfntkern
 import font.ttfcontour
 import font.ttfglyf
 import font.ttfkern
+import font.varfont.gvar
+import font.varfont.instance
 
 export {
     Font,
@@ -60,6 +62,11 @@ export {
     font_upem, font_ascent, font_descent, font_line_gap, font_num_glyphs,
     font_glyph_for, font_glyph_cmap, font_set_faces, font_set_vhint, font_vhint, font_set_yfit, font_advance, font_lsb, font_kern, font_has_kern, font_kern_release, font_kern_raw, font_kerning_select, font_kerning_cache_attach, font_kerning_cache_size,
     font_glyph_bbox, font_outline, font_outline_m,
+    // Variable fonts (font.varfont): one instance per `Font`, chosen after `font_init`.
+    font_is_variable, font_var_axis, font_var_set,
+    // The `kern` single adjustment of GPOS. It is shaping, not a metric: a caller that
+    // positions runs itself adds it, font.gposrun already does.
+    font_single_adv, font_single_place, font_advance_positioned,
     font_scratch_needed,
     font_cmap_format,
     // A glyph under a 2x3 matrix. `font_outline` is this one with the
@@ -93,7 +100,8 @@ struct Font {
     // GPOS kerning: the table and the lookups chosen out of it.
     gpos_off: usize,
     gpos_len: usize,
-    gpos: gpos.GposKerning,
+    gpos: gpos.GposKerning, // chosen at load and again per variable instance
+    inst: instance.Instance,
     // THE FIRST 256 CODE POINTS, LOOKED UP ONCE (fUi tempo r23). Every
     // line of text asks `font_glyph_for` for every letter several times
     // a picture (advance, kerning pair, outline), and each asking was a
@@ -206,6 +214,7 @@ fn font_new() -> Font {
             gpos_off: 0,
             gpos_len: 0,
             gpos: gpos.gpos_none(),
+            inst: instance.instance_none(),
             lat: [0 as u32; 256],
             lat_ok: 0,
             kc: 0 as u64,
@@ -391,12 +400,13 @@ fn font_init(f: *mut Font, data: *mut u8, len: usize) -> bool {
             (*f).kern_off = o
             (*f).kern_len = l
         }
+        (*f).gpos_len = 0
         if find_table(f, 71, 80, 79, 83, &o, &l) {
             (*f).gpos_off = o
             (*f).gpos_len = l
-            var t: otlayout.OtTable = gpos_table(f)
-            gpos.gpos_select_any(&t, 0 as u64 as *mut i64, 0, &(*f).gpos)
         }
+        open_instance(f, has_glyf && has_loca)
+        gpos_reselect(f)
         sfntface.face_select_cmap(&(*f).face)
         (*f).ok = 1
         (*f).lat_ok = 0
@@ -407,6 +417,111 @@ fn font_init(f: *mut Font, data: *mut u8, len: usize) -> bool {
         }
         (*f).lat_ok = 1
         return true
+    }
+}
+
+// Only `glyf` outlines vary here; a CFF2 font stays at its default instance.
+#[no_gc]
+fn open_instance(f: *mut Font, has_outlines: bool) {
+    unsafe {
+        if has_outlines && (*f).cff_len == 0 {
+            instance.instance_open(&(*f).face, &(*f).inst)
+        } else {
+            (*f).inst = instance.instance_none()
+        }
+    }
+}
+
+// ------------------------------------------------------- Variable fonts
+
+#[no_gc]
+fn font_is_variable(f: *mut Font) -> bool {
+    unsafe {
+        return (*f).inst.axes != 0 as u32
+    }
+}
+
+// Axis `i`: its tag and range in 16.16 design units. false = no such axis.
+#[no_gc]
+fn font_var_axis(f: *mut Font, i: usize, tag: *mut u32, low: *mut i64, def: *mut i64, high: *mut i64) -> bool {
+    unsafe {
+        return instance.instance_axis(&(*f).face, &(*f).inst, i, tag, low, def, high)
+    }
+}
+
+// Selects an instance: 16.16 design units, a negative value leaves the axis at
+// its default. Metrics, kerning, advances and outlines follow. Call it before
+// other threads use the font. false for a static font.
+#[no_gc]
+fn font_var_set(f: *mut Font, wght: i64, wdth: i64, opsz: i64) -> bool {
+    unsafe {
+        if !instance.instance_set(&(*f).face, &(*f).inst, wght, wdth, opsz) {
+            return false
+        }
+        instance.instance_apply_metrics(&(*f).face, &(*f).inst)
+        gpos_reselect(f)
+        kern_cache_release(f)
+        return true
+    }
+}
+
+// The `gvar` deltas apply: a non default instance of a font that has them.
+#[no_gc]
+fn outlines_vary(f: *mut Font) -> bool {
+    unsafe {
+        return (*f).inst.active != 0 as u32 && (*f).inst.gvar != 0
+    }
+}
+
+#[no_gc]
+fn gvar_source(f: *mut Font) -> gvar.Source {
+    unsafe {
+        return gvar.Source { data: (*f).face.data, len: (*f).face.len, gvar: (*f).inst.gvar,
+            coords: &(*f).inst.coords[0] }
+    }
+}
+
+// Points of a glyph as `gvar` counts them: components for a composite one.
+#[no_gc]
+fn variation_points(f: *mut Font, gid: u32) -> usize {
+    var o: usize = 0
+    var l: usize = 0
+    if !glyph_range(f, gid, &o, &l) {
+        return 0
+    }
+    let nc: i32 = rds16(f, o)
+    if nc > 0 {
+        unsafe { return ttfglyf.glyf_point_count((*f).face.data, (*f).face.len, o, nc as usize) }
+    }
+    if nc < 0 {
+        return component_count(f, o + 10)
+    }
+    return 0
+}
+
+// What the instance adds to the advance of `gid`: `HVAR`, else the movement of
+// the two horizontal phantom points.
+#[no_gc]
+fn advance_delta(f: *mut Font, gid: u32) -> i32 {
+    unsafe {
+        if (*f).inst.active == 0 as u32 {
+            return 0
+        }
+        var d: i32 = 0
+        if instance.instance_hvar_delta(&(*f).face, &(*f).inst, gid, &d) {
+            return d
+        }
+        if !outlines_vary(f) {
+            return 0
+        }
+        var src: gvar.Source = gvar_source(f)
+        let n: usize = variation_points(f, gid)
+        var left: i32 = 0
+        var right: i32 = 0
+        var y: i32 = 0
+        gvar.gvar_point_delta(&src, gid, n, n, &left, &y)
+        gvar.gvar_point_delta(&src, gid, n + 1, n, &right, &y)
+        return right - left
     }
 }
 
@@ -512,8 +627,71 @@ fn font_advance(f: *mut Font, gid: u32) -> i32 {
         if (*f).ok == 0 || (*f).face.num_hmetrics == 0 as u32 {
             return 0
         }
-        return sfntface.face_advance(&(*f).face, gid)
+        let adv: i32 = sfntface.face_advance(&(*f).face, gid) + advance_delta(f, gid)
+        if adv < 0 {
+            return 0
+        }
+        return adv
     }
+}
+
+// The `kern` single adjustment of a glyph: extra advance and x placement.
+#[no_gc]
+fn single_adjustment(f: *mut Font, gid: u32, adv: *mut i32, place: *mut i32) {
+    unsafe {
+        *adv = 0
+        *place = 0
+        if gid >= 16777216 as u32 {
+            let o: *mut Font = fb_owner(f, gid)
+            if o as u64 != 0 {
+                single_adjustment(o, gid & 16777215 as u32, adv, place)
+            }
+            return
+        }
+        if (*f).gpos.has_single == 0 as u32 {
+            return
+        }
+        var t: otlayout.OtTable = gpos_table(f)
+        var r: gpos.GposSingle = gpos.GposSingle { adv: 0, place: 0, nadv: 0, nplace: 0, adv_dev: [0; 4],
+            place_dev: [0; 4] }
+        gpos.gpos_single(&t, &(*f).gpos, gid, &r)
+        *adv = r.adv + device_deltas(f, &r.adv_dev, r.nadv)
+        *place = r.place + device_deltas(f, &r.place_dev, r.nplace)
+    }
+}
+
+#[no_gc]
+fn font_single_adv(f: *mut Font, gid: u32) -> i32 {
+    var adv: i32 = 0
+    var place: i32 = 0
+    single_adjustment(f, gid, &adv, &place)
+    return adv
+}
+
+// The glyph is drawn this far to the right of the pen.
+#[no_gc]
+fn font_single_place(f: *mut Font, gid: u32) -> i32 {
+    var adv: i32 = 0
+    var place: i32 = 0
+    single_adjustment(f, gid, &adv, &place)
+    return place
+}
+
+// How far the pen moves over a glyph for a caller that shapes nothing else.
+#[no_gc]
+fn font_advance_positioned(f: *mut Font, gid: u32) -> i32 {
+    return font_advance(f, gid) + font_single_adv(f, gid)
+}
+
+#[no_gc]
+fn device_deltas(f: *mut Font, devices: *mut [i32; 4], n: u32) -> i32 {
+    var sum: i32 = 0
+    var i: u32 = 0
+    while i < n {
+        unsafe { sum = sum + instance.instance_gdef_delta(&(*f).face, &(*f).inst, (*devices)[i as usize]) }
+        i = i + 1 as u32
+    }
+    return sum
 }
 
 #[no_gc]
@@ -558,6 +736,18 @@ fn gpos_table(f: *mut Font) -> otlayout.OtTable {
     }
 }
 
+// The kerning and single adjustment lookups of the current instance.
+#[no_gc]
+fn gpos_reselect(f: *mut Font) {
+    unsafe {
+        (*f).gpos = gpos.gpos_none()
+        if (*f).gpos_len != 0 {
+            var t: otlayout.OtTable = gpos_table(f)
+            gpos.gpos_select_any(&t, &(*f).inst.coords[0], (*f).inst.axes as usize, &(*f).gpos)
+        }
+    }
+}
+
 // Pair kerning in font units, zero when there is no pair.
 #[no_gc]
 fn font_kern_raw(f: *mut Font, left: u32, right: u32) -> i32 {
@@ -570,10 +760,11 @@ fn font_kern_raw(f: *mut Font, left: u32, right: u32) -> i32 {
             var t: otlayout.OtTable = gpos_table(f)
             gpos.gpos_pair(&t, &(*f).gpos, left, right, &pair)
         }
+        let moved: i32 = pair.adv + device_deltas(f, &pair.dev, pair.ndev)
         if (*f).gpos.has_kerning != 0 as u32 {
-            return pair.adv
+            return moved
         }
-        return kern_table(f, left, right) + pair.adv
+        return kern_table(f, left, right) + moved
     }
 }
 
@@ -586,7 +777,7 @@ fn font_kerning_select(f: *mut Font, script: u32, lang: u32) {
             return
         }
         var t: otlayout.OtTable = gpos_table(f)
-        gpos.gpos_select(&t, script, lang, 0 as u64 as *mut i64, 0, &(*f).gpos)
+        gpos.gpos_select(&t, script, lang, &(*f).inst.coords[0], (*f).inst.axes as usize, &(*f).gpos)
         kern_cache_release(f)
     }
 }
@@ -623,7 +814,8 @@ fn font_kern(f: *mut Font, left: u32, right: u32) -> i32 {
             return 0
         }
         let kc: u64 = (*f).kc
-        let fid: u64 = ((*f).face.data as u64) +% ((*f).face.len as u64)
+        // two instances of one file share the octets, not the kerning
+        let fid: u64 = ((*f).face.data as u64) +% ((*f).face.len as u64) +% instance.instance_key(&(*f).inst)
         var v: i32 = 0
         if ttfkern.kern_cache_find(kc, fid, left, right, &v) {
             return v
@@ -790,15 +982,15 @@ fn outline_weighted_at(f: *mut Font, gid: u32, r: *mut raster.Raster,
             m11: m11, tdx: tdx, tdy: tdy }
         let nc: i32 = rds16(f, o)
         if nc < 0 {
-            return composite(f, o + 10, r, ox, oy, scale, &at, sc, cap, depth, bold)
+            return composite(f, gid, o + 10, r, ox, oy, scale, &at, sc, cap, depth, bold)
         }
-        return simple(f, o, nc as usize, r, ox, oy, scale, &at, sc, cap, bold)
+        return simple(f, gid, o, nc as usize, r, ox, oy, scale, &at, sc, cap, bold)
     }
 }
 
 #[no_gc]
 #[allow_fp]
-fn simple(f: *mut Font, o: usize, ncont: usize, r: *mut raster.Raster,
+fn simple(f: *mut Font, gid: u32, o: usize, ncont: usize, r: *mut raster.Raster,
     ox: f64, oy: f64, scale: f64,
     at_in: *mut embolden.Affine, sc: *mut u8, cap: usize, bold: bool) -> bool {
     unsafe {
@@ -806,12 +998,21 @@ fn simple(f: *mut Font, o: usize, ncont: usize, r: *mut raster.Raster,
             return true
         }
         let npts: usize = ttfglyf.glyf_point_count((*f).face.data, (*f).face.len, o, ncont)
-        if font_scratch_needed(npts, ncont) > cap {
+        var need: usize = font_scratch_needed(npts, ncont)
+        let vary: bool = outlines_vary(f)
+        if vary {
+            need = need + 7 + gvar.gvar_work_bytes(npts)
+        }
+        if need > cap {
             return false
         }
         let base: u64 = sc as u64
         let pbase: u64 = base + (ncont * 4) as u64
         ttfglyf.glyf_decode((*f).face.data, (*f).face.len, o, ncont, npts, base)
+        if vary {
+            var src: gvar.Source = gvar_source(f)
+            gvar.gvar_vary_simple(&src, gid, base, ncont, npts, base + font_scratch_needed(npts, ncont) as u64)
+        }
         yfit_points(f, pbase, npts, scale)
         var at: embolden.Affine = *at_in
         var unit: f64 = scale
@@ -841,15 +1042,24 @@ fn simple(f: *mut Font, o: usize, ncont: usize, r: *mut raster.Raster,
 // already in force.
 #[no_gc]
 #[allow_fp]
-fn composite(f: *mut Font, p0: usize, r: *mut raster.Raster,
+fn composite(f: *mut Font, gid: u32, p0: usize, r: *mut raster.Raster,
     ox: f64, oy: f64, scale: f64,
     at: *mut embolden.Affine, sc: *mut u8, cap: usize, depth: i32, bold: bool) -> bool {
     var c: ttfglyf.Component = ttfglyf.Component { flags: 0, gid: 0, arg1: 0, arg2: 0,
         s00: 0, s01: 0, s10: 0, s11: 0, next: p0 }
     var more: bool = true
     var okall: bool = true
+    var index: usize = 0
+    var components: usize = 0
+    if outlines_vary(f) {
+        components = component_count(f, p0)
+    }
     while more {
         unsafe { ttfglyf.glyf_component((*f).face.data, (*f).face.len, c.next, &c) }
+        if components != 0 && (c.flags & ttfglyf.COMP_XY_VALUES) != 0 as u32 {
+            vary_offset(f, gid, index, components, &c)
+        }
+        index = index + 1
         var child: embolden.Affine = component_affine(&c, at)
         if !outline_weighted_at(f, c.gid, r, ox, oy, scale,
             child.m00, child.m01, child.m10, child.m11, child.tdx, child.tdy, sc, cap, depth + 1, bold) {
@@ -858,6 +1068,31 @@ fn composite(f: *mut Font, p0: usize, r: *mut raster.Raster,
         more = (c.flags & ttfglyf.COMP_MORE) != 0 as u32
     }
     return okall
+}
+
+#[no_gc]
+fn component_count(f: *mut Font, p0: usize) -> usize {
+    var c: ttfglyf.Component = ttfglyf.Component { flags: ttfglyf.COMP_MORE, gid: 0, arg1: 0, arg2: 0,
+        s00: 0, s01: 0, s10: 0, s11: 0, next: p0 }
+    var n: usize = 0
+    while (c.flags & ttfglyf.COMP_MORE) != 0 as u32 {
+        unsafe { ttfglyf.glyf_component((*f).face.data, (*f).face.len, c.next, &c) }
+        n = n + 1
+    }
+    return n
+}
+
+// `gvar` moves a component's offset as if it were point `index` of the glyph.
+#[no_gc]
+fn vary_offset(f: *mut Font, gid: u32, index: usize, components: usize, c: *mut ttfglyf.Component) {
+    var src: gvar.Source = gvar_source(f)
+    var dx: i32 = 0
+    var dy: i32 = 0
+    gvar.gvar_point_delta(&src, gid, index, components, &dx, &dy)
+    unsafe {
+        (*c).arg1 = (*c).arg1 + dx
+        (*c).arg2 = (*c).arg2 + dy
+    }
 }
 
 // The transform of a component: its own matrix and offset under `at`.
