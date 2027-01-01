@@ -223,6 +223,7 @@ gate_or_skip tools/fui/themewine.sh
 gate_or_skip tools/fui/winbackend_gate.sh
 gate_or_skip tools/fui/sysprefs_live.sh
 gate_or_skip tools/fui/themeandroid.sh
+gate_or_skip tools/android/sysprefs_check.sh
 # Partial repaint gives byte for byte the picture of a full repaint (with its own negative control).
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
 mkdir -p "$W/repaint-home"
