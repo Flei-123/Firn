@@ -23,6 +23,8 @@ reason, what never runs beside another program. Proof: `parallel_test.sh` (test.
 (`--dry-run` shows which); scripts with another form are reported and left alone (Certus `CHECKS`/`FAILS`, OpenPlan
 `check(ok, what)` are not covered yet: 100+ files, see the roadmap).
 
+`reject.sh`: the "both compilers reject it" rule of `tools/{parser,types,sema}_compare.sh`.
+
 `selftest.sh` runs in Firn's `test.sh` section 21c.
 
 The compiler: `firnc.sh` (source it) and `firnc.py` give `FIRNC`, else the compiler built in the own

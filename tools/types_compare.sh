@@ -14,6 +14,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . tools/testkit/parallel.sh
+. tools/testkit/reject.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -32,6 +33,7 @@ fi
 
 same=0
 different=0
+rejected=0
 noncore=0
 skipped=0
 invalid=0
@@ -59,6 +61,8 @@ compare_one() {
     grep -q '^  (struct' "$TMPD"/typv_a.txt && echo "+with_structs 1"
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/typv_a.txt "$TMPD"/typv_b.txt; then
         echo "+same 1"
+    elif rejected_by_both "$rc" "$f"; then
+        echo "+rejected 1"
     elif head -n 3 "$f" | grep >/dev/null -c '^// diff: neg'; then
         echo "+invalid 1"
     else
@@ -71,6 +75,7 @@ par_compare compare_one < <(find tests lib bin bench -name '*.fi' -not -type l -
 
 echo "SAME:          $same"
 echo "DIFFERENT:     $different"
+echo "BOTH REJECT:   $rejected"
 echo "WITH STRUCTS:  $with_structs  (a real layout is at stake there)"
 echo "NOT CORE:      $noncore"
 echo "SKIPPED:       $skipped"

@@ -1197,12 +1197,10 @@ fn run(opts: &Options) -> i32 {
     );
 
     if opts.emit == Emit::TypesCanon {
-        let toks = lexer::lex(&root.src, &mut dg);
-        let prog = parser::parse(&toks, &mut dg);
-        if dg.has_errors() {
+        let Some(prog) = frontend::parse_root(&root.src, &mut dg) else {
             dg.print();
             return 1;
-        }
+        };
         match sema::check(&prog, &mut dg) {
             Some(info) => {
                 print!("{}", ast_canon::render_typed(&prog, &info));
@@ -1217,13 +1215,16 @@ fn run(opts: &Options) -> i32 {
     }
 
     if opts.emit == Emit::LayoutCanon {
-        let toks = lexer::lex(&root.src, &mut dg);
-        let prog = parser::parse(&toks, &mut dg);
+        let Some(prog) = frontend::parse_root(&root.src, &mut dg) else {
+            dg.print();
+            return 1;
+        };
+        let layout = layout_canon::render(&prog, &mut dg);
         if dg.has_errors() {
             dg.print();
             return 1;
         }
-        print!("{}", layout_canon::render(&prog));
+        print!("{}", layout);
         return 0;
     }
 
@@ -1232,12 +1233,10 @@ fn run(opts: &Options) -> i32 {
         // monomorphization: the parser written in Firn sees exactly one
         // file too. Anything else would be no comparison but a comparison with
         // something else.
-        let toks = lexer::lex(&root.src, &mut dg);
-        let prog = parser::parse(&toks, &mut dg);
-        if dg.has_errors() {
+        let Some(prog) = frontend::parse_root(&root.src, &mut dg) else {
             dg.print();
             return 1;
-        }
+        };
         print!("{}", ast_canon::render(&prog));
         return 0;
     }
