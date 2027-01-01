@@ -10,7 +10,7 @@ _STRONG = re.compile(
 _WEAK = re.compile(r"^(ok|save changes|save settings|(ae|ä)nderungen speichern|confirm|bestaetigen|bestätigen)$", re.I)
 _PATH = re.compile(r"setting|prefs|preferences|einstell", re.I)
 _FUNC = re.compile(r"setting|prefs|preferences|einstell", re.I)
-_IMPORTS = {"kitset", "ds_settings", "ds_tpl_settings"}
+_IMPORTS = {"ds_settings", "ds_tpl_settings"}
 
 
 def settings_file(ctx):

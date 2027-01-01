@@ -17,9 +17,7 @@ trap 'wineserver -k >/dev/null 2>&1 || true; kill "${XPID:-}" 2>/dev/null || tru
 . tools/fui/wineboot.sh
 
 "$FIRNC" --target=x86_64-windows -o "$W/themestore.exe" tools/fui/themestore_main.fi
-# built from a copy: next to it in tools/fui, window/backend.fi would pick X11 over Win32
-cp tools/fui/themeapply_main.fi "$W/"
-"$FIRNC" --target=x86_64-windows -o "$W/themeapply.exe" "$W/themeapply_main.fi"
+"$FIRNC" --target=x86_64-windows -o "$W/themeapply.exe" tools/fui/themeapply_main.fi
 start_xvfb "$W" 800x600x24
 wine_boot
 FUI_THEME_DIR="Z:$W/store" WINEPATH= timeout 300 wine "$W/themestore.exe" | tr -d '\r' | tail -1 | tee "$W/store.txt"

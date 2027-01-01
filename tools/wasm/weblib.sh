@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
 
-WEB_PAGE_FONTS="Inter-Regular.ttf,Inter-Medium.ttf,Inter-SemiBold.ttf,Inter-Bold.ttf,DejaVuSansMono.ttf"
+WEB_MAIN_FONT=DejaVuSans.ttf.gz
+WEB_PAGE_FONTS="Inter-Regular.ttf.gz,Inter-Medium.ttf.gz,Inter-SemiBold.ttf.gz,Inter-Bold.ttf.gz,DejaVuSansMono.ttf.gz"
 WEB_SYSTEM_FONT_DIR=/usr/share/fonts/truetype/dejavu
 WEB_TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WEB_ASSETS=""
+
+# The originals behind the page's fonts (webfonts.py writes them as .gz).
+web_font_sources() {
+    printf '%s\n' "$WEB_TOOLS"/../../lib/fui/fonts/Inter-*.ttf "$WEB_SYSTEM_FONT_DIR/DejaVuSans.ttf" "$WEB_SYSTEM_FONT_DIR/DejaVuSansMono.ttf"
+}
 
 web_site_prepare() {
     local site=$1 data=$2
     mkdir -p "$site"
     cp "$ROOT/demos/webdemo/firn.js" "$site/"
-    cp "$ROOT"/lib/fui/fonts/Inter-*.ttf "$WEB_SYSTEM_FONT_DIR/DejaVuSans.ttf" "$WEB_SYSTEM_FONT_DIR/DejaVuSansMono.ttf" "$site/"
+    local fonts
+    mapfile -t fonts < <(web_font_sources)
+    python3 -I "$WEB_TOOLS/webfonts.py" "$site" "${fonts[@]}" || return 1
+    cp "$WEB_TOOLS"/../../LICENSES/{Bitstream-Vera,Inter-OFL}.txt "$site/"
     WEB_ASSETS=""
     [ -d "$data" ] || return 0
     local f
@@ -34,7 +43,7 @@ web_page_write() {
 <html><head><meta charset="utf-8"><title>$title</title>
 <style>html,body{margin:0;background:#0e1014;overflow:hidden}canvas{display:block}</style></head>
 <body><canvas id="firn" tabindex="0"></canvas>
-<script src="firn.js" data-wasm="$wasm_name" data-font="DejaVuSans.ttf" data-fonts="$WEB_PAGE_FONTS" data-assets="$WEB_ASSETS"></script>
+<script src="firn.js" data-wasm="$wasm_name" data-font="$WEB_MAIN_FONT" data-fonts="$WEB_PAGE_FONTS" data-assets="$WEB_ASSETS"></script>
 </body></html>
 HTML
 }

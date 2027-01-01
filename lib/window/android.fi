@@ -63,11 +63,8 @@
 //    lib/browser/certus_app.fi calls `window.text` nowhere (counted:
 //    0 hits), the page and the bar are painted by
 //    lib/font/raster.fi.
-// U2 LIGHT/DARK does not arrive by itself. `AConfiguration_getUiModeNight`
-//    does stand in libandroid.so but is not bound in lib/android/ndk.fi;
-//    this round binds nothing new. Until then `r_dark_known` honestly
-//    says `false`, and the activity may say through `an_set_dark` what
-//    it knows.
+// U2 LIGHT/DARK comes from Java's Configuration (lib/android/prefsinfo.fi), read
+//    with the other settings; until then `r_dark_known` says `false`.
 // U3 `r_wait` waits on Android's `ALooper`. Whoever receives the events
 //    INSTEAD through `ALooper_addFd` callbacks (that is how
 //    lib/android/a_main.fi does it today) does not call `r_wait` at all
@@ -95,6 +92,8 @@ import window.pixcopy
 import window.pointers
 import window.androidmotion
 import window.hostmetrics
+import window.sysprefs
+import android.prefsinfo
 // THE MESSAGE "AN INPUT HAS ARRIVED" -- to whom, the host says.
 //
 // In Certus this back end called `browser.vorrang` directly here; the
@@ -117,7 +116,7 @@ export {
     r_width, r_height, r_dpi, r_maximise,
     r_image, r_rgba_native, r_image_rgba, r_fill, r_font, r_text, r_present, r_present_rect, r_dirty_hint, r_ppm,
     r_wait, r_pending, r_next, r_dark, r_dark_known, r_poison,
-    r_transp_reduced, r_transp_known, r_transp_spi, r_contrast, r_contrast_known, r_insets, r_text_scale,
+    r_prefs, r_insets,
     r_input_pending,
     r_titlebar_dark, r_titlebar_colour,
     // ROUND C-049 -- the window frame of its own. Here it does NOT exist
@@ -604,19 +603,6 @@ fn r_poison(x: *mut Platte, an: bool) {
     }
 }
 
-// reduced transparency: Android has no such system switch the window layer reads (fuiwin asks since W35-a); nothing is known
-fn r_transp_reduced(x: *mut Platte) -> bool {
-    return false
-}
-
-fn r_transp_known(x: *mut Platte) -> bool {
-    return false
-}
-
-fn r_transp_spi(x: *mut Platte) -> bool {
-    return false
-}
-
 // W40-a: high contrast -- this backend cannot ask the system: honestly "not known".
 // W44-c: WindowInsets and Configuration.fontScale live in Java. r382: `metrics_take` (below) reads them over JNI
 // (lib/android/hostinfo.fi) and feeds `android_set_insets` / `android_set_font_scale`; a program may also set them by hand. Until
@@ -625,6 +611,8 @@ static mut G_INSETS: [f64; 4] = [0.0; 4]
 static mut G_INSETS_SET: bool = false
 static mut G_INSETS_GEN: usize = 0 // counts the changes (the change test of a command)
 static mut G_FONT_SCALE: usize = 0
+// what prefsinfo.fi said last (dark lives in Platte, the text size above)
+static mut G_PREFS: sysprefs.SysPref = sysprefs.SysPref { dark: false, dark_known: false, accent: 0, accent_known: false, contrast: false, contrast_known: false, reduce_motion: false, motion_known: false, reduce_transparency: false, transparency_known: false, text_permille: 0 }
 
 // Device pixels: left, top, right, bottom (status bar, navigation bar, display cutout, soft keyboard).
 fn android_set_insets(l: f64, t: f64, r: f64, b: f64) {
@@ -641,6 +629,27 @@ fn android_set_font_scale(factor: f64) {
     G_FONT_SCALE = hostmetrics.scale_from_factor(factor)
 }
 
+// true = one of the settings only Java knows changed.
+fn prefs_take(x: *mut Platte) -> bool {
+    var p: sysprefs.SysPref = sysprefs.syspref_new()
+    prefsinfo.read_prefs(&p.dark, &p.dark_known, &p.reduce_motion, &p.motion_known, &p.contrast, &p.contrast_known, &p.accent, &p.accent_known)
+    var before: sysprefs.SysPref = G_PREFS
+    G_PREFS = p
+    if p.dark_known {
+        an_set_dark(x, p.dark)
+    }
+    return !sysprefs.syspref_same(&before, &p)
+}
+
+fn r_prefs(x: *mut Platte, out: *mut sysprefs.SysPref) {
+    unsafe {
+        *out = G_PREFS
+        (*out).dark = (*x).dark
+        (*out).dark_known = (*x).dark_known
+        (*out).text_permille = G_FONT_SCALE
+    }
+}
+
 fn r_insets(x: *mut Platte, out: *mut [f64; 4]) -> bool {
     unsafe {
         let moved: bool = metrics_take(x)
@@ -655,16 +664,12 @@ fn r_insets(x: *mut Platte, out: *mut [f64; 4]) -> bool {
     }
 }
 
-fn r_text_scale(x: *mut Platte) -> usize {
-    return G_FONT_SCALE
-}
-
 // r382: ask Java (lib/android/hostinfo.fi) for fontScale and the window insets and feed the setters. The insets are cut by the
 // content rectangle the window already leaves out (hostmetrics.insets_minus_content), so bars are not padded twice. true = one of
 // the two changed: the caller sends EV_THEME (the program's `window_system_look` reads both again).
 fn metrics_take(x: *mut Platte) -> bool {
     unsafe {
-        var changed: bool = false
+        var changed: bool = prefs_take(x)
         let fs: f64 = hostinfo.hostinfo_font_scale()
         if fs > 0.0 {
             let pm: usize = hostmetrics.scale_from_factor(fs)
@@ -684,14 +689,6 @@ fn metrics_take(x: *mut Platte) -> bool {
         }
         return changed
     }
-}
-
-fn r_contrast(x: *mut Platte) -> bool {
-    return false
-}
-
-fn r_contrast_known(x: *mut Platte) -> bool {
-    return false
 }
 
 fn r_dark(x: *mut Platte) -> bool {
@@ -1226,12 +1223,6 @@ fn config_take(x: *mut Platte) {
     if d > 0 {
         an_set_dpi(x, (d * 96 + 80) / 160)
     }
-    let n: u32 = activity.activity_night()
-    if n == 1 as u32 {
-        an_set_dark(x, false)
-    } else if n == 2 as u32 {
-        an_set_dark(x, true)
-    }
 }
 
 // Take over one command of the main thread. The acknowledgement comes
@@ -1322,13 +1313,15 @@ fn host_insn(x: *mut Platte, c: i32) {
             let alt_dark: bool = (*x).dark
             let alt_scale: usize = G_FONT_SCALE
             let alt_gen: usize = G_INSETS_GEN
+            var prefs_before: sysprefs.SysPref = G_PREFS
             activity.activity_config_read()
             config_take(x)
+            let prefs_moved: bool = !sysprefs.syspref_same(&prefs_before, &G_PREFS)
             if (*x).dpi != alt_dpi {
                 an_event(x, window.EV_CONFIGURE, 0, r_width(x) as u32,
                     r_height(x) as u32, 0)
             }
-            if (*x).dark != alt_dark || G_FONT_SCALE != alt_scale || G_INSETS_GEN != alt_gen {
+            if prefs_moved || (*x).dark != alt_dark || G_FONT_SCALE != alt_scale || G_INSETS_GEN != alt_gen {
                 an_event(x, window.EV_THEME, 0, 0, 0, 0)
             }
         } else if c == activity.CMD_DESTROY {

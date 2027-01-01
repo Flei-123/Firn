@@ -8,10 +8,9 @@
 # window through lib/window/window.fi. What makes it an Android app:
 #
 #   1. a shadow of the program (its whole package if it has a firn.package)
-#      in which window/backend.fi points to lib/window/android.fi and a
-#      vendored platform window layer is left out (tools/android/shadow.py;
-#      the backend is chosen by the directory of the root file, see the
-#      header of lib/window/window.fi)
+#      with every vendored platform window layer left out
+#      (tools/android/shadow.py), so that the target alone picks the back
+#      end: lib/@android/window/backend.fi
 #   2. firnc --target=<arch> --pic -c            ->  ELF object
 #      (--pic: no TEXTREL, which Android's loader refuses since API 23)
 #   3. ld -shared -Bsymbolic, only the entry point exported -> lib<lib>.so
@@ -175,8 +174,7 @@ rm -rf "$BUILD"; mkdir -p "$BUILD"
 # ---- 1. the shadow tree ----------------------------------------------------
 # tools/android/shadow.py mirrors the program (its whole package, if it has a
 # firn.package) and leaves out every vendored platform window layer.
-ROOTFILE=$(python3 "$ROOT/tools/android/shadow.py" "$ENTRY_ABS" "$BUILD/src" \
-    "$FIRNLIB/window/android.fi")
+ROOTFILE=$(python3 "$ROOT/tools/android/shadow.py" "$ENTRY_ABS" "$BUILD/src")
 
 # ---- 2./3. compile and link ----------------------------------------------
 build_abi() { # $1 abi dir, $2 firn target, $3 linker, $4 NDK triple

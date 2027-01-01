@@ -18,16 +18,14 @@ command -v x86_64-w64-mingw32-gcc >/dev/null || { echo "mingw gcc missing"; exit
 W=$(mktemp -d "${TMPDIR:-/tmp}/desktop-winkit.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 K=$W/desktop-kit
-mkdir -p "$K" "$W/wn/window"
-ln -s "$ROOT/lib/window/win32.fi" "$W/wn/window/backend.fi"
+mkdir -p "$K"
 F="--target=x86_64-windows --opt-level=release-fast"
 for SRC in tray_main wintray_poke notify_main autostart_main sink_main audio_main; do
     "$FIRNC" $F -o "$K/$SRC.exe" "tools/desktop/$SRC.fi" 2> "$W/b.log" || { echo "build $SRC failed"; grep -v RWX "$W/b.log" | head; exit 1; }
 done
 # the window programs are CONSOLE programs: the script reads what they print
 for SRC in windrop_main clip_main drop_main; do
-    cp "tools/desktop/$SRC.fi" "$W/wn/"
-    "$FIRNC" $F -o "$K/$SRC.exe" "$W/wn/$SRC.fi" 2> "$W/b.log" || { echo "build $SRC failed"; exit 1; }
+    "$FIRNC" $F -o "$K/$SRC.exe" "tools/desktop/$SRC.fi" 2> "$W/b.log" || { echo "build $SRC failed"; exit 1; }
 done
 "$FIRNC" $F -o "$K/t2220.exe" tests/2220_desktop_watch.fi 2> "$W/b.log" || { echo "build t2220 failed"; exit 1; }
 "$FIRNC" $F -o "$K/t2221.exe" tests/2221_appkit_ipc.fi 2> "$W/b.log" || { echo "build t2221 failed"; exit 1; }

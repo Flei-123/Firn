@@ -5,8 +5,8 @@
 //
 // lib/window/window.fi can open a window, push a finished picture
 // into it and hand out events -- on X11, Windows,
-// Android and OSUM, depending on which back end lies next to the root file
-// as window/backend.fi. lib/plat/fuiwirt.fi knows what an
+// Android and OSUM; the target picks the back end
+// (lib/@<platform>/window/backend.fi). lib/plat/fuiwirt.fi knows what an
 // event means for fUi. This file is the piece in between, and
 // it is deliberately SMALL:
 //
@@ -36,6 +36,7 @@ import fui.painter
 import fui.theme
 import fui.safearea
 import fui.syspref
+import window.sysprefs
 import fui.themeio.themefollow
 import fui.gpu
 import window.window
@@ -57,7 +58,7 @@ export {
     window_images, window_last_px, now_ms,
     // fUi tempo, stage 2b: THE GPU (see "ON THE GPU" below)
     window_set_gpu, window_gpu,
-    // W40-a: system dark mode + high contrast onto the theme (open and EV_THEME)
+    // W40-a / r319: the system's look onto the theme (open and EV_THEME)
     window_system_look,
     // W44-c: the host's safe area (insets) and text scale, opt-in; FUI_INSETS / FUI_TEXT_SCALE override the system
     window_follow_text_scale, window_follow_insets, host_text_scale, host_insets,
@@ -139,6 +140,9 @@ struct Window {
     pres_sc: bool,
     // W40-a: the system's HIGH CONTRAST on this window (syspref.hc_sync): whether the High Contrast theme is on and the shape to give back
     hc: syspref.HcState,
+    // r319: the system accent last put on the theme, and the reduced-motion switch
+    accent_applied: u32,
+    still: syspref.MotionState,
     // the user's active theme (themeio/themestore), painted on top of the system's look
     user_theme: themefollow.Follow,
     // W44-c: OPT-IN host metrics. hm_text: the system's text size goes onto the theme (theme.theme_set_text_scale); hm_cb(hm_ud, l, t, r, b)
@@ -372,7 +376,7 @@ fn window_new() -> Window {
         pres_on: false, pres_ud: 0, pres: pres_none,
         prov_on: false, prov_open: prov_open_none, prov_ok: prov_ok_none, prov_close: prov_close_none, gpu_rb: false, prov_force: false, gl_fail: 0,
         psc_on: false, psc_open: psc_open_none, psc_show: psc_show_none, psc_close: prov_close_none, psc_vsync: psc_vsync_none, pres_sc: false,
-        hc: syspref.hcstate_new(), user_theme: themefollow.follow_new(), hm_text: false, hm_ins: false, hm_ud: 0, hm_cb: hm_none }
+        hc: syspref.hcstate_new(), accent_applied: 0, still: syspref.motionstate_new(), user_theme: themefollow.follow_new(), hm_text: false, hm_ins: false, hm_ud: 0, hm_cb: hm_none }
 }
 
 // ============================================================ ON THE GPU
@@ -705,28 +709,19 @@ fn window_open(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
     }
 }
 
-// r264: the system's "reduced transparency" answer (window layer: desktop setting / Windows switch) onto the glass
-// surfaces (syspref -> glasspane.set_reduced). Unknown = no change. Runs at open and on every EV_THEME.
+// r264: the system's "reduced transparency" (or high contrast) onto the glass surfaces. Unknown = no change.
 fn transparency_sync(f: *mut window.Window) {
-    if !window.transparency_known(f) && !window.contrast_known(f) {
+    var sp: sysprefs.SysPref = sysprefs.syspref_new()
+    window.system_prefs(f, &sp)
+    if !sp.transparency_known && !sp.contrast_known {
         return
     }
-    var sp: syspref.SysPref = syspref.syspref_new()
-    if window.transparency_known(f) {
-        if window.transparency_is_spi(f) {
-            syspref.transparency_from_spi(!window.transparency_reduced(f), &sp)
-        } else {
-            syspref.transparency_from_gsettings(!window.transparency_reduced(f), &sp)
-        }
-    }
-    // W40-a: high contrast reduces transparency as well (syspref.transparency_reduced)
-    sp.contrast = window.contrast_known(f) && window.contrast_on(f)
     let r: bool = syspref.transparency_apply(&sp)
 }
 
-// W40-a: THE SYSTEM'S LOOK onto the theme `m`: light/dark (when the window knows it), then HIGH CONTRAST on top (the built-in
-// High Contrast theme, syspref.hc_sync) or given back, then the glass follows (transparency_sync: contrast = flat). The host
-// calls it once after opening and on every EV_THEME. A window that is not asked about contrast (backends without an answer) keeps its theme.
+// THE SYSTEM'S LOOK onto the theme `m` (W40-a, r319): light/dark, accent, then HIGH CONTRAST on top (syspref.hc_sync) or
+// given back, the user's theme, text size, reduced motion, glass. The host calls it once after opening and on every
+// EV_THEME. What the back end does not know stays as the program set it.
 fn window_follow_text_scale(fx: *mut Window, on: bool) {
     unsafe {
         (*fx).hm_text = on
@@ -751,7 +746,9 @@ fn host_text_scale(fx: *mut Window) -> usize {
         if n > 0 {
             return hostmetrics.parse_scale_permille((&b[0]) as u64, n)
         }
-        return window.text_scale(&(*fx).f)
+        var sp: sysprefs.SysPref = sysprefs.syspref_new()
+        window.system_prefs(&(*fx).f, &sp)
+        return sp.text_permille
     }
 }
 
@@ -769,27 +766,45 @@ fn host_insets(fx: *mut Window, out: *mut [f64; 4]) -> bool {
 }
 
 fn high_contrast(f: *mut window.Window) -> bool {
-    return window.contrast_known(f) && window.contrast_on(f)
+    var sp: sysprefs.SysPref = sysprefs.syspref_new()
+    window.system_prefs(f, &sp)
+    return sp.contrast_known && sp.contrast
 }
 
 // Repaints when the user switched or edited the theme, and bounds the next sleep so that it is noticed.
 fn user_theme_step(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme) {
     unsafe {
         if high_contrast(&(*fx).f) { return }
-        if themefollow.follow_tick(&(*fx).user_theme, m, now_ms()) { fuiwirt.host_touch_content(w) }
+        if themefollow.follow_tick(&(*fx).user_theme, m, now_ms()) {
+            // the new theme brought its own duration
+            motion_apply_to(fx, w, m)
+            fuiwirt.host_touch_content(w)
+        }
         fuiwirt.host_set_poll(w, themefollow.follow_wait_ms(&(*fx).user_theme))
     }
 }
 
-fn window_system_look(fx: *mut Window, m: *mut theme.Theme) {
+fn motion_apply_to(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme) {
+    unsafe {
+        var sp: sysprefs.SysPref = sysprefs.syspref_new()
+        window.system_prefs(&(*fx).f, &sp)
+        syspref.motion_sync(&(*fx).still, m, fuiwirt.host_transitions(w), &sp)
+    }
+}
+
+fn window_system_look(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme) {
     unsafe {
         let f: *mut window.Window = &(*fx).f
+        var sp: sysprefs.SysPref = sysprefs.syspref_new()
+        window.system_prefs(f, &sp)
+        syspref.motion_release(&(*fx).still, m)
         themefollow.follow_restore(&(*fx).user_theme, m)
         if window.theme_known(f) {
             theme.theme_set_dark(m, window.dark(f))
         }
-        if window.contrast_known(f) {
-            let ch: bool = syspref.hc_sync(&(*fx).hc, m, window.contrast_on(f))
+        syspref.accent_sync(&(*fx).accent_applied, m, &sp)
+        if sp.contrast_known {
+            let ch: bool = syspref.hc_sync(&(*fx).hc, m, sp.contrast)
         }
         // accessibility wins: under the system's high contrast no user theme is painted
         if !high_contrast(f) {
@@ -798,6 +813,7 @@ fn window_system_look(fx: *mut Window, m: *mut theme.Theme) {
         if (*fx).hm_text {
             theme.theme_set_text_scale(m, host_text_scale(fx))
         }
+        motion_apply_to(fx, w, m)
         insets_sync(fx)
         transparency_sync(f)
     }
@@ -1193,7 +1209,7 @@ fn window_event(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
             }
         } else if k == window.EV_THEME {
             theme.theme_set_dark(m, window.dark(f))
-            window_system_look(fx, m)
+            window_system_look(fx, w, m)
             fuiwirt.host_touch(w)
         }
         return true

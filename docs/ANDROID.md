@@ -12,8 +12,8 @@ adb install -r build/android/fui_galerie/fui_galerie.apk
 ```
 
 The entry file is the one that runs under X11. `build.sh` builds it from a
-shadow of its directory in which `window/backend.fi` points to
-`lib/window/android.fi`, compiles with `--pic` for arm64-v8a and x86_64,
+shadow of its directory without vendored window layers, so that the
+target picks `lib/@android/window/backend.fi`, compiles with `--pic` for arm64-v8a and x86_64,
 links a `.so` that exports only `firn_activity_create`, writes the manifest
 and signs with a key kept in `~/.firn/android.keystore` (keep it: an update
 needs the same key).
@@ -368,3 +368,11 @@ focus; nothing is built before.
 * Test: `bash tools/android/hostinfo_check.sh` (emulator API 35 x86_64: 8/8, font size 1.0/1.3/0.85 at start, 1.5 while running,
   rotation re-reads the insets). **Not tested on a real phone, not on arm64 hardware, not API 23-29** (code path
   `getSystemWindowInset*` is built, never run).
+
+## System settings (r319)
+
+* `lib/android/prefsinfo.fi` reads over JNI: `Settings.Global` animator_duration_scale (0 = reduced motion),
+  `Settings.Secure` high_text_contrast_enabled and, from API 31, the Material You accent `system_accent1_600`.
+* `lib/window/android.fi` reads them on open, configuration change and resume; a change sends `EV_THEME`. Android sends
+  no configuration change for the two settings, so they arrive when the app comes back to the front.
+* Test: `bash tools/android/sysprefs_check.sh` (emulator). Not tested on a real phone.

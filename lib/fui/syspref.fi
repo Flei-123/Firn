@@ -2,40 +2,31 @@
 // lib/fui/syspref.fi -- the SYSTEM'S APPEARANCE as fUi sees it: dark mode, accent colour, high contrast
 // (roadmap r150). Pure parsing + the theme hookup; the reading itself is the host's job.
 //
-//     var sp: syspref.SysPref = syspref.syspref_new()
+//     var sp: sysprefs.SysPref = sysprefs.syspref_new()          // lib/window/sysprefs.fi
 //     syspref.portal_scheme(1, &sp)                  // xdg-desktop-portal color-scheme: 1 = dark
 //     syspref.accent_from_unit(208, 518, 894, &sp)   // portal accent-color (r,g,b) in per mille
 //     let changed: u32 = syspref.syspref_apply(&theme, &sp, &base_shape)
 //
-// SOURCES, who feeds what:
-//   Linux    org.freedesktop.portal.Settings (org.freedesktop.appearance): color-scheme (u: 0 none,
-//            1 dark, 2 light), accent-color ((ddd), 0..1 each), contrast (u: 0 none, 1 more).
-//            gsettings text: color-scheme 'prefer-dark', accent-color 'blue'.
-//   Windows  HKCU\Software\Microsoft\Windows\DWM\AccentColor (ABGR dword), DwmGetColorizationColor
-//            (ARGB), SystemParametersInfo(SPI_GETHIGHCONTRAST).dwFlags & HCF_HIGHCONTRASTON (1),
-//            AppsUseLightTheme. WM_SETTINGCHANGE "ImmersiveColorSet" (win32.fi) says WHEN to read again.
+// SOURCES: the window back ends fill window.sysprefs.SysPref (x11_prefs.fi: gsettings; win32_prefs.fi: registry and
+// SystemParametersInfo; android.fi + android/prefsinfo.fi). plat/fuiwin.fi applies it on open and on EV_THEME. The
+// portal_* parsers are for an XDG settings portal client, which does not exist.
 // HONEST
-//   S1  No reader is built here: the DBus call (portal) and the Windows registry/SPI calls are the
-//       hosts' glue (roadmap). The parsers and `syspref_apply` are tested (tools/fui/syspref_main.fi).
 //   S2  High contrast applies the built-in "High Contrast" theme (themelist 2, black/white/yellow,
 //       7:1) -- NOT the user's own Windows contrast palette (SystemColors); that is a later step.
-//   S4  (W40-a) the hosts read it: Windows SPI_GETHIGHCONTRAST at open + WM_SETTINGCHANGE (win32.fi), X11 `gsettings get
-//       org.gnome.desktop.a11y.interface high-contrast` or FUI_CONTRAST=0|1 (x11.fi); plat/fuiwin.fi applies it with `hc_sync`.
 //   S3  Applying to a window that is already running needs a repaint; the caller does that.
-import std.rt
 import fui.theme
 import fui.anim
 import fui.glasspane
 import fui.themefile
 import fui.themelist
+import fui.ds_tokens_color
+import window.sysprefs
 
 export {
-    SysPref, syspref_new, portal_scheme, portal_contrast, scheme_from_text,
-    accent_from_unit, accent_from_abgr, accent_from_argb, accent_from_name, hc_from_flags,
-    motion_from_gsettings, motion_from_spi, motion_from_scale, motion_reduced, motion_apply,
-    transparency_from_gsettings, transparency_from_spi, transparency_reduced, transparency_apply,
+    portal_scheme, portal_contrast, scheme_from_text, accent_from_unit, accent_from_argb,
+    motion_reduced, motion_apply, transparency_reduced, transparency_apply,
     syspref_apply, CH_DARK, CH_ACCENT, CH_CONTRAST, HC_THEME,
-    contrast_from_gsettings, HcState, hcstate_new, hc_sync,
+    HcState, hcstate_new, hc_sync, accent_sync, MotionState, motionstate_new, motion_release, motion_sync,
 }
 
 const CH_DARK: u32 = 1
@@ -43,25 +34,8 @@ const CH_ACCENT: u32 = 2
 const CH_CONTRAST: u32 = 4
 const HC_THEME: usize = 2 // themelist: high-contrast.theme
 
-struct SysPref {
-    dark: bool,
-    dark_known: bool,
-    accent: u32, // 0xRRGGBB
-    accent_known: bool,
-    contrast: bool, // high contrast / more contrast wanted
-    reduce_motion: bool, // the system asks for no animation
-    motion_known: bool,
-    reduce_transparency: bool, // the system asks for no transparency effects
-    transparency_known: bool,
-}
-
-fn syspref_new() -> SysPref {
-    return SysPref { dark: false, dark_known: false, accent: 0, accent_known: false, contrast: false,
-        reduce_motion: false, motion_known: false, reduce_transparency: false, transparency_known: false }
-}
-
 // org.freedesktop.appearance color-scheme: 1 = prefer dark, 2 = prefer light, 0 = no preference.
-fn portal_scheme(v: u32, sp: *mut SysPref) {
+fn portal_scheme(v: u32, sp: *mut sysprefs.SysPref) {
     unsafe {
         if v == 1 as u32 {
             (*sp).dark = true
@@ -74,30 +48,18 @@ fn portal_scheme(v: u32, sp: *mut SysPref) {
 }
 
 // org.freedesktop.appearance contrast: 1 = more contrast.
-fn portal_contrast(v: u32, sp: *mut SysPref) {
+fn portal_contrast(v: u32, sp: *mut sysprefs.SysPref) {
     unsafe { (*sp).contrast = v == 1 as u32 }
-}
-
-fn has(s: str, w: str) -> bool {
-    if w.n > s.n { return false }
-    var i: usize = 0
-    while i + w.n <= s.n {
-        var k: usize = 0
-        unsafe { while k < w.n && rt.ld8((s.p) as u64, i + k) == rt.ld8((w.p) as u64, k) { k = k + 1 } }
-        if k == w.n { return true }
-        i = i + 1
-    }
-    return false
 }
 
 // gsettings text of color-scheme ("'prefer-dark'", "default", "'prefer-light'") or a GTK theme name
 // ("Adwaita-dark"): returns true when it said something.
-fn scheme_from_text(s: str, sp: *mut SysPref) -> bool {
-    if has(s, "prefer-dark") || has(s, "-dark") || has(s, "Dark") {
+fn scheme_from_text(s: str, sp: *mut sysprefs.SysPref) -> bool {
+    if sysprefs.text_has(s, "prefer-dark") || sysprefs.text_has(s, "-dark") || sysprefs.text_has(s, "Dark") {
         portal_scheme(1 as u32, sp)
         return true
     }
-    if has(s, "prefer-light") || has(s, "default") || has(s, "Light") || has(s, "Adwaita") {
+    if sysprefs.text_has(s, "prefer-light") || sysprefs.text_has(s, "default") || sysprefs.text_has(s, "Light") || sysprefs.text_has(s, "Adwaita") {
         portal_scheme(2 as u32, sp)
         return true
     }
@@ -112,52 +74,15 @@ fn unit8(v: i64) -> u32 {
 }
 
 // portal accent-color: three components 0..1 given in per mille (0..1000).
-fn accent_from_unit(r: i64, g: i64, b: i64, sp: *mut SysPref) {
+fn accent_from_unit(r: i64, g: i64, b: i64, sp: *mut sysprefs.SysPref) {
     unsafe { (*sp).accent = (unit8(r) << (16 as u32)) | (unit8(g) << (8 as u32)) | unit8(b) }
     unsafe { (*sp).accent_known = true }
 }
 
-// Windows registry AccentColor / AccentColorMenu: 0xAABBGGRR.
-fn accent_from_abgr(v: u32, sp: *mut SysPref) {
-    let r: u32 = v & 255 as u32
-    let g: u32 = (v >> (8 as u32)) & 255 as u32
-    let b: u32 = (v >> (16 as u32)) & 255 as u32
-    unsafe { (*sp).accent = (r << (16 as u32)) | (g << (8 as u32)) | b }
-    unsafe { (*sp).accent_known = true }
-}
-
 // DwmGetColorizationColor: 0xAARRGGBB.
-fn accent_from_argb(v: u32, sp: *mut SysPref) {
+fn accent_from_argb(v: u32, sp: *mut sysprefs.SysPref) {
     unsafe { (*sp).accent = v & 16777215 as u32 }
     unsafe { (*sp).accent_known = true }
-}
-
-// GNOME accent-color names (libadwaita values). false = unknown name.
-fn accent_from_name(s: str, sp: *mut SysPref) -> bool {
-    var c: u32 = 0 as u32
-    if has(s, "blue") { c = 0x3584E4 as u32 } // 3584E4
-    else if has(s, "teal") { c = 0x2190A4 as u32 } // 2190A4
-    else if has(s, "green") { c = 0x3A944A as u32 } // 3A944A
-    else if has(s, "yellow") { c = 0xC88800 as u32 } // C88800
-    else if has(s, "orange") { c = 0xED5B00 as u32 } // ED5B00
-    else if has(s, "red") { c = 0xE62D42 as u32 } // E62D42
-    else if has(s, "pink") { c = 0xD56199 as u32 } // D56199
-    else if has(s, "purple") { c = 0x9141AC as u32 } // 9141AC
-    else if has(s, "slate") { c = 0x6F8397 as u32 } // 6F8397
-    else { return false }
-    unsafe { (*sp).accent = c }
-    unsafe { (*sp).accent_known = true }
-    return true
-}
-
-// SystemParametersInfo(SPI_GETHIGHCONTRAST): HCF_HIGHCONTRASTON = 1.
-fn hc_from_flags(flags: u32, sp: *mut SysPref) {
-    unsafe { (*sp).contrast = (flags & 1 as u32) != 0 as u32 }
-}
-
-// GNOME/GTK org.gnome.desktop.a11y.interface high-contrast (true = on), the Linux source of `contrast` next to the portal's.
-fn contrast_from_gsettings(on: bool, sp: *mut SysPref) {
-    unsafe { (*sp).contrast = on }
 }
 
 // W40-a: THE HIGH-CONTRAST SWITCH OF A WINDOW (what plat/fuiwin.fi keeps per window). `want` = the system asks for high contrast.
@@ -182,7 +107,7 @@ fn hc_sync(st: *mut HcState, m: *mut theme.Theme, want: bool) -> bool {
                 (*st).saved = *theme.theme_shape(m)
                 (*st).on = true
             }
-            var sp: SysPref = syspref_new()
+            var sp: sysprefs.SysPref = sysprefs.syspref_new()
             sp.contrast = true
             let ch: u32 = syspref_apply(m, &sp, &(*st).saved)
             return (ch & CH_CONTRAST) != 0 as u32
@@ -196,32 +121,71 @@ fn hc_sync(st: *mut HcState, m: *mut theme.Theme, want: bool) -> bool {
     }
 }
 
-// REDUCED MOTION (gap list #71). Three sources, one answer:
-//   GNOME/GTK  gsettings org.gnome.desktop.interface enable-animations  (false = reduce)
-//   Windows    SystemParametersInfo(SPI_GETCLIENTAREAANIMATION) (FALSE = reduce)
-//   Android    Settings.Global ANIMATOR_DURATION_SCALE, permille (0 = animations off)
-fn motion_from_gsettings(enable_animations: bool, sp: *mut SysPref) {
-    unsafe { (*sp).reduce_motion = !enable_animations }
-    unsafe { (*sp).motion_known = true }
+// THE SYSTEM ACCENT. A program that set its own accent keeps it: only the toolkit's default (or the accent put there by the
+// last call) is replaced. `applied` is that last value, 0 = none yet.
+fn accent_sync(applied: *mut u32, m: *mut theme.Theme, sp: *mut sysprefs.SysPref) {
+    unsafe {
+        if !(*sp).accent_known { return }
+        let now: u32 = (*theme.theme_colors(m)).accent & 16777215 as u32
+        let stock: u32 = ds_tokens_color.core(ds_tokens_color.C_ACCENT, theme.theme_is_dark(m)) & 16777215 as u32
+        if now == stock || now == *applied {
+            theme.theme_set_accent(m, (*sp).accent)
+            *applied = (*sp).accent
+        }
+    }
 }
 
-fn motion_from_spi(client_area_animation: bool, sp: *mut SysPref) {
-    unsafe { (*sp).reduce_motion = !client_area_animation }
-    unsafe { (*sp).motion_known = true }
+// Reduced motion on a running window: painters read the theme's duration, transitions the registry. `release` gives the
+// program's duration back BEFORE the theme's shape is saved or swapped (hc_sync), `sync` takes it again afterwards.
+struct MotionState {
+    on: bool,
+    saved_ms: usize,
 }
 
-fn motion_from_scale(permille: i64, sp: *mut SysPref) {
-    unsafe { (*sp).reduce_motion = permille <= 0 }
-    unsafe { (*sp).motion_known = true }
+fn motionstate_new() -> MotionState {
+    return MotionState { on: false, saved_ms: 0 }
 }
 
-fn motion_reduced(sp: *mut SysPref) -> bool {
+fn motion_release(st: *mut MotionState, m: *mut theme.Theme) {
+    unsafe {
+        if !(*st).on { return }
+        let shape: *mut theme.Shape = theme.theme_shape(m)
+        if (*shape).motion == 0 {
+            (*shape).motion = (*st).saved_ms
+        }
+    }
+}
+
+fn motion_sync(st: *mut MotionState, m: *mut theme.Theme, r: *mut anim.TransReg, sp: *mut sysprefs.SysPref) {
+    unsafe {
+        if !motion_reduced(sp) {
+            // only undo what this switch did: a program's own transition timing stays
+            if (*st).on && r as u64 != 0 {
+                anim.transreg_set_fluent(r)
+            }
+            (*st).on = false
+            return
+        }
+        let shape: *mut theme.Shape = theme.theme_shape(m)
+        if (*shape).motion != 0 {
+            (*st).saved_ms = (*shape).motion
+            (*shape).motion = 0
+        }
+        (*st).on = true
+        if r as u64 != 0 {
+            anim.transreg_set_reduced(r)
+        }
+    }
+}
+
+// REDUCED MOTION (gap list #71): GNOME enable-animations, Windows client area animation, Android animator scale 0.
+fn motion_reduced(sp: *mut sysprefs.SysPref) -> bool {
     unsafe { return (*sp).motion_known && (*sp).reduce_motion }
 }
 
 // Put the answer on the transition registry: reduced -> instant transitions; not reduced -> the Fluent feel.
 // Returns true when the registry was changed.
-fn motion_apply(r: *mut anim.TransReg, sp: *mut SysPref) -> bool {
+fn motion_apply(r: *mut anim.TransReg, sp: *mut sysprefs.SysPref) -> bool {
     unsafe {
         if !(*sp).motion_known { return false }
         if (*sp).reduce_motion {
@@ -233,24 +197,13 @@ fn motion_apply(r: *mut anim.TransReg, sp: *mut SysPref) -> bool {
     }
 }
 
-// REDUCED TRANSPARENCY (r264). Sources: GNOME/GTK org.gnome.desktop.interface enable-transparency (false = reduce), Windows
-// UISettings.AdvancedEffectsEnabled / the "Transparency effects" switch (false = reduce). High contrast reduces it as well.
-fn transparency_from_gsettings(enable_transparency: bool, sp: *mut SysPref) {
-    unsafe { (*sp).reduce_transparency = !enable_transparency }
-    unsafe { (*sp).transparency_known = true }
-}
-
-fn transparency_from_spi(effects_on: bool, sp: *mut SysPref) {
-    unsafe { (*sp).reduce_transparency = !effects_on }
-    unsafe { (*sp).transparency_known = true }
-}
-
-fn transparency_reduced(sp: *mut SysPref) -> bool {
+// REDUCED TRANSPARENCY (r264): the system switch; high contrast reduces it as well.
+fn transparency_reduced(sp: *mut sysprefs.SysPref) -> bool {
     unsafe { return (*sp).contrast || ((*sp).transparency_known && (*sp).reduce_transparency) }
 }
 
 // Put the answer on the glass surfaces (glasspane.set_reduced): reduced -> flat opaque fills, not reduced -> the theme's glass level.
-fn transparency_apply(sp: *mut SysPref) -> bool {
+fn transparency_apply(sp: *mut sysprefs.SysPref) -> bool {
     let r: bool = transparency_reduced(sp)
     glasspane.set_reduced(r)
     return r
@@ -259,7 +212,7 @@ fn transparency_apply(sp: *mut SysPref) -> bool {
 // Put the preferences on the theme. `base` is the program's normal shape (restored when high contrast
 // ends). Order: base shape, dark/light, accent, and high contrast on top (the built-in theme replaces
 // the colours). Returns CH_* bits for what was applied.
-fn syspref_apply(m: *mut theme.Theme, sp: *mut SysPref, base: *mut theme.Shape) -> u32 {
+fn syspref_apply(m: *mut theme.Theme, sp: *mut sysprefs.SysPref, base: *mut theme.Shape) -> u32 {
     unsafe {
         var ch: u32 = 0 as u32
         theme.theme_set_shape(m, base)

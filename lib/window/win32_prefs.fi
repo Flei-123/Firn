@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/window/win32_prefs.fi -- the Windows settings behind sysprefs.SysPref (registry + SystemParametersInfo).
+// WM_SETTINGCHANGE does not say reliably WHAT changed, so win32.fi reads all of it again and compares.
+import std.rt
+import window.sysprefs
+import window.hostmetrics
+
+export { read_prefs }
+
+// both read their pointers only during the call
+#[allow_escape]
+extern fn SystemParametersInfoW(a: i64, b: i64, p: u64, w: i64) -> i32;
+// `RegGetValueW` does opening, reading, type checking and closing in one call.
+#[allow_escape]
+extern fn RegGetValueW(key: i64, sub: u64, name: u64, flags: i64, kind: u64, data: u64, size: u64) -> i32;
+
+const HKCU: i64 = 2147483649
+const RRF_DWORD: i64 = 16
+const SPI_GETHIGHCONTRAST: i64 = 66
+const SPI_GETCLIENTAREAANIMATION: i64 = 4162
+const HIGHCONTRAST_SIZE: i64 = 16
+const NAME_CAP: usize = 80
+
+fn widen(s: str, out: *mut [u16; 80]) {
+    unsafe {
+        var i: usize = 0
+        while i < s.n && i + 1 < NAME_CAP {
+            (*out)[i] = rt.ld8(s.p as u64, i) as u16
+            i = i + 1
+        }
+        (*out)[i] = 0 as u16
+    }
+}
+
+// A DWORD below HKCU; false = the value is not there.
+fn reg_dword(sub: str, name: str, value: *mut u32) -> bool {
+    unsafe {
+        var wsub: [u16; 80] = [0; 80]
+        var wname: [u16; 80] = [0; 80]
+        widen(sub, &wsub)
+        widen(name, &wname)
+        var v: [u32; 1] = [0; 1]
+        var cb: [u32; 1] = [0; 1]
+        cb[0] = 4 as u32
+        let rc: i32 = RegGetValueW(HKCU, (&wsub[0]) as u64, (&wname[0]) as u64, RRF_DWORD, 0 as u64,
+            (&v[0]) as u64, (&cb[0]) as u64)
+        *value = v[0]
+        return rc == 0
+    }
+}
+
+fn read_prefs(sp: *mut sysprefs.SysPref) {
+    read_personalize(sp)
+    read_accessibility(sp)
+}
+
+fn read_personalize(sp: *mut sysprefs.SysPref) {
+    unsafe {
+        let personalize: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        var v: u32 = 0
+        // 0 = dark, 1 = light
+        if reg_dword(personalize, "AppsUseLightTheme", &v) {
+            (*sp).dark_known = true
+            (*sp).dark = v == 0 as u32
+        }
+        if reg_dword(personalize, "EnableTransparency", &v) {
+            (*sp).transparency_known = true
+            (*sp).reduce_transparency = v == 0 as u32
+        }
+        if reg_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor", &v) {
+            sysprefs.accent_from_abgr(v, sp)
+        }
+    }
+}
+
+fn read_accessibility(sp: *mut sysprefs.SysPref) {
+    unsafe {
+        // HIGHCONTRASTW: { UINT cbSize; DWORD dwFlags; LPWSTR scheme }, HCF_HIGHCONTRASTON = 1
+        var hc: [u64; 2] = [0; 2]
+        hc[0] = HIGHCONTRAST_SIZE as u64
+        if SystemParametersInfoW(SPI_GETHIGHCONTRAST, HIGHCONTRAST_SIZE, (&hc[0]) as u64, 0) != 0 {
+            (*sp).contrast_known = true
+            (*sp).contrast = (((hc[0] >> (32 as u64)) & 1 as u64) != 0 as u64)
+        }
+        var animate: [u32; 1] = [0; 1]
+        if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&animate[0]) as u64, 0) != 0 {
+            (*sp).motion_known = true
+            (*sp).reduce_motion = animate[0] == 0 as u32
+        }
+        // Settings > Accessibility > Text size, percent 100..225; absent while never touched
+        var percent: u32 = 0
+        if reg_dword("Software\\Microsoft\\Accessibility", "TextScaleFactor", &percent) {
+            (*sp).text_permille = hostmetrics.scale_from_percent(percent as usize)
+        }
+    }
+}

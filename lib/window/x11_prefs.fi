@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/window/x11_prefs.fi -- the desktop's settings on Linux, read with `gsettings` (GNOME schemas).
+// No gsettings, no schema or no key = "not known". The XDG settings portal is not spoken.
+import std.rt
+import std.fs
+import std.process
+import window.sysprefs
+import window.hostmetrics
+import plat.envvar
+
+export { read_prefs, settings_stamp }
+
+// Newest change of the two stores `gsettings` writes (dconf database, keyfile backend). One stat call each, so the
+// event loop can look every second and spawn gsettings only after a change.
+fn settings_stamp() -> i64 {
+    var base: rt.Buf = rt.buf_new()
+    if !env_into("XDG_CONFIG_HOME", &base) {
+        if !env_into("HOME", &base) {
+            rt.buf_free(&base)
+            return 0
+        }
+        push(&base, "/.config")
+    }
+    let a: i64 = mtime_of(&base, "/dconf/user")
+    let b: i64 = mtime_of(&base, "/glib-2.0/settings/keyfile")
+    rt.buf_free(&base)
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn read_prefs(sp: *mut sysprefs.SysPref) {
+    var out: rt.Buf = rt.buf_new()
+    if list_schema("org.gnome.desktop.interface", &out) {
+        interface_keys(&out, sp)
+    }
+    if list_schema("org.gnome.desktop.a11y.interface", &out) {
+        unsafe { bool_key(&out, "high-contrast", &(*sp).contrast, &(*sp).contrast_known) }
+    }
+    rt.buf_free(&out)
+    // manual switches (tests, kiosks) win over the desktop
+    unsafe {
+        env_switch("FUI_CONTRAST", &(*sp).contrast, &(*sp).contrast_known, true)
+        env_switch("FUI_TRANSPARENCY", &(*sp).reduce_transparency, &(*sp).transparency_known, false)
+    }
+}
+
+fn interface_keys(out: *mut rt.Buf, sp: *mut sysprefs.SysPref) {
+    unsafe {
+        var on: bool = false
+        bool_key(out, "enable-animations", &on, &(*sp).motion_known)
+        (*sp).reduce_motion = (*sp).motion_known && !on
+        bool_key(out, "enable-transparency", &on, &(*sp).transparency_known)
+        (*sp).reduce_transparency = (*sp).transparency_known && !on
+        var v: str = ""
+        if value_of(out, "accent-color", &v) {
+            let named: bool = sysprefs.accent_from_name(v, sp)
+        }
+        if value_of(out, "text-scaling-factor", &v) {
+            (*sp).text_permille = hostmetrics.parse_scale_permille(v.p as u64, v.n)
+        }
+    }
+}
+
+// FUI_x=0|1: `one_means` is the value of `flag` that "1" stands for.
+fn env_switch(name: str, flag: *mut bool, known: *mut bool, one_means: bool) {
+    unsafe {
+        var b: [u8; 8] = [0; 8]
+        let n: usize = envvar.env_value_copy(name, (&b[0]) as u64, 8)
+        if n > 0 && (b[0] == 48 as u8 || b[0] == 49 as u8) {
+            *flag = (b[0] == 49 as u8) == one_means
+            *known = true
+        }
+    }
+}
+
+fn env_into(name: str, out: *mut rt.Buf) -> bool {
+    unsafe {
+        var b: [u8; 512] = [0; 512]
+        let n: usize = envvar.env_value_copy(name, (&b[0]) as u64, 512)
+        if n == 0 {
+            return false
+        }
+        rt.buf_push_bytes(out, (&b[0]) as u64, n)
+        return true
+    }
+}
+
+fn push(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn mtime_of(base: *mut rt.Buf, suffix: str) -> i64 {
+    var path: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&path, rt.buf_ptr(base), rt.buf_len(base))
+    push(&path, suffix)
+    let info: fs.FileInfo = fs.stat(str { p: rt.buf_data(&path), n: rt.buf_len(&path) }) catch fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 }
+    rt.buf_free(&path)
+    return info.mtime_ns
+}
+
+fn list_schema(schema: str, out: *mut rt.Buf) -> bool {
+    rt.buf_clear(out)
+    var cmd: process.Command = process.command("gsettings")
+    process.add_arg(&cmd, "list-recursively")
+    process.add_arg(&cmd, schema)
+    var err: rt.Buf = rt.buf_new()
+    let code: i32 = process.run_capture(&cmd, out, &err, 400) catch |e| -1
+    process.command_free(&cmd)
+    rt.buf_free(&err)
+    return code == 0
+}
+
+// The text after " <key> " up to the end of that line of `schema key value` lines.
+fn value_of(out: *mut rt.Buf, key: str, value: *mut str) -> bool {
+    let p: u64 = rt.buf_ptr(out)
+    let n: usize = rt.buf_len(out)
+    var i: usize = 0
+    while i + key.n + 2 <= n {
+        if rt.ld8(p, i) == 32 as u8 && rt.ld8(p, i + key.n + 1) == 32 as u8 && same_at(p, i + 1, key) {
+            let start: usize = i + key.n + 2
+            var end: usize = start
+            while end < n && rt.ld8(p, end) != 10 as u8 {
+                end = end + 1
+            }
+            unsafe { *value = str { p: (p + start as u64) as *mut u8, n: end - start } }
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn same_at(p: u64, at: usize, key: str) -> bool {
+    var k: usize = 0
+    unsafe {
+        while k < key.n && rt.ld8(p, at + k) == rt.ld8(key.p as u64, k) {
+            k = k + 1
+        }
+    }
+    return k == key.n
+}
+
+fn bool_key(out: *mut rt.Buf, key: str, flag: *mut bool, known: *mut bool) {
+    var v: str = ""
+    if !value_of(out, key, &v) || v.n == 0 {
+        return
+    }
+    unsafe {
+        let c: u8 = rt.ld8(v.p as u64, 0)
+        if c == 116 as u8 || c == 102 as u8 {
+            *flag = c == 116 as u8
+            *known = true
+        }
+    }
+}

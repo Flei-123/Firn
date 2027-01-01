@@ -43,6 +43,8 @@ import std.rt
 import std.str
 import window.window
 import window.win32_proc
+import window.sysprefs
+import window.win32_prefs
 import window.pointers
 import window.hostmetrics
 import window.cfhtml
@@ -92,7 +94,7 @@ export {
     r_width, r_height, r_dpi, r_maximise,
     r_image, r_rgba_native, r_image_rgba, r_fill, r_font, r_text, r_present, r_present_rect, r_dirty_hint, r_ppm,
     r_wait, r_pending, r_next, r_dark, r_dark_known, r_poison,
-    r_transp_reduced, r_transp_known, r_transp_spi, r_contrast, r_contrast_known, r_insets, r_text_scale,
+    r_prefs, r_insets,
     r_input_pending,
     r_refresh_hz,
     r_screen, r_centre, r_popup, r_popup_place, r_origin, r_is_popup, r_on_screen, r_dragging,
@@ -517,6 +519,7 @@ const WM_DROPFILES: i64 = 563
 const WM_DESTROYCLIPBOARD: i64 = 775
 const WM_ERASEBKGND: i64 = 20
 const WM_SETTINGCHANGE: i64 = 26
+const WM_DWMCOLORIZATIONCOLORCHANGED: i64 = 800
 const WM_KEYDOWN: i64 = 256
 const WM_KEYUP: i64 = 257
 const WM_SYSKEYUP: i64 = 261
@@ -663,11 +666,7 @@ struct Platte {
     q_tail: usize,
     // hell/dark (W5)
     dark: bool,
-    tr_reduced: bool,
-    tr_known: bool,
-    // W40-a: SystemParametersInfo(SPI_GETHIGHCONTRAST).dwFlags & HCF_HIGHCONTRASTON
-    ct_on: bool,
-    ct_known: bool,
+    prefs: sysprefs.SysPref,
     dark_known: bool,
     // the poison, see window.set_poison
     gift: u32,
@@ -770,7 +769,7 @@ fn surface_new() -> Platte {
         popup: false, pop_x: 0, pop_y: 0, pop_cap: false,
         q_kind: [0; 64], q_a: [0; 64], q_x: [0; 64], q_y: [0; 64],
         q_s: [0; 64], q_head: 0, q_tail: 0,
-        dark: false, dark_known: false, tr_reduced: false, tr_known: false, ct_on: false, ct_known: false, gift: 0,
+        dark: false, dark_known: false, prefs: sysprefs.syspref_new(), gift: 0,
         bar_rgb: 0, bar_at: 0, frame: 0, header_h: 0,
         knopf_x0: 0, knopf_x1: 0, click_x1: 0, war_max: 0,
         ein_hook: in_nothing, ein_ud: 0, pt_hook: in_nothing, pt_ud: 0, pt_on: false, pq: pointers.pointers_new(),
@@ -1079,24 +1078,6 @@ fn vkey(vk: i64) -> u32 {
         i = i + 1
     }
     return 0 as u32
-}
-
-// Ist `p` die Zeichenkette "ImmersiveColorSet"? UTF-16, null-beendet.
-// The comparison stands here because the window procedure must not
-// allocate: no buffer, no conversion, only seventeen comparisons.
-fn is_colour_set(p: u64) -> bool {
-    if p == 0 as u64 {
-        return false
-    }
-    var lit: [u8; 17] = "ImmersiveColorSet"
-    var i: usize = 0
-    while i < 17 {
-        if rt.ld16(p, i) != (lit[i] as u16) {
-            return false
-        }
-        i = i + 1
-    }
-    return rt.ld16(p, 17) == 0 as u16
 }
 
 // ======================================================================
@@ -1511,6 +1492,31 @@ fn r_cursor_is_raw(x: *mut Platte) -> bool {
     unsafe { return (*x).cur_mode == 2 as u32 && (*x).raw_reg && (*x).raw_seen }
 }
 
+// Pointer position of a mouse message (lParam = client x | y << 16, both signed 16 bit).
+// A normal window: client coordinates, a negative one (pointer left of / above the window) as 0.
+// A popup holding the capture: SCREEN coordinates (its origin added), clamped to >= 0, because the
+// pointer may be anywhere on the screen while the menu is open (as the X11 popup's root coordinates).
+fn ptr_pos(w: *mut Platte, lp: u64, ox: *mut i64, oy: *mut i64) {
+    unsafe {
+        let l: i64 = lp as i64
+        var px: i64 = l & 65535
+        var py: i64 = (l >> 16) & 65535
+        if (*w).popup {
+            if px > 32767 { px = px - 65536 }
+            if py > 32767 { py = py - 65536 }
+            px = px + (*w).pop_x
+            py = py + (*w).pop_y
+            if px < 0 { px = 0 }
+            if py < 0 { py = 0 }
+        } else {
+            if px > 32767 { px = 0 }
+            if py > 32767 { py = 0 }
+        }
+        *ox = px
+        *oy = py
+    }
+}
+
 #[win_callback]
 fn wndproc(hwnd: u64, msg: u64, wp: u64, lp: u64) -> u64 {
     unsafe {
@@ -1856,11 +1862,8 @@ fn wndproc_body(hwnd: u64, msg: u64, wp: u64, lp: u64) -> u64 {
             }
             return 0 as u64
         }
-        if m == WM_SETTINGCHANGE {
-            // `lParam` is a pointer to a UTF-16 string or 0.
-            // wParam 67 = SPI_SETHIGHCONTRAST (W40-a): the high-contrast switch arrives without a string
-            if is_colour_set(lp) || wp == 67 as u64 {
-                read_theme(w)
+        if m == WM_SETTINGCHANGE || m == WM_DWMCOLORIZATIONCOLORCHANGED {
+            if theme_changed(w) {
                 // The system now stands differently -- the bar with it.
                 bar_apply(w)
                 push_ev(w, window.EV_THEME, 0 as u32, 0 as u32, 0 as u32,
@@ -1931,25 +1934,26 @@ fn wide(src: u64, n: usize, dst: u64) {
 }
 
 fn read_theme(w: *mut Platte) {
-    read_transparency(w)
-    read_contrast(w)
-    read_dark(w)
+    unsafe {
+        var p: sysprefs.SysPref = sysprefs.syspref_new()
+        win32_prefs.read_prefs(&p)
+        (*w).prefs = p
+        (*w).dark = p.dark
+        (*w).dark_known = p.dark_known
+    }
 }
 
-// W40-a -- the high-contrast switch: SystemParametersInfoW(SPI_GETHIGHCONTRAST = 0x42) fills a HIGHCONTRASTW
-// { cbSize u32, dwFlags u32, lpszDefaultScheme ptr } = 16 bytes on x64; HCF_HIGHCONTRASTON = 1.
-fn read_contrast(w: *mut Platte) {
+// true = the user changed a setting the toolkit follows.
+fn theme_changed(w: *mut Platte) -> bool {
     unsafe {
-        var hc: [u64; 2] = [0; 2]
-        hc[0] = 16 as u64
-        if SystemParametersInfoW(66, 16, (&hc[0]) as u64, 0) == 0 {
-            (*w).ct_known = false
-            (*w).ct_on = false
-            return
-        }
-        (*w).ct_known = true
-        (*w).ct_on = (((hc[0] >> (32 as u64)) & 1 as u64) != 0 as u64)
+        var before: sysprefs.SysPref = (*w).prefs
+        read_theme(w)
+        return !sysprefs.syspref_same(&before, &(*w).prefs)
     }
+}
+
+fn r_prefs(w: *mut Platte, out: *mut sysprefs.SysPref) {
+    unsafe { *out = (*w).prefs }
 }
 
 // W44-c / W45-d -- the taskbar over the window: the outer window rectangle against the work area of the MONITOR THE WINDOW IS ON
@@ -1995,100 +1999,6 @@ fn r_monitor_work(w: *mut Platte, out: u64) -> bool {
         ex_put(out, 3, wk[3])
         return true
     }
-}
-
-// W44-c -- Settings > Accessibility > Text size: HKCU\Software\Microsoft\Accessibility\TextScaleFactor (DWORD, percent 100..225;
-// the value is not there while the setting was never touched). Per mille; 0 = no answer.
-fn r_text_scale(w: *mut Platte) -> usize {
-    unsafe {
-        var sub: [u8; 32] = "Software/Microsoft/Accessibility"
-        var nam: [u8; 15] = "TextScaleFactor"
-        var wsub: [u16; 40] = [0; 40]
-        var wnam: [u16; 24] = [0; 24]
-        wide((&sub[0]) as u64, 32, (&wsub[0]) as u64)
-        wide((&nam[0]) as u64, 15, (&wnam[0]) as u64)
-        var value: [u32; 1] = [0; 1]
-        var cb: [u32; 1] = [0; 1]
-        cb[0] = 4 as u32
-        let rc: i32 = RegGetValueW(HKCU, (&wsub[0]) as u64,
-            (&wnam[0]) as u64, RRF_DWORD, 0 as u64, (&value[0]) as u64,
-            (&cb[0]) as u64)
-        if rc != 0 {
-            return 0
-        }
-        return hostmetrics.scale_from_percent(value[0] as usize)
-    }
-}
-
-fn r_contrast(w: *mut Platte) -> bool {
-    unsafe { return (*w).ct_on }
-}
-
-fn r_contrast_known(w: *mut Platte) -> bool {
-    unsafe { return (*w).ct_known }
-}
-
-fn read_dark(w: *mut Platte) {
-    unsafe {
-        var sub: [u8; 60] = "Software/Microsoft/Windows/CurrentVersion/Themes/Personalize"
-        var nam: [u8; 17] = "AppsUseLightTheme"
-        var wsub: [u16; 64] = [0; 64]
-        var wnam: [u16; 24] = [0; 24]
-        wide((&sub[0]) as u64, 60, (&wsub[0]) as u64)
-        wide((&nam[0]) as u64, 17, (&wnam[0]) as u64)
-        var value: [u32; 1] = [0; 1]
-        var cb: [u32; 1] = [0; 1]
-        cb[0] = 4 as u32
-        let rc: i32 = RegGetValueW(HKCU, (&wsub[0]) as u64,
-            (&wnam[0]) as u64, RRF_DWORD, 0 as u64, (&value[0]) as u64,
-            (&cb[0]) as u64)
-        if rc != 0 {
-            // ERROR_SUCCESS is 0. Anything else: the value is not there.
-            (*w).dark = false
-            (*w).dark_known = false
-            return
-        }
-        (*w).dark_known = true
-        // 0 = dark, 1 = hell.
-        (*w).dark = value[0] == 0 as u32
-    }
-}
-
-// r264 -- the "Transparency effects" switch: Personalize\EnableTransparency (DWORD, 0 = off = reduced).
-fn read_transparency(w: *mut Platte) {
-    unsafe {
-        var sub: [u8; 60] = "Software/Microsoft/Windows/CurrentVersion/Themes/Personalize"
-        var nam: [u8; 18] = "EnableTransparency"
-        var wsub: [u16; 64] = [0; 64]
-        var wnam: [u16; 24] = [0; 24]
-        wide((&sub[0]) as u64, 60, (&wsub[0]) as u64)
-        wide((&nam[0]) as u64, 18, (&wnam[0]) as u64)
-        var value: [u32; 1] = [0; 1]
-        var cb: [u32; 1] = [0; 1]
-        cb[0] = 4 as u32
-        let rc: i32 = RegGetValueW(HKCU, (&wsub[0]) as u64,
-            (&wnam[0]) as u64, RRF_DWORD, 0 as u64, (&value[0]) as u64,
-            (&cb[0]) as u64)
-        if rc != 0 {
-            (*w).tr_known = false
-            (*w).tr_reduced = false
-            return
-        }
-        (*w).tr_known = true
-        (*w).tr_reduced = value[0] == 0 as u32
-    }
-}
-
-fn r_transp_reduced(w: *mut Platte) -> bool {
-    unsafe { return (*w).tr_reduced }
-}
-
-fn r_transp_known(w: *mut Platte) -> bool {
-    unsafe { return (*w).tr_known }
-}
-
-fn r_transp_spi(w: *mut Platte) -> bool {
-    return true
 }
 
 fn r_dark(w: *mut Platte) -> bool {
@@ -4518,32 +4428,5 @@ fn r_hotkey_clear(w: *mut Platte, id: u32) -> bool {
         }
         (*w).hk_n = (*w).hk_n - 1
         return ok != 0
-    }
-}
-
-// NOTE: kept at the END of the file on purpose -- a function inserted ahead of `wndproc`
-// makes the Windows build fail to open its window (observed under Wine, 17.10.2026).
-// Pointer position of a mouse message (lParam = client x | y << 16, both signed 16 bit).
-// A normal window: client coordinates, a negative one (pointer left of / above the window) as 0.
-// A popup holding the capture: SCREEN coordinates (its origin added), clamped to >= 0, because the
-// pointer may be anywhere on the screen while the menu is open (as the X11 popup's root coordinates).
-fn ptr_pos(w: *mut Platte, lp: u64, ox: *mut i64, oy: *mut i64) {
-    unsafe {
-        let l: i64 = lp as i64
-        var px: i64 = l & 65535
-        var py: i64 = (l >> 16) & 65535
-        if (*w).popup {
-            if px > 32767 { px = px - 65536 }
-            if py > 32767 { py = py - 65536 }
-            px = px + (*w).pop_x
-            py = py + (*w).pop_y
-            if px < 0 { px = 0 }
-            if py < 0 { py = 0 }
-        } else {
-            if px > 32767 { px = 0 }
-            if py > 32767 { py = 0 }
-        }
-        *ox = px
-        *oy = py
     }
 }
