@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_events.fi -- events: diff of the tree once per frame
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.rt
+import net.dbus
+import fui.scene
+import fui.a11y
+import fui.app
+import fui.widget
+import std.hash
+import fui.atspi.at_model
+import fui.atspi.at_path
+import fui.atspi.at_rows
+import fui.atspi.at_signal
+import fui.atspi.at_state
+import fui.atspi.at_text
+import fui.atspi.at_roles
+
+export { SNAP_W, bridge_events, bridge_poll, bridge_set_app }
+
+// ------------------------------------------------------------ events (r219)
+//
+// The bridge keeps a small record per scene node (state bits, name hash, value, child count, text
+// hash, caret, anchor) and `bridge_poll` compares the live tree with it, emitting
+// org.a11y.atspi.Event.Object signals for what changed: StateChanged, PropertyChange (accessible-name,
+// accessible-value), ChildrenChanged, TextChanged, TextCaretMoved, TextSelectionChanged.
+// The first poll only records. Call it once per frame (attach does).
+
+// words per node: 0..7 the node itself, 8..13 the rows of a virtual list (at_rows)
+const SNAP_W: usize = 14
+const IF_EVT: str = "org.a11y.atspi.Event.Object"
+
+fn state_name(bit: u32) -> str {
+    if bit == 1 as u32 { return "active" }
+    if bit == 4 as u32 { return "checked" }
+    if bit == 5 as u32 { return "collapsed" }
+    if bit == 7 as u32 { return "editable" }
+    if bit == 8 as u32 { return "enabled" }
+    if bit == 9 as u32 { return "expandable" }
+    if bit == 10 as u32 { return "expanded" }
+    if bit == 11 as u32 { return "focusable" }
+    if bit == 12 as u32 { return "focused" }
+    if bit == 20 as u32 { return "pressed" }
+    if bit == 22 as u32 { return "selectable" }
+    if bit == 23 as u32 { return "selected" }
+    if bit == 24 as u32 { return "sensitive" }
+    if bit == 25 as u32 { return "showing" }
+    if bit == 26 as u32 { return "single-line" }
+    if bit == 30 as u32 { return "visible" }
+    if bit == 32 as u32 { return "indeterminate" }
+    return ""
+}
+
+fn bridge_events(br: *mut at_state.Bridge) -> u64 { unsafe { return (*br).events } }
+
+fn bridge_set_app(br: *mut at_state.Bridge, a: *mut app.App) { unsafe { (*br).app = a as u64 } }
+
+fn emit_state(br: *mut at_state.Bridge, r: at_state.Ref, bit: u32, on: bool) {
+    let nm: str = state_name(bit)
+    if nm.n == 0 { return }
+    var body: rt.Buf = rt.buf_new()
+    var d1: i32 = 0
+    if on { d1 = 1 }
+    at_signal.emit_head(nm, d1, 0, &body)
+    dbus.w_variant(&body, "i")
+    dbus.w_i32(&body, 0)
+    at_signal.emit_end(br, r, "StateChanged", &body)
+    rt.buf_free(&body)
+}
+
+#[allow_escape]
+fn emit_name(br: *mut at_state.Bridge, r: at_state.Ref) {
+    var body: rt.Buf = rt.buf_new()
+    var t: rt.Buf = rt.buf_new()
+    at_model.name_into(br, r, &t)
+    at_signal.emit_head("accessible-name", 0, 0, &body)
+    dbus.w_variant(&body, "s")
+    at_path.w_raw_str(&body, rt.buf_ptr(&t), rt.buf_len(&t))
+    at_signal.emit_end(br, r, "PropertyChange", &body)
+    rt.buf_free(&t)
+    rt.buf_free(&body)
+}
+
+#[allow_escape]
+fn emit_announce(br: *mut at_state.Bridge, p: u64, n: usize, mode: u32) {
+    var body: rt.Buf = rt.buf_new()
+    var d1: i32 = 1
+    if mode == a11y.LIVE_ASSERTIVE { d1 = 2 }
+    let root: at_state.Ref = at_state.Ref { kind: at_state.K_APP, node: 0, row: 0 }
+    at_signal.emit_head("", d1, 0, &body)
+    dbus.w_variant(&body, "s")
+    at_path.w_raw_str(&body, p, n)
+    at_signal.emit_end(br, root, "Announcement", &body)
+    rt.buf_free(&body)
+}
+
+#[allow_escape]
+fn emit_announcements(br: *mut at_state.Bridge) {
+    unsafe {
+        let seq: u64 = a11y.a11y_announce_seq((*br).ax)
+        if !(*br).primed {
+            (*br).ann_seen = seq
+            return
+        }
+        var s: u64 = (*br).ann_seen + 1
+        var buf: [u8; 160] = [0 as u8; 160]
+        while s <= seq {
+            var mode: u32 = 0 as u32
+            let n: usize = a11y.a11y_announce_get((*br).ax, s, (&buf[0]) as u64, 160, &mode)
+            if n > 0 { emit_announce(br, (&buf[0]) as u64, n, mode) }
+            s = s + 1
+        }
+        (*br).ann_seen = seq
+    }
+}
+
+fn emit_value(br: *mut at_state.Bridge, r: at_state.Ref) {
+    unsafe {
+        var body: rt.Buf = rt.buf_new()
+        at_signal.emit_head("accessible-value", 0, 0, &body)
+        dbus.w_variant(&body, "d")
+        at_model.w_double(&body, a11y.a11y_value((*br).sc, (*br).ax, r.node))
+        at_signal.emit_end(br, r, "PropertyChange", &body)
+        rt.buf_free(&body)
+    }
+}
+
+fn emit_children(br: *mut at_state.Bridge, r: at_state.Ref, was: usize, now: usize) {
+    var body: rt.Buf = rt.buf_new()
+    let add: bool = now > was
+    var ix: usize = was
+    if now > was { ix = now - 1 } else if was > 0 { ix = was - 1 }
+    if add {
+        at_signal.emit_head("add", ix as i32, 0, &body)
+        dbus.w_variant(&body, "(so)")
+        at_path.w_ref(br, &body, at_model.kid_at(br, r, ix))
+    } else {
+        at_signal.emit_head("remove", ix as i32, 0, &body)
+        dbus.w_variant(&body, "(so)")
+        dbus.w_struct_begin(&body)
+        dbus.w_str(&body, "")
+        dbus.w_path(&body, "/org/a11y/atspi/null")
+    }
+    at_signal.emit_end(br, r, "ChildrenChanged", &body)
+    rt.buf_free(&body)
+}
+
+#[allow_escape]
+fn emit_text(br: *mut at_state.Bridge, r: at_state.Ref, ins: bool, off: usize, p: u64, nb: usize, ncp: usize) {
+    var body: rt.Buf = rt.buf_new()
+    var typ: str = "delete"
+    if ins { typ = "insert" }
+    at_signal.emit_head(typ, off as i32, ncp as i32, &body)
+    dbus.w_variant(&body, "s")
+    at_path.w_raw_str(&body, p, nb)
+    at_signal.emit_end(br, r, "TextChanged", &body)
+    rt.buf_free(&body)
+}
+
+fn emit_caret(br: *mut at_state.Bridge, r: at_state.Ref, off: usize) {
+    var body: rt.Buf = rt.buf_new()
+    at_signal.emit_head("text-caret-moved", off as i32, 0, &body)
+    dbus.w_variant(&body, "i")
+    dbus.w_i32(&body, 0)
+    at_signal.emit_end(br, r, "TextCaretMoved", &body)
+    rt.buf_free(&body)
+}
+
+fn emit_selection(br: *mut at_state.Bridge, r: at_state.Ref) {
+    var body: rt.Buf = rt.buf_new()
+    at_signal.emit_head("text-selection-changed", 0, 0, &body)
+    dbus.w_variant(&body, "i")
+    dbus.w_i32(&body, 0)
+    at_signal.emit_end(br, r, "TextSelectionChanged", &body)
+    rt.buf_free(&body)
+}
+
+// What changed in a text between `old` and `new`: a deletion and/or an insertion at the same place
+// (common prefix and suffix, on codepoint boundaries).
+#[allow_escape]
+fn emit_text_diff(br: *mut at_state.Bridge, r: at_state.Ref, old: str, new: str) {
+    unsafe {
+        var pb: usize = 0
+        while pb < old.n && pb < new.n && at_text.s_byte(old, pb) == at_text.s_byte(new, pb) { pb = pb + 1 }
+        while pb > 0 && ((pb < old.n && at_text.is_cont(at_text.s_byte(old, pb))) || (pb < new.n && at_text.is_cont(at_text.s_byte(new, pb)))) {
+            pb = pb - 1
+        }
+        var sb: usize = 0
+        while sb + pb < old.n && sb + pb < new.n && at_text.s_byte(old, old.n - 1 - sb) == at_text.s_byte(new, new.n - 1 - sb) {
+            sb = sb + 1
+        }
+        while sb > 0 && ((old.n - sb < old.n && at_text.is_cont(at_text.s_byte(old, old.n - sb)))
+            || (new.n - sb < new.n && at_text.is_cont(at_text.s_byte(new, new.n - sb)))) {
+            sb = sb - 1
+        }
+        let od: usize = old.n - sb - pb
+        let nd: usize = new.n - sb - pb
+        let off: usize = at_text.byte_cp(new, pb)
+        if od > 0 {
+            let dp: u64 = ((old.p) as u64) + (pb as u64)
+            emit_text(br, r, false, off, dp, od, at_text.cp_total(str { p: (dp as *mut u8), n: od }))
+        }
+        if nd > 0 {
+            let ip: u64 = ((new.p) as u64) + (pb as u64)
+            emit_text(br, r, true, off, ip, nd, at_text.cp_total(str { p: (ip as *mut u8), n: nd }))
+        }
+    }
+}
+
+// Compare the live tree with the record and emit the signals; returns the number of signals sent.
+// The first call (and every call that finds new nodes) only records. Cheap when nothing changed.
+#[allow_escape]
+// window:activate / deactivate: screen readers follow the window that has them.
+#[allow_escape]
+fn emit_window(br: *mut at_state.Bridge) {
+    unsafe {
+        let on: bool = at_roles.window_active(br)
+        let root: usize = scene.scene_root((*br).sc)
+        if on == (*br).was_active || root == scene.SCENE_NONE { return }
+        (*br).was_active = on
+        var member: str = "Deactivate"
+        if on { member = "Activate" }
+        let r: at_state.Ref = at_state.Ref { kind: at_state.K_NODE, node: root, row: 0 }
+        var body: rt.Buf = rt.buf_new()
+        var t: rt.Buf = rt.buf_new()
+        at_model.name_into(br, r, &t)
+        at_signal.emit_head("", 0, 0, &body)
+        dbus.w_variant(&body, "s")
+        at_path.w_raw_str(&body, rt.buf_ptr(&t), rt.buf_len(&t))
+        at_signal.emit_window_end(br, r, member, &body)
+        rt.buf_free(&t)
+        rt.buf_free(&body)
+    }
+}
+
+fn bridge_poll(br: *mut at_state.Bridge) -> usize {
+    unsafe {
+        if !(*br).open { return 0 }
+        let before: u64 = (*br).events
+        if (*br).snap == 0 {
+            (*br).snap = rt.heap_alloc(scene.SCENE_MAX * SNAP_W * 4)
+            rt.mem_set((*br).snap, 0, scene.SCENE_MAX * SNAP_W * 4)
+            (*br).snap_n = 0
+            (*br).primed = false
+        }
+        emit_window(br)
+        a11y.a11y_live_sync((*br).sc, (*br).ax)
+        emit_announcements(br)
+        var n: usize = scene.scene_count((*br).sc)
+        if n > scene.SCENE_MAX { n = scene.SCENE_MAX }
+        var focus_text: usize = at_state.NONE
+        var i: usize = 0
+        while i < n {
+            let r: at_state.Ref = at_state.Ref { kind: at_state.K_NODE, node: i, row: 0 }
+            var lo: u32 = 0 as u32
+            var hi: u32 = 0 as u32
+            at_roles.bridge_state_bits(br, r, &lo, &hi)
+            var nb: rt.Buf = rt.buf_new()
+            at_model.name_into(br, r, &nb)
+            let nh: u32 = hash.fnv1a32(rt.buf_ptr(&nb), rt.buf_len(&nb))
+            rt.buf_free(&nb)
+            var vl: u32 = 0 as u32
+            if at_model.has_value(br, r) { vl = widget.w_value(scene.node_widget((*br).sc, i)) as u32 }
+            let kc: u32 = at_model.kid_count(br, r) as u32
+            var th: u32 = 0 as u32
+            var cc: u32 = 0 as u32
+            var an: u32 = 0 as u32
+            if at_text.is_text(br, r) {
+                let s: str = at_text.node_text(br, r)
+                th = hash.fnv1a32((s.p) as u64, s.n)
+                var c1: usize = 0
+                var a1: usize = 0
+                at_text.text_caret_cp(br, r, &c1, &a1)
+                cc = c1 as u32
+                an = a1 as u32
+                if (lo & ((1 as u32) << (12 as u32))) != 0 as u32 { focus_text = i }
+            }
+            let q: u64 = (*br).snap + ((i * SNAP_W * 4) as u64)
+            if (*br).primed && i < (*br).snap_n {
+                let olo: u32 = rt.ld32(q, 0)
+                let ohi: u32 = rt.ld32(q, 1)
+                if olo != lo || ohi != hi {
+                    var b: u32 = 0 as u32
+                    while b < 64 as u32 {
+                        var o1: bool = false
+                        var n1: bool = false
+                        if b < 32 as u32 {
+                            o1 = (olo & ((1 as u32) << b)) != 0 as u32
+                            n1 = (lo & ((1 as u32) << b)) != 0 as u32
+                        } else {
+                            o1 = (ohi & ((1 as u32) << (b - 32 as u32))) != 0 as u32
+                            n1 = (hi & ((1 as u32) << (b - 32 as u32))) != 0 as u32
+                        }
+                        if o1 != n1 { emit_state(br, r, b, n1) }
+                        b = b + 1 as u32
+                    }
+                }
+                if rt.ld32(q, 2) != nh { emit_name(br, r) }
+                if rt.ld32(q, 3) != vl { emit_value(br, r) }
+                // the rows of a virtual list are diffed by index, not by count
+                if rt.ld32(q, 4) != kc && a11y.a11y_vrow_total((*br).ax, i) == 0 { emit_children(br, r, rt.ld32(q, 4) as usize, kc as usize) }
+                if rt.ld32(q, 5) != th {
+                    if (*br).prev_node == i {
+                        emit_text_diff(br, r, str { p: rt.buf_data(&(*br).prev_text), n: rt.buf_len(&(*br).prev_text) },
+                            at_text.node_text(br, r))
+                    } else {
+                        let s2: str = at_text.node_text(br, r)
+                        emit_text(br, r, true, 0, (s2.p) as u64, s2.n, at_text.cp_total(s2))
+                    }
+                }
+                if rt.ld32(q, 6) != cc { emit_caret(br, r, cc as usize) }
+                let oc: u32 = rt.ld32(q, 6)
+                let oa: u32 = rt.ld32(q, 7)
+                let was_sel: bool = oc != oa
+                let is_sel: bool = cc != an
+                if was_sel != is_sel || (is_sel && (oc != cc || oa != an)) {
+                    emit_selection(br, r)
+                }
+            }
+            at_rows.poll_rows(br, i, q + 32, (*br).primed && i < (*br).snap_n)
+            rt.st32(q, 0, lo)
+            rt.st32(q, 1, hi)
+            rt.st32(q, 2, nh)
+            rt.st32(q, 3, vl)
+            rt.st32(q, 4, kc)
+            rt.st32(q, 5, th)
+            rt.st32(q, 6, cc)
+            rt.st32(q, 7, an)
+            i = i + 1
+        }
+        (*br).snap_n = n
+        (*br).primed = true
+        // remember the text of the focused field for the next diff
+        rt.buf_clear(&(*br).prev_text)
+        (*br).prev_node = at_state.NONE
+        if focus_text != at_state.NONE {
+            let fs: str = at_text.node_text(br, at_state.Ref { kind: at_state.K_NODE, node: focus_text, row: 0 })
+            rt.buf_push_bytes(&(*br).prev_text, (fs.p) as u64, fs.n)
+            (*br).prev_node = focus_text
+        }
+        return ((*br).events - before) as usize
+    }
+}

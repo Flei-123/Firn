@@ -263,7 +263,7 @@ def main():
     check(len(chc) == 1 and str(chc[0][1]) == str(heads[1][1]) and len(c.call(str(ck[1][1]), TCELL, "GetRowHeaderCells")) == 0,
           "TableCell.GetColumnHeaderCells = the header of its column, no row headers")
     rcs = [int(v) for v in c.call(str(ck[1][1]), TCELL, "GetRowColumnSpan")]
-    check(rcs == [1, 1, 1, 1, 1], "TableCell.GetRowColumnSpan = (row 1, col 1, 1x1)")
+    check(rcs == [1, 1, 1, 1], "TableCell.GetRowColumnSpan = (row 1, col 1, 1x1)")
     check(c.call(tb, TBL, "IsRowSelected", 0) == 0 and len(c.call(tb, TBL, "GetSelectedRows")) == 0, "no row is selected at first")
     time.sleep(0.2)
     check(bool(c.call(str(tk[0][1]), ACT, "DoAction", 0)), "DoAction on a row answers true (a click in the row)")
@@ -272,8 +272,11 @@ def main():
           "after the click row 0 is selected (IsRowSelected / IsSelected)")
     check([int(v) for v in c.call(tb, TBL, "GetSelectedRows")] == [0] and int(c.prop(tb, TBL, "NSelectedRows")) == 1, "Table.GetSelectedRows = [0], NSelectedRows 1")
     check(23 in bits(c.call(str(tk[0][1]), ACC, "GetState")), "the selected row has the state SELECTED")
-    check(c.call(tb, TBL, "GetSelectedColumns") == [] and c.call(tb, TBL, "IsColumnSelected", 0) == 0 and c.call(tb, TBL, "AddRowSelection", 1) == 0,
-          "no column selection; AddRowSelection is refused (read only)")
+    check(c.call(tb, TBL, "GetSelectedColumns") == [] and c.call(tb, TBL, "IsColumnSelected", 0) == 0 and c.call(tb, TBL, "AddColumnSelection", 1) == 0,
+          "no column selection")
+    check(bool(c.call(tb, TBL, "AddRowSelection", 1)) and list(c.call(tb, TBL, "GetSelectedRows")) == [1],
+          "AddRowSelection(1) moves the selection of a single-select table")
+    check(bool(c.call(tb, TBL, "AddRowSelection", 0)), "AddRowSelection(0) moves it back")
     # a header Invoke sorts like the mouse: two clicks on 'Name' = descending, 'Bruno' comes first
     check(bool(c.call(str(heads[0][1]), ACT, "DoAction", 0)), "DoAction on the 'Name' header answers true")
     time.sleep(0.4)
@@ -335,7 +338,7 @@ def main():
     c.call(cb, ACT, "DoAction", 0)
     pump(0.8)
     check(seen(cb, "StateChanged", "checked"), "event: StateChanged 'checked' after DoAction on the check box")
-    check(live or any(mem == "Announcement" and int(a[1]) == 2 and str(a[3]) == "Action done" for pth, mem, a in got),
+    check(any(mem == "Announcement" and int(a[1]) == 2 and str(a[3]) == "Action done" for pth, mem, a in got),
           "event: Announcement 'Action done' (assertive) after DoAction")
     tbs = [p for k, p in paths.items() if k.startswith("textbox ")]
     check(len(tbs) == 1, "one text field in the tree")

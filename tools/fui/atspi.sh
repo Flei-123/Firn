@@ -42,4 +42,13 @@ R=$?
 i=0
 while kill -0 "$APID" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 kill -0 "$APID" 2>/dev/null && { echo "  WRONG the window did not close after the Quit action"; R=1; }
-exit $R
+[ $R -eq 0 ] || exit $R
+# --- phase 3: what only a real window answers (character boxes, clipboard, tables, row events)
+command -v xdotool >/dev/null 2>&1 || { echo "atspi: no xdotool -- the window event phase is not testable"; exit 0; }
+FUI_ATSPI="$BUS" FUI_ATSPI_EXTRA=1 "$D/atspilive" >"$D/extra.log" 2>&1 &
+APID=$!
+i=0
+while ! grep -q "ATSPI LIVE" "$D/extra.log" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+echo "-- window events"
+python3 -I tools/fui/atspi_live_test.py "$BUS"
+exit $?

@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_state.fi -- bridge data: constants, object references, program callbacks
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.rt
+import net.dbus
+import fui.scene
+import fui.a11y
+import fui.app
+import fui.atspi.at_events
+
+export { ACT_HEAD, ATSPI_ROOT_PATH, Bridge, CELL_MUL, IF_ACC, IF_ACT, IF_APP, IF_COMP, IF_ETEXT, IF_INTRO, IF_PROPS, IF_TABLE, IF_TCELL, IF_TEXT, IF_VAL, K_APP, K_CELL, K_HEAD, K_NODE, K_NONE, K_ROW, NONE, PFX, Ref, bridge_calls, bridge_fd, bridge_free, bridge_is_open, bridge_new, bridge_set_actions, bridge_set_carets, bridge_set_setters, ref_none }
+
+const ATSPI_ROOT_PATH: str = "/org/a11y/atspi/accessible/root"
+const PFX: str = "/org/a11y/atspi/accessible/"
+const IF_ACC: str = "org.a11y.atspi.Accessible"
+const IF_COMP: str = "org.a11y.atspi.Component"
+const IF_ACT: str = "org.a11y.atspi.Action"
+const IF_VAL: str = "org.a11y.atspi.Value"
+const IF_TABLE: str = "org.a11y.atspi.Table"
+const IF_TCELL: str = "org.a11y.atspi.TableCell"
+const IF_APP: str = "org.a11y.atspi.Application"
+const IF_TEXT: str = "org.a11y.atspi.Text"
+const IF_ETEXT: str = "org.a11y.atspi.EditableText"
+const IF_PROPS: str = "org.freedesktop.DBus.Properties"
+const IF_INTRO: str = "org.freedesktop.DBus.Introspectable"
+const NONE: usize = 4294967295
+
+const K_NONE: u32 = 0
+const K_APP: u32 = 1
+const K_NODE: u32 = 2
+const K_ROW: u32 = 3
+// W34: a cell of a virtual TABLE row; `row` holds row * CELL_MUL + column
+const K_CELL: u32 = 4
+const CELL_MUL: usize = 4096
+// W42: a column header cell of a TABLE (`row` = the column); a child of the table node after the scene
+// children (the order of uia.fi), path h<node>_<col>, role COLUMN_HEADER (25)
+const K_HEAD: u32 = 5
+// DoAction on a header: the `row` handed to the program's act callback is ACT_HEAD + column
+const ACT_HEAD: usize = 1099511627776
+
+struct Ref {
+    kind: u32,
+    node: usize,
+    row: usize,
+}
+
+fn ref_none() -> Ref {
+    return Ref { kind: K_NONE, node: 0, row: 0 }
+}
+
+struct Bridge {
+    bus: dbus.Bus,
+    sc: *mut scene.Scene,
+    ax: *mut a11y.A11y,
+    title: str,
+    open: bool,
+    // The registry's answer to Socket.Embed: the desktop reference (name, path).
+    desk_name: [u8; 64],
+    desk_n: usize,
+    calls: u64,
+    // The program's hands: DoAction -> act(ud, node, row) (row = NONE for a plain node),
+    // GrabFocus -> focus(ud, node). Both default to "not done".
+    ud: u64,
+    act: fn(u64, usize, usize) -> bool,
+    focus: fn(u64, usize) -> bool,
+    // For Text/EditableText and the text events: the *mut app.App (0 = none).
+    app: u64,
+    setnum: fn(u64, usize, i64) -> bool,
+    settext: fn(u64, usize, str) -> bool,
+    getcaret: fn(u64, usize, *mut usize, *mut usize) -> bool,
+    setcaret: fn(u64, usize, usize, usize) -> bool,
+    // Events: the per-node record (heap, SCENE_MAX * 8 words), the signals sent, the text of the
+    // focused field at the last poll.
+    snap: u64,
+    snap_n: usize,
+    primed: bool,
+    events: u64,
+    prev_node: usize,
+    prev_text: rt.Buf,
+    ann_seen: u64,
+    // the window was active at the last poll (window:activate / deactivate)
+    was_active: bool,
+    // bullets standing in for the text of a password field
+    mask: rt.Buf,
+}
+
+fn act_none(ud: u64, node: usize, row: usize) -> bool { return false }
+fn focus_none(ud: u64, node: usize) -> bool { return false }
+fn setnum_none(ud: u64, node: usize, v: i64) -> bool { return false }
+fn settext_none(ud: u64, node: usize, t: str) -> bool { return false }
+fn getcaret_none(ud: u64, node: usize, caret: *mut usize, anchor: *mut usize) -> bool { return false }
+fn setcaret_none(ud: u64, node: usize, anchor: usize, caret: usize) -> bool { return false }
+
+// `title` stays owned by the caller (like every text in fUi).
+fn bridge_new(sc: *mut scene.Scene, ax: *mut a11y.A11y, title: str) -> Bridge {
+    return Bridge { bus: dbus.bus_new(), sc: sc, ax: ax, title: title, open: false,
+        desk_name: [0; 64], desk_n: 0, calls: 0, ud: 0, act: act_none, focus: focus_none,
+        app: 0, setnum: setnum_none, settext: settext_none, getcaret: getcaret_none, setcaret: setcaret_none, snap: 0, snap_n: 0, primed: false, events: 0, prev_node: NONE, prev_text: rt.buf_new(), ann_seen: 0 , was_active: false, mask: rt.buf_new()}
+}
+
+fn bridge_free(br: *mut Bridge) {
+    unsafe {
+        if (*br).snap != 0 {
+            rt.heap_free((*br).snap, scene.SCENE_MAX * at_events.SNAP_W * 4)
+            (*br).snap = 0
+        }
+        rt.buf_free(&(*br).prev_text)
+        rt.buf_free(&(*br).mask)
+        dbus.bus_free(&(*br).bus)
+        (*br).open = false
+    }
+}
+
+fn bridge_is_open(br: *mut Bridge) -> bool { unsafe { return (*br).open } }
+fn bridge_fd(br: *mut Bridge) -> i32 { unsafe { return dbus.bus_fd(&(*br).bus) } }
+fn bridge_calls(br: *mut Bridge) -> u64 { unsafe { return (*br).calls } }
+
+fn bridge_set_actions(br: *mut Bridge, ud: u64, act: fn(u64, usize, usize) -> bool,
+    focus: fn(u64, usize) -> bool) {
+    unsafe {
+        (*br).ud = ud
+        (*br).act = act
+        (*br).focus = focus
+    }
+}
+
+fn bridge_set_setters(br: *mut Bridge, setnum: fn(u64, usize, i64) -> bool, settext: fn(u64, usize, str) -> bool) {
+    unsafe {
+        (*br).setnum = setnum
+        (*br).settext = settext
+    }
+}
+
+fn bridge_set_carets(br: *mut Bridge, getcaret: fn(u64, usize, *mut usize, *mut usize) -> bool, setcaret: fn(u64, usize, usize, usize) -> bool) {
+    unsafe {
+        (*br).getcaret = getcaret
+        (*br).setcaret = setcaret
+    }
+}

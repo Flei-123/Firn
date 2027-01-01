@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_text_geom.fi -- where the characters of a text field are, and its clipboard actions
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import fui.scene
+import fui.widget
+import fui.editor
+import fui.textbuf
+import fui.textarea
+import fui.render
+import plat.fuiwirt
+import fui.app.app_entry_draw
+import fui.app.app_fields
+import fui.app.app_state
+
+export { CLIP_COPY, CLIP_CUT, CLIP_PASTE, text_char_box, text_offset_at, text_clip }
+
+const CLIP_COPY: u32 = 1
+const CLIP_CUT: u32 = 2
+const CLIP_PASTE: u32 = 3
+
+// x of the byte offset `pos` and the top and height of its line, in window pixels
+fn place(a: *mut app_state.App, k: usize, pos: usize, x: *mut f64, y: *mut f64, h: *mut f64) {
+    unsafe {
+        let e: *mut widget.Widget = scene.node_widget(&(*a).sc, (*a).ed_node[k])
+        let c: *mut render.Ctx = &(*a).c
+        let ed: *mut editor.Editor = &(*a).ed[k]
+        let t: *mut textbuf.TextBuf = editor.editor_buf(ed)
+        let x0: f64 = app_entry_draw.text_x0(a, k, c, e)
+        if (*a).area[k] {
+            let l: *mut textarea.Lines = &(*a).lines[k]
+            let i: usize = textarea.ta_line_of(l, pos)
+            *x = x0 + textarea.ta_x_of(l, t, i, pos)
+            *y = widget.w_y(e) + render.pady_of(c, e) + (i as f64) * textarea.ta_row_h(l) - textarea.ta_scroll_y(l)
+            *h = textarea.ta_row_h(l)
+        } else {
+            var top: f64 = 0.0
+            var lh: f64 = 0.0
+            let baseline: f64 = render.field_line(c, e, &top, &lh)
+            *x = x0 + render.field_x_of(c, e, t, pos) - editor.editor_scroll(ed)
+            *y = top
+            *h = lh
+        }
+    }
+}
+
+// The box (x, y, w, h) around the bytes [from, to) on the line of `from`. false: `id` is no text field.
+fn text_char_box(a: *mut app_state.App, id: usize, from: usize, to: usize, out: *mut [i64; 4]) -> bool {
+    unsafe {
+        let k: usize = app_fields.slot_of(a, id)
+        if k == app_state.NONE { return false }
+        var x0: f64 = 0.0
+        var y0: f64 = 0.0
+        var h0: f64 = 0.0
+        place(a, k, from, &x0, &y0, &h0)
+        var x1: f64 = 0.0
+        var y1: f64 = 0.0
+        var h1: f64 = 0.0
+        place(a, k, to, &x1, &y1, &h1)
+        // a range that runs onto a further line ends at the line's start position
+        if y1 != y0 || x1 < x0 { x1 = x0 }
+        (*out)[0] = x0 as i64
+        (*out)[1] = y0 as i64
+        (*out)[2] = (x1 - x0 + 0.5) as i64
+        (*out)[3] = h0 as i64
+        return true
+    }
+}
+
+// The byte offset of the character under (x, y); NONE outside the text.
+fn text_offset_at(a: *mut app_state.App, id: usize, x: f64, y: f64) -> usize {
+    unsafe {
+        let k: usize = app_fields.slot_of(a, id)
+        if k == app_state.NONE { return app_state.NONE }
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*a).ed[k])
+        let n: usize = textbuf.tb_len(t)
+        var pos: usize = 0
+        var box: [i64; 4] = [0; 4]
+        while pos < n {
+            let next: usize = textbuf.tb_next(t, pos)
+            let ok: bool = text_char_box(a, id, pos, next, &box)
+            if y >= box[1] as f64 && y < (box[1] + box[3]) as f64 && x >= box[0] as f64 && x < (box[0] + box[2]) as f64 {
+                return pos
+            }
+            pos = next
+        }
+        return app_state.NONE
+    }
+}
+
+// Copy, cut or paste on the bytes [from, to) through the field's editor, as Ctrl+C / X / V do.
+// `paste` ignores `to` and inserts at `from`.
+fn text_clip(a: *mut app_state.App, id: usize, op: u32, from: usize, to: usize) -> bool {
+    unsafe {
+        let k: usize = app_fields.slot_of(a, id)
+        if k == app_state.NONE { return false }
+        let ed: *mut editor.Editor = &(*a).ed[k]
+        let t: *mut textbuf.TextBuf = editor.editor_buf(ed)
+        let old_anchor: usize = textbuf.tb_anchor(t)
+        let old_caret: usize = textbuf.tb_caret(t)
+        textbuf.tb_set_caret(t, from, false)
+        if op != CLIP_PASTE { textbuf.tb_set_caret(t, to, from != to) }
+        var ok: bool = false
+        if op == CLIP_COPY {
+            ok = editor.editor_copy(ed)
+            // copying must not move the user's caret
+            textbuf.tb_set_caret(t, old_anchor, false)
+            textbuf.tb_set_caret(t, old_caret, old_anchor != old_caret)
+            return ok
+        }
+        if op == CLIP_CUT { ok = editor.editor_cut(ed) } else { ok = editor.editor_paste(ed) }
+        if ok {
+            app_fields.edit_done(a, k)
+            fuiwirt.host_touch_content(&(*a).w)
+        }
+        return ok
+    }
+}
