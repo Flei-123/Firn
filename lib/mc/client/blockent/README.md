@@ -18,5 +18,5 @@ block models: bell, books of lectern and enchanting table, campfire food, beacon
 - `item_models.fi` the same models as items, for inventory icons and the first person hand (hook of `mc_item_icon`).
 - Gates: `tools/mc/play/run_{block_models,sign_models,entity_models,animated_blocks,screen_sign_chunk,item_icons}.sh`;
   `tests/2678_mc_box_model.fi`, `tests/8022_mc_animated_heads.fi`.
-- Missing: owner skins on player heads, the models on items held by entities or on the ground, banner and shield patterns of
+- Missing: owner skins on player heads (needs a non-blocking skin download; `mc_skin_fetch` blocks), the models on items held by entities or on the ground, banner and shield patterns of
   an item. Moving pistons are `client/piston`.
