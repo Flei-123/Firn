@@ -1155,7 +1155,7 @@ echo "== 18p7. THE EDITOR PROOF APP (examples/fui_apps/editor): model check, aud
 "$FIRNC" --opt-level=dev -o "$W/editor_app" examples/fui_apps/editor/main.fi || exit 1
 FUI_AUDIT=1 "$W/editor_app" --data examples/fui_apps/data || exit 1
 "$W/editor_app" --theme light --size 1100x700 --data examples/fui_apps/data --shot "$W/editor_light.png" || exit 1
-cmp "$W/editor_light.png" tools/fui/golden_editor/editor_light.png || { echo "editor golden differs"; exit 1; }
+python3 -I tools/fui/refdiff.py compare "$W" tools/fui/golden_editor --tol 0 --max 0 || exit 1
 echo "== 18p7a. IconButton in the app API (fui.appicon): named button, hover, click =="
 build appicon
 "$W/appicon" || exit 1
@@ -1167,7 +1167,7 @@ echo "== 18p7b. FILE MANAGER (examples/fui_apps/fm, fui.fsbackend, fui.memtree, 
 "$FIRNC" --opt-level=dev -o "$W/fm_app" examples/fui_apps/fm/main.fi || exit 1
 FUI_AUDIT=1 "$W/fm_app" --sample --data examples/fui_apps/data || exit 1
 "$W/fm_app" --theme light --size 1100x700 --sample --data examples/fui_apps/data --shot "$W/fm_light.png" || exit 1
-cmp "$W/fm_light.png" tools/fui/golden_fm/fm_light.png || { echo "fm golden differs"; exit 1; }
+python3 -I tools/fui/refdiff.py compare "$W" tools/fui/golden_fm --tol 0 --max 0 || exit 1
 echo "== 18p8. fui new / fui build (tools/fui/cli): native + web from ONE source, pixel gate, exit codes =="
 FIRNC="$FIRNC" bash tools/fui/fuibuild.sh || exit 1
 echo "== 18p8b. services conformance (tools/services/conformance.sh): native, web, Windows (Wine), Android compile =="
@@ -1184,7 +1184,7 @@ echo "== 18p9. terminal core (lib/term): vt parser + grid, input encoding + sele
 echo "== 18p9b. terminal widget demo app (examples/fui_apps/terminal): scripted shot vs golden =="
 "$FIRNC" --opt-level=dev -o "$W/terminal_app" examples/fui_apps/terminal/main.fi || exit 1
 "$W/terminal_app" --theme dark --size 900x560 --shot "$W/terminal_dark.png" || exit 1
-cmp "$W/terminal_dark.png" tools/fui/golden_term/terminal_dark.png || { echo "terminal golden differs"; exit 1; }
+python3 -I tools/fui/refdiff.py compare "$W" tools/fui/golden_term --tol 0 --max 0 || exit 1
 echo "== 18p9c. pump multiplexer (app.set_pump serves several pumps) =="
 "$FIRNC" --opt-level=dev -o "$W/pumpmux" tools/fui/pumpmux_main.fi || exit 1
 "$W/pumpmux" || exit 1
