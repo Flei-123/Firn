@@ -2,10 +2,16 @@
 import rt
 import vec
 import testkit
+import fs
+import fsx
+import shell
+import testbuild
+import testfake
 
 export { Spy, spy_new, spy_ctx, spy_from_ctx, spy_free, spy_reset, spy_returns, spy_default, spy_call0, spy_call1, spy_call2, spy_call3,
     spy_count, spy_arg, assert_calls, assert_never_called, assert_call1, assert_call2, assert_call3,
-    CallLog, log_new, log_free, log_add, assert_log }
+    CallLog, log_new, log_free, log_add, assert_log,
+    clock_set, clock_advance, clock_restore, random_seed, random_restore, files_begin, files_end }
 
 const SPY_MAX_ARGS: usize = 3
 
@@ -171,4 +177,87 @@ fn assert_log(l: *mut CallLog, want: str) {
     unsafe {
         testkit.assert_eq_buf(&(*l).text, want)
     }
+}
+
+// ------------------------------------------------- Substitutes for resources
+//
+// Clock, random bytes and files of std, replaced inside the current test.
+// Only a `--test` build has them; anywhere else these calls fail, so that no
+// program believes it is isolated while it is not (docs/TEST-SUBSTITUTES.md).
+
+fn require_test_build() {
+    if !testbuild.on() {
+        testkit.fail("substitutes exist only in a --test build")
+    }
+}
+
+// The wall clock reads `unix_ms` and stands still until `clock_advance` or a
+// sleep moves it.
+fn clock_set(unix_ms: i64) {
+    require_test_build()
+    testfake.clock_install(unix_ms)
+}
+
+fn clock_advance(ms: u64) {
+    require_test_build()
+    testfake.clock_advance_ms(ms)
+}
+
+fn clock_restore() {
+    require_test_build()
+    testfake.clock_remove()
+}
+
+// The random bytes of the system become a fixed stream.
+fn random_seed(seed: u64) {
+    require_test_build()
+    testfake.random_install(seed)
+}
+
+fn random_restore() {
+    require_test_build()
+    testfake.random_remove()
+}
+
+// Every path of std.fs, std.dir, std.fsx and std.io is looked up in a new
+// empty directory, which already holds the working and temporary directories.
+// End it with `defer mock.files_end()`.
+fn files_begin() -> bool {
+    require_test_build()
+    files_end()
+    var dir: fsx.TempDir = fsx.temp_dir("firn-fake-") catch {
+        return false
+    }
+    let root: str = fsx.temp_dir_path(&dir)
+    let cwd: str = fsx.cwd()
+    let temp: str = shell.temp_dir()
+    if !testfake.files_install(root.p as u64, root.n) {
+        return false
+    }
+    fs.mkdir_all(cwd) catch {
+        return false
+    }
+    fs.mkdir_all(temp) catch {
+        return false
+    }
+    fs.mkdir_all("/tmp") catch {
+        return false
+    }
+    return true
+}
+
+// Removes the directory and gives the real files back. Without a `files_begin`
+// before it, nothing happens.
+fn files_end() -> bool {
+    require_test_build()
+    var path: rt.Buf = rt.buf_new()
+    testfake.files_root(&path)
+    if rt.buf_len(&path) == 0 {
+        return true
+    }
+    let root: str = __str_copy(str { p: rt.buf_data(&path), n: rt.buf_len(&path) })
+    rt.buf_free(&path)
+    let gone: bool = fs.remove_tree(root) catch false
+    testfake.files_remove()
+    return gone
 }

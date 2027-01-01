@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MPL-2.0
+// Substitutes for clock, random bytes and files in test builds. The std
+// function that carries a resource asks here; std.mock switches them on.
+// The state is per process (the test runner forks every case) and not
+// synchronized: switch substitutes on before starting threads.
+import rt
+import testbuild
+
+export { clock_replaced, clock_install, clock_remove, clock_advance_ms, clock_read,
+    random_replaced, random_install, random_remove, random_fill,
+    files_install, files_remove, files_root, push_path, c_path }
+
+const NS_PER_MS: i64 = 1000000
+const NS_PER_SEC: i64 = 1000000000
+// Not zero: code commonly uses 0 as "never read the clock".
+const MONOTONIC_START_NS: i64 = 1000000000
+const PATH_CAP: usize = 4096
+const SYS_GETCWD: i64 = 79
+const SLASH: u8 = 47
+const DOT: u8 = 46
+
+static mut CLOCK_ON: bool = false
+static mut WALL_NS: i64 = 0
+static mut MONO_NS: i64 = 0
+
+static mut RANDOM_ON: bool = false
+static mut RANDOM_STATE: u64 = 0
+
+static mut ROOT_LEN: usize = 0
+static mut ROOT: [u8; 4096] = [0 as u8; 4096]
+static mut C_PATH: [u8; 4096] = [0 as u8; 4096]
+
+// ------------------------------------------------------------------ Clock
+
+fn clock_replaced() -> bool {
+    unsafe {
+        return CLOCK_ON
+    }
+}
+
+fn clock_install(unix_ms: i64) {
+    unsafe {
+        WALL_NS = unix_ms * NS_PER_MS
+        MONO_NS = MONOTONIC_START_NS
+        CLOCK_ON = true
+    }
+}
+
+fn clock_remove() {
+    unsafe {
+        CLOCK_ON = false
+    }
+}
+
+fn clock_advance_ms(ms: u64) {
+    unsafe {
+        WALL_NS = WALL_NS + (ms as i64) * NS_PER_MS
+        MONO_NS = MONO_NS + (ms as i64) * NS_PER_MS
+    }
+}
+
+// The `clock_gettime` answer. Ids 0, 5, 8 and 11 are the wall clocks of
+// Linux, every other id counts as monotonic.
+fn clock_read(clock: i64, ts: u64) -> i64 {
+    unsafe {
+        var now: i64 = MONO_NS
+        if clock == 0 || clock == 5 || clock == 8 || clock == 11 {
+            now = WALL_NS
+        }
+        let out: *mut i64 = ts as *mut i64
+        *out = now / NS_PER_SEC
+        *((ts + 8) as *mut i64) = now % NS_PER_SEC
+        return 0
+    }
+}
+
+// ----------------------------------------------------------- Random bytes
+
+fn random_replaced() -> bool {
+    unsafe {
+        return RANDOM_ON
+    }
+}
+
+fn random_install(seed: u64) {
+    unsafe {
+        RANDOM_STATE = seed
+        RANDOM_ON = true
+    }
+}
+
+fn random_remove() {
+    unsafe {
+        RANDOM_ON = false
+    }
+}
+
+// splitmix64 (public domain, Vigna): every seed, 0 included, gives a stream.
+fn next_word() -> u64 {
+    unsafe {
+        RANDOM_STATE = RANDOM_STATE +% 0x9E3779B97F4A7C15
+        var z: u64 = RANDOM_STATE
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+}
+
+fn random_fill(p: u64, n: usize) {
+    unsafe {
+        var word: u64 = 0
+        var i: usize = 0
+        while i < n {
+            if i % 8 == 0 {
+                word = next_word()
+            }
+            *((p + i as u64) as *mut u8) = (word & 255) as u8
+            word = word >> 8
+            i = i + 1
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Files
+
+// `root` is an existing real directory; every path is looked up below it.
+fn files_install(root: u64, n: usize) -> bool {
+    unsafe {
+        if n == 0 || n >= PATH_CAP {
+            return false
+        }
+        rt.mem_copy((&ROOT[0]) as u64, root, n)
+        ROOT_LEN = n
+        return true
+    }
+}
+
+fn files_remove() {
+    unsafe {
+        ROOT_LEN = 0
+    }
+}
+
+// Appends the real root to `out`; nothing while files are not replaced.
+fn files_root(out: *mut rt.Buf) {
+    unsafe {
+        rt.buf_push_bytes(out, (&ROOT[0]) as u64, ROOT_LEN)
+    }
+}
+
+// Appends to `out` the path the system call has to get for the path at `p`
+// (no terminating zero). Without substitute that is the path itself.
+fn push_path(p: u64, n: usize, out: *mut rt.Buf) assumes nothing {
+    unsafe {
+        if !testbuild.on() || ROOT_LEN == 0 || n == 0 || below_root(p, n) {
+            rt.buf_push_bytes(out, p, n)
+            return
+        }
+        push_sandboxed(p, n, out)
+    }
+}
+
+// The same for a C string. The answer is valid until the next call.
+fn c_path(path: u64) -> u64 assumes nothing {
+    unsafe {
+        if !testbuild.on() || ROOT_LEN == 0 {
+            return path
+        }
+        var full: rt.Buf = rt.buf_new()
+        push_path(path, rt.c_length(path), &full)
+        var n: usize = rt.buf_len(&full)
+        // Too long: the empty path makes the system call fail.
+        if n >= PATH_CAP {
+            n = 0
+        }
+        rt.mem_copy((&C_PATH[0]) as u64, rt.buf_ptr(&full), n)
+        C_PATH[n] = 0 as u8
+        rt.buf_free(&full)
+        return (&C_PATH[0]) as u64
+    }
+}
+
+// Paths that already point into the sandbox (its own cleanup, link targets
+// read back) must not be redirected twice.
+fn below_root(p: u64, n: usize) -> bool {
+    unsafe {
+        if n < ROOT_LEN {
+            return false
+        }
+        var i: usize = 0
+        while i < ROOT_LEN {
+            if *((p + i as u64) as *u8) != ROOT[i] {
+                return false
+            }
+            i = i + 1
+        }
+        return n == ROOT_LEN || *((p + i as u64) as *u8) == SLASH
+    }
+}
+
+// root + the absolute, normalized form of the path. ".." is resolved by the
+// text and stops at the root, so no path leaves the sandbox.
+fn push_sandboxed(p: u64, n: usize, out: *mut rt.Buf) {
+    unsafe {
+        files_root(out)
+        let base: usize = rt.buf_len(out)
+        if *(p as *u8) != SLASH {
+            var cwd: [u8; 4096] = [0 as u8; 4096]
+            // getcwd counts the terminating zero.
+            let got: i64 = syscall(SYS_GETCWD, (&cwd[0]) as i64, PATH_CAP as i64, 0, 0, 0, 0)
+            if got > 1 {
+                push_components((&cwd[0]) as u64, (got - 1) as usize, base, out)
+            }
+        }
+        push_components(p, n, base, out)
+        if rt.buf_len(out) == base || *((p + (n - 1) as u64) as *u8) == SLASH {
+            rt.buf_push(out, SLASH)
+        }
+    }
+}
+
+fn push_components(p: u64, n: usize, base: usize, out: *mut rt.Buf) {
+    unsafe {
+        var start: usize = 0
+        var i: usize = 0
+        while i <= n {
+            if i == n || *((p + i as u64) as *u8) == SLASH {
+                push_component(p + start as u64, i - start, base, out)
+                start = i + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn push_component(p: u64, n: usize, base: usize, out: *mut rt.Buf) {
+    unsafe {
+        if n == 0 || (n == 1 && *(p as *u8) == DOT) {
+            return
+        }
+        if n == 2 && *(p as *u8) == DOT && *((p + 1) as *u8) == DOT {
+            drop_component(base, out)
+            return
+        }
+        rt.buf_push(out, SLASH)
+        rt.buf_push_bytes(out, p, n)
+    }
+}
+
+fn drop_component(base: usize, out: *mut rt.Buf) {
+    unsafe {
+        while (*out).len > base {
+            (*out).len = (*out).len - 1
+            if *((rt.buf_ptr(out) + (*out).len as u64) as *u8) == SLASH {
+                return
+            }
+        }
+    }
+}

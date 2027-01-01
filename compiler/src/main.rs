@@ -856,6 +856,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         return Err("'--test-contracts' needs run-time checks, 'release-fast' has none".to_string());
     }
     proptest::request(test_mode, property.contracts);
+    modules::select_test_twins(test_mode);
     // The list of functions a contract test skips is printed while compiling,
     // so such a build must not come out of the cache.
     let no_cache = no_cache || property.contracts || (test_mode && target::windows());

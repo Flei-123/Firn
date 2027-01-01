@@ -106,14 +106,18 @@ Storing the sets per function in the recheck state would keep the fast path for
 programs with clauses; it is a later optimisation with the same observable
 behaviour.
 
-## Test substitutes (not built yet)
+## Test substitutes
 
-Second part of r1866. `std.mock` holds spies and call logs only; nothing in
-`std` replaces the clock, random bytes or files. The plan is to extend it, with
-one seam per resource in the `std` function that carries the resource, switched
-at compile time (a constant that is true under `--test`), so that other builds
+One seam per resource in the `std` function that carries it, switched by
+`std.testbuild.on()`, which is constant: true only under `--test`, where the
+compiler takes the file twin `testbuild.testing.fi`. Release builds therefore
 contain neither the branch nor the substitute. A run-time hook in every build
-was rejected: it costs a load and a branch in each call.
+was rejected: it costs a load and a branch in each call. The hooks in
+`std/testfake.fi` are marked `assumes nothing`: a substitute is no outside
+access of the program, and clauses must not differ between builds.
+Effect handlers (Koka, Eff, Blood) and interfaces passed as parameters (Go,
+Capabilities) replace effects by construction but change signatures; see below.
+User text and the open syntax question: [../TEST-SUBSTITUTES.md](../TEST-SUBSTITUTES.md).
 
 ## Alternatives considered
 
