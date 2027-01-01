@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_store/player_info.fi -- the player list packets: uuid to name.
+
+import std.rt
+import std.bytes
+import mc.mc_version
+import mc.mc_schema
+import mc.mc_entity
+
+export { do_player_info }
+
+fn hexv(c: u8) -> i32 {
+    if c >= 48 as u8 && c <= 57 as u8 {
+        return c as i32 - 48
+    }
+    if c >= 97 as u8 && c <= 102 as u8 {
+        return c as i32 - 87
+    }
+    if c >= 65 as u8 && c <= 70 as u8 {
+        return c as i32 - 55
+    }
+    return 0 - 1
+}
+
+// `uuid:xxxxxxxx-xxxx-...` at p[0..n) -> hi / lo
+fn parse_uuid(p: u64, n: usize, hi: *mut u64, lo: *mut u64) -> bool {
+    var i: usize = 0
+    if n >= 5 && rt.ld8(p, 0) == 117 as u8 && rt.ld8(p, 4) == 58 as u8 {
+        i = 5
+    }
+    var h: u64 = 0
+    var l: u64 = 0
+    var d: usize = 0
+    while i < n {
+        let c: u8 = rt.ld8(p, i)
+        i = i + 1
+        if c == 45 as u8 {
+            continue
+        }
+        let x: i32 = hexv(c)
+        if x < 0 || d >= 32 {
+            return false
+        }
+        if d < 16 {
+            h = (h << 4) | (x as u64)
+        } else {
+            l = (l << 4) | (x as u64)
+        }
+        d = d + 1
+    }
+    unsafe { *hi = h }
+    unsafe { *lo = l }
+    return d == 32
+}
+
+// a `"text"` value of the value store (escapes \xHH \" \\) -> out[0..32), returns the length
+fn parse_text(p: u64, n: usize, out: *mut [u8; 32]) -> usize {
+    var o: usize = 0
+    var i: usize = 1 // behind the opening quote
+    while i < n && o < mc_entity.NAME_MAX {
+        let c: u8 = rt.ld8(p, i)
+        if c == 34 as u8 {
+            break
+        }
+        if c == 92 as u8 && i + 1 < n {
+            let d: u8 = rt.ld8(p, i + 1)
+            if d == 120 as u8 && i + 3 < n {
+                let a: i32 = hexv(rt.ld8(p, i + 2))
+                let b2: i32 = hexv(rt.ld8(p, i + 3))
+                if a >= 0 && b2 >= 0 {
+                    unsafe { (*out)[o] = ((a * 16 + b2) as u8) }
+                    o = o + 1
+                    i = i + 4
+                    continue
+                }
+            }
+            unsafe { (*out)[o] = d }
+            o = o + 1
+            i = i + 2
+            continue
+        }
+        unsafe { (*out)[o] = c }
+        o = o + 1
+        i = i + 1
+    }
+    return o
+}
+
+// does the line (path part p[0..pn)) end with `.name` and not lie inside a properties array?
+fn is_name_path(p: u64, pn: usize) -> bool {
+    if pn < 5 {
+        return false
+    }
+    if rt.ld8(p, pn - 5) != 46 as u8 || rt.ld8(p, pn - 4) != 110 as u8 || rt.ld8(p, pn - 3) != 97 as u8 || rt.ld8(p, pn - 2) != 109 as u8 || rt.ld8(p, pn - 1) != 101 as u8 {
+        return false
+    }
+    // "properties" contains 'p' 'r' 'o' 'p': any "properties[" occurrence disqualifies
+    var i: usize = 0
+    while i + 11 <= pn {
+        if rt.ld8(p, i) == 112 as u8 && rt.ld8(p, i + 1) == 114 as u8 && rt.ld8(p, i + 2) == 111 as u8 && rt.ld8(p, i + 3) == 112 as u8 && rt.ld8(p, i + 4) == 101 as u8 && rt.ld8(p, i + 5) == 114 as u8 && rt.ld8(p, i + 6) == 116 as u8 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn starts_with(p: u64, n: usize, lit: str) -> bool {
+    unsafe {
+        if n < lit.n {
+            return false
+        }
+        var i: usize = 0
+        while i < lit.n {
+            if rt.ld8(p, i) != rt.ld8(lit.p as u64, i) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// mc_entity.Player Info (all versions) and mc_entity.Player Remove (1.19.3+), decoded by the generic walker.
+fn do_player_info(s: *mut mc_entity.Store, v: *mut mc_version.Version, id: i32, b: *mut bytes.Bytes, is_remove: bool) -> bool {
+    unsafe {
+        let sch: u64 = (*v).schema_of(mc_version.ST_PLAY, mc_version.DIR_S2C, id)
+        if sch == 0 as u64 {
+            return false
+        }
+        let p0: usize = bytes.bytes_pos(b)
+        var out: rt.Buf = rt.buf_new()
+        let ok: bool = mc_schema.walk_values(sch, b, &out)
+        bytes.bytes_set_pos(b, p0)
+        if !ok {
+            rt.buf_free(&out)
+            return false
+        }
+        let base: u64 = rt.buf_ptr(&out)
+        let total: usize = rt.buf_len(&out)
+        // legacy (1.8 - 1.19.2) remove action: `action=4` with `remove_player` / numeric value
+        var remove_all: bool = false
+        var cur_hi: u64 = 0
+        var cur_lo: u64 = 0
+        var have_uuid: bool = false
+        var pos: usize = 0
+        while pos < total {
+            var e: usize = pos
+            while e < total && rt.ld8(base, e) != 10 as u8 {
+                e = e + 1
+            }
+            let ln: u64 = base + (pos as u64)
+            let n: usize = e - pos
+            pos = e + 1
+            var eq: usize = 0
+            while eq < n && rt.ld8(ln, eq) != 61 as u8 {
+                eq = eq + 1
+            }
+            if eq >= n {
+                continue
+            }
+            let vp: u64 = ln + ((eq + 1) as u64)
+            let vn: usize = n - eq - 1
+            if is_remove {
+                if starts_with(ln, eq, "players[") && eq > 0 && rt.ld8(ln, eq - 1) == 93 as u8 {
+                    if parse_uuid(vp, vn, &cur_hi, &cur_lo) {
+                        mc_entity.plr_del(s, cur_hi, cur_lo)
+                    }
+                }
+            } else if eq == 6 && starts_with(ln, eq, "action") {
+                // numeric 4 or the mapper name
+                if (vn == 1 && rt.ld8(vp, 0) == 52 as u8) || starts_with(vp, vn, "remove_player") || starts_with(vp, vn, "\"remove_player") {
+                    remove_all = true
+                }
+            } else if starts_with(ln, eq, "data[") {
+                // data[N].uuid / data[N].name / data[N].player.name
+                var dot: usize = 5
+                while dot < eq && rt.ld8(ln, dot) != 46 as u8 {
+                    dot = dot + 1
+                }
+                if dot + 5 == eq && rt.ld8(ln, dot + 1) == 117 as u8 && rt.ld8(ln, dot + 2) == 117 as u8 && rt.ld8(ln, dot + 3) == 105 as u8 && rt.ld8(ln, dot + 4) == 100 as u8 {
+                    have_uuid = parse_uuid(vp, vn, &cur_hi, &cur_lo)
+                    if have_uuid && remove_all {
+                        mc_entity.plr_del(s, cur_hi, cur_lo)
+                    }
+                } else if have_uuid && !remove_all && is_name_path(ln, eq) && vn >= 2 && rt.ld8(vp, 0) == 34 as u8 {
+                    var nm: [u8; 32] = [0 as u8; 32]
+                    let nl: usize = parse_text(vp, vn, &nm)
+                    mc_entity.plr_put(s, cur_hi, cur_lo, (&nm[0]) as u64, nl)
+                }
+            }
+        }
+        rt.buf_free(&out)
+        (*s).infos = (*s).infos + 1 as u64
+        return true
+    }
+}
+
+// -------------------------------------------------------------------------------- dispatch

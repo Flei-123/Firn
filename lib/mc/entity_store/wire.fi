@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_store/wire.fi -- reads a packet body along its field layout (mc_entity_layout).
+
+import std.rt
+import std.bytes
+import mc.mc_entity_path
+import mc.mc_entity
+
+export { Fields, fields_empty, rd_scalar, skip_n, skip_lpvec3, parse_layout }
+
+struct Fields {
+    id: i32,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    type_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    pitch: f64,
+    on_ground: bool,
+    flags: i32, // R: relative flags of entity_teleport 1.21.2+ (bit 0..2 x y z, 3 yaw, 4 pitch)
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    has_id: bool,
+    has_uuid: bool,
+    has_type: bool,
+    has_pos: bool, // absolute
+    has_rel: bool, // relative
+    has_yaw: bool,
+    has_pitch: bool,
+    has_ground: bool,
+    has_flags: bool,
+    has_vel: bool,
+    steps: i32,
+}
+
+fn fields_empty() -> Fields {
+    return Fields {
+        id: 0, uuid_hi: 0, uuid_lo: 0, type_id: 0 - 1, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0,
+        on_ground: false, flags: 0, vx: 0, vy: 0, vz: 0, has_id: false, has_uuid: false, has_type: false,
+        has_pos: false, has_rel: false, has_yaw: false, has_pitch: false, has_ground: false,
+        has_flags: false, has_vel: false, steps: 0,
+    }
+}
+
+// one scalar of a layout type character: integers in `iv`, floats in `fv`
+fn rd_scalar(b: *mut bytes.Bytes, ty: u8, iv: *mut i64, fv: *mut f64) -> bool {
+    unsafe {
+        let left: usize = bytes.bytes_remaining(b)
+        if ty == 118 as u8 { // v varint
+            if left < 1 {
+                return false
+            }
+            let v: i32 = bytes.get_varint(b) catch mc_entity.BAD
+            *iv = v as i64
+            return v != mc_entity.BAD
+        }
+        if ty == 98 as u8 || ty == 66 as u8 || ty == 111 as u8 { // b i8, B u8, o bool
+            if left < 1 {
+                return false
+            }
+            if ty == 98 as u8 {
+                *iv = (bytes.get_i8(b) catch 0) as i64
+            } else {
+                *iv = (bytes.get_u8(b) catch 0) as i64
+            }
+            return true
+        }
+        if ty == 115 as u8 { // s i16
+            if left < 2 {
+                return false
+            }
+            *iv = (bytes.get_i16(b) catch 0) as i64
+            return true
+        }
+        if ty == 105 as u8 { // i i32
+            if left < 4 {
+                return false
+            }
+            *iv = (bytes.get_i32(b) catch 0) as i64
+            return true
+        }
+        if ty == 100 as u8 { // d f64
+            if left < 8 {
+                return false
+            }
+            *fv = bytes.get_f64(b) catch 0.0
+            return true
+        }
+        if ty == 102 as u8 { // f f32
+            if left < 4 {
+                return false
+            }
+            let f: f32 = bytes.get_f32(b) catch 0.0
+            *fv = f as f64
+            return true
+        }
+        return false
+    }
+}
+
+fn skip_n(b: *mut bytes.Bytes, n: usize) -> bool {
+    if bytes.bytes_remaining(b) < n {
+        return false
+    }
+    // bytes_skip returns the NEW cursor position (not the count); an error leaves the cursor in place
+    let p0: usize = bytes.bytes_pos(b)
+    let p1: usize = bytes.bytes_skip(b, n) catch p0
+    return p1 == p0 + n
+}
+
+// lpVec3: u8 lowest; 0 -> that is all, else 5 more octets and a varint when bit 2 of `lowest` is set
+fn skip_lpvec3(b: *mut bytes.Bytes) -> bool {
+    if bytes.bytes_remaining(b) < 1 {
+        return false
+    }
+    let lo: u8 = bytes.get_u8(b) catch 0
+    if lo == 0 as u8 {
+        return true
+    }
+    if !skip_n(b, 5) {
+        return false
+    }
+    if (lo & 4 as u8) != 0 as u8 {
+        let v: i32 = bytes.get_varint(b) catch mc_entity.BAD
+        return v != mc_entity.BAD
+    }
+    return true
+}
+
+// reads the prefix of the packet body described by `prog`; false on any short / bad read
+fn parse_layout(prog: str, b: *mut bytes.Bytes, f: *mut Fields) -> bool {
+    unsafe {
+        let n: usize = prog.n / 2
+        var i: usize = 0
+        while i < n {
+            let role: u8 = rt.ld8(prog.p as u64, i * 2)
+            let ty: u8 = rt.ld8(prog.p as u64, i * 2 + 1)
+            var iv: i64 = 0
+            var fv: f64 = 0.0
+            if ty == 117 as u8 { // u uuid
+                if bytes.bytes_remaining(b) < 16 {
+                    return false
+                }
+                var hi: u64 = 0
+                var lo: u64 = 0
+                let ok: bool = bytes.get_uuid(b, &hi, &lo) catch false
+                if !ok {
+                    return false
+                }
+                if role == 85 as u8 { // U
+                    (*f).uuid_hi = hi
+                    (*f).uuid_lo = lo
+                    (*f).has_uuid = true
+                }
+            } else if ty == 86 as u8 { // V vec3i16
+                if bytes.bytes_remaining(b) < 6 {
+                    return false
+                }
+                let a: i16 = bytes.get_i16(b) catch 0
+                let c: i16 = bytes.get_i16(b) catch 0
+                let d: i16 = bytes.get_i16(b) catch 0
+                if role == 77 as u8 { // M
+                    (*f).vx = a as i32
+                    (*f).vy = c as i32
+                    (*f).vz = d as i32
+                    (*f).has_vel = true
+                }
+            } else if ty == 76 as u8 { // L lpVec3 (skipped only)
+                if !skip_lpvec3(b) {
+                    return false
+                }
+            } else if ty == 112 as u8 { // p packed varint: bit 0 on ground, rest step count
+                if !rd_scalar(b, 118 as u8, &iv, &fv) {
+                    return false
+                }
+                (*f).on_ground = (iv & 1) != 0
+                (*f).has_ground = true
+                (*f).steps = (iv >> 1) as i32
+            } else if ty == 68 as u8 { // D delta path, summed
+                var sum: mc_entity_path.PathSum = mc_entity_path.path_sum_new()
+                if !mc_entity_path.read_delta_path(b, (*f).steps, &sum) {
+                    return false
+                }
+                (*f).x = sum.x
+                (*f).y = sum.y
+                (*f).z = sum.z
+                (*f).has_rel = true
+            } else if ty == 81 as u8 { // Q position path, last point
+                var sum: mc_entity_path.PathSum = mc_entity_path.path_sum_new()
+                if !mc_entity_path.read_position_path(b, &sum) {
+                    return false
+                }
+                (*f).x = sum.x
+                (*f).y = sum.y
+                (*f).z = sum.z
+                (*f).has_pos = true
+            } else if role == 65 as u8 { // A: array of entity ids is handled by the caller
+                return false
+            } else {
+                if !rd_scalar(b, ty, &iv, &fv) {
+                    return false
+                }
+                if role == 69 as u8 { // E
+                    (*f).id = iv as i32
+                    (*f).has_id = true
+                } else if role == 84 as u8 { // T
+                    (*f).type_id = iv as i32
+                    (*f).has_type = true
+                } else if role == 88 as u8 || role == 89 as u8 || role == 90 as u8 { // X Y Z
+                    var v: f64 = fv
+                    if ty == 105 as u8 {
+                        v = (iv as f64) / 32.0
+                    }
+                    if role == 88 as u8 {
+                        (*f).x = v
+                    } else if role == 89 as u8 {
+                        (*f).y = v
+                    } else {
+                        (*f).z = v
+                    }
+                    (*f).has_pos = true
+                } else if role == 120 as u8 || role == 121 as u8 || role == 122 as u8 { // x y z deltas
+                    var v: f64 = 0.0
+                    if ty == 98 as u8 {
+                        v = (iv as f64) / 32.0
+                    } else {
+                        v = (iv as f64) / 4096.0
+                    }
+                    if role == 120 as u8 {
+                        (*f).x = v
+                    } else if role == 121 as u8 {
+                        (*f).y = v
+                    } else {
+                        (*f).z = v
+                    }
+                    (*f).has_rel = true
+                } else if role == 87 as u8 || role == 80 as u8 { // W yaw, P pitch
+                    var v: f64 = fv
+                    if ty == 98 as u8 {
+                        v = (((iv & 255) * 360) as f64) / 256.0
+                    }
+                    if role == 87 as u8 {
+                        (*f).yaw = v
+                        (*f).has_yaw = true
+                    } else {
+                        (*f).pitch = v
+                        (*f).has_pitch = true
+                    }
+                } else if role == 71 as u8 { // G
+                    (*f).on_ground = iv != 0
+                    (*f).has_ground = true
+                } else if role == 82 as u8 { // R relative flags
+                    (*f).flags = iv as i32
+                    (*f).has_flags = true
+                }
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// ------------------------------------------------------------------------ per frame smoothing

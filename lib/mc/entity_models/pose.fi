@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_models/pose.fi -- a mob model posed in the world: one record per cube (centre, size, rotation, texture rect),
+// from which the skinned quads, the limbs (armour, held items) and the outline are made.
+
+import std.rt
+import std.math
+import mc.entity_models.table
+import mc.entity_models.data_mobs
+
+export {
+    Pose, pose_new, emit, PART_FLOATS, PART_BYTES, ROLE_HEAD, ROLE_ARM_R, ROLE_ARM_L, ROLE_ZARM_R, ROLE_ZARM_L, ROLE_LEG_A,
+    ROLE_LEG_B, ROLE_BODY,
+    P_CX, P_SX, P_R, P_U, P_V, P_W, P_H, P_D, P_TEXTURE, P_MIRROR, P_TINT, P_ROLE, P_FLAGS, P_UNIT,
+}
+
+const PART_FLOATS: usize = 30
+const PART_BYTES: usize = 120
+const P_CX: usize = 0
+const P_SX: usize = 3
+const P_R: usize = 6
+const P_U: usize = 15
+const P_V: usize = 16
+const P_W: usize = 17
+const P_H: usize = 18
+const P_D: usize = 19
+const P_TEXTURE: usize = 20
+const P_MIRROR: usize = 21
+const P_TINT: usize = 22
+const P_ROLE: usize = 25
+const P_FLAGS: usize = 26
+const P_UNIT: usize = 27 // blocks per model pixel
+
+// Roles as written by tools/mc/models/gen_models.py.
+const ROLE_HEAD: i32 = 1
+const ROLE_LEG_A: i32 = 2
+const ROLE_LEG_B: i32 = 3
+const ROLE_ARM_R: i32 = 4
+const ROLE_ARM_L: i32 = 5
+const ROLE_ZARM_R: i32 = 6
+const ROLE_ZARM_L: i32 = 7
+const ROLE_HAT: i32 = 8
+const ROLE_BODY: i32 = 9
+const ROLE_SPIDER_LEG: i32 = 10
+
+// Columns of a generated row; everything from F_U on is fixed point.
+const F_PARENT: usize = 0
+const F_ROLE: usize = 1
+const F_U: usize = 2
+const F_V: usize = 3
+const F_ORIGIN: usize = 4
+const F_SIZE: usize = 7
+const F_INFLATE: usize = 10
+const F_PIVOT: usize = 11
+const F_ROT: usize = 14
+const F_MIRROR: usize = 17
+const FIXED: f64 = 0.0001
+
+const DEG: f64 = 0.017453292519943295
+const PI: f64 = 3.141592653589793
+const MAX_PARTS: usize = 128
+
+struct Pose {
+    swing: f64,
+    amount: f64,
+    age: f64,
+    head_yaw: f64,
+    head_pitch: f64,
+    death: f64,
+    scale: f64,
+    tr: f64,
+    tg: f64,
+    tb: f64,
+    dye_r: f64,
+    dye_g: f64,
+    dye_b: f64,
+    sheared: bool,
+}
+
+fn pose_new() -> Pose {
+    return Pose { swing: 0.0, amount: 0.0, age: 0.0, head_yaw: 0.0, head_pitch: 0.0, death: 0.0, scale: 1.0,
+        tr: 255.0, tg: 255.0, tb: 255.0, dye_r: 255.0, dye_g: 255.0, dye_b: 255.0, sheared: false }
+}
+
+fn mat_zyx(o: *mut [f64; 9], rx: f64, ry: f64, rz: f64) {
+    unsafe {
+        let cx: f64 = math.cos(rx)
+        let sx: f64 = math.sin(rx)
+        let cy: f64 = math.cos(ry)
+        let sy: f64 = math.sin(ry)
+        let cz: f64 = math.cos(rz)
+        let sz: f64 = math.sin(rz)
+        (*o)[0] = cz * cy
+        (*o)[1] = cz * sy * sx - sz * cx
+        (*o)[2] = cz * sy * cx + sz * sx
+        (*o)[3] = sz * cy
+        (*o)[4] = sz * sy * sx + cz * cx
+        (*o)[5] = sz * sy * cx - cz * sx
+        (*o)[6] = 0.0 - sy
+        (*o)[7] = cy * sx
+        (*o)[8] = cy * cx
+    }
+}
+
+fn mat_mul(o: *mut [f64; 9], a: *mut [f64; 9], b: *mut [f64; 9]) {
+    var r: [f64; 9] = [0.0; 9]
+    var i: usize = 0
+    while i < 3 {
+        var j: usize = 0
+        while j < 3 {
+            unsafe { r[i * 3 + j] = (*a)[i * 3] * (*b)[j] + (*a)[i * 3 + 1] * (*b)[3 + j] + (*a)[i * 3 + 2] * (*b)[6 + j] }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var k: usize = 0
+    while k < 9 {
+        unsafe { (*o)[k] = r[k] }
+        k = k + 1
+    }
+}
+
+fn mat_vec(a: *mut [f64; 9], x: f64, y: f64, z: f64, o: *mut [f64; 3]) {
+    unsafe { (*o)[0] = (*a)[0] * x + (*a)[1] * y + (*a)[2] * z }
+    unsafe { (*o)[1] = (*a)[3] * x + (*a)[4] * y + (*a)[5] * z }
+    unsafe { (*o)[2] = (*a)[6] * x + (*a)[7] * y + (*a)[8] * z }
+}
+
+fn swing_leg(p: *mut Pose, phase: f64) -> f64 {
+    unsafe { return math.cos((*p).swing * 0.6662 + phase) * 1.4 * (*p).amount }
+}
+
+fn bob_x(p: *mut Pose, dir: f64) -> f64 {
+    unsafe { return dir * math.sin((*p).age * 0.067) * 0.05 }
+}
+
+fn bob_z(p: *mut Pose, dir: f64) -> f64 {
+    unsafe { return dir * (math.cos((*p).age * 0.09) * 0.05 + 0.05) }
+}
+
+fn spider_leg_rot(p: *mut Pose, k: i32, ry: *mut f64, rz: *mut f64) {
+    unsafe {
+        let s: f64 = (*p).swing
+        let a: f64 = (*p).amount
+        let g: i32 = k / 2
+        var dir: f64 = 1.0
+        if k % 2 == 1 { dir = 0.0 - 1.0 }
+        var f_y: f64 = 0.0
+        var f_z: f64 = 0.0
+        if g == 0 {
+            f_y = 0.0 - math.cos(s * 0.6662 * 2.0) * 0.4 * a
+            f_z = math.fabs(math.sin(s * 0.6662) * 0.4) * a
+        }
+        if g == 1 {
+            f_y = 0.0 - math.cos(s * 0.6662 * 2.0 + PI) * 0.4 * a
+            f_z = math.fabs(math.sin(s * 0.6662 + PI) * 0.4) * a
+        }
+        if g == 2 {
+            f_y = 0.0 - math.cos(s * 0.6662 * 2.0 + PI * 0.5) * 0.4 * a
+            f_z = math.fabs(math.sin(s * 0.6662 + PI * 0.5) * 0.4) * a
+        }
+        if g == 3 {
+            f_y = 0.0 - math.cos(s * 0.6662 * 2.0 + PI * 1.5) * 0.4 * a
+            f_z = math.fabs(math.sin(s * 0.6662 + PI * 1.5) * 0.4) * a
+        }
+        *ry = dir * f_y
+        *rz = dir * f_z
+    }
+}
+
+fn role_rot(p: *mut Pose, role: i32, rx: *mut f64, ry: *mut f64, rz: *mut f64) {
+    unsafe {
+        if role == ROLE_HEAD || role == ROLE_HAT {
+            *rx = *rx + (*p).head_pitch * DEG
+            *ry = *ry + (*p).head_yaw * DEG
+        } else if role == ROLE_LEG_A {
+            *rx = *rx + swing_leg(p, 0.0)
+        } else if role == ROLE_LEG_B {
+            *rx = *rx + swing_leg(p, PI)
+        } else if role == ROLE_ARM_R {
+            *rx = *rx + math.cos((*p).swing * 0.6662 + PI) * (*p).amount + bob_x(p, 1.0)
+            *rz = *rz + bob_z(p, 1.0)
+        } else if role == ROLE_ARM_L {
+            *rx = *rx + math.cos((*p).swing * 0.6662) * (*p).amount + bob_x(p, 0.0 - 1.0)
+            *rz = *rz + bob_z(p, 0.0 - 1.0)
+        } else if role == ROLE_ZARM_R {
+            *rx = 0.0 - PI / 2.25 + bob_x(p, 1.0)
+            *ry = 0.0 - 0.1
+            *rz = *rz + bob_z(p, 1.0)
+        } else if role == ROLE_ZARM_L {
+            *rx = 0.0 - PI / 2.25 + bob_x(p, 0.0 - 1.0)
+            *ry = 0.1
+            *rz = *rz + bob_z(p, 0.0 - 1.0)
+        } else if role >= ROLE_SPIDER_LEG {
+            var dy: f64 = 0.0
+            var dz: f64 = 0.0
+            spider_leg_rot(p, role - ROLE_SPIDER_LEG, &dy, &dz)
+            *ry = *ry + dy
+            *rz = *rz + dz
+        }
+    }
+}
+
+fn wf(p: *mut [f32; 30], i: usize, v: f64) {
+    unsafe { (*p)[i] = v as f32 }
+}
+
+fn value(row: usize, field: usize) -> f64 { return (data_mobs.row_value(row, field) as f64) * FIXED }
+
+fn value3(row: usize, field: usize) -> [f64; 3] { return [value(row, field), value(row, field + 1), value(row, field + 2)] }
+
+// Accumulated rotation and pivot of every row already walked; parents always come before their children.
+struct Chain {
+    rot: [f64; 1152],
+    pos: [f64; 384],
+}
+
+// The frame all rows of one mob hang in.
+struct Frame {
+    world: [f64; 9],
+    at: [f64; 3],
+    unit: f64,
+}
+
+fn frame_of(p: *mut Pose, at: [f64; 3], yaw_deg: f64) -> Frame {
+    unsafe {
+        let yr: f64 = yaw_deg * DEG
+        var turn: [f64; 9] = [math.cos(yr), 0.0, 0.0 - math.sin(yr), 0.0, 1.0, 0.0, math.sin(yr), 0.0, math.cos(yr)]
+        let roll: f64 = 0.0 - (*p).death * PI * 0.5
+        var fall: [f64; 9] = [math.cos(roll), 0.0 - math.sin(roll), 0.0, math.sin(roll), math.cos(roll), 0.0, 0.0, 0.0, 1.0]
+        var base: [f64; 9] = [0.0; 9]
+        mat_mul(&base, &turn, &fall)
+        var flip: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 0.0 - 1.0, 0.0, 0.0, 0.0, 0.0 - 1.0]
+        var f: Frame = Frame { world: [0.0; 9], at: at, unit: (*p).scale / 16.0 }
+        mat_mul(&f.world, &base, &flip)
+        return f
+    }
+}
+
+// Walks row `row` (number `i` of its layer): fills its rotation and pivot in the chain.
+fn pose_row(ch: *mut Chain, p: *mut Pose, row: usize, i: usize) {
+    unsafe {
+        let parent: i32 = data_mobs.row_value(row, F_PARENT)
+        var r: [f64; 3] = value3(row, F_ROT)
+        role_rot(p, data_mobs.row_value(row, F_ROLE), &r[0], &r[1], &r[2])
+        var local: [f64; 9] = [0.0; 9]
+        mat_zyx(&local, r[0], r[1], r[2])
+        var pa: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        var pt: [f64; 3] = [0.0, 0.0, 0.0]
+        if parent >= 0 {
+            var k: usize = 0
+            while k < 9 {
+                pa[k] = (*ch).rot[(parent as usize) * 9 + k]
+                if k < 3 { pt[k] = (*ch).pos[(parent as usize) * 3 + k] }
+                k = k + 1
+            }
+        }
+        let pivot: [f64; 3] = value3(row, F_PIVOT)
+        var moved: [f64; 3] = [0.0; 3]
+        mat_vec(&pa, pivot[0], pivot[1], pivot[2], &moved)
+        var full: [f64; 9] = [0.0; 9]
+        mat_mul(&full, &pa, &local)
+        var k2: usize = 0
+        while k2 < 9 {
+            (*ch).rot[i * 9 + k2] = full[k2]
+            if k2 < 3 { (*ch).pos[i * 3 + k2] = pt[k2] + moved[k2] }
+            k2 = k2 + 1
+        }
+    }
+}
+
+// The record of one cube; false for the empty pivot rows.
+fn record(ch: *mut Chain, f: *mut Frame, row: usize, i: usize, rec: *mut [f32; 30]) -> bool {
+    let size: [f64; 3] = value3(row, F_SIZE)
+    if size[0] == 0.0 && size[1] == 0.0 && size[2] == 0.0 { return false }
+    let origin: [f64; 3] = value3(row, F_ORIGIN)
+    let grow: f64 = value(row, F_INFLATE)
+    unsafe {
+        var full: [f64; 9] = [0.0; 9]
+        var k: usize = 0
+        while k < 9 {
+            full[k] = (*ch).rot[i * 9 + k]
+            k = k + 1
+        }
+        var mid: [f64; 3] = [0.0; 3]
+        mat_vec(&full, origin[0] + size[0] * 0.5, origin[1] + size[1] * 0.5, origin[2] + size[2] * 0.5, &mid)
+        var at: [f64; 3] = [0.0; 3]
+        // model y runs downwards from 24 pixels above the feet
+        mat_vec(&(*f).world, mid[0] + (*ch).pos[i * 3], mid[1] + (*ch).pos[i * 3 + 1] - 24.0, mid[2] + (*ch).pos[i * 3 + 2], &at)
+        var turned: [f64; 9] = [0.0; 9]
+        mat_mul(&turned, &(*f).world, &full)
+        var j: usize = 0
+        while j < 3 {
+            wf(rec, P_CX + j, (*f).at[j] + at[j] * (*f).unit)
+            wf(rec, P_SX + j, (size[j] + 2.0 * grow) * (*f).unit)
+            wf(rec, P_W + j, size[j])
+            j = j + 1
+        }
+        var n: usize = 0
+        while n < 9 {
+            wf(rec, P_R + n, turned[n])
+            n = n + 1
+        }
+        wf(rec, P_U, value(row, F_U))
+        wf(rec, P_V, value(row, F_V))
+        wf(rec, P_MIRROR, value(row, F_MIRROR))
+        wf(rec, P_ROLE, data_mobs.row_value(row, F_ROLE) as f64)
+        wf(rec, P_UNIT, (*f).unit)
+    }
+    return true
+}
+
+fn paint(p: *mut Pose, layer: &table.Layer, texture: i32, rec: *mut [f32; 30]) {
+    unsafe {
+        var t: [f64; 3] = [(*p).tr, (*p).tg, (*p).tb]
+        if (layer.flags & table.F_DYE) != 0 {
+            t = [t[0] * (*p).dye_r / 255.0, t[1] * (*p).dye_g / 255.0, t[2] * (*p).dye_b / 255.0]
+        }
+        wf(rec, P_TINT, t[0])
+        wf(rec, P_TINT + 1, t[1])
+        wf(rec, P_TINT + 2, t[2])
+        wf(rec, P_TEXTURE, texture as f64)
+        wf(rec, P_FLAGS, layer.flags as f64)
+    }
+}
+
+// Appends the records of `mob` standing at `at`; `texture` replaces the first layer's texture. Returns how many.
+fn emit(m: *mut table.EModels, mob: i32, p: *mut Pose, texture: i32, at: [f64; 3], yaw_deg: f64, out: *mut rt.Buf) -> usize {
+    var f: Frame = frame_of(p, at, yaw_deg)
+    var ch: Chain = Chain { rot: [0.0; 1152], pos: [0.0; 384] }
+    var emitted: usize = 0
+    var n: usize = 0
+    unsafe {
+        while n < (*m).mobs[mob as usize].n {
+            let layer: table.Layer = (*m).mobs[mob as usize].layers[n]
+            var used: i32 = layer.texture
+            if n == 0 { used = texture }
+            n = n + 1
+            if (layer.flags & table.F_WOOL) != 0 && (*p).sheared { continue }
+            var i: usize = 0
+            while i < (layer.count as usize) && i < MAX_PARTS {
+                let row: usize = (layer.first as usize) + i
+                pose_row(&ch, p, row, i)
+                var rec: [f32; 30] = [0.0 as f32; 30]
+                if record(&ch, &f, row, i, &rec) {
+                    paint(p, &layer, used, &rec)
+                    rt.buf_push_bytes(out, (&rec[0]) as u64, PART_BYTES)
+                    emitted = emitted + 1
+                }
+                i = i + 1
+            }
+        }
+    }
+    return emitted
+}

@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_store/tab.fi -- open addressing table of heap records whose first two words are the key.
+
+import std.rt
+
+export { Tab, tab_new, tab_find, tab_insert, tab_remove, tab_free }
+
+struct Tab {
+    slots: u64, // array of u64: 0 empty, 1 deleted, else a record pointer
+    cap: usize,
+    used: usize,
+    tomb: usize,
+}
+
+fn tab_new() -> Tab {
+    return Tab { slots: 0, cap: 0, used: 0, tomb: 0 }
+}
+
+fn hash2(k0: u64, k1: u64) -> u64 {
+    var h: u64 = (k0 *% 11400714819323198485) ^ (k1 *% 14029467366897019727)
+    h = h ^ (h >> 29)
+    h = h *% 13787848793156543929
+    return h ^ (h >> 32)
+}
+
+fn tab_find(t: *mut Tab, k0: u64, k1: u64) -> u64 {
+    unsafe {
+        if (*t).cap == 0 {
+            return 0
+        }
+        let mask: usize = (*t).cap - 1
+        var i: usize = (hash2(k0, k1) as usize) & mask
+        var n: usize = 0
+        while n < (*t).cap {
+            let r: u64 = rt.ld64((*t).slots, i)
+            if r == 0 as u64 {
+                return 0
+            }
+            if r != 1 as u64 {
+                if rt.ld64(r, 0) == k0 && rt.ld64(r, 1) == k1 {
+                    return r
+                }
+            }
+            i = (i + 1) & mask
+            n = n + 1
+        }
+        return 0
+    }
+}
+
+fn tab_raw_put(slots: u64, cap: usize, rec: u64) {
+    let mask: usize = cap - 1
+    var i: usize = (hash2(rt.ld64(rec, 0), rt.ld64(rec, 1)) as usize) & mask
+    while rt.ld64(slots, i) != 0 as u64 {
+        i = (i + 1) & mask
+    }
+    rt.st64(slots, i, rec)
+}
+
+fn tab_rebuild(t: *mut Tab, ncap: usize) -> bool {
+    unsafe {
+        let ns: u64 = rt.heap_alloc(ncap * 8)
+        if ns == 0 as u64 {
+            return false
+        }
+        rt.mem_set(ns, 0 as u8, ncap * 8)
+        var i: usize = 0
+        while i < (*t).cap {
+            let r: u64 = rt.ld64((*t).slots, i)
+            if r > 1 as u64 {
+                tab_raw_put(ns, ncap, r)
+            }
+            i = i + 1
+        }
+        if (*t).slots != 0 as u64 {
+            rt.heap_free((*t).slots, (*t).cap * 8)
+        }
+        (*t).slots = ns
+        (*t).cap = ncap
+        (*t).tomb = 0
+        return true
+    }
+}
+
+// inserts a record whose key is NOT in the table; false when out of memory
+fn tab_insert(t: *mut Tab, rec: u64) -> bool {
+    unsafe {
+        if ((*t).used + (*t).tomb + 1) * 2 > (*t).cap {
+            var ncap: usize = 64
+            if (*t).cap != 0 {
+                ncap = (*t).cap
+                if ((*t).used + 1) * 4 > (*t).cap {
+                    ncap = (*t).cap * 2
+                }
+            }
+            if !tab_rebuild(t, ncap) {
+                return false
+            }
+        }
+        tab_raw_put((*t).slots, (*t).cap, rec)
+        (*t).used = (*t).used + 1
+        return true
+    }
+}
+
+// removes the record with the key and returns it (the caller frees it), 0 when absent
+fn tab_remove(t: *mut Tab, k0: u64, k1: u64) -> u64 {
+    unsafe {
+        if (*t).cap == 0 {
+            return 0
+        }
+        let mask: usize = (*t).cap - 1
+        var i: usize = (hash2(k0, k1) as usize) & mask
+        var n: usize = 0
+        while n < (*t).cap {
+            let r: u64 = rt.ld64((*t).slots, i)
+            if r == 0 as u64 {
+                return 0
+            }
+            if r != 1 as u64 {
+                if rt.ld64(r, 0) == k0 && rt.ld64(r, 1) == k1 {
+                    rt.st64((*t).slots, i, 1 as u64)
+                    (*t).used = (*t).used - 1
+                    (*t).tomb = (*t).tomb + 1
+                    return r
+                }
+            }
+            i = (i + 1) & mask
+            n = n + 1
+        }
+        return 0
+    }
+}
+
+// ------------------------------------------------------------------------------ the store
+
+fn tab_free(t: *mut Tab, size: usize) {
+    unsafe {
+        var i: usize = 0
+        while i < (*t).cap {
+            let r: u64 = rt.ld64((*t).slots, i)
+            if r > 1 as u64 {
+                rt.heap_free(r, size)
+            }
+            i = i + 1
+        }
+        if (*t).slots != 0 as u64 {
+            rt.heap_free((*t).slots, (*t).cap * 8)
+        }
+        (*t).slots = 0
+        (*t).cap = 0
+        (*t).used = 0
+        (*t).tomb = 0
+    }
+}

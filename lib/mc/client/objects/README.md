@@ -2,7 +2,7 @@
 
 Entities that are objects rather than mobs, drawn as textured models: minecarts (with cargo), boats, armour stands (posed),
 arrows, trident, thrown items, dropped stacks, falling blocks, TNT, end crystal, item frames (with framed maps), paintings,
-experience orbs. Everything else keeps the boxes or skins of `mc_entity_draw`.
+experience orbs. Mobs are `lib/mc/client/mob_models`.
 
 - Entry: `feature.install` (listed in `cl_features.fi`). `MCPLAY_OBJECT_MODELS=0` keeps the placeholder boxes.
 - A new kind: a line in `kinds.fi`, a branch in `draw.fi`, the drawer in a `draw_*.fi`. Items and block states go through

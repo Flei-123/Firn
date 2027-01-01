@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_store/packets.fi -- entry point for every clientbound entity packet.
+
+import std.rt
+import std.bytes
+import mc.mc_sem
+import mc.mc_version
+import mc.mc_entity_layout
+import mc.entity_data.read
+import mc.mc_entity
+import mc.entity_store.wire
+import mc.entity_store.apply
+import mc.entity_store.player_info
+
+export { entity_on_packet }
+
+// Handles the packet `id` (play, server to client) when it is an entity packet of this version
+// and returns true; false = not an entity packet (nothing consumed). The body cursor is put back
+// where it was. A packet that does not parse changes nothing and counts in `bad`.
+fn entity_on_packet(s: *mut mc_entity.Store, v: *mut mc_version.Version, id: i32, body: *mut bytes.Bytes) -> bool {
+    unsafe {
+        if id < 0 {
+            return false
+        }
+        if (*v).protocol == mc_entity.EXTRAS_PROTOCOL && (*v).sem[mc_sem.SEM_PLAY_S2C_SPAWN_EXPERIENCE_ORB] == id {
+            apply.spawn_orb(s, body)
+            return true
+        }
+        var sem: usize = 99
+        if (*v).sem[mc_sem.SEM_PLAY_S2C_SPAWN_ENTITY] == id {
+            sem = mc_entity_layout.KIND_SPAWN_OBJECT
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_SPAWN_ENTITY_LIVING] == id {
+            sem = mc_entity_layout.KIND_SPAWN_LIVING
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_NAMED_ENTITY_SPAWN] == id {
+            sem = mc_entity_layout.KIND_SPAWN_PLAYER
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_ENTITY_TELEPORT] == id {
+            sem = mc_entity_layout.KIND_TELEPORT
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_REL_ENTITY_MOVE] == id {
+            sem = mc_entity_layout.KIND_REL_MOVE
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_ENTITY_MOVE_LOOK] == id {
+            sem = mc_entity_layout.KIND_MOVE_LOOK
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_ENTITY_LOOK] == id {
+            sem = mc_entity_layout.KIND_LOOK
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_ENTITY_DESTROY] == id {
+            sem = mc_entity_layout.KIND_DESTROY
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_ENTITY_VELOCITY] == id {
+            sem = mc_entity_layout.KIND_VELOCITY
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_SYNC_ENTITY_POSITION] == id {
+            sem = mc_entity_layout.KIND_SYNC_POSITION
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_PLAYER_INFO] == id {
+            if !player_info.do_player_info(s, v, id, body, false) {
+                (*s).bad = (*s).bad + 1 as u64
+            }
+            return true
+        } else if (*v).sem[mc_sem.SEM_PLAY_S2C_PLAYER_REMOVE] == id {
+            if !player_info.do_player_info(s, v, id, body, true) {
+                (*s).bad = (*s).bad + 1 as u64
+            }
+            return true
+        } else {
+            return false
+        }
+        let prog: str = mc_entity_layout.layout((*v).protocol, sem)
+        if prog.n == 0 {
+            return false
+        }
+        let p0: usize = bytes.bytes_pos(body)
+        if sem == mc_entity_layout.KIND_DESTROY {
+            if !apply.do_destroy(s, v, body, rt.ld8(prog.p as u64, 0) == 69 as u8) { // 69 = E: single id (1.17.0); A: array
+                (*s).bad = (*s).bad + 1 as u64
+            }
+            bytes.bytes_set_pos(body, p0)
+            return true
+        }
+        var f: wire.Fields = wire.fields_empty()
+        let ok: bool = wire.parse_layout(prog, body, &f)
+        var tail: read.SpawnTail = read.SpawnTail { head_yaw: 0, data: 0, vx: 0, vy: 0, vz: 0 }
+        let tailed: bool = ok && sem == mc_entity_layout.KIND_SPAWN_OBJECT && (*v).protocol == mc_entity.EXTRAS_PROTOCOL && read.read_spawn_tail(body, &tail)
+        bytes.bytes_set_pos(body, p0)
+        if !ok || !f.has_id {
+            (*s).bad = (*s).bad + 1 as u64
+            return true
+        }
+        if sem <= mc_entity_layout.KIND_SPAWN_PLAYER {
+            var kind: i32 = mc_entity.KIND_OBJECT
+            if sem == mc_entity_layout.KIND_SPAWN_LIVING {
+                kind = mc_entity.KIND_LIVING
+            } else if sem == mc_entity_layout.KIND_SPAWN_PLAYER {
+                kind = mc_entity.KIND_PLAYER
+            }
+            apply.ent_spawn(s, &f, kind)
+            if tailed { apply.apply_tail(s, f.id, &tail) }
+        } else if sem == mc_entity_layout.KIND_VELOCITY {
+            let e: *mut mc_entity.Entity = mc_entity.store_get(s, f.id)
+            if (e as u64) == 0 as u64 {
+                (*s).misses = (*s).misses + 1 as u64
+            } else if f.has_vel {
+                (*e).vx = f.vx
+                (*e).vy = f.vy
+                (*e).vz = f.vz
+                (*s).velocities = (*s).velocities + 1 as u64
+            }
+        } else {
+            if sem == mc_entity_layout.KIND_TELEPORT || sem == mc_entity_layout.KIND_SYNC_POSITION {
+                (*s).teleports = (*s).teleports + 1 as u64
+            } else if sem == mc_entity_layout.KIND_LOOK {
+                (*s).looks = (*s).looks + 1 as u64
+            } else {
+                (*s).moves = (*s).moves + 1 as u64
+            }
+            apply.ent_update(s, &f)
+        }
+        return true
+    }
+}
+
+// ------------------------------------------------------------------------------------ dump
