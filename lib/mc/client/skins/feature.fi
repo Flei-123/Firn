@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/skins/feature.fi -- texture URLs -> files (disk cache, else one pool job per URL) -> sheet sprites and
+// player skins. A finished download forgets everything that was built with the stand-in.
+
+import std.fs
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.hand.state as hand_state
+import mc.client.objects.model_cache
+import mc.hand.default_skin
+import mc.mc_client
+import mc.mc_entity
+import mc.mc_gui_pack
+import mc.mc_item_icon
+import mc.mc_player_draw
+import mc.mc_pskin
+import mc.mc_sem
+import mc.quad.sheet
+import mc.skins.cache
+import mc.skins.textures
+import jobs.jobs
+
+export { SkinsState, skins_state_new, install, sprite_of_url, sprite_of_value }
+
+const SLOTS: usize = 64
+const FREE: u8 = 0
+const LOADING: u8 = 1
+const READY: u8 = 2
+const FAILED: u8 = 3
+const FNV_BASIS: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+struct SkinsState {
+    keys: [u64; 64], // hash of the URL
+    status: [u8; 64],
+    tasks: [u64; 64],
+    requests: [u64; 64],
+    sprites: [i32; 64], // sheet sprite once a head wanted it, -1 = not copied yet
+    // head data is read every frame: hash of the property value -> slot + 1
+    value_keys: [u64; 64],
+    value_slots: [u8; 64],
+    value_next: usize,
+}
+
+fn skins_state_new() -> SkinsState {
+    return SkinsState { keys: [0 as u64; 64], status: [FREE; 64], tasks: [0 as u64; 64], requests: [0 as u64; 64], sprites: [0 - 1; 64],
+        value_keys: [0 as u64; 64], value_slots: [0 as u8; 64], value_next: 0 }
+}
+
+fn hash_of(p: u64, n: usize) -> u64 {
+    var h: u64 = FNV_BASIS
+    var i: usize = 0
+    while i < n {
+        h = (h ^ rt.ld8(p, i) as u64) *% FNV_PRIME
+        i = i + 1
+    }
+    return h | 1
+}
+
+// Reads the cached file of `url` into `out`; false when it is missing or no picture.
+#[allow_escape]
+fn read_skin(url: u64, n: usize, out: *mut mc_pskin.Skin) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    cache.cache_path(url, n, &path)
+    var data: rt.Buf = rt.buf_new()
+    var ok: bool = (fs.read_file(rt.buf_str(&path), &data) catch 0) > 0
+    if ok { ok = mc_pskin.skin_from_png(out, rt.buf_ptr(&data), rt.buf_len(&data)) }
+    rt.buf_free(&data)
+    rt.buf_free(&path)
+    return ok
+}
+
+#[allow_escape]
+fn cached(url: u64, n: usize) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    cache.cache_path(url, n, &path)
+    let there: bool = fs.exists(rt.buf_str(&path))
+    rt.buf_free(&path)
+    return there
+}
+
+fn start_download(c: *mut cl_ctx.Ctx, k: usize, url: u64, n: usize) -> u8 {
+    unsafe {
+        if (*c).pool.blk == 0 { return FAILED }
+        let req: u64 = cache.request_new(url, n)
+        if req == 0 as u64 { return FAILED }
+        let task: u64 = jobs.spawn(&(*c).pool, cache.fetch_job, req)
+        if task == 0 as u64 {
+            cache.request_free(req)
+            return FAILED
+        }
+        (*c).st.skins.requests[k] = req
+        (*c).st.skins.tasks[k] = task
+        return LOADING
+    }
+}
+
+// The slot of `url`, started when new; -1 for a foreign host or a full table.
+fn slot_of(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 {
+    if !textures.url_allowed(url, n) { return 0 - 1 }
+    let key: u64 = hash_of(url, n)
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS && (*c).st.skins.status[i] != FREE {
+            if (*c).st.skins.keys[i] == key { return i as i32 }
+            i = i + 1
+        }
+        if i == SLOTS { return 0 - 1 }
+        (*c).st.skins.keys[i] = key
+        var state: u8 = READY
+        if !cached(url, n) { state = start_download(c, i, url, n) }
+        (*c).st.skins.status[i] = state
+        return i as i32
+    }
+}
+
+fn ready(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 {
+    let k: i32 = slot_of(c, url, n)
+    if k < 0 { return 0 - 1 }
+    unsafe { if (*c).st.skins.status[k as usize] != READY { return 0 - 1 } }
+    return k
+}
+
+// The sheet sprite (64 x 64) of the texture at `url`, -1 while it is not there.
+fn sprite_of_url(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 {
+    let k: i32 = ready(c, url, n)
+    if k < 0 { return 0 - 1 }
+    unsafe {
+        let have: i32 = (*c).st.skins.sprites[k as usize]
+        if have >= 0 { return have }
+        var s: mc_pskin.Skin = mc_pskin.skin_new()
+        var at: i32 = 0 - 1
+        if read_skin(url, n, &s) {
+            let tag: u8 = k as u8
+            at = sheet.sheet_add(&(*c).st.quads.sheet, f"skin:{tag as i32}", &s.t)
+        }
+        mc_pskin.skin_free(&s)
+        if at < 0 { (*c).st.skins.status[k as usize] = FAILED }
+        (*c).st.skins.sprites[k as usize] = at
+        return at
+    }
+}
+
+// sprite_of_url for a "textures" property value, parsed once per value.
+#[allow_escape]
+fn sprite_of_value(c: *mut cl_ctx.Ctx, value: u64, n: usize) -> i32 {
+    let key: u64 = hash_of(value, n)
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            if (*c).st.skins.value_keys[i] == key {
+                let k: usize = (*c).st.skins.value_slots[i] as usize
+                if (*c).st.skins.status[k] != READY { return 0 - 1 }
+                if (*c).st.skins.sprites[k] >= 0 { return (*c).st.skins.sprites[k] }
+            }
+            i = i + 1
+        }
+        var t: textures.Textures = textures.textures_new()
+        var out: i32 = 0 - 1
+        if textures.textures_parse(value, n, &t) && rt.buf_len(&t.skin) > 0 {
+            let k: i32 = slot_of(c, rt.buf_ptr(&t.skin), rt.buf_len(&t.skin))
+            if k >= 0 {
+                let at: usize = (*c).st.skins.value_next
+                (*c).st.skins.value_next = (at + 1) % SLOTS
+                (*c).st.skins.value_keys[at] = key
+                (*c).st.skins.value_slots[at] = k as u8
+                out = sprite_of_url(c, rt.buf_ptr(&t.skin), rt.buf_len(&t.skin))
+            }
+        }
+        textures.textures_free(&t)
+        return out
+    }
+}
+
+#[allow_escape]
+fn profile_skin(c: *mut cl_ctx.Ctx, hi: u64, lo: u64, out: *mut mc_pskin.Skin) -> bool {
+    var n: usize = 0
+    var value: u64 = 0
+    unsafe { value = mc_entity.store_player_textures(&(*c).ents, hi, lo, &n) }
+    if n == 0 { return false }
+    var t: textures.Textures = textures.textures_new()
+    var ok: bool = false
+    if textures.textures_parse(value, n, &t) && rt.buf_len(&t.skin) > 0 {
+        let url: u64 = rt.buf_ptr(&t.skin)
+        let len: usize = rt.buf_len(&t.skin)
+        if ready(c, url, len) >= 0 && read_skin(url, len, out) {
+            mc_pskin.skin_set_slim(out, t.slim)
+            ok = true
+        }
+    }
+    textures.textures_free(&t)
+    return ok
+}
+
+#[allow_escape]
+fn default_of(c: *mut cl_ctx.Ctx, hi: u64, lo: u64, out: *mut mc_pskin.Skin) -> bool {
+    let index: i64 = default_skin.skin_index(hi, lo)
+    var path: rt.Buf = rt.buf_new()
+    default_skin.skin_path(&path, index)
+    var png: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    unsafe { ok = mc_gui_pack.gpack_entry(&(*c).st.quads.pk, rt.buf_str(&path), &png) }
+    if ok { ok = mc_pskin.skin_from_png(out, rt.buf_ptr(&png), rt.buf_len(&png)) }
+    if ok { mc_pskin.skin_set_slim(out, default_skin.skin_slim(index)) }
+    rt.buf_free(&png)
+    rt.buf_free(&path)
+    return ok
+}
+
+// The hook of mc_player_draw.
+fn player_skin(ctx: u64, hi: u64, lo: u64, out: *mut mc_pskin.Skin) -> bool {
+    var c: *mut cl_ctx.Ctx = 0 as *mut cl_ctx.Ctx
+    unsafe { c = ctx as *mut cl_ctx.Ctx }
+    return profile_skin(c, hi, lo, out) || default_of(c, hi, lo, out)
+}
+
+fn forget(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        mc_player_draw.pd_forget(&(*c).pdraw)
+        mc_item_icon.icons_forget(&(*c).icons)
+        model_cache.cache_forget(&(*c).st.objects.cache)
+        (*c).st.hand.slot[hand_state.MAIN].mesh_item = hand_state.NO_ITEM
+        (*c).st.hand.slot[hand_state.OFF].mesh_item = hand_state.NO_ITEM
+    }
+}
+
+fn finish(c: *mut cl_ctx.Ctx, k: usize) {
+    unsafe {
+        let ok: bool = jobs.join(&(*c).pool, (*c).st.skins.tasks[k]) != 0
+        cache.request_free((*c).st.skins.requests[k])
+        (*c).st.skins.tasks[k] = 0 as u64
+        if ok { (*c).st.skins.status[k] = READY } else { (*c).st.skins.status[k] = FAILED }
+        if ok { forget(c) }
+        if cl_env.env_flag("MCPLAY_DEBUG", false) { cl_env.say(f"mcplay: skin download ok={ok as i32}\n") }
+    }
+}
+
+fn on_open(c: *mut cl_ctx.Ctx) {
+    unsafe { mc_player_draw.pd_set_source(&(*c).pdraw, player_skin, c as u64) }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        var k: usize = 0
+        while k < SLOTS {
+            if (*c).st.skins.status[k] == LOADING && jobs.task_done((*c).st.skins.tasks[k]) { finish(c, k) }
+            k = k + 1
+        }
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        // the player list may bring the textures after the player was first drawn
+        if mc_client.client_is(&(*c).cl, id, mc_sem.SEM_PLAY_S2C_PLAYER_INFO) { mc_player_draw.pd_forget(&(*c).pdraw) }
+    }
+}
+
+// The pool outlives the features only if no job is still writing: wait for the running ones.
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        var k: usize = 0
+        while k < SLOTS {
+            if (*c).st.skins.status[k] == LOADING { finish(c, k) }
+            k = k + 1
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.open = on_open
+    f.tick = on_tick
+    f.packet = on_packet
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

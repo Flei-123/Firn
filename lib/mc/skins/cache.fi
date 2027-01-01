@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/skins/cache.fi -- skin files on disk, named by texture hash, and the pool job that downloads one. The job only
+// writes files, so it shares no memory with the game: the caller polls the task and then reads the file.
+
+import std.env
+import std.fs
+import std.rt
+import net.http
+import mc.skins.textures
+
+export { cache_path, request_new, request_free, fetch_job }
+
+const MAX_BODY: usize = 262144
+const TIMEOUT_MS: u64 = 8000
+
+struct Request {
+    url: rt.Buf,
+    path: rt.Buf,
+}
+
+fn push(b: *mut rt.Buf, s: str) { unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) } }
+
+// $MCPLAY_SKIN_CACHE, else ~/.cache/mcplay/skins.
+fn cache_dir(out: *mut rt.Buf) {
+    let set: str = env.get("MCPLAY_SKIN_CACHE")
+    if set.length() > 0 {
+        push(out, set)
+        return
+    }
+    push(out, env.get("HOME"))
+    push(out, "/.cache/mcplay/skins")
+}
+
+// Appends the cache file of the texture at url[0..n); the URL must have passed textures.url_allowed.
+fn cache_path(url: u64, n: usize, out: *mut rt.Buf) {
+    var len: usize = 0
+    let name: u64 = textures.url_file_name(url, n, &len)
+    cache_dir(out)
+    push(out, "/")
+    rt.buf_push_bytes(out, name, len)
+}
+
+fn request_bytes() -> usize {
+    var two: [Request; 2] = [Request { url: rt.buf_new(), path: rt.buf_new() }; 2]
+    return ((&two[1]) as u64 - (&two[0]) as u64) as usize
+}
+
+#[allow_escape]
+fn request_new(url: u64, n: usize) -> u64 {
+    let p: u64 = rt.heap_alloc(request_bytes())
+    if p == 0 as u64 { return 0 }
+    let r: *mut Request = p as *mut Request
+    unsafe {
+        *r = Request { url: rt.buf_new(), path: rt.buf_new() }
+        rt.buf_push_bytes(&(*r).url, url, n)
+        cache_path(url, n, &(*r).path)
+    }
+    return p
+}
+
+#[allow_escape]
+fn request_free(p: u64) {
+    let r: *mut Request = p as *mut Request
+    unsafe {
+        rt.buf_free(&(*r).url)
+        rt.buf_free(&(*r).path)
+    }
+    rt.heap_free(p, request_bytes())
+}
+
+// The file appears complete or not at all: write beside it, then rename.
+fn store(path: *mut rt.Buf, data: u64, n: usize) -> bool {
+    var dir: rt.Buf = rt.buf_new()
+    cache_dir(&dir)
+    var ok: bool = fs.mkdir_all(rt.buf_str(&dir)) catch false
+    var part: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&part, rt.buf_ptr(path), rt.buf_len(path))
+    push(&part, ".part")
+    let wrote: usize = fs.write_file(rt.buf_str(&part), data, n) catch 0
+    ok = wrote == n && (fs.rename(rt.buf_str(&part), rt.buf_str(path)) catch false)
+    rt.buf_free(&part)
+    rt.buf_free(&dir)
+    return ok
+}
+
+#[allow_escape]
+fn download(r: *mut Request, c: *mut http.Client) -> bool {
+    var ok: bool = false
+    unsafe {
+        var res: http.Response = http.resp_new()
+        let url: str = rt.buf_str(&(*r).url)
+        if http.http_get_num(c, url.p as u64, url.length(), &res) == 0 as u32 {
+            if http.resp_status(&res) == 200 as u32 && http.resp_body_len(&res) <= MAX_BODY {
+                ok = store(&(*r).path, http.resp_body_ptr(&res) as u64, http.resp_body_len(&res))
+            }
+        }
+        http.resp_free(&res)
+    }
+    return ok
+}
+
+// Pool job: `arg` is a request_new handle; returns 1 when the file is there.
+fn fetch_job(arg: u64) -> u64 {
+    var c: http.Client = http.client_new()
+    if !http.client_init(&c) { return 0 }
+    http.client_set_system_trust(&c, true)
+    http.client_set_timeout(&c, TIMEOUT_MS)
+    let ok: bool = download(arg as *mut Request, &c)
+    http.client_free(&c)
+    if ok { return 1 }
+    return 0
+}

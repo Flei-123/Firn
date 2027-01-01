@@ -10,6 +10,8 @@ HUES = {"red": (350, 10), "yellow": (40, 55), "lime": (80, 100), "blue": (225, 2
 MIN_SATURATION = 0.6
 MIN_VALUE = 0.25
 MIN_PIXELS = 6
+# single texels bleed at face edges: leave out this share of the outermost pixels on every side
+OUTLIERS = 0.005
 
 
 def matches(pixel, low, high):
@@ -24,8 +26,9 @@ def boxes(path, region, colour):
     points = [(x, y) for y in range(region[1], region[3]) for x in range(region[0], region[2]) if matches(img[x, y], *HUES[colour])]
     if not points:
         return 0, (0, 0, 0, 0)
-    xs, ys = zip(*points)
-    return len(points), (min(xs), min(ys), max(xs), max(ys))
+    xs, ys = (sorted(v) for v in zip(*points))
+    cut = int(len(points) * OUTLIERS)
+    return len(points), (xs[cut], ys[cut], xs[-1 - cut], ys[-1 - cut])
 
 
 def main():

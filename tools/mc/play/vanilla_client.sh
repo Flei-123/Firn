@@ -16,7 +16,7 @@ vanilla_up() {
     printf '%s\n' skipMultiplayerWarning:true onboardAccessibility:false tutorialStep:none joinedFirstServer:true renderClouds:false \
         "renderDistance:${MC_VIEW:-3}" pauseOnLostFocus:false > "$W/gd/options.txt"
     ( cd "$VANREF" && exec "$JAVA" -Xmx1G -Djava.library.path="$W/nat" -Dorg.lwjgl.librarypath="$W/nat" -cp "$(cat cp.txt):$MC_VANILLA_JAR" \
-        net.minecraft.client.main.Main --username "$VAN_NAME" --version 1.20.1 --gameDir "$W/gd" --assetsDir "$VANREF/assets" --assetIndex 5 \
+        net.minecraft.client.main.Main --username "$VAN_NAME" --version 1.20.1 --gameDir "$W/gd" --assetsDir "${VAN_ASSETS:-$VANREF/assets}" --assetIndex 5 \
         --accessToken 0 --uuid 0123456789abcdef0123456789abcdef --userType legacy --width 640 --height 360 \
         --quickPlayMultiplayer "127.0.0.1:$PORT" > "$W/van.out" 2>&1 ) & VAN_PID=$!
     for i in $(seq 1 180); do grep -q "$VAN_NAME joined the game" "$W/server.log" 2>/dev/null && return 0; kill -0 "$VAN_PID" 2>/dev/null || break; sleep 1; done
