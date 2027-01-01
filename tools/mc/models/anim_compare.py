@@ -20,9 +20,17 @@ for line in open(sys.argv[1]):
     if len(f) == 8:
         vanilla[(f[0], code(f[1]))] = [float(v) for v in f[2:]]
 
+def dyes(path):
+    return {f[1]: f[2] for f in (line.split() for line in open(path)) if f and f[0] == "dye"}
+
+
 compared, wrong, cases = 0, [], set()
+if len(dyes(sys.argv[1])) != 16 or dyes(sys.argv[1]) != dyes(sys.argv[2]):
+    wrong.append("dye colours differ")
 for line in open(sys.argv[2]):
     f = line.split()
+    if f and f[0] == "dye":
+        continue
     if line.startswith("FAIL") or len(f) != 8:
         sys.exit("FAIL probe: " + line.strip())
     key = (f[0], int(f[1]))

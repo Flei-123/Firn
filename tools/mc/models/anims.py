@@ -37,6 +37,7 @@ FAMILIES = {
     "rabbit": ("rabbit",),
     "polar_bear": ("polar_bear",),
     "horse": ("horse", "donkey", "mule", "skeleton_horse", "zombie_horse"),
+    "llama": ("llama", "trader_llama"),
     "snow_golem": ("snow_golem",),
     "villager": ("villager", "wandering_trader"),
     "witch": ("witch",),

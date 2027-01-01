@@ -73,7 +73,7 @@ def part_names(layers):
     """Every base part name of the drawn layers; the position is the id the animators match on."""
     names = set()
     for cfg in mobs.MOBS.values():
-        for layer_name, _, _ in cfg["layers"]:
+        for layer_name, *_ in cfg["layers"]:
             key = layer_name if "#" in layer_name else layer_name + "#main"
             names.update(split_name(p["name"])[0] for p in layers[key]["parts"][1:])
     return sorted(names)
@@ -126,6 +126,13 @@ class Textures:
         self.ids = {}
         self.list = []
 
+    def block(self, names, size):
+        """The textures a layer rule counts through: consecutive ids, so never deduplicated."""
+        names = [names] if isinstance(names, str) else names
+        first = len(self.list)
+        self.list += [(name, size) for name in names]
+        return first
+
     def get(self, name, size):
         if name not in self.ids:
             self.ids[name] = len(self.list)
@@ -138,7 +145,7 @@ def build(layers):
     names = part_names(layers)
     for name, cfg in mobs.MOBS.items():
         refs = []
-        for n, (layer_name, texture, flags) in enumerate(cfg["layers"]):
+        for n, (layer_name, texture, flags, *rule) in enumerate(cfg["layers"]):
             key = layer_name if "#" in layer_name else layer_name + "#main"
             layer = layers[key]
             own = layer_rows(layer, cfg, "spider" in layer_name, n * OVERLAY_GROW, names)
@@ -149,7 +156,8 @@ def build(layers):
                     rows += [None] * (ROWS_PER_FILE - len(rows) % ROWS_PER_FILE)
                 cache[sig] = len(rows)
                 rows += own
-            refs.append((cache[sig], len(own), textures.get(texture, layer["size"]), flags))
+            first = textures.block(texture, layer["size"]) if rule else textures.get(texture, layer["size"])
+            refs.append((cache[sig], len(own), first, flags | (mobs.OVERLAY if n else 0), rule[0] if rule else 0))
         entries.append((name, cfg, refs))
     return textures, rows, entries
 
@@ -180,7 +188,7 @@ def write_mobs(entries, textures, files):
         flags = sum(ENTITY_FLAGS.get(f, 0) for f in cfg["flags"])
         scale = round(cfg["scale"] * 1000)
         out.append('    table.mob_add(m, "%s", %d, %d, %d)' % (name, scale, flags, anims.family_of(name)))
-        out += ["    table.layer_add(m, %d, %d, %d, %d)" % ref for ref in refs]
+        out += ["    table.layer_add(m, %d, %d, %d, %d, %d)" % ref for ref in refs]
     for mob, index, mask, value, texture in mobs.VARIANTS:
         size = next(textures.list[refs[0][2]][1] for name, _, refs in entries if name == mob)
         out.append('    table.variant_add(m, "%s", %d, %d, %d, %d)'

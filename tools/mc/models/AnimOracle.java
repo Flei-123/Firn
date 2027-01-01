@@ -74,5 +74,15 @@ public class AnimOracle {
             if (f[0].equals("setup")) setup(f);
             if (f[0].equals("keys")) keys(f);
         }
+        dyes();
+    }
+
+    // dye <id> <rgb> of the texture tint of every dye colour
+    static void dyes() {
+        for (int i = 0; i < 16; i++) {
+            float[] c = net.minecraft.world.item.DyeColor.byId(i).getTextureDiffuseColors();
+            int rgb = (Math.round(c[0] * 255) << 16) | (Math.round(c[1] * 255) << 8) | Math.round(c[2] * 255);
+            out.println("dye " + i + " " + rgb);
+        }
     }
 }
