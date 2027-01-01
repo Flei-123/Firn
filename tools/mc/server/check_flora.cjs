@@ -40,7 +40,7 @@ const column = (w, x, y, z, step, names) => {
 const CASES = [
   ['bone meal grows the bamboo shoot', 'FED', (w) => name(w(-2, 1, 2)), 'bamboo'],
   ['bone meal gives cave vines berries', 'FED', (w) => w(0, 2, 2).includes('berries=true'), true],
-  ['bone meal lengthens twisting vines', 'FED', (w) => name(w(2, 1, 2)), 'twisting_vines_plant'],
+  ['bone meal lengthens twisting vines', 'FED', (w) => name(w(2, 0, 2)), 'twisting_vines_plant'],
   ['kelp fills its water', 'END', (w) => column(w, -8, 0, 8, 1, ['kelp', 'kelp_plant']), 4],
   ['bamboo grows tall', 'END', (w) => column(w, -4, 1, 8, 1, ['bamboo', 'bamboo_sapling']) > 4, true],
   ['twisting vines climb', 'END', (w) => column(w, 0, 1, 8, 1, ['twisting_vines', 'twisting_vines_plant']) > 4, true],
