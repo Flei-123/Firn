@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/vehicle_persist.fi -- a boat or cart as a record of the entity file (caller: ent/ent_record.fi).
+
+import std.rt
+import mc.server.ent.ent_codec as codec
+import mc.server.ent.ent_table
+import mc.server.ent.vehicle.boat.boat
+import mc.server.ent.vehicle.vehicle_rec
+import mc.server.item.stack
+import mc.server.sv_state
+
+export { vehicle_saved, vehicle_write, vehicle_restore, is_vehicle_record, VEHICLE_WORDS }
+
+const VEHICLE_WORDS: usize = 70
+// The record starts like every other one: a name, then the position.
+const NAME: str = "@vehicle"
+const NAME_WORDS: usize = 4
+const POS_SCALE: f64 = 4096.0
+const FINE_SCALE: f64 = 256.0
+const CARGO_AT: usize = 16
+
+fn vehicle_saved(e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*e).used && !(*e).dead && ((*e).kind == boat.KIND_BOAT || (*e).kind == boat.KIND_CHEST_BOAT) }
+}
+
+fn is_vehicle_record(p: u64, at: usize) -> bool {
+    let name: str = NAME
+    let start: u64 = p + (at * 8) as u64
+    return rt.mem_eq(start, name.p as u64, name.n) && rt.ld8(start, name.n) == 0 as u8
+}
+
+fn vehicle_write(out: u64, at: usize, e: *mut ent_table.Entity) {
+    let name: str = NAME
+    rt.mem_copy(out + (at * 8) as u64, name.p as u64, name.n)
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        let a: usize = at + NAME_WORDS
+        rt.st64(out, a, codec.enc_fixed((*e).x, POS_SCALE))
+        rt.st64(out, a + 1, codec.enc_fixed((*e).y, POS_SCALE))
+        rt.st64(out, a + 2, codec.enc_fixed((*e).z, POS_SCALE))
+        rt.st64(out, a + 3, codec.pack(((*e).yaw as f64 * FINE_SCALE) as i32, (*e).kind))
+        rt.st64(out, a + 4, codec.pack((*v).wood, ((*v).damage as f64 * FINE_SCALE) as i32))
+        rt.st64(out, a + 5, (*e).uuid_hi)
+        rt.st64(out, a + 6, (*e).uuid_lo)
+        var i: usize = 0
+        while i < vehicle_rec.CARGO_MAX {
+            let it: stack.Stack = (*v).cargo[i]
+            rt.st64(out, at + CARGO_AT + i * 2, codec.pack(it.item, it.count))
+            rt.st64(out, at + CARGO_AT + i * 2 + 1, codec.pack(it.damage, it.tag))
+            i = i + 1
+        }
+    }
+}
+
+fn read_cargo(p: u64, at: usize, v: *mut vehicle_rec.Vehicle) {
+    var i: usize = 0
+    while i < vehicle_rec.CARGO_MAX {
+        let first: u64 = rt.ld64(p, at + CARGO_AT + i * 2)
+        let second: u64 = rt.ld64(p, at + CARGO_AT + i * 2 + 1)
+        var it: stack.Stack = stack.of(codec.unpack_high(first), codec.unpack_low(first))
+        it.damage = codec.unpack_high(second)
+        it.tag = codec.unpack_low(second)
+        unsafe { (*v).cargo[i] = it }
+        i = i + 1
+    }
+}
+
+// False when there is no room for the entity now.
+fn vehicle_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
+    let a: usize = at + NAME_WORDS
+    let yaw: f32 = (codec.unpack_high(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
+    let e: *mut ent_table.Entity = boat.boat_spawn(srv, codec.unpack_low(rt.ld64(p, a + 3)), codec.dec_fixed(rt.ld64(p, a), POS_SCALE),
+        codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), yaw, codec.unpack_high(rt.ld64(p, a + 4)))
+    if e as u64 == 0 as u64 { return false }
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        (*v).damage = (codec.unpack_low(rt.ld64(p, a + 4)) as f64 / FINE_SCALE) as f32
+        (*e).uuid_hi = rt.ld64(p, a + 5)
+        (*e).uuid_lo = rt.ld64(p, a + 6)
+        read_cargo(p, at, v)
+    }
+    return true
+}

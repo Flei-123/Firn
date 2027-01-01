@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ride/ride_logout.fi -- the only player on a vehicle takes it along when he leaves (vanilla RootVehicle in
+// the player data): vehicle and other passengers wait as records and return with him.
+
+import std.rt
+import mc.server.ent.ent_record
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride
+import mc.server.ent.ride.ride_table
+import mc.server.sv_state
+
+export { park, park_leaving, unpark }
+
+// An entry: the owner's uuid, then the record.
+const OWNER_WORDS: usize = 2
+const ENTRY_BYTES: usize = (OWNER_WORDS + ent_record.RECORD_WORDS) * 8
+
+fn players_on(srv: *mut sv_state.Server, vehicle: *mut ent_table.Entity) -> i32 {
+    var n: i32 = 0
+    var i: i32 = 0
+    while i < ride.passenger_count(srv, vehicle) {
+        let r: *mut ent_table.Entity = ride.rider_in_seat(srv, vehicle, i)
+        unsafe { if r as u64 != 0 as u64 && (*r).kind == ent_table.KIND_PLAYER { n = n + 1 } }
+        i = i + 1
+    }
+    return n
+}
+
+fn put_away(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
+    if !ent_record.record_saved(e) { return }
+    unsafe {
+        let b: *mut rt.Buf = ride_table.parked_of(&(*srv).ents)
+        let at: usize = rt.buf_len(b)
+        rt.buf_reserve_or_die(b, at + ENTRY_BYTES)
+        rt.buf_set_len(b, at + ENTRY_BYTES)
+        rt.mem_set(rt.buf_ptr(b) + at as u64, 0 as u8, ENTRY_BYTES)
+        rt.st64(rt.buf_ptr(b) + at as u64, 0, (*s).uuid_hi)
+        rt.st64(rt.buf_ptr(b) + at as u64, 1, (*s).uuid_lo)
+        ent_record.record_write(rt.buf_ptr(b), at / 8 + OWNER_WORDS, e)
+        (*e).dead = true
+        (*srv).ent_dirty = true
+    }
+}
+
+fn park(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        let v: *mut ent_table.Entity = ride.vehicle_of(srv, (*s).eid)
+        if v as u64 == 0 as u64 || players_on(srv, v) != 1 || !ent_record.record_saved(v) {
+            ride.dismount(srv, (*s).eid)
+            return
+        }
+        // The links go by uuid first, so that they come back with the records and the player.
+        var i: i32 = 0
+        while i < ride.passenger_count(srv, v) {
+            let r: *mut ent_table.Entity = ride.rider_in_seat(srv, v, i)
+            if r as u64 != 0 as u64 { put_away(srv, s, r) }
+            i = i + 1
+        }
+        put_away(srv, s, v)
+        ride.stored(srv, v)
+    }
+}
+
+// Before the entity phase drops the link of a connection that just closed (the session itself is reaped later in the tick).
+fn park_leaving(srv: *mut sv_state.Server) {
+    unsafe {
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if (*s).used && (*s).joined && (*s).closing && (*s).dim == (*srv).dim_kind { park(srv, s) }
+            i = i + 1
+        }
+    }
+}
+
+// The player a parked entry belongs to, once his entity stands in this dimension.
+fn owner_here(srv: *mut sv_state.Server, hi: u64, lo: u64) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if sv_state.session_in(srv, s) && (*s).uuid_hi == hi && (*s).uuid_lo == lo {
+                return ent_table.table_find_eid(&(*srv).ents, (*s).eid) as u64 != 0 as u64
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The last entry takes the place of the removed one.
+fn remove(b: *mut rt.Buf, at: usize) {
+    let last: usize = rt.buf_len(b) - ENTRY_BYTES
+    if at != last { rt.mem_copy(rt.buf_ptr(b) + at as u64, rt.buf_ptr(b) + last as u64, ENTRY_BYTES) }
+    rt.buf_set_len(b, last)
+}
+
+fn unpark(srv: *mut sv_state.Server) {
+    unsafe {
+        let b: *mut rt.Buf = ride_table.parked_of(&(*srv).ents)
+        var at: usize = 0
+        while at < rt.buf_len(b) {
+            let p: u64 = rt.buf_ptr(b)
+            if owner_here(srv, rt.ld64(p + at as u64, 0), rt.ld64(p + at as u64, 1)) && ent_record.record_restore(srv, p, at / 8 + OWNER_WORDS) {
+                remove(b, at)
+            } else {
+                at = at + ENTRY_BYTES
+            }
+        }
+    }
+}

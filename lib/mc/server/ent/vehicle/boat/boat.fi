@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/boat/boat.fi -- the boat and chest boat kinds (vanilla Boat, ChestBoat).
+
+import std.math
+import mc.server.ent.ent_index
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride
+import mc.server.ent.vehicle.boat.boat_physics
+import mc.server.ent.vehicle.boat.boat_types
+import mc.server.ent.vehicle.vehicle
+import mc.server.ent.vehicle.vehicle_rec
+import mc.server.menu.types.entity_box
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_world
+import mc.server.sv_state
+
+export { KIND_BOAT, KIND_CHEST_BOAT, boat_kind, chest_boat_kind, boat_spawn }
+
+const KIND_BOAT: i32 = 21
+const KIND_CHEST_BOAT: i32 = 22
+
+const WIDTH: f64 = 1.375
+const HEIGHT: f64 = 0.5625
+const RANGE_CHUNKS: i32 = 10
+const META_WOOD: i32 = 11
+const META_PADDLE_LEFT: i32 = 12
+const META_PADDLE_RIGHT: i32 = 13
+const META_BUBBLE: i32 = 14
+// Where the passengers sit, along the boat and above its bottom.
+const SEAT_Y: f64 = 0.0 - 0.1
+const SEAT_FRONT: f64 = 0.2
+const SEAT_BACK: f64 = 0.0 - 0.6
+const SEAT_CHEST_BOAT: f64 = 0.15
+const DEG: f64 = 0.017453292519943295
+// How far beyond its own box a boat takes a mob aboard or is pushed by what walks into it.
+const TOUCH_MARGIN: f64 = 0.2
+const PUSH: f64 = 0.05
+const LEAST_APART: f64 = 0.01
+
+fn boat_spawn(srv: *mut sv_state.Server, kind: i32, x: f64, y: f64, z: f64, yaw: f32, wood: i32) -> *mut ent_table.Entity {
+    let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, kind, x, y, z, yaw)
+    if e as u64 == 0 as u64 { return e }
+    let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_new(e)
+    unsafe { (*v).wood = wood }
+    return e
+}
+
+fn boat_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    vehicle.shake_meta(e, m)
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        ent_meta.meta_int(m, META_WOOD, (*v).wood)
+        ent_meta.meta_bool(m, META_PADDLE_LEFT, (*v).paddle_left)
+        ent_meta.meta_bool(m, META_PADDLE_RIGHT, (*v).paddle_right)
+        ent_meta.meta_int(m, META_BUBBLE, (*v).bubble_time)
+    }
+}
+
+// Players and mobs walking into a boat shove it away.
+fn shove(e: *mut ent_table.Entity, by: *mut ent_table.Entity) {
+    unsafe {
+        var dx: f64 = (*e).x - (*by).x
+        var dz: f64 = (*e).z - (*by).z
+        let far: f64 = math.fmax(math.fabs(dx), math.fabs(dz))
+        if far < LEAST_APART { return }
+        let root: f64 = math.sqrt(far)
+        let scale: f64 = math.fmin(1.0 / root, 1.0) * PUSH / root
+        (*e).vx = (*e).vx + dx * scale
+        (*e).vz = (*e).vz + dz * scale
+    }
+}
+
+fn touches(e: *mut ent_table.Entity, o: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let reach: f64 = ((*e).width + (*o).width) / 2.0 + TOUCH_MARGIN
+        return math.fabs((*o).x - (*e).x) < reach && math.fabs((*o).z - (*e).z) < reach && (*o).y < (*e).y + (*e).height && (*o).y + (*o).height > (*e).y
+    }
+}
+
+// Vanilla WaterAnimal: these never board.
+fn swims(o: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let name: str = (*mob_world.species_of(o)).name
+        return name == "squid" || name == "glow_squid" || name == "cod" || name == "salmon" || name == "tropical_fish" || name == "pufferfish"
+        || name == "dolphin"
+    }
+}
+
+fn meet(srv: *mut sv_state.Server, e: *mut ent_table.Entity, o: *mut ent_table.Entity) {
+    unsafe {
+        if ride.riding(srv, (*o).eid) || (o as u64 == e as u64) || !touches(e, o) { return }
+        let mob: bool = mob_rec.is_mob(o)
+        if mob && (*o).width < (*e).width && !swims(o) && ride.mount(srv, o, e) { return }
+        if mob || (*o).kind == ent_table.KIND_PLAYER { shove(e, o) }
+    }
+}
+
+fn meet_neighbours(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*e).x - WIDTH, (*e).z - WIDTH, (*e).x + WIDTH, (*e).z + WIDTH)
+        var o: *mut ent_table.Entity = ent_index.query_next(&q)
+        while o as u64 != 0 as u64 {
+            meet(srv, e, o)
+            o = ent_index.query_next(&q)
+        }
+    }
+}
+
+fn boat_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe { (*e).age = (*e).age + 1 }
+    vehicle.shake_decay(e)
+    // A driven boat is wherever its driver's client says; only an unsteered one is simulated.
+    if !ride.player_at_seat_zero(srv, e) {
+        boat_physics.boat_move(srv, e)
+        meet_neighbours(srv, e)
+    }
+    boat_physics.boat_bubbles(srv, e)
+}
+
+fn place_along(v: *mut ent_table.Entity, along: f64, at: *mut ent_kind.Seat) {
+    unsafe {
+        let yaw: f64 = (*v).yaw as f64 * DEG
+        *at = ent_kind.Seat { x: 0.0 - along * math.sin(yaw), y: SEAT_Y, z: along * math.cos(yaw) }
+    }
+}
+
+fn boat_seat(v: *mut ent_table.Entity, index: i32, count: i32, at: *mut ent_kind.Seat) {
+    var along: f64 = 0.0
+    if count > 1 {
+        along = SEAT_BACK
+        if index == 0 { along = SEAT_FRONT }
+    }
+    place_along(v, along, at)
+}
+
+fn chest_boat_seat(v: *mut ent_table.Entity, index: i32, count: i32, at: *mut ent_kind.Seat) {
+    place_along(v, SEAT_CHEST_BOAT, at)
+}
+
+fn board(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
+    unsafe {
+        let me: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*s).eid)
+        if me as u64 != 0 as u64 { ride.mount(srv, me, e) }
+    }
+}
+
+fn boat_use(ctx: u64, session: u64, e: *mut ent_table.Entity, hand: i32) {
+    let s: *mut sv_state.Session = session as *mut sv_state.Session
+    unsafe { if !(*s).sneaking { board(ctx as *mut sv_state.Server, s, e) } }
+}
+
+// Sneaking, or a full boat, opens the chest instead.
+fn chest_boat_use(ctx: u64, session: u64, e: *mut ent_table.Entity, hand: i32) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let s: *mut sv_state.Session = session as *mut sv_state.Session
+    unsafe {
+        if !(*s).sneaking && ride.passenger_count(srv, e) < 1 {
+            board(srv, s, e)
+            return
+        }
+        entity_box.open_entity(srv, s, e, "entity.minecraft.chest_boat")
+    }
+}
+
+fn hurt_boat(ctx: u64, e: *mut ent_table.Entity, amount: f32, by: *mut ent_table.Entity, chest: bool) -> bool {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        let item: i32 = boat_types.boat_item_of(srv, (*vehicle_rec.vehicle_of(e)).wood, chest)
+        return vehicle.vehicle_hurt_by(srv, e, amount, by, item)
+    }
+}
+
+fn boat_hurt(ctx: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool { return hurt_boat(ctx, e, amount, by, false) }
+
+fn chest_boat_hurt(ctx: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool { return hurt_boat(ctx, e, amount, by, true) }
+
+fn base_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, WIDTH, HEIGHT)
+    k.range_chunks = RANGE_CHUNKS
+    k.attackable = true
+    k.tick = boat_tick
+    k.meta = boat_meta
+    k.released = vehicle_rec.vehicle_released
+    k.driven = true
+    return k
+}
+
+fn boat_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = base_kind(type_id)
+    k.seats = 2
+    k.seat = boat_seat
+    k.use_by = boat_use
+    k.hurt = boat_hurt
+    return k
+}
+
+fn chest_boat_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = base_kind(type_id)
+    k.seats = 1
+    k.seat = chest_boat_seat
+    k.use_by = chest_boat_use
+    k.hurt = chest_boat_hurt
+    k.cargo = 27
+    return k
+}
