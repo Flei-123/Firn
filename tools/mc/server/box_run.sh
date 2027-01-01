@@ -44,6 +44,7 @@ generate-structures=false
 gamemode=creative
 PROPS
 cp "$W/vanilla/server.properties" "$W/firn/server.properties"
+echo "game-jar=$JAR" >> "$W/firn/server.properties"
 echo "eula=true" > "$W/vanilla/eula.txt"
 # The mining cases switch the game mode, so both servers must know the bot as an operator.
 python3 -I -c 'import hashlib,uuid,json
@@ -59,7 +60,7 @@ grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did 
 node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
 # Started only now: the tick limit of the Firn server must not run out while vanilla is still busy.
 if [ $BOX_PROTOCOL = 763 ]; then
-  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 --spawning $([ "${BOX_ANIMALS:-false}" = true ] && echo 2 || echo 0) > "$W/f.out" 2>&1 &
+  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 --jar "$JAR" --spawning $([ "${BOX_ANIMALS:-false}" = true ] && echo 2 || echo 0) > "$W/f.out" 2>&1 &
 else
   ( cd "$W/firn" && exec "$W/mcsrv" nogui --protocol 777 --port "$FPORT" < "$W/firn/in" > "$W/f.out" 2>&1 ) &
 fi

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipebook/picker.fi -- which items of the player's stock fill the slots of a recipe (vanilla
+// StackedContents): only plain items count, and one item may serve several slots.
+
+import mc.recipebook.rb_data
+import mc.server.sv_state
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+
+export { Stock, Choice, choice_new, stock_of, stock_add, unused, unused_slot, pick, biggest, FIRST_MAIN, END_MAIN }
+
+const FIRST_MAIN: i32 = 9
+const END_MAIN: i32 = 45
+const HOTBAR: i32 = 36
+const MAIN_COUNT: i32 = 36
+const ENTRIES: i32 = 46 // 36 inventory stacks, 9 grid stacks
+
+struct Stock {
+    item: [i32; 46],
+    count: [i32; 46],
+    n: i32,
+}
+
+// The item of every ingredient, 0 for an empty cell.
+struct Choice {
+    item: [i32; 9],
+}
+
+fn choice_new() -> Choice {
+    return Choice { item: [0; 9] }
+}
+
+// Damaged, enchanted and renamed stacks are never used up by the book.
+fn unused(st: stack.Stack) -> bool {
+    return !stack.is_none(st) && st.damage == 0 && st.tag == 0
+}
+
+// Session slot of the k-th inventory stack in vanilla's order: hotbar first.
+fn nth_main(k: i32) -> i32 {
+    if k < END_MAIN - HOTBAR { return HOTBAR + k }
+    return FIRST_MAIN + k - (END_MAIN - HOTBAR)
+}
+
+fn stock_add(st: *mut Stock, item: i32, count: i32) {
+    if item <= 0 || count <= 0 { return }
+    unsafe {
+        var i: i32 = 0
+        while i < (*st).n {
+            if (*st).item[i as usize] == item {
+                (*st).count[i as usize] = (*st).count[i as usize] + count
+                return
+            }
+            i += 1
+        }
+        if (*st).n >= ENTRIES { return }
+        (*st).item[(*st).n as usize] = item
+        (*st).count[(*st).n as usize] = count
+        (*st).n = (*st).n + 1
+    }
+}
+
+fn stock_of(s: *mut sv_state.Session) -> Stock {
+    var st: Stock = Stock { item: [0; 46], count: [0; 46], n: 0 }
+    var k: i32 = 0
+    while k < MAIN_COUNT {
+        let have: stack.Stack = sv_inv.slot_get(s, nth_main(k))
+        if unused(have) { stock_add(&st, have.item, have.count) }
+        k += 1
+    }
+    return st
+}
+
+fn unused_slot(s: *mut sv_state.Session, item: i32) -> i32 {
+    var k: i32 = 0
+    while k < MAIN_COUNT {
+        let have: stack.Stack = sv_inv.slot_get(s, nth_main(k))
+        if unused(have) && have.item == item { return nth_main(k) }
+        k += 1
+    }
+    return 0 - 1
+}
+
+// Backtracking over the ingredients: a choice that starves a later slot is taken back.
+fn assign(r: *mut rb_data.Recipes, one: rb_data.Recipe, st: *mut Stock, n: i32, next: i32, out: *mut Choice) -> bool {
+    if next >= one.ing_n as i32 || next >= 9 { return true }
+    let at: usize = (one.ing_first + next as u32) as usize
+    if rb_data.ingredient_of(r, at).n == 0 {
+        unsafe { (*out).item[next as usize] = 0 }
+        return assign(r, one, st, n, next + 1, out)
+    }
+    unsafe {
+        var i: i32 = 0
+        while i < (*st).n {
+            let item: i32 = (*st).item[i as usize]
+            if (*st).count[i as usize] >= n && rb_data.accepts(r, at, item) {
+                (*st).count[i as usize] = (*st).count[i as usize] - n
+                (*out).item[next as usize] = item
+                let done: bool = assign(r, one, st, n, next + 1, out)
+                (*st).count[i as usize] = (*st).count[i as usize] + n
+                if done { return true }
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+// True when every slot can get `n` items; `out` then names them.
+fn pick(r: *mut rb_data.Recipes, one: rb_data.Recipe, st: *mut Stock, n: i32, out: *mut Choice) -> bool {
+    return n > 0 && assign(r, one, st, n, 0, out)
+}
+
+// The largest number of items per slot the stock allows.
+fn biggest(r: *mut rb_data.Recipes, one: rb_data.Recipe, st: *mut Stock) -> i32 {
+    var low: i32 = 0
+    var high: i32 = 0
+    unsafe {
+        var i: i32 = 0
+        while i < (*st).n {
+            if (*st).count[i as usize] > high { high = (*st).count[i as usize] }
+            i += 1
+        }
+    }
+    var out: Choice = choice_new()
+    while low < high {
+        let mid: i32 = (low + high + 1) / 2
+        if pick(r, one, st, mid, &out) { low = mid } else { high = mid - 1 }
+    }
+    return low
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipes/pack/unlock_json.fi -- a recipe advancement of the jar (data/minecraft/advancements/recipes) turned
+// into unlock rules. Its criteria are alternatives: 1.20.1 has one requirement group per file.
+
+import std.vec
+import mc.recipebook.rb_data
+import mc.server.recipes.book_data
+import mc.server.recipes.pack.doc
+import mc.server.recipes.pack.item_tags
+import mc.server.recipes.pack.names
+import mc.server.recipes.pack.recipe_json
+
+export { add_rules }
+
+#[allow_escape]
+fn recipe_named(b: inout book_data.Book, name: str) -> i32 {
+    var i: usize = 0
+    while i < rb_data.count_of(&b.recipes) {
+        let one: rb_data.Recipe = rb_data.recipe_of(&b.recipes, i)
+        if one.id_n as usize == name.n {
+            unsafe {
+                let text: str = str { p: rb_data.text_ptr(&b.recipes, one.id_at) as *u8, n: one.id_n as usize }
+                if text == name { return i as i32 }
+            }
+        }
+        i += 1
+    }
+    return 0 - 1
+}
+
+#[allow_escape]
+fn push_rule(b: inout book_data.Book, recipe: i32, kind: i32, arg: i32, first: u32) {
+    let n: u32 = vec.vec_len[i32](&b.rule_items) as u32 - first
+    vec.vec_push[book_data.Rule](&b.rules, book_data.Rule { recipe: recipe, kind: kind, arg: arg, first: first, n: n })
+}
+
+// One item predicate: {"items": [..]} or {"tag": t}.
+#[allow_escape]
+fn add_item_rule(b: inout book_data.Book, src: *mut recipe_json.Source, d: *mut doc.Doc, predicate: u32, recipe: i32) {
+    let first: u32 = vec.vec_len[i32](&b.rule_items) as u32
+    let tag: str = doc.text_field(d, predicate, "tag")
+    let list: u32 = doc.field(d, predicate, "items")
+    unsafe {
+        if tag.n > 0 {
+            var found: vec.Vec[i32] = item_tags.tag_items((*src).tags, (*src).jar, (*src).reg, tag)
+            var k: usize = 0
+            while k < vec.vec_len[i32](&found) {
+                vec.vec_push[i32](&b.rule_items, vec.vec_at[i32](&found, k))
+                k += 1
+            }
+            vec.vec_free[i32](&found)
+        }
+        var v: u32 = doc.NONE
+        if doc.is_array(d, list) { v = doc.child(d, list) }
+        while v != doc.NONE {
+            let item: i32 = names.item_id((*src).reg, doc.text_of(d, v))
+            if item > 0 { vec.vec_push[i32](&b.rule_items, item) }
+            v = doc.next(d, v)
+        }
+    }
+    push_rule(inout b, recipe, book_data.RULE_ITEM, 0, first)
+}
+
+#[allow_escape]
+fn add_inventory_rules(b: inout book_data.Book, src: *mut recipe_json.Source, d: *mut doc.Doc, conditions: u32, recipe: i32) {
+    let first: u32 = vec.vec_len[i32](&b.rule_items) as u32
+    let slots: u32 = doc.field(d, conditions, "slots")
+    if slots != doc.NONE {
+        let occupied: u32 = doc.field(d, slots, "occupied")
+        push_rule(inout b, recipe, book_data.RULE_SLOTS, doc.int_field(d, occupied, "min", 0), first)
+        return
+    }
+    let list: u32 = doc.field(d, conditions, "items")
+    if !doc.is_array(d, list) { return }
+    var v: u32 = doc.child(d, list)
+    while v != doc.NONE {
+        add_item_rule(inout b, src, d, v, recipe)
+        v = doc.next(d, v)
+    }
+}
+
+#[allow_escape]
+fn add_criterion(b: inout book_data.Book, src: *mut recipe_json.Source, d: *mut doc.Doc, criterion: u32, recipe: i32) {
+    let trigger: str = names.bare(doc.text_field(d, criterion, "trigger"))
+    let conditions: u32 = doc.field(d, criterion, "conditions")
+    let first: u32 = vec.vec_len[i32](&b.rule_items) as u32
+    if trigger == "inventory_changed" {
+        add_inventory_rules(inout b, src, d, conditions, recipe)
+    } else if trigger == "tick" {
+        push_rule(inout b, recipe, book_data.RULE_ALWAYS, 0, first)
+    } else if trigger == "enter_block" && names.bare(doc.text_field(d, conditions, "block")) == "water" {
+        push_rule(inout b, recipe, book_data.RULE_IN_WATER, 0, first)
+    }
+}
+
+// `d` holds the advancement; every recipe it rewards gets one rule per criterion that can be checked.
+#[allow_escape]
+fn add_rules(b: inout book_data.Book, src: *mut recipe_json.Source, d: *mut doc.Doc) {
+    let root: u32 = doc.doc_root(d)
+    let rewards: u32 = doc.field(d, doc.field(d, root, "rewards"), "recipes")
+    let criteria: u32 = doc.field(d, root, "criteria")
+    if !doc.is_array(d, rewards) || !doc.is_object(d, criteria) { return }
+    var reward: u32 = doc.child(d, rewards)
+    while reward != doc.NONE {
+        let recipe: i32 = recipe_named(inout b, doc.text_of(d, reward))
+        if recipe >= 0 {
+            var c: u32 = doc.child(d, criteria)
+            while c != doc.NONE {
+                add_criterion(inout b, src, d, c, recipe)
+                c = doc.next(d, c)
+            }
+        }
+        reward = doc.next(d, reward)
+    }
+}

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipes/pack/jar_data.fi -- the data pack inside the user's own game jar (client jar, server jar or the
+// bundler around it). Nothing of it is kept on disk.
+
+import std.rt
+import zip.zip
+
+export { JarData, jar_none, jar_open, jar_close, jar_count, jar_name, jar_read }
+
+const BUNDLED_DIR: str = "META-INF/versions/"
+
+struct JarData {
+    raw: rt.Buf,
+    z: zip.ZipReader,
+}
+
+fn jar_none() -> JarData {
+    return JarData { raw: rt.buf_new(), z: zip.zip_reader_empty() }
+}
+
+fn jar_close(j: *mut JarData) {
+    unsafe {
+        zip.zip_reader_free(&(*j).z)
+        rt.buf_free(&(*j).raw)
+    }
+}
+
+fn jar_count(j: *mut JarData) -> usize {
+    unsafe { return zip.zip_entry_count(&(*j).z) }
+}
+
+fn jar_name(j: *mut JarData, i: usize) -> str {
+    unsafe { return zip.zip_entry_name(&(*j).z, i) }
+}
+
+fn jar_read(j: *mut JarData, i: usize, out: *mut rt.Buf) -> bool {
+    unsafe {
+        rt.buf_clear(out)
+        let got: usize = zip.zip_extract(&(*j).z, i, out) catch (0)
+        return got > 0
+    }
+}
+
+fn is_bundled_jar(name: str) -> bool {
+    if name.n < BUNDLED_DIR.n + 4 { return false }
+    if !rt.mem_eq(name.p as u64, BUNDLED_DIR.p as u64, BUNDLED_DIR.n) { return false }
+    return rt.mem_eq(name.p as u64 + (name.n - 4) as u64, ".jar".p as u64, 4)
+}
+
+// Since 1.18 the server jar is a bundler: the data sits in the jar nested under META-INF/versions.
+fn unwrap_bundle(j: *mut JarData) -> bool {
+    var i: usize = 0
+    while i < jar_count(j) {
+        if is_bundled_jar(jar_name(j, i)) {
+            var inner: rt.Buf = rt.buf_new()
+            if !jar_read(j, i, &inner) {
+                rt.buf_free(&inner)
+                return false
+            }
+            jar_close(j)
+            unsafe {
+                (*j).raw = inner
+                (*j).z = zip.zip_reader_open(rt.buf_ptr(&(*j).raw), rt.buf_len(&(*j).raw)) catch (zip.zip_reader_empty())
+            }
+            return jar_count(j) > 0
+        }
+        i += 1
+    }
+    return true
+}
+
+// `path` is not NUL terminated. The caller closes the jar also when this fails.
+fn jar_open(path: str, out: *mut JarData) -> bool {
+    var c: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&c, path.p as u64, path.n)
+    rt.buf_push(&c, 0 as u8)
+    var ok: bool = false
+    unsafe {
+        ok = rt.read_file(rt.buf_ptr(&c), &(*out).raw)
+        if ok {
+            (*out).z = zip.zip_reader_open(rt.buf_ptr(&(*out).raw), rt.buf_len(&(*out).raw)) catch (zip.zip_reader_empty())
+        }
+    }
+    rt.buf_free(&c)
+    return ok && jar_count(out) > 0 && unwrap_bundle(out)
+}

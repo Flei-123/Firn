@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipes/pack/recipe_json.fi -- one recipe file of the jar, appended to the recipe pools. Reads the 1.20.1
+// layout and the shorter one of newer versions (ingredients as strings, results with "id").
+
+import std.rt
+import std.vec
+import mc.mc_registry
+import mc.recipebook.rb_data
+import mc.server.recipes.pack.doc
+import mc.server.recipes.pack.jar_data
+import mc.server.recipes.pack.item_tags
+import mc.server.recipes.pack.names
+
+export { Source, add_recipe }
+
+const ID_PREFIX: str = "minecraft:"
+
+// What reading a file needs besides the file itself.
+struct Source {
+    jar: *mut jar_data.JarData,
+    tags: *mut item_tags.Tags,
+    reg: *mut mc_registry.Registry,
+}
+
+fn kind_of(type_name: str) -> i32 {
+    let t: str = names.bare(type_name)
+    if t == "crafting_shaped" { return rb_data.KIND_SHAPED }
+    if t == "crafting_shapeless" { return rb_data.KIND_SHAPELESS }
+    if names.has_prefix(t, "crafting_special_") || t == "crafting_decorated_pot" { return rb_data.KIND_SPECIAL }
+    if t == "smelting" { return rb_data.KIND_SMELTING }
+    if t == "blasting" { return rb_data.KIND_BLASTING }
+    if t == "smoking" { return rb_data.KIND_SMOKING }
+    if t == "campfire_cooking" { return rb_data.KIND_CAMPFIRE }
+    if t == "stonecutting" { return rb_data.KIND_STONECUTTING }
+    if t == "smithing_transform" { return rb_data.KIND_SMITHING_TRANSFORM }
+    if t == "smithing_trim" { return rb_data.KIND_SMITHING_TRIM }
+    return 0 - 1
+}
+
+// CraftingBookCategory / CookingBookCategory as the packets number them.
+fn category_of(kind: i32, name: str) -> i32 {
+    if kind == rb_data.KIND_SHAPED || kind == rb_data.KIND_SHAPELESS || kind == rb_data.KIND_SPECIAL {
+        if name == "building" { return 0 }
+        if name == "redstone" { return 1 }
+        if name == "equipment" { return 2 }
+        return 3
+    }
+    if name == "food" { return 0 }
+    if name == "blocks" { return 1 }
+    return 2
+}
+
+fn default_ticks(kind: i32) -> i32 {
+    if kind == rb_data.KIND_SMELTING { return 200 }
+    return 100
+}
+
+#[allow_escape]
+fn add_text(r: inout rb_data.Recipes, text: str, at: inout u32, n: inout u32) {
+    at = vec.vec_len[u8](&r.text) as u32
+    n = text.n as u32
+    var i: usize = 0
+    while i < text.n {
+        unsafe { vec.vec_push[u8](&r.text, rt.ld8(text.p as u64, i)) }
+        i += 1
+    }
+}
+
+// "x", "#tag", {"item": x} or {"tag": t}.
+#[allow_escape]
+fn add_choice(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, node: u32) {
+    var item_name: str = doc.text_of(d, node)
+    var tag: str = ""
+    if doc.is_object(d, node) {
+        item_name = doc.text_field(d, node, "item")
+        tag = doc.text_field(d, node, "tag")
+    } else if names.has_prefix(item_name, "#") {
+        tag = names.cut(item_name, 1, 0)
+        item_name = ""
+    }
+    unsafe {
+        if tag.n > 0 {
+            var found: vec.Vec[i32] = item_tags.tag_items((*src).tags, (*src).jar, (*src).reg, tag)
+            var k: usize = 0
+            while k < vec.vec_len[i32](&found) {
+                vec.vec_push[i32](&r.alts, vec.vec_at[i32](&found, k))
+                k += 1
+            }
+            vec.vec_free[i32](&found)
+        } else {
+            let item: i32 = names.item_id((*src).reg, item_name)
+            if item > 0 { vec.vec_push[i32](&r.alts, item) }
+        }
+    }
+}
+
+// One slot of a recipe: a choice or a list of choices. NONE is the empty cell of a shaped recipe.
+#[allow_escape]
+fn add_ingredient(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, node: u32) {
+    let first: u32 = vec.vec_len[i32](&r.alts) as u32
+    if doc.is_array(d, node) {
+        var v: u32 = doc.child(d, node)
+        while v != doc.NONE {
+            add_choice(inout r, src, d, v)
+            v = doc.next(d, v)
+        }
+    } else if node != doc.NONE {
+        add_choice(inout r, src, d, node)
+    }
+    let n: u32 = vec.vec_len[i32](&r.alts) as u32 - first
+    vec.vec_push[rb_data.Ingredient](&r.ings, rb_data.Ingredient { first: first, n: n })
+}
+
+// The columns of a pattern that hold a symbol in some row, as [first, end); vanilla cuts the blank ones off.
+fn used_columns(d: *mut doc.Doc, pattern: u32, first: *mut usize, end: *mut usize) {
+    var lo: usize = 64
+    var hi: usize = 0
+    var row: u32 = doc.child(d, pattern)
+    while row != doc.NONE {
+        let cells: str = doc.text_of(d, row)
+        var x: usize = 0
+        while x < cells.n {
+            if names.cut(cells, x, cells.n - x - 1) != " " {
+                if x < lo { lo = x }
+                if x + 1 > hi { hi = x + 1 }
+            }
+            x += 1
+        }
+        row = doc.next(d, row)
+    }
+    unsafe {
+        *first = lo
+        *end = hi
+    }
+}
+
+#[allow_escape]
+fn add_row(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, cells: str, first: usize, end: usize) {
+    let keys: u32 = doc.field(d, doc.doc_root(d), "key")
+    var x: usize = first
+    while x < end && x < cells.n {
+        let symbol: str = names.cut(cells, x, cells.n - x - 1)
+        var node: u32 = doc.NONE
+        if symbol != " " { node = doc.field(d, keys, symbol) }
+        add_ingredient(inout r, src, d, node)
+        x += 1
+    }
+}
+
+// Blank rows can only stand at the top or bottom of a pattern in the game's files; they are dropped like blank columns.
+fn blank(cells: str, first: usize, end: usize) -> bool {
+    var x: usize = first
+    while x < end && x < cells.n {
+        if names.cut(cells, x, cells.n - x - 1) != " " { return false }
+        x += 1
+    }
+    return true
+}
+
+#[allow_escape]
+fn add_shaped(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, one: inout rb_data.Recipe) {
+    let pattern: u32 = doc.field(d, doc.doc_root(d), "pattern")
+    if !doc.is_array(d, pattern) { return }
+    var first: usize = 0
+    var end: usize = 0
+    used_columns(d, pattern, &first, &end)
+    if end <= first { return }
+    one.width = (end - first) as i32
+    var row: u32 = doc.child(d, pattern)
+    while row != doc.NONE {
+        let cells: str = doc.text_of(d, row)
+        if !blank(cells, first, end) {
+            add_row(inout r, src, d, cells, first, end)
+            one.height += 1
+        }
+        row = doc.next(d, row)
+    }
+}
+
+#[allow_escape]
+fn add_listed(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc) {
+    let list: u32 = doc.field(d, doc.doc_root(d), "ingredients")
+    if !doc.is_array(d, list) { return }
+    var v: u32 = doc.child(d, list)
+    while v != doc.NONE {
+        add_ingredient(inout r, src, d, v)
+        v = doc.next(d, v)
+    }
+}
+
+#[allow_escape]
+fn add_field(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, name: str) {
+    add_ingredient(inout r, src, d, doc.field(d, doc.doc_root(d), name))
+}
+
+#[allow_escape]
+fn add_ingredients(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, one: inout rb_data.Recipe) {
+    let k: i32 = one.kind
+    if k == rb_data.KIND_SHAPED {
+        add_shaped(inout r, src, d, inout one)
+    } else if k == rb_data.KIND_SHAPELESS {
+        add_listed(inout r, src, d)
+    } else if k == rb_data.KIND_SMITHING_TRANSFORM || k == rb_data.KIND_SMITHING_TRIM {
+        add_field(inout r, src, d, "template")
+        add_field(inout r, src, d, "base")
+        add_field(inout r, src, d, "addition")
+    } else if k != rb_data.KIND_SPECIAL {
+        add_field(inout r, src, d, "ingredient")
+    }
+}
+
+fn read_result(src: *mut Source, d: *mut doc.Doc, one: inout rb_data.Recipe) {
+    let root: u32 = doc.doc_root(d)
+    let node: u32 = doc.field(d, root, "result")
+    if node == doc.NONE { return }
+    var name: str = doc.text_of(d, node)
+    var count: i32 = doc.int_field(d, root, "count", 1)
+    if doc.is_object(d, node) {
+        name = doc.text_field(d, node, "item")
+        if name.n == 0 { name = doc.text_field(d, node, "id") }
+        count = doc.int_field(d, node, "count", 1)
+    }
+    unsafe { one.item = names.item_id((*src).reg, name) }
+    one.count = count
+}
+
+#[allow_escape]
+fn add_header(r: inout rb_data.Recipes, d: *mut doc.Doc, name: str, type_name: str, one: inout rb_data.Recipe) {
+    var full: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&full, ID_PREFIX.p as u64, ID_PREFIX.n)
+    rt.buf_push_bytes(&full, name.p as u64, name.n)
+    add_text(inout r, rt.buf_str(&full), inout one.id_at, inout one.id_n)
+    rt.buf_free(&full)
+    let root: u32 = doc.doc_root(d)
+    // Special recipes have no group; the packet needs their serializer name, which is kept in its place.
+    var group: str = doc.text_field(d, root, "group")
+    if one.kind == rb_data.KIND_SPECIAL { group = type_name }
+    add_text(inout r, group, inout one.group_at, inout one.group_n)
+    one.category = category_of(one.kind, doc.text_field(d, root, "category"))
+}
+
+// `d` holds the file, `name` is its name without ".json". An unknown recipe type is skipped.
+#[allow_escape]
+fn add_recipe(r: inout rb_data.Recipes, src: *mut Source, d: *mut doc.Doc, name: str) -> bool {
+    let root: u32 = doc.doc_root(d)
+    let type_name: str = doc.text_field(d, root, "type")
+    var one: rb_data.Recipe = rb_data.Recipe { kind: kind_of(type_name), category: 0, id_at: 0, id_n: 0, group_at: 0, group_n: 0, width: 0, height: 0,
+        ing_first: 0, ing_n: 0, item: 0 - 1, count: 0, ticks: 0, milli_xp: 0, silent: false }
+    if one.kind < 0 { return false }
+    add_header(inout r, d, name, type_name, inout one)
+    one.ing_first = vec.vec_len[rb_data.Ingredient](&r.ings) as u32
+    add_ingredients(inout r, src, d, inout one)
+    one.ing_n = vec.vec_len[rb_data.Ingredient](&r.ings) as u32 - one.ing_first
+    read_result(src, d, inout one)
+    one.ticks = doc.int_field(d, root, "cookingtime", default_ticks(one.kind))
+    one.milli_xp = doc.milli_field(d, root, "experience")
+    one.silent = doc.is_false(d, doc.field(d, root, "show_notification"))
+    vec.vec_push[rb_data.Recipe](&r.list, one)
+    return true
+}

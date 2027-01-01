@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipebook/unlock.fi -- a tick phase that hands out recipes as their advancement criteria come true, and
+// the one way a recipe gets into a book (vanilla ServerRecipeBook.addRecipes).
+
+import std.math
+import std.vec
+import mc.recipebook.rb_data
+import mc.server.sv_state
+import mc.server.inv.sv_inv
+import mc.server.fluid.fl_state
+import mc.server.recipes.book_data
+import mc.server.recipebook.knowledge
+import mc.server.recipebook.wire
+
+export { unlock_phase, award }
+
+const FIRST_OWNED: i32 = 5 // armor, main inventory, hotbar, offhand; not the crafting grid
+const HASH_START: u64 = 1469598103934665603
+const HASH_STEP: u64 = 1099511628211
+
+// Adds the recipes the player does not know yet; special recipes are never listed.
+fn award(srv: *mut sv_state.Server, s: *mut sv_state.Session, list: *mut vec.Vec[i32]) {
+    var added: vec.Vec[i32] = vec.vec_new[i32]()
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        var i: usize = 0
+        while i < vec.vec_len[i32](list) {
+            let recipe: i32 = vec.vec_at[i32](list, i)
+            if !knowledge.knows(&(*s).book, recipe) && rb_data.recipe_of(r, recipe as usize).kind != rb_data.KIND_SPECIAL {
+                knowledge.learn(&(*s).book, recipe)
+                knowledge.set_highlight(&(*s).book, recipe, true)
+                vec.vec_push[i32](&added, recipe)
+            }
+            i += 1
+        }
+    }
+    if vec.vec_len[i32](&added) > 0 && wire.speaks_book(srv) { wire.send_added(srv, s, &added) }
+    vec.vec_free[i32](&added)
+}
+
+#[allow_fp]
+fn in_water(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    unsafe {
+        let home: *mut sv_state.Server = (*srv).dims[(*s).dim as usize] as *mut sv_state.Server
+        if home as u64 == 0 as u64 { return false }
+        let x: i32 = math.floor((*s).x) as i32
+        let y: i32 = math.floor((*s).y) as i32
+        let z: i32 = math.floor((*s).z) as i32
+        return fl_state.fl_kind(fl_state.fl_at(&(*home).rs, x, y, z)) == fl_state.WATER
+    }
+}
+
+// Changes whenever a rule could turn true.
+fn signature(s: *mut sv_state.Session, wet: bool) -> u64 {
+    var h: u64 = HASH_START
+    var k: i32 = FIRST_OWNED
+    while k < sv_inv.SLOTS {
+        h = (h ^ (sv_inv.slot_item(s, k) + 1) as u64) *% HASH_STEP
+        k += 1
+    }
+    if wet { h = (h ^ 2 as u64) *% HASH_STEP }
+    return h
+}
+
+fn holds(s: *mut sv_state.Session, b: *mut book_data.Book, rule: book_data.Rule) -> bool {
+    var k: i32 = FIRST_OWNED
+    while k < sv_inv.SLOTS {
+        let item: i32 = sv_inv.slot_item(s, k)
+        var i: u32 = 0
+        while item > 0 && i < rule.n {
+            if book_data.rule_item(b, (rule.first + i) as usize) == item { return true }
+            i += 1
+        }
+        k += 1
+    }
+    return false
+}
+
+fn occupied(s: *mut sv_state.Session) -> i32 {
+    var n: i32 = 0
+    var k: i32 = FIRST_OWNED
+    while k < sv_inv.SLOTS {
+        if sv_inv.slot_item(s, k) > 0 { n += 1 }
+        k += 1
+    }
+    return n
+}
+
+fn met(s: *mut sv_state.Session, b: *mut book_data.Book, rule: book_data.Rule, wet: bool) -> bool {
+    if rule.kind == book_data.RULE_ITEM { return holds(s, b, rule) }
+    if rule.kind == book_data.RULE_SLOTS { return occupied(s) >= rule.arg }
+    if rule.kind == book_data.RULE_IN_WATER { return wet }
+    return rule.kind == book_data.RULE_ALWAYS
+}
+
+fn check(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    let wet: bool = in_water(srv, s)
+    let now: u64 = signature(s, wet)
+    unsafe {
+        if (*s).book.seen == now { return }
+        (*s).book.seen = now
+    }
+    var found: vec.Vec[i32] = vec.vec_new[i32]()
+    unsafe {
+        let b: *mut book_data.Book = &(*sv_state.srv_root(srv)).book
+        var i: usize = 0
+        while i < book_data.rule_count(b) {
+            let rule: book_data.Rule = book_data.rule_at(b, i)
+            if !knowledge.knows(&(*s).book, rule.recipe) && met(s, b, rule, wet) { vec.vec_push[i32](&found, rule.recipe) }
+            i += 1
+        }
+    }
+    award(srv, s, &found)
+    vec.vec_free[i32](&found)
+}
+
+fn unlock_phase(ctx: u64) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        unsafe { if (*s).used && (*s).joined && !(*s).closing { check(srv, s) } }
+        i += 1
+    }
+}

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/recipebook/nbt_io.fi -- the "recipeBook" compound of playerdata, in vanilla's layout.
+
+import std.bytes
+import std.nbt
+import mc.mc_nbt
+import mc.recipebook.rb_data
+import mc.server.sv_state
+import mc.server.recipebook.knowledge
+
+export { write_book, read_book, append_book, take_book }
+
+const TAG_STRING: u8 = 8
+const NAME: str = "recipeBook"
+const FLAGS: str = "isGuiOpen isFilteringCraftable isFurnaceGuiOpen isFurnaceFilteringCraftable isBlastingFurnaceGuiOpen isBlastingFurnaceFilteringCraftable isSmokerGuiOpen isSmokerFilteringCraftable"
+
+// The i-th space separated name of FLAGS: one per setting, in the order of the packets.
+fn flag_name(i: i32) -> str {
+    var start: usize = 0
+    var left: i32 = i
+    var k: usize = 0
+    while k <= FLAGS.n {
+        var gap: bool = k == FLAGS.n
+        if !gap { unsafe { gap = *((FLAGS.p as u64 + k as u64) as *mut u8) == 32 as u8 } }
+        if gap {
+            if left == 0 { unsafe { return str { p: (FLAGS.p as u64 + start as u64) as *u8, n: k - start } } }
+            left -= 1
+            start = k + 1
+        }
+        k += 1
+    }
+    return ""
+}
+
+fn write_list(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes, name: str, fresh: bool) {
+    var count: i32 = 0
+    var i: i32 = 0
+    unsafe {
+        while i < knowledge.CAPACITY {
+            if (fresh && knowledge.highlighted(&(*s).book, i)) || (!fresh && knowledge.knows(&(*s).book, i)) { count += 1 }
+            i += 1
+        }
+        nbt.nbt_list_open(b, name.p as u64, name.n, TAG_STRING, count)
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        i = 0
+        while i < knowledge.CAPACITY {
+            if (fresh && knowledge.highlighted(&(*s).book, i)) || (!fresh && knowledge.knows(&(*s).book, i)) {
+                let one: rb_data.Recipe = rb_data.recipe_of(r, i as usize)
+                bytes.put_u16(b, one.id_n as u16)
+                bytes.put_raw(b, rb_data.text_ptr(r, one.id_at), one.id_n as usize)
+            }
+            i += 1
+        }
+    }
+}
+
+fn write_book(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    nbt.nbt_compound_begin(b, NAME.p as u64, NAME.n)
+    var i: i32 = 0
+    while i < knowledge.SETTINGS {
+        let flag: str = flag_name(i)
+        var v: i8 = 0 as i8
+        unsafe { if knowledge.setting(&(*s).book, i) { v = 1 as i8 } }
+        nbt.nbt_byte(b, flag.p as u64, flag.n, v)
+        i += 1
+    }
+    write_list(srv, s, b, "recipes", false)
+    write_list(srv, s, b, "toBeDisplayed", true)
+    nbt.nbt_end(b)
+}
+
+fn read_list(srv: *mut sv_state.Server, s: *mut sv_state.Session, d: *mut mc_nbt.Doc, list: u32, fresh: bool) {
+    if list == 0 as u32 { return }
+    unsafe {
+        let r: *mut rb_data.Recipes = &(*sv_state.srv_root(srv)).book.recipes
+        var e: u32 = mc_nbt.nbt_first(d, list)
+        while e != 0 as u32 {
+            var n: usize = 0
+            let p: u64 = mc_nbt.nbt_str(d, e, &n)
+            // A recipe the jar no longer has is dropped, like vanilla does.
+            let i: i32 = rb_data.find_by_id(r, p, n)
+            if i >= 0 {
+                if fresh { knowledge.set_highlight(&(*s).book, i, true) } else { knowledge.learn(&(*s).book, i) }
+            }
+            e = mc_nbt.nbt_next(d, e)
+        }
+    }
+}
+
+// `root` is the compound of the player file.
+fn read_book(srv: *mut sv_state.Server, s: *mut sv_state.Session, d: *mut mc_nbt.Doc, root: u32) {
+    let book: u32 = mc_nbt.nbt_get(d, root, NAME.p as u64, NAME.n)
+    if book == 0 as u32 { return }
+    var i: i32 = 0
+    while i < knowledge.SETTINGS {
+        let flag: str = flag_name(i)
+        let v: u32 = mc_nbt.nbt_get(d, book, flag.p as u64, flag.n)
+        unsafe { if v != 0 as u32 { knowledge.set_setting(&(*s).book, i, mc_nbt.nbt_i64(d, v) != 0) } }
+        i += 1
+    }
+    read_list(srv, s, d, mc_nbt.nbt_get(d, book, "recipes".p as u64, 7), false)
+    read_list(srv, s, d, mc_nbt.nbt_get(d, book, "toBeDisplayed".p as u64, 13), true)
+}
+
+// The player file of a generated world is not NBT: the book rides along as a length prefixed NBT document.
+fn append_book(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    var own: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_root_begin(&own, "".p as u64, 0)
+    write_book(srv, s, &own)
+    nbt.nbt_end(&own)
+    bytes.put_i32(b, bytes.bytes_len(&own) as i32)
+    bytes.put_raw(b, bytes.bytes_ptr(&own), bytes.bytes_len(&own))
+    bytes.bytes_free(&own)
+}
+
+// Files written before the book existed end in front of it.
+fn take_book(srv: *mut sv_state.Server, s: *mut sv_state.Session, b: *mut bytes.Bytes) {
+    unsafe { if (*b).len - (*b).pos < 4 { return } }
+    let n: i32 = bytes.get_i32(b) catch 0
+    var view: bytes.Bytes = bytes.Bytes { data: 0 as u64, cap: 0, len: 0, pos: 0, bad: false }
+    unsafe {
+        if n <= 0 || n as usize > (*b).len - (*b).pos { return }
+        view = bytes.Bytes { data: (*b).data + (*b).pos as u64, cap: n as usize, len: n as usize, pos: 0, bad: false }
+        (*b).pos = (*b).pos + n as usize
+    }
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if mc_nbt.doc_parse(&d, &view, false, false) catch false { read_book(srv, s, &d, mc_nbt.doc_root(&d)) }
+    mc_nbt.doc_free(&d)
+}
