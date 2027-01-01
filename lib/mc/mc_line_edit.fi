@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_line_edit.fi -- one line of editable UTF-8 text with a cursor: chat input, sign lines, the text fields of windows.
+
+import std.rt
+import input.raw
+
+export { LineEdit, line_new, line_free, line_len, line_ptr, line_cursor, line_clear, line_char, line_backspace, line_delete, line_left, line_right,
+    line_home, line_end, line_set, line_replace, line_keys }
+
+const SC_BACKSPACE: u32 = 14
+const SC_HOME: u32 = 102
+const SC_LEFT: u32 = 105
+const SC_RIGHT: u32 = 106
+const SC_END: u32 = 107
+const SC_DELETE: u32 = 111
+
+struct LineEdit {
+    input: rt.Buf,
+    cur: usize, // byte offset, always on a character boundary
+    limit: usize, // in bytes
+}
+
+fn line_new(limit: usize) -> LineEdit { return LineEdit { input: rt.buf_new(), cur: 0, limit: limit } }
+fn line_free(l: *mut LineEdit) { unsafe { rt.buf_free(&(*l).input) } }
+
+fn pad(b: *mut rt.Buf, n: usize) {
+    var i: usize = 0
+    while i < n {
+        rt.buf_push(b, 0)
+        i = i + 1
+    }
+}
+
+fn line_len(l: *mut LineEdit) -> usize { unsafe { return rt.buf_len(&(*l).input) } }
+fn line_ptr(l: *mut LineEdit) -> u64 { unsafe { return rt.buf_ptr(&(*l).input) } }
+fn line_cursor(l: *mut LineEdit) -> usize { unsafe { return (*l).cur } }
+
+fn line_clear(l: *mut LineEdit) {
+    unsafe { rt.buf_clear(&(*l).input) }
+    unsafe { (*l).cur = 0 }
+}
+
+fn insert(l: *mut LineEdit, at: usize, p: *mut rt.Buf) {
+    unsafe {
+        let n: usize = rt.buf_len(p)
+        let old: usize = rt.buf_len(&(*l).input)
+        pad(&(*l).input, n)
+        let d: u64 = rt.buf_ptr(&(*l).input)
+        var i: usize = old
+        while i > at {
+            i = i - 1
+            rt.st8(d, i + n, rt.ld8(d, i))
+        }
+        var k: usize = 0
+        while k < n {
+            rt.st8(d, at + k, rt.ld8(rt.buf_ptr(p), k))
+            k = k + 1
+        }
+        (*l).cur = at + n
+    }
+}
+
+fn remove(l: *mut LineEdit, from: usize, to: usize) {
+    unsafe {
+        let len: usize = rt.buf_len(&(*l).input)
+        let d: u64 = rt.buf_ptr(&(*l).input)
+        var i: usize = to
+        while i < len {
+            rt.st8(d, from + (i - to), rt.ld8(d, i))
+            i = i + 1
+        }
+        rt.buf_set_len(&(*l).input, len - (to - from))
+        if (*l).cur > from { (*l).cur = from }
+    }
+}
+
+fn line_char(l: *mut LineEdit, code: u32) -> bool {
+    unsafe {
+        var enc: rt.Buf = rt.buf_new()
+        if code >= 32 as u32 && code < 127 as u32 {
+            rt.buf_push(&enc, code as u8)
+        } else if code >= 160 as u32 && code < 2048 as u32 {
+            rt.buf_push(&enc, (192 as u32 | (code >> 6)) as u8)
+            rt.buf_push(&enc, (128 as u32 | (code & 63 as u32)) as u8)
+        } else if code >= 2048 as u32 && code < 65536 as u32 {
+            rt.buf_push(&enc, (224 as u32 | (code >> 12)) as u8)
+            rt.buf_push(&enc, (128 as u32 | ((code >> 6) & 63 as u32)) as u8)
+            rt.buf_push(&enc, (128 as u32 | (code & 63 as u32)) as u8)
+        } else if code >= 65536 as u32 && code < 1114112 as u32 {
+            rt.buf_push(&enc, (240 as u32 | (code >> 18)) as u8)
+            rt.buf_push(&enc, (128 as u32 | ((code >> 12) & 63 as u32)) as u8)
+            rt.buf_push(&enc, (128 as u32 | ((code >> 6) & 63 as u32)) as u8)
+            rt.buf_push(&enc, (128 as u32 | (code & 63 as u32)) as u8)
+        }
+        var ok: bool = false
+        let n: usize = rt.buf_len(&enc)
+        if n > 0 && rt.buf_len(&(*l).input) + n <= (*l).limit {
+            insert(l, (*l).cur, &enc)
+            ok = true
+        }
+        rt.buf_free(&enc)
+        return ok
+    }
+}
+
+fn is_cont(c: u8) -> bool { return c >= 128 as u8 && c < 192 as u8 }
+
+fn line_backspace(l: *mut LineEdit) {
+    unsafe {
+        if (*l).cur == 0 { return }
+        var from: usize = (*l).cur - 1
+        let d: u64 = rt.buf_ptr(&(*l).input)
+        while from > 0 && is_cont(rt.ld8(d, from)) { from = from - 1 }
+        remove(l, from, (*l).cur)
+    }
+}
+
+fn line_delete(l: *mut LineEdit) {
+    unsafe {
+        let len: usize = rt.buf_len(&(*l).input)
+        if (*l).cur >= len { return }
+        var to: usize = (*l).cur + 1
+        let d: u64 = rt.buf_ptr(&(*l).input)
+        while to < len && is_cont(rt.ld8(d, to)) { to = to + 1 }
+        remove(l, (*l).cur, to)
+    }
+}
+
+fn line_left(l: *mut LineEdit) {
+    unsafe {
+        if (*l).cur == 0 { return }
+        var c: usize = (*l).cur - 1
+        let d: u64 = rt.buf_ptr(&(*l).input)
+        while c > 0 && is_cont(rt.ld8(d, c)) { c = c - 1 }
+        (*l).cur = c
+    }
+}
+
+fn line_right(l: *mut LineEdit) {
+    unsafe {
+        let len: usize = rt.buf_len(&(*l).input)
+        if (*l).cur >= len { return }
+        var c: usize = (*l).cur + 1
+        let d: u64 = rt.buf_ptr(&(*l).input)
+        while c < len && is_cont(rt.ld8(d, c)) { c = c + 1 }
+        (*l).cur = c
+    }
+}
+
+fn line_home(l: *mut LineEdit) { unsafe { (*l).cur = 0 } }
+fn line_end(l: *mut LineEdit) { unsafe { (*l).cur = rt.buf_len(&(*l).input) } }
+
+fn line_set(l: *mut LineEdit, p: u64, n: usize) {
+    line_clear(l)
+    var i: usize = 0
+    while i < n && i < (*l).limit {
+        unsafe { rt.buf_push(&(*l).input, rt.ld8(p, i)) }
+        i = i + 1
+    }
+    unsafe { (*l).cur = rt.buf_len(&(*l).input) }
+}
+
+fn line_replace(l: *mut LineEdit, from: usize, to: usize, p: u64, n: usize) {
+    unsafe {
+        let len: usize = rt.buf_len(&(*l).input)
+        var a: usize = from
+        var b: usize = to
+        if b > len { b = len }
+        if a > b { a = b }
+        if len - (b - a) + n > (*l).limit { return }
+        var ins: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&ins, p, n)
+        remove(l, a, b)
+        insert(l, a, &ins)
+        rt.buf_free(&ins)
+    }
+}
+
+// The editing keys of this frame; true when the text changed.
+fn line_keys(l: *mut LineEdit, rw: *mut raw.Raw) -> bool {
+    var changed: bool = false
+    if raw.key_pressed(rw, SC_BACKSPACE) { line_backspace(l); changed = true }
+    if raw.key_pressed(rw, SC_DELETE) { line_delete(l); changed = true }
+    if raw.key_pressed(rw, SC_LEFT) { line_left(l) }
+    if raw.key_pressed(rw, SC_RIGHT) { line_right(l) }
+    if raw.key_pressed(rw, SC_HOME) { line_home(l) }
+    if raw.key_pressed(rw, SC_END) { line_end(l) }
+    return changed
+}

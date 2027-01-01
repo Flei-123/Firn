@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/gameblocks/command.fi -- the command block window (CommandBlockEditScreen 1.20.1).
+
+import input.raw
+import std.bytes
+import std.rt
+import mc.client.cl_button
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_screen
+import mc.client.forms.widgets
+import mc.client.gameblocks.common
+import mc.client.gameblocks.state
+import mc.mc_line_edit
+import mc.mc_nbt
+import mc.mc_raster
+import mc.mc_sem
+import mc.mc_text
+
+export { load, frame }
+
+// Wire values of CommandBlockEntity.Mode.
+const MODE_CHAIN: i32 = 0
+const MODE_REPEAT: i32 = 1
+const MODE_IMPULSE: i32 = 2
+const FLAG_TRACK: i32 = 1
+const FLAG_CONDITIONAL: i32 = 2
+const FLAG_AUTOMATIC: i32 = 4
+
+// Fills the window from the block `name` and the data the server sent.
+fn load(c: *mut cl_ctx.Ctx, name: str, conditional: bool) {
+    common.reset_fields(c)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    let _ = common.doc_of(c, &d)
+    var n: usize = 0
+    let p: u64 = common.doc_text(&d, "Command", &n)
+    common.set_field(c, state.F_NAME, common.TEXT_LIMIT, p, n)
+    var mode: i32 = MODE_IMPULSE
+    if name.length() > 0 && name.chars(0) == 'c' as u8 && name.length() > 14 { mode = MODE_CHAIN }
+    if name.length() > 0 && name.chars(0) == 'r' as u8 { mode = MODE_REPEAT }
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        (*e).focus = state.F_NAME
+        (*e).mode = mode
+        (*e).mirror = 0
+        if conditional { (*e).mirror = 1 }
+        (*e).rotation = common.doc_int(&d, "auto", 0)
+        (*e).flags = common.doc_int(&d, "TrackOutput", 1)
+        var on: usize = 0
+        let op: u64 = common.doc_text(&d, "LastOutput", &on)
+        if on > 0 { rt.buf_push_bytes(&(*e).output, op, on) }
+    }
+    mc_nbt.doc_free(&d)
+}
+
+fn send(c: *mut cl_ctx.Ctx) {
+    var b: bytes.Bytes = bytes.bytes_new()
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        bytes.put_position(&b, (*e).x, (*e).y, (*e).z)
+        common.put_field(c, &b, state.F_NAME)
+        bytes.put_varint(&b, (*e).mode)
+        var flags: i32 = 0
+        if (*e).flags != 0 { flags = flags | FLAG_TRACK }
+        if (*e).mirror != 0 { flags = flags | FLAG_CONDITIONAL }
+        if (*e).rotation != 0 { flags = flags | FLAG_AUTOMATIC }
+        bytes.put_u8(&b, flags as u8)
+    }
+    common.send(c, mc_sem.SEM_PLAY_C2S_UPDATE_COMMAND_BLOCK, &b)
+    cl_env.say(f"mcplay: command block sent\n")
+}
+
+fn mode_label(c: *mut cl_ctx.Ctx, mode: i32) -> str {
+    if mode == MODE_CHAIN { return widgets.tr(c, "advMode.mode.sequence", "Chain") }
+    if mode == MODE_REPEAT { return widgets.tr(c, "advMode.mode.auto", "Repeat") }
+    return widgets.tr(c, "advMode.mode.redstone", "Impulse")
+}
+
+fn draw_toggles(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, s: i32) {
+    var cond: str = widgets.tr(c, "advMode.mode.unconditional", "Unconditional")
+    var auto_on: str = widgets.tr(c, "advMode.mode.redstoneTriggered", "Needs Redstone")
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        if (*e).mirror != 0 { cond = widgets.tr(c, "advMode.mode.conditional", "Conditional") }
+        if (*e).rotation != 0 { auto_on = widgets.tr(c, "advMode.mode.autoexec.bat", "Always Active") }
+        (*e).mode = widgets.cycle(c, r, x, 150 * s, 96, s, mode_label(c, (*e).mode), (*e).mode, 3)
+        (*e).mirror = widgets.cycle(c, r, x + 102 * s, 150 * s, 96, s, cond, (*e).mirror, 2)
+        (*e).rotation = widgets.cycle(c, r, x + 204 * s, 150 * s, 96, s, auto_on, (*e).rotation, 2)
+    }
+}
+
+fn draw_output(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, x: i32, s: i32) {
+    widgets.label(r, x, 100 * s, s, widgets.tr(c, "advMode.previousOutput", "Previous Output"))
+    unsafe {
+        let e: *mut state.Editor = &(*c).st.gameblock
+        var plain: rt.Buf = rt.buf_new()
+        // LastOutput is a JSON text component
+        if (*e).flags != 0 && rt.buf_len(&(*e).output) > 0 {
+            var doc: mc_text.TextDoc = mc_text.text_new()
+            if mc_text.text_from_json(&doc, rt.buf_ptr(&(*e).output), rt.buf_len(&(*e).output), &(*c).chat_net.tr) { mc_text.text_plain(&doc, &plain) }
+            mc_text.text_free(&doc)
+        }
+        widgets.label(r, x, 114 * s, s, str { p: rt.buf_ptr(&plain) as *u8, n: rt.buf_len(&plain) })
+        rt.buf_free(&plain)
+        var track: str = "X"
+        if (*e).flags != 0 { track = "O" }
+        (*e).flags = widgets.cycle(c, r, x + 280 * s, 110 * s, 20, s, track, (*e).flags, 2)
+    }
+}
+
+fn frame(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster) {
+    let s: i32 = common.scale(c)
+    let x: i32 = common.left(c, s)
+    var visible: [usize; 10] = [state.F_NAME; 10]
+    common.edit_focused(c, &visible, 1)
+    common.backdrop(c, r)
+    widgets.label(r, x, 20 * s, s, widgets.tr(c, "advMode.setCommand", "Set Console Command for Block"))
+    widgets.label(r, x, 40 * s, s, widgets.tr(c, "advMode.command", "Console Command"))
+    common.draw_field(c, r, state.F_NAME, x, 52 * s, 300, s)
+    draw_output(c, r, x, s)
+    draw_toggles(c, r, x, s)
+    var enter: bool = false
+    unsafe { enter = raw.key_pressed(&(*c).rw, raw.KEY_ENTER) }
+    let button: i32 = common.done_cancel(c, r, s)
+    if button == common.DONE || (button == 0 && enter) {
+        send(c)
+        cl_screen.screen_close(c)
+    }
+}

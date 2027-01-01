@@ -33,7 +33,7 @@ start_server() {
     PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
     printf '%s\n' server-ip=127.0.0.1 server-port=$PORT online-mode=false gamemode=survival force-gamemode=true level-type=minecraft:flat \
         view-distance=3 simulation-distance=3 spawn-protection=0 difficulty=peaceful spawn-monsters=false spawn-animals=false \
-        spawn-npcs=false sync-chunk-writes=false > "$W/srv/server.properties"
+        spawn-npcs=false sync-chunk-writes=false enable-command-block=true > "$W/srv/server.properties"
     mkfifo "$W/in"; exec 3<>"$W/in"
     ( cd "$W/srv" && exec "$JAVA" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) &
     SRV_PID=$!
@@ -51,7 +51,7 @@ start_client() {
     Xvfb :$dn -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
     bash tools/mc/wait_display.sh $dn
     export DISPLAY=:$dn
-    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_CONT_LOG=1 MCPLAY_RUN_S=${SCREEN_RUN_S:-600} MCPLAY_VIEW=3 MCPLAY_FPS=30 MCPLAY_W=$WIN_W MCPLAY_H=$WIN_H \
+    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=${SCREEN_CREATIVE:-0} MCPLAY_CONT_LOG=1 MCPLAY_RUN_S=${SCREEN_RUN_S:-600} MCPLAY_VIEW=3 MCPLAY_FPS=30 MCPLAY_W=$WIN_W MCPLAY_H=$WIN_H \
         MCPLAY_PROTOCOL=763 MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} "$bin" 127.0.0.1 "$PORT" "$NAME" > "$W/client.out" 2>&1 &
     CL_PID=$!
     wait_log "$W/server.log" "$NAME joined the game" 90 || { tail -15 "$W/client.out"; fail "client did not join"; }
