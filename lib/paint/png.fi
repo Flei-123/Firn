@@ -24,6 +24,7 @@ import std.rt
 import html.mem
 import std.deflate
 import paint.canvas
+import paint.png_rows
 
 export {
     write_ppm, write_png, Image, image_new, image_free, decode_png, decode_png_limited,
@@ -107,29 +108,6 @@ fn chunk(out: *mut mem.Buf, tag: *mut u8, payload: u64, n: usize) {
 
 // The filter of one row, chosen by the sum of absolute differences -- the
 // heuristic the PNG specification itself recommends (12.8).
-#[no_gc]
-fn paeth(a: i32, b: i32, c: i32) -> i32 {
-    let pp: i32 = a + b - c
-    var pa: i32 = pp - a
-    if pa < 0 {
-        pa = 0 - pa
-    }
-    var pb: i32 = pp - b
-    if pb < 0 {
-        pb = 0 - pb
-    }
-    var pc: i32 = pp - c
-    if pc < 0 {
-        pc = 0 - pc
-    }
-    if pa <= pb && pa <= pc {
-        return a
-    }
-    if pb <= pc {
-        return b
-    }
-    return c
-}
 
 fn write_png(cv: *mut canvas.Canvas, out: *mut mem.Buf) -> bool {
     unsafe {
@@ -295,7 +273,7 @@ fn filt(f: u32, cur: *mut u8, prev: *mut u8, i: usize, stride: usize) -> u8 {
     if f == 3 as u32 {
         return ((x -% ((a + b) / 2)) & 255 as u32) as u8
     }
-    return ((x -% (paeth(a as i32, b as i32, c as i32) as u32)) &
+    return ((x -% (png_rows.paeth(a as i32, b as i32, c as i32) as u32)) &
         255 as u32) as u8
 }
 
@@ -669,80 +647,65 @@ fn decode_png_limited(src: u64, n: usize, max_pixels: u64, im: *mut Image) -> bo
                     bad = true
                     break
                 }
-                var i: usize = 0
-                while i < rowb {
-                    let x0: u32 = rt.ld8(rawp, rp + 1 + i) as u32
-                    var a: u32 = 0
-                    var c: u32 = 0
-                    if i >= bpp {
-                        a = at(line, i - bpp)
-                        c = at(prev, i - bpp)
-                    }
-                    let b: u32 = at(prev, i)
-                    var v: u32 = x0
-                    if f == 1 as u32 {
-                        v = (x0 + a) & 255 as u32
-                    } else if f == 2 as u32 {
-                        v = (x0 + b) & 255 as u32
-                    } else if f == 3 as u32 {
-                        v = (x0 + (a + b) / 2) & 255 as u32
-                    } else if f == 4 as u32 {
-                        v = (x0 + (paeth(a as i32, b as i32, c as i32) as u32)) & 255 as u32
-                    }
-                    *((line as u64 + i as u64) as *mut u8) = v as u8
-                    i = i + 1
-                }
+                png_rows.unfilter_row(f, rawp + (rp + 1) as u64, line as u64, prev as u64, rowb, bpp)
                 rp = rp + rowb + 1
                 // the pixels of this row, into their places
                 let oy: usize = sy[q] + y * dy[q]
-                var x: usize = 0
-                while x < pw {
-                    var r: u32 = 0
-                    var g: u32 = 0
-                    var bl: u32 = 0
-                    var al: u32 = 255
-                    if ctype == 0 as u32 {
-                        let v: u32 = smp(line, x, depth)
-                        r = to8(v, depth)
-                        g = r
-                        bl = r
-                        if key_on && v == kr { al = 0 }
-                    } else if ctype == 2 as u32 {
-                        let vr: u32 = smp(line, x * 3, depth)
-                        let vg: u32 = smp(line, x * 3 + 1, depth)
-                        let vb: u32 = smp(line, x * 3 + 2, depth)
-                        r = to8(vr, depth)
-                        g = to8(vg, depth)
-                        bl = to8(vb, depth)
-                        if key_on && vr == kr && vg == kg && vb == kb { al = 0 }
-                    } else if ctype == 3 as u32 {
-                        let idx: usize = smp(line, x, depth) as usize
-                        if idx < pal_n {
-                            r = pal[idx * 3] as u32
-                            g = pal[idx * 3 + 1] as u32
-                            bl = pal[idx * 3 + 2] as u32
+                let first: u64 = px as u64 + ((oy * w + sx[q]) * 4) as u64
+                if depth == 8 && ctype == 6 && dx[q] == 1 {
+                    rt.mem_copy(first, line as u64, pw * 4)
+                } else if depth == 8 && ctype == 2 && dx[q] == 1 && !key_on {
+                    png_rows.rgb8_to_rgba(line as u64, first, pw)
+                } else {
+                    var x: usize = 0
+                    while x < pw {
+                        var r: u32 = 0
+                        var g: u32 = 0
+                        var bl: u32 = 0
+                        var al: u32 = 255
+                        if ctype == 0 as u32 {
+                            let v: u32 = smp(line, x, depth)
+                            r = to8(v, depth)
+                            g = r
+                            bl = r
+                            if key_on && v == kr { al = 0 }
+                        } else if ctype == 2 as u32 {
+                            let vr: u32 = smp(line, x * 3, depth)
+                            let vg: u32 = smp(line, x * 3 + 1, depth)
+                            let vb: u32 = smp(line, x * 3 + 2, depth)
+                            r = to8(vr, depth)
+                            g = to8(vg, depth)
+                            bl = to8(vb, depth)
+                            if key_on && vr == kr && vg == kg && vb == kb { al = 0 }
+                        } else if ctype == 3 as u32 {
+                            let idx: usize = smp(line, x, depth) as usize
+                            if idx < pal_n {
+                                r = pal[idx * 3] as u32
+                                g = pal[idx * 3 + 1] as u32
+                                bl = pal[idx * 3 + 2] as u32
+                            }
+                            if idx < trns_n {
+                                al = trns[idx] as u32
+                            }
+                        } else if ctype == 4 as u32 {
+                            r = to8(smp(line, x * 2, depth), depth)
+                            g = r
+                            bl = r
+                            al = to8(smp(line, x * 2 + 1, depth), depth)
+                        } else {
+                            r = to8(smp(line, x * 4, depth), depth)
+                            g = to8(smp(line, x * 4 + 1, depth), depth)
+                            bl = to8(smp(line, x * 4 + 2, depth), depth)
+                            al = to8(smp(line, x * 4 + 3, depth), depth)
                         }
-                        if idx < trns_n {
-                            al = trns[idx] as u32
-                        }
-                    } else if ctype == 4 as u32 {
-                        r = to8(smp(line, x * 2, depth), depth)
-                        g = r
-                        bl = r
-                        al = to8(smp(line, x * 2 + 1, depth), depth)
-                    } else {
-                        r = to8(smp(line, x * 4, depth), depth)
-                        g = to8(smp(line, x * 4 + 1, depth), depth)
-                        bl = to8(smp(line, x * 4 + 2, depth), depth)
-                        al = to8(smp(line, x * 4 + 3, depth), depth)
+                        let ox: usize = sx[q] + x * dx[q]
+                        let o: u64 = px as u64 + ((oy * w + ox) * 4) as u64
+                        *(o as *mut u8) = r as u8
+                        *((o + 1) as *mut u8) = g as u8
+                        *((o + 2) as *mut u8) = bl as u8
+                        *((o + 3) as *mut u8) = al as u8
+                        x = x + 1
                     }
-                    let ox: usize = sx[q] + x * dx[q]
-                    let o: u64 = px as u64 + ((oy * w + ox) * 4) as u64
-                    *(o as *mut u8) = r as u8
-                    *((o + 1) as *mut u8) = g as u8
-                    *((o + 2) as *mut u8) = bl as u8
-                    *((o + 3) as *mut u8) = al as u8
-                    x = x + 1
                 }
                 mem.mem_copy(prev, line, rowb)
                 y = y + 1
