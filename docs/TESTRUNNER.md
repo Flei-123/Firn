@@ -35,6 +35,12 @@ holds only for test files whose tests reach no outside resource but the console
 through a function value or `dyn`, or inline `asm`, the file runs every time. Standard input counts
 as console: a test that reads it needs `--test-all` to see other input.
 
+`firn test` hands its files to `firnc --test-each [options] a.fi b.fi ..` (100 per call; each file stays a
+program of its own). Unchanged files are answered inside that one process, which asks the disk about a
+shared source only once; only changed or impure files get a compiler process of their own. "Unchanged"
+is decided by the same cache key as a single call: sources, probed paths, options, `FIRN*` variables,
+manifests and the compiler's build id.
+
 `--test-all` (`firn test --all`) runs everything. No records without the build cache
 (`FIRN_NO_CACHE`). Gate: `bash tools/testcache/run.sh`.
 
