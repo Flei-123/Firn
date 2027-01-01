@@ -12,6 +12,8 @@ function L($m) { ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) | Add-Content 
 . "$PSScriptRoot\window.ps1"
 . "$PSScriptRoot\world.ps1"
 Connect-Rcon $ServerHost ($Port + 100) $RconPassword
+# same light and sky in every run, else screenshots of two builds cannot be compared
+'gamerule doDaylightCycle false', 'gamerule doWeatherCycle false', 'time set 6000', 'weather clear' | % { Invoke-Rcon $_ | Out-Null }
 $name = 'Bench'
 $quit = "$out\quit_$id"; Remove-Item $quit -ErrorAction SilentlyContinue
 $backend = if ($Gfx -eq 'vk') { 'set MCPLAY_GFX=vk' } else { 'set MCPLAY_GL=1' }
