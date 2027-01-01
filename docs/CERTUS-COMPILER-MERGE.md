@@ -3,6 +3,10 @@
 State: 09.10.2026. The stages that are on main are marked with their commit in
 section 6; this file is the map and the record.
 
+**Retired 01.01.2027:** Certus builds with the pinned Firn release (`firn.toolchain`, `FIRNC_GC_RUNTIME=certus`). The fork,
+its freeze manifest, `fork_guard.sh` and `gc_api_rename.sh` are no longer used; the scripts are deleted. Sections 1-5 are
+the record of how it got there.
+
 ## 1. What `/root/firnc-gc` is
 
 * **Not a git tree.** A directory with `compiler/` and `lib/gc`, `lib/test` (the
@@ -96,7 +100,6 @@ not need.
   | `gc_zeigt_auf` / `gc_slots_zeigt_auf` | `gc_refs_to` / `gc_slot_refs_to` |
   | `gc_zeit_ty` / `gc_anzahl_ty` / `gc_scan_worte` | `gc_time_by_phase` / `gc_slices_by_phase` / `gc_scan_words` |
 
-  `bash tools/certus/gc_api_rename.sh <dir>` does exactly this.
 * **Growth factor.** Add `gc_set_growth(2, 1)` after `gc_init()` in the entry
   points (`window_main.fi`, `web1_main.fi`, `run_main.fi`, `windows/certus_main.fi`)
   to keep the fork's tuning; without it the collector runs at 1/1.
@@ -140,19 +143,8 @@ mostly new files), `cargo test --release` of the compiler: 331 passed. Different
 
 What is left in `/root/firnc-gc` that main does not have is the Certus build recipe, not compiler code: after E1-E5 main
 has every feature of the patch series except E6 (not used by Certus on x86) and the policy `GROW 2/1` (now
-`gc_set_growth(2, 1)` in the entry points). The files that still `differ` in `tools/certus/fork_guard.sh --report` (63 of 82)
-differ because main moved on (rounds after 04.09.2026), not because the fork has something extra.
+`gc_set_growth(2, 1)` in the entry points). The files that still differed then (63 of 82, report of the former `fork_guard.sh`)
+differed because main moved on (rounds after 04.09.2026), not because the fork has something extra.
 
-Rules, in force from now on:
-
-1. **No new edit in `/root/firnc-gc`.** A compiler or `lib/gc`, `lib/test` change is made on Firn main. The state of the fork is
-   frozen in `tools/certus/firnc-gc.sha256`; `bash tools/certus/fork_guard.sh --check` exits 1 and lists every file that
-   changed since (put it into the Certus daily run `tools/certus/daily/run_all.sh`, and the pre-build step of `build-c073.sh`).
-2. **Certus switches to a main build** by the gate of section 5 (same Certus sources built with fork and main compiler, callgrind
-   instruction counts N = 30 000): rename the census API (`bash tools/certus/gc_api_rename.sh <dir>`, section 4), add
-   `gc_set_growth(2, 1)` after `gc_init()` in the four entry points, point `FIRNC=` at `compiler/target/release/firnc` of main.
-   This is a Certus change and was NOT done (Certus workers are running; Certus files untouched).
-3. When the gate is green: delete `/root/firnc-gc` (keep the sha256 manifest) and remove `FIRNC=/root/firnc-gc/...` from the scripts.
-
-Still to do for the gate: run it (needs a Certus worker; ~1 h with `heavy`), and E6 only if Certus wants the freestanding targets.
+The switch is done: a compiler, `lib/gc` or `lib/test` change is made on Firn main only.
 
