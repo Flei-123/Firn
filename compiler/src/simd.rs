@@ -252,6 +252,15 @@ pub enum SimdKind {
     Crc32U8,
     Crc32U64,
     CpuFeatures,
+    // --- sums of differences and widening multiply-add ------------------
+    /// `psadbw`: per 8 byte half the sum of |a - b|, as a u64 lane.
+    SadU8,
+    /// `pmaddubsw`: u8 * i8 in pairs, added with signed 16 bit saturation (SSSE3).
+    MaddUbs,
+    /// `pmaddwd`: i16 * i16 in pairs, added to i32 (wraps).
+    MaddWd,
+    /// Number of trailing zero bits of a u64, 64 for zero.
+    Ctz64,
     // --- the wide loops of the vectorizer (`wide/`), no intrinsics ------
     //
     // Their own kinds for memory, so that a pass that counts on sixteen octets behind `Load` and
@@ -426,6 +435,10 @@ static TABLE: &[Sig] = &[
     s("__crc32_u8", SimdKind::Crc32U8, &[P::U64, P::U8], None, Some(P::U64)),
     s("__crc32_u64", SimdKind::Crc32U64, &[P::U64, P::U64], None, Some(P::U64)),
     s("__cpu_features", SimdKind::CpuFeatures, &[], None, Some(P::U64)),
+    s("__v128_sad_u8", SimdKind::SadU8, &[P::V, P::V], None, Some(P::V)),
+    s("__v128_maddubs", SimdKind::MaddUbs, &[P::V, P::V], None, Some(P::V)),
+    s("__v128_maddwd", SimdKind::MaddWd, &[P::V, P::V], None, Some(P::V)),
+    s("__ctz64", SimdKind::Ctz64, &[P::U64], None, Some(P::U64)),
 ];
 
 fn lookup(name: &str) -> Option<&'static Sig> {
@@ -1367,6 +1380,15 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::CmpEq8 => bin(e, fr, "pcmpeqb", need(dst)?, args[0], args[1]),
         SimdKind::CmpEq16 => bin(e, fr, "pcmpeqw", need(dst)?, args[0], args[1]),
         SimdKind::MulHi16 => bin(e, fr, "pmulhw", need(dst)?, args[0], args[1]),
+        SimdKind::SadU8 => bin(e, fr, "psadbw", need(dst)?, args[0], args[1]),
+        SimdKind::MaddUbs => bin(e, fr, "pmaddubsw", need(dst)?, args[0], args[1]),
+        SimdKind::MaddWd => bin(e, fr, "pmaddwd", need(dst)?, args[0], args[1]),
+        SimdKind::Ctz64 => {
+            let d = need(dst)?;
+            load_full(e, fr, "rax", args[0]);
+            emit_ctz64(e);
+            store_dst(e, fr, d, "rax");
+        }
         SimdKind::UnpackLo32 => bin(e, fr, "punpckldq", need(dst)?, args[0], args[1]),
         SimdKind::UnpackHi32 => bin(e, fr, "punpckhdq", need(dst)?, args[0], args[1]),
         SimdKind::UnpackLo64 => bin(e, fr, "punpcklqdq", need(dst)?, args[0], args[1]),
@@ -1508,6 +1530,14 @@ fn lane_at_bottom<'a>(e: &mut Emitter, vector: &'a str, order: u8) -> &'a str {
 /// `rbx` is CALLEE saved and `cpuid` overwrites it; that is why it is pushed.
 /// The other scratch registers used (`r9`, `r10`, `r11`) are caller saved and
 /// carry no value on the base path of the code generator.
+/// `rax` = trailing zeros of `rax`. `bsf` leaves the target undefined for a
+/// zero source and `tzcnt` needs BMI1, which the baseline does not have.
+pub(crate) fn emit_ctz64(e: &mut Emitter) {
+    e.line("bsf rax, rax");
+    e.line("mov ecx, 64");
+    e.line("cmovz rax, rcx");
+}
+
 pub(crate) fn emit_cpuid_pub(e: &mut Emitter) {
     emit_cpuid(e)
 }

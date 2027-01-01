@@ -1,0 +1,203 @@
+// expect_out: sums ok
+// psadbw / pmaddubsw / pmaddwd / ctz / pclmulqdq against scalar references written here, so a wrong
+// mapping on any target (x86-64, aarch64, wasm32) or in either compiler turns the output red.
+import std.cpu
+import std.io
+
+const ROUNDS: u64 = 300
+
+fn next(seed: u64) -> u64 {
+    return seed *% 6364136223846793005 +% 1442695040888963407
+}
+
+// Every fourth octet pair is an extreme, so saturation and the one overflowing `pmaddwd` input occur.
+fn fill(out: *mut u8, seed: u64, round: u64) {
+    var s: u64 = seed
+    var i: u64 = 0
+    while i < 16 {
+        s = next(s)
+        var b: u64 = s >> 56
+        if round % 4 == 1 { b = 255 }
+        if round % 4 == 2 { b = 128 }
+        if round % 4 == 3 && i % 2 == 0 { b = 0 }
+        unsafe { *((out as u64 + i) as *mut u8) = b as u8 }
+        i += 1
+    }
+}
+
+fn byte_at(p: u64, i: u64) -> u64 {
+    unsafe { return (*((p + i) as *mut u8)) as u64 }
+}
+
+fn signed8(x: u64) -> i64 {
+    if x > 127 { return x as i64 - 256 }
+    return x as i64
+}
+
+fn signed16(p: u64, lane: u64) -> i64 {
+    let x: u64 = byte_at(p, lane * 2) + byte_at(p, lane * 2 + 1) * 256
+    if x > 32767 { return x as i64 - 65536 }
+    return x as i64
+}
+
+fn clamp16(x: i64) -> i64 {
+    if x > 32767 { return 32767 }
+    if x < 0 - 32768 { return 0 - 32768 }
+    return x
+}
+
+fn sad_half(a: u64, b: u64, half: u64) -> u64 {
+    var sum: u64 = 0
+    var i: u64 = half * 8
+    while i < half * 8 + 8 {
+        let x: u64 = byte_at(a, i)
+        let y: u64 = byte_at(b, i)
+        if x > y { sum += x - y } else { sum += y - x }
+        i += 1
+    }
+    return sum
+}
+
+fn check_sad(a: u64, b: u64, r: u64) -> bool {
+    var half: u64 = 0
+    while half < 2 {
+        var got: u64 = 0
+        var i: u64 = 0
+        while i < 8 {
+            got += byte_at(r, half * 8 + i) << (8 * i)
+            i += 1
+        }
+        if got != sad_half(a, b, half) { return false }
+        half += 1
+    }
+    return true
+}
+
+fn check_maddubs(a: u64, b: u64, r: u64) -> bool {
+    var lane: u64 = 0
+    while lane < 8 {
+        let lo: i64 = byte_at(a, lane * 2) as i64 * signed8(byte_at(b, lane * 2))
+        let hi: i64 = byte_at(a, lane * 2 + 1) as i64 * signed8(byte_at(b, lane * 2 + 1))
+        if signed16(r, lane) != clamp16(lo + hi) { return false }
+        lane += 1
+    }
+    return true
+}
+
+fn check_maddwd(a: u64, b: u64, r: u64) -> bool {
+    var lane: u64 = 0
+    while lane < 4 {
+        let low: i64 = signed16(a, lane * 2) * signed16(b, lane * 2)
+        let sum: i64 = low + signed16(a, lane * 2 + 1) * signed16(b, lane * 2 + 1)
+        var got: u64 = 0
+        var i: u64 = 0
+        while i < 4 {
+            got += byte_at(r, lane * 4 + i) << (8 * i)
+            i += 1
+        }
+        if got != (sum as% u64) & 4294967295 { return false }
+        lane += 1
+    }
+    return true
+}
+
+fn sums_round(round: u64) -> bool {
+    var a: [u8; 16] = [0 as u8; 16]
+    var b: [u8; 16] = [0 as u8; 16]
+    var r: [u8; 16] = [0 as u8; 16]
+    unsafe {
+        let pa: *mut u8 = (&a[0]) as *mut u8
+        let pb: *mut u8 = (&b[0]) as *mut u8
+        let pr: *mut u8 = (&r[0]) as *mut u8
+        fill(pa, round *% 31 +% 7, round)
+        fill(pb, round *% 131 +% 3, round)
+        let va: v128 = __v128_load(pa as *u8)
+        let vb: v128 = __v128_load(pb as *u8)
+        __v128_store(pr, __v128_sad_u8(va, vb))
+        if !check_sad(pa as u64, pb as u64, pr as u64) { return false }
+        __v128_store(pr, __v128_maddwd(va, vb))
+        if !check_maddwd(pa as u64, pb as u64, pr as u64) { return false }
+        if !cpu.has_ssse3() { return true }
+        __v128_store(pr, __v128_maddubs(va, vb))
+        return check_maddubs(pa as u64, pb as u64, pr as u64)
+    }
+}
+
+fn ref_ctz(x: u64) -> u64 {
+    var n: u64 = 0
+    while n < 64 && (x >> n) & 1 == 0 { n += 1 }
+    return n
+}
+
+fn ctz_ok() -> bool {
+    var s: u64 = 99
+    var k: u64 = 0
+    while k < 64 {
+        s = next(s)
+        if __ctz64(1 << k) != k { return false }
+        if __ctz64(s << k) != ref_ctz(s << k) { return false }
+        k += 1
+    }
+    let none: u64 = __ctz64(0)
+    return none == 64
+}
+
+// Carry-less multiply bit by bit; `high` picks the upper half of the 128 bit product.
+fn ref_clmul(a: u64, b: u64, high: bool) -> u64 {
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var i: u64 = 0
+    while i < 64 {
+        if (b >> i) & 1 == 1 {
+            lo = lo ^ (a << i)
+            if i > 0 { hi = hi ^ (a >> (64 - i)) }
+        }
+        i += 1
+    }
+    if high { return hi }
+    return lo
+}
+
+fn clmul_ok() -> bool {
+    if !cpu.has_pclmul() { return true }
+    var s: u64 = 5
+    var k: u64 = 0
+    while k < ROUNDS {
+        s = next(s)
+        let a: u64 = s
+        s = next(s)
+        let b: u64 = s
+        unsafe {
+            let va: v128 = __v128_from_u64(a, b)
+            let vb: v128 = __v128_from_u64(b, a)
+            let low: v128 = __pclmulqdq(va, vb, 0)
+            let mixed: v128 = __pclmulqdq(va, vb, 1)
+            if __v128_get_u64(low, 0) != ref_clmul(a, b, false) { return false }
+            if __v128_get_u64(low, 1) != ref_clmul(a, b, true) { return false }
+            if __v128_get_u64(mixed, 0) != ref_clmul(b, b, false) { return false }
+        }
+        k += 1
+    }
+    return true
+}
+
+fn main() -> i32 {
+    var round: u64 = 0
+    while round < ROUNDS {
+        if !sums_round(round) {
+            io.print_line("sums FAILED")
+            return 1
+        }
+        round += 1
+    }
+    if !ctz_ok() {
+        io.print_line("ctz FAILED")
+        return 2
+    }
+    if !clmul_ok() {
+        io.print_line("clmul FAILED")
+        return 3
+    }
+    io.print_line("sums ok")
+    return 0
+}

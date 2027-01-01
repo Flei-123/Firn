@@ -1010,7 +1010,10 @@ round 82: `__v128_load`/`store`/`zero`/`from_u64`/`get_u64`/`get_u32`/
 `unpacklo64`/`unpackhi64`/`shl_bytes`/`shr_bytes`/`shl32`/`shr32`/`shl64`/
 `shr64`/`blend16`, `__aesenc`/`aesenclast`/`aesdec`/`aesdeclast`/`aesimc`/
 `aeskeygenassist`, `__sha256rnds2`/`sha256msg1`/`sha256msg2`, `__pclmulqdq`,
-`__crc32_u8`/`__crc32_u64` and `__cpu_features`.
+`__crc32_u8`/`__crc32_u64` and `__cpu_features`. Added later for checksums and
+bit scans: `__v128_sad_u8` (`psadbw`), `__v128_maddubs` (`pmaddubsw`, needs
+SSSE3), `__v128_maddwd` (`pmaddwd`) and `__ctz64` (64 for zero; baseline
+x86-64). Both compilers take the whole set; firnc1 on x86-64 only.
 
 An immediate operand (`__v128_shuffle32`, `__v128_alignr`, `__v128_blend16`,
 `__aeskeygenassist`, `__pclmulqdq`, the byte and bit shifts, the extractors)

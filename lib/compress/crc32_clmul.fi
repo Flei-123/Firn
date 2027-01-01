@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/crc32_clmul.fi -- CRC-32 (reflected 0xEDB88320) by folding with carry-less multiply,
+// after Gopal et al., "Fast CRC Computation Using PCLMULQDQ Instruction" (Intel, 2009).
+//
+// Only for processors with `cpu.FEAT_PCLMUL`; crc32_slice.fi asks and keeps the table path for the
+// rest. Works on the inverted register, so the caller can finish with its table loop.
+
+export { fold, MIN_BYTES }
+
+// Four 128 bit lanes are folded in parallel, so shorter input cannot start.
+const MIN_BYTES: usize = 64
+
+// x^n mod P, bit reflected, for the fold distances of the paper: 4 x 128 bits (K1, K2),
+// 128 bits (K3, K4), 64 bits (K5); then P itself and floor(x^64 / P) for the Barrett reduction.
+const K1: u64 = 0x0154442bd4
+const K2: u64 = 0x01c6e41596
+const K3: u64 = 0x01751997d0
+const K4: u64 = 0x00ccaa009e
+const K5: u64 = 0x0163cd6124
+const POLY: u64 = 0x01db710641
+const MU: u64 = 0x01f7011641
+const LOW_WORDS: u64 = 0x00000000ffffffff
+
+fn load(p: u64) -> v128 {
+    unsafe { return __v128_load(p as *u8) }
+}
+
+// Moves `x` forward by the distance `k` stands for and adds the next block.
+fn step(x: v128, k: v128, next: v128) -> v128 {
+    unsafe {
+        let low: v128 = __pclmulqdq(x, k, 0x00)
+        let high: v128 = __pclmulqdq(x, k, 0x11)
+        return __v128_xor(__v128_xor(high, low), next)
+    }
+}
+
+// 128 bits -> 32: down to 64 with K4 and K5, then Barrett.
+fn reduce(x: v128, k34: v128) -> u32 {
+    unsafe {
+        let mask: v128 = __v128_from_u64(LOW_WORDS, LOW_WORDS)
+        var y: v128 = __v128_xor(__v128_shr_bytes(x, 8), __pclmulqdq(x, k34, 0x10))
+        let above: v128 = __v128_shr_bytes(y, 4)
+        y = __pclmulqdq(__v128_and(y, mask), __v128_from_u64(K5, 0), 0x00)
+        y = __v128_xor(y, above)
+        let barrett: v128 = __v128_from_u64(POLY, MU)
+        var t: v128 = __pclmulqdq(__v128_and(y, mask), barrett, 0x10)
+        t = __pclmulqdq(__v128_and(t, mask), barrett, 0x00)
+        return __v128_get_u32(__v128_xor(y, t), 1)
+    }
+}
+
+// Runs `register` over `n` octets at `p`; `n` is a multiple of 16 and at least MIN_BYTES.
+fn fold(register: u32, p: u64, n: usize) -> u32 {
+    unsafe {
+        var a: v128 = __v128_xor(load(p), __v128_from_u64(register as u64, 0))
+        var b: v128 = load(p + 16)
+        var c: v128 = load(p + 32)
+        var d: v128 = load(p + 48)
+        let k12: v128 = __v128_from_u64(K1, K2)
+        var i: usize = 64
+        while i + 64 <= n {
+            a = step(a, k12, load(p + i as u64))
+            b = step(b, k12, load(p + i as u64 + 16))
+            c = step(c, k12, load(p + i as u64 + 32))
+            d = step(d, k12, load(p + i as u64 + 48))
+            i += 64
+        }
+        let k34: v128 = __v128_from_u64(K3, K4)
+        a = step(a, k34, b)
+        a = step(a, k34, c)
+        a = step(a, k34, d)
+        while i + 16 <= n {
+            a = step(a, k34, load(p + i as u64))
+            i += 16
+        }
+        return reduce(a, k34)
+    }
+}
