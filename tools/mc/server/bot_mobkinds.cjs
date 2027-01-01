@@ -58,25 +58,29 @@ async function piglins(bot, seen) {
   await bot.cmd('gamemode survival MobBot', 200)
   got.attacksUnprovoked = await hurtWithin(bot, 80)
   await bot.cmd('effect give MobBot minecraft:resistance 60 3', 100)
+  await approach(bot, first)
   bot.attack(first)
   got.attacksWhenHit = await hurtWithin(bot, 100)
   return got
 }
 
+// Next to the mob, wherever it has wandered to.
+const approach = (bot, e) => bot.stand(e.x - 1.5, bot.state.ground, e.z, -90)
+
 async function mooshroom(bot, seen) {
   await reset(bot)
   const e = await summonNear(bot, 'mooshroom')
-  await bot.cmd('gamemode survival MobBot', 300)
   const got = { health: e.health }
-  await bot.cmd('give MobBot minecraft:bowl', 400)
-  bot.client.write('held_item_slot', { slotId: 0 })
+  await bot.hold('bowl')
   seen.hotbar.clear()
+  await approach(bot, e)
   bot.interact(e)
   got.stew = !!(await bot.until(() => seen.hotbar.get('mushroom_stew'), 60))
   await bot.cmd('clear MobBot', 300)
-  await bot.cmd('give MobBot minecraft:shears', 400)
+  await bot.hold('shears')
   const mark = bot.mark()
   const cows = bot.of('cow').length
+  await approach(bot, e)
   bot.interact(e)
   await bot.ticks(40)
   got.becameCow = bot.of('cow').length > cows && bot.dead(e)

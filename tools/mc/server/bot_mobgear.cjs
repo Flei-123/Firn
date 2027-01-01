@@ -7,8 +7,8 @@ const NIGHT = 72 * 24000 + 18000
 const SLOT_MAINHAND = 0
 const FEET = 2
 const HEAD = 5
-const ZOMBIES = 240
-const SKELETONS = 60
+const ZOMBIES = Number(process.env.GEAR_ZOMBIES || 240)
+const SKELETONS = Number(process.env.GEAR_SKELETONS || 60)
 const BATCH = 40
 const SPACING = 2
 
@@ -48,23 +48,27 @@ async function census(bot, gear, species, total) {
   return got
 }
 
+// The sword is thrown first and the zombies appear where it came to rest, so that their wandering decides nothing.
 async function pickUp(bot, gear) {
   const y = bot.state.ground
-  await bot.goto(0, 0)
-  const zombies = []
-  for (let i = 0; i < 16; i++) zombies.push(await bot.summon('zombie', 8.5 + (i % 4), y, 0.5 + Math.floor(i / 4)))
   await bot.goto(9, 1)
+  const mark = bot.mark()
   await bot.hold('diamond_sword')
   // The drop key inside the inventory (click mode 4, whole stack) on the first hotbar slot.
   bot.client.write('window_click', { windowId: 0, stateId: 0, slot: 36, mouseButton: 1, mode: 4, changedSlots: [], cursorItem: { present: false } })
-  await bot.hold(null)
   await bot.goto(-12, 0)
-  const holder = await bot.until(() => zombies.find((z) => (gear.get(z.id) || {})[SLOT_MAINHAND] === 'diamond_sword'), 200)
-  const got = { picked: !!holder, dropped: false }
-  if (holder) {
-    const mark = bot.mark()
+  const thrown = await bot.until(() => bot.since(mark, 'item').find((ev) => ev.value.name === 'diamond_sword'), 100)
+  const got = { thrown: !!thrown, picked: false, dropped: false }
+  if (!thrown) return got
+  await bot.ticks(60)
+  const item = bot.entities.get(thrown.id)
+  const zombies = []
+  for (let i = 0; i < 16; i++) zombies.push(await bot.summon('zombie', item.x, y, item.z))
+  got.picked = !!(await bot.until(() => zombies.find((z) => (gear.get(z.id) || {})[SLOT_MAINHAND] === 'diamond_sword'), 200))
+  if (got.picked) {
+    const killed = bot.mark()
     await bot.cmd('kill @e[type=zombie]', 500)
-    got.dropped = !!(await bot.until(() => bot.since(mark, 'item').find((ev) => ev.value.name === 'diamond_sword'), 100))
+    got.dropped = !!(await bot.until(() => bot.since(killed, 'item').find((ev) => ev.value.name === 'diamond_sword'), 100))
   }
   await clear(bot)
   return got
