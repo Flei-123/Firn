@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_upload.fi -- mesh upload and release, trailing empty pages are freed.
+
+import std.rt
+import mc.mc_quad_sort
+import gpu.gl33
+import gpu.glpool
+import gpu.gl_mc
+import gpu.gl_mc_draw
+import gpu.gl_mc_model
+import gpu.gl_mc_place
+import gpu.gl_mc_pool
+
+export {
+    be_free, be_upload, free_slot,
+}
+
+fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize) -> usize {
+    unsafe {
+        let gb: *mut gl_mc.GlBackend = o as *mut gl_mc.GlBackend
+        gl_mc_model.model_run_end(gb)
+        (*gb).layout_rev = (*gb).layout_rev + 1 as u64
+        let s: usize = gl_mc_place.alloc_slot(gb)
+        if s == gl_mc.NONE {
+            return 0
+        }
+        let b: usize = s * gl_mc.SLOT_WORDS
+        var i: usize = 0
+        while i < gl_mc.SLOT_WORDS {
+            rt.st64((*gb).slots, b + i, 0 as u64)
+            i = i + 1
+        }
+        rt.st64((*gb).slots, b + gl_mc.S_KEY, key)
+        if (*gb).mcls >= 2 {
+            if (*gb).mprog == 0 as u32 || nverts < gl_mc.MQW {
+                rt.st64((*gb).slots, b + gl_mc.S_USED, 1 as u64)
+                return s + 1 // no model program / no quads: nothing to draw
+            }
+            gl_mc_model.upload_models(gb, s, verts, nverts / gl_mc.MQW, (*gb).mcls)
+            return s + 1
+        }
+        if nverts == 0 || nidx == 0 {
+            rt.st64((*gb).slots, b + gl_mc.S_USED, 1 as u64) // empty section: nothing to draw
+            return s + 1
+        }
+        if (*gb).mode == gl_mc.MODE_LEGACY {
+            let g: *mut gl33.Gl = &(*gb).g
+            let vao: u32 = gl33.gl_gen_vao(g)
+            gl33.gl_bind_vao(g, vao)
+            let vbo: u32 = gl33.gl_gen_buffer(g)
+            gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, vbo)
+            gl33.gl_buffer_data(g, gl33.GL_ARRAY_BUFFER, verts, nverts * 8, gl33.GL_STATIC_DRAW)
+            gl33.gl_enable_attrib(g, 0 as u32)
+            gl33.gl_attrib_i(g, 0 as u32, 2, gl33.GL_UNSIGNED_INT, 8, 0)
+            let ibo: u32 = gl33.gl_gen_buffer(g)
+            gl33.gl_bind_buffer(g, gl33.GL_ELEMENT_ARRAY_BUFFER, ibo)
+            gl33.gl_buffer_data(g, gl33.GL_ELEMENT_ARRAY_BUFFER, idx, nidx * 4, gl33.GL_STATIC_DRAW)
+            gl33.gl_bind_vao(g, 0 as u32)
+            (*gb).cur_vao = 0 as u32
+            rt.st64((*gb).slots, b + gl_mc.S_VAO, vao as u64)
+            rt.st64((*gb).slots, b + gl_mc.S_VBO, vbo as u64)
+            rt.st64((*gb).slots, b + gl_mc.S_IBO, ibo as u64)
+            rt.st64((*gb).slots, b + gl_mc.S_NIDX, nidx as u64)
+            rt.st64((*gb).slots, b + gl_mc.S_USED, 1 as u64)
+            let bytes: u64 = (nverts * 8 + nidx * 4) as u64
+            (*gb).up_bytes = (*gb).up_bytes + bytes
+            return s + 1
+        }
+        rt.st64((*gb).slots, b + gl_mc.S_NIDX, nidx as u64)
+        rt.st64((*gb).slots, b + gl_mc.S_USED, 1 as u64)
+        if !gl_mc_place.place_slot(gb, s, nverts, nidx) {
+            rt.st64((*gb).slots, b + gl_mc.S_USED, 0 as u64)
+            return 0
+        }
+        var uidx: u64 = idx
+        var sorted: u64 = 0
+        if (*gb).facecull && !(*gb).up_keep && (*gb).mode >= gl_mc.MODE_MULTI && nidx % 3 == 0 {
+            sorted = gl_mc_place.sort_by_face(gb, s, verts, nverts, idx, nidx)
+            if sorted != 0 {
+                uidx = sorted
+            }
+        }
+        if (*gb).budget > 0 {
+            // stage the bytes on the CPU; begin uploads them within the per-frame budget
+            let sv: u64 = rt.heap_alloc(nverts * 8)
+            let si: u64 = rt.heap_alloc(nidx * 4)
+            if sv != 0 && si != 0 {
+                rt.mem_copy(sv, verts, nverts * 8)
+                rt.mem_copy(si, uidx, nidx * 4)
+                rt.st64((*gb).slots, b + gl_mc.S_SV, sv)
+                rt.st64((*gb).slots, b + gl_mc.S_SI, si)
+                rt.st64((*gb).slots, b + gl_mc.S_STAGED, 1 as u64)
+                (*gb).staged = (*gb).staged + 1
+                if sorted != 0 {
+                    rt.heap_free(sorted, nidx * 4)
+                }
+                return s + 1
+            }
+            if sv != 0 { rt.heap_free(sv, nverts * 8) }
+            if si != 0 { rt.heap_free(si, nidx * 4) }
+        }
+        gl_mc_place.upload_block(gb, s, verts, uidx)
+        if sorted != 0 {
+            rt.heap_free(sorted, nidx * 4)
+        }
+        return s + 1
+    }
+}
+
+fn free_slot(gb: *mut gl_mc.GlBackend, handle: usize) {
+    unsafe {
+        (*gb).layout_rev = (*gb).layout_rev + 1 as u64
+        if handle < 1 || handle > (*gb).slot_cap {
+            return
+        }
+        let b: usize = (handle - 1) * gl_mc.SLOT_WORDS
+        if rt.ld64((*gb).slots, b + gl_mc.S_USED) == 0 as u64 {
+            return
+        }
+        let g: *mut gl33.Gl = &(*gb).g
+        let vao: u32 = rt.ld64((*gb).slots, b + gl_mc.S_VAO) as u32
+        let vbo: u32 = rt.ld64((*gb).slots, b + gl_mc.S_VBO) as u32
+        let ibo: u32 = rt.ld64((*gb).slots, b + gl_mc.S_IBO) as u32
+        if vao != 0 as u32 {
+            gl33.gl_delete_vao(g, vao)
+        }
+        if vbo != 0 as u32 {
+            gl33.gl_delete_buffer(g, vbo)
+        }
+        if ibo != 0 as u32 {
+            gl33.gl_delete_buffer(g, ibo)
+        }
+        let nv: usize = rt.ld64((*gb).slots, b + gl_mc.S_NV) as usize
+        if nv != 0 && (*gb).mode != gl_mc.MODE_LEGACY {
+            let p: usize = rt.ld64((*gb).slots, b + gl_mc.S_PAGE) as usize
+            glpool.pool_free(gl_mc_pool.pw(gb, p, gl_mc.P_VPOOL), rt.ld64((*gb).slots, b + gl_mc.S_VOFF) as usize, nv)
+            glpool.pool_free(gl_mc_pool.pw(gb, p, gl_mc.P_IPOOL), rt.ld64((*gb).slots, b + gl_mc.S_IOFF) as usize, rt.ld64((*gb).slots, b + gl_mc.S_NIDX) as usize)
+            gl_mc_pool.pset(gb, p, gl_mc.P_LIVE, gl_mc_pool.pw(gb, p, gl_mc.P_LIVE) - 1 as u64)
+        }
+        if rt.ld64((*gb).slots, b + gl_mc.S_STAGED) != 0 as u64 {
+            rt.heap_free(rt.ld64((*gb).slots, b + gl_mc.S_SV), nv * 8)
+            rt.heap_free(rt.ld64((*gb).slots, b + gl_mc.S_SI), (rt.ld64((*gb).slots, b + gl_mc.S_NIDX) as usize) * 4)
+            (*gb).staged = (*gb).staged - 1
+        }
+        mc_quad_sort.qs_remove(&(*gb).sorts, rt.ld64((*gb).slots, b + gl_mc.S_ORD))
+        rt.st64((*gb).slots, b + gl_mc.S_ORD, mc_quad_sort.QS_NONE)
+        rt.st64((*gb).slots, b + gl_mc.S_MODEL, 0 as u64)
+        rt.st64((*gb).slots, b + gl_mc.S_USED, 0 as u64)
+        rt.st64((*gb).slots, b + gl_mc.S_NV, 0 as u64)
+        rt.st64((*gb).slots, b + gl_mc.S_STAGED, 0 as u64)
+        release_empty_pages(gb)
+    }
+}
+
+// Slots name their page by index, so only trailing pages can go. One empty page stays as a spare against churn.
+fn release_empty_pages(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        while (*gb).npages >= 2 && gl_mc_pool.pw(gb, (*gb).npages - 1, gl_mc.P_LIVE) == 0 as u64 &&
+              gl_mc_pool.pw(gb, (*gb).npages - 2, gl_mc.P_LIVE) == 0 as u64 {
+            gl_mc_draw.bind_vao(gb, 0 as u32) // a new array may reuse the deleted name
+            gl_mc_pool.page_destroy(gb, (*gb).npages - 1)
+            (*gb).npages = (*gb).npages - 1
+        }
+    }
+}
+
+fn be_free(o: u64, h: usize) {
+    unsafe { free_slot(o as *mut gl_mc.GlBackend, h) }
+}

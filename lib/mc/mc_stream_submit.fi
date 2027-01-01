@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_submit.fi -- which section to mesh next and taking results.
+
+import std.rt
+import jobs.jobs
+import mc.mc_camera
+import mc.mc_backend
+import mc.mc_cull
+import mc.mc_cull_table
+import mc.mc_wlight
+import mc.mc_model_mesh
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_table
+import mc.mc_stream_jobs
+import mc.mc_stream_snap
+import mc.mc_stream_lod
+
+export {
+    behind_far, consume, nbr_ready, try_submit, wants_mesh,
+}
+
+fn nbr_ready(s: *mut mc_stream.Stream, cx: i32, cz: i32) -> bool {
+    unsafe {
+        var dz: i32 = 0 - 1
+        while dz <= 1 {
+            var dx: i32 = 0 - 1
+            while dx <= 1 {
+                if (dx != 0 || dz != 0) && mc_stream_table.col_find(s, mc_stream_table.col_key(cx + dx, cz + dz)) < 0 {
+                    // missing neighbour: wait, but not longer than nbr_wait frames after the column arrived
+                    let f: i64 = mc_stream_table.col_find(s, mc_stream_table.col_key(cx, cz))
+                    if f < 0 { return false }
+                    let born: u64 = rt.ld64((*s).ctbl, (f as usize) * mc_stream.CW + 2)
+                    if ((*s).frame as u64) < born + ((*s).nbr_wait as u64) { return false }
+                    return true
+                }
+                dx = dx + 1
+            }
+            dz = dz + 1
+        }
+        return true
+    }
+}
+
+// Tries to start the mesh of the section at entry slot e. Returns true when a job (or an inline mesh) was started or the
+// section was settled without one.
+// The 9 column pointers around (cx, cz) into sp[27..36] (for mc_wlight.wl_pad).
+fn wl_chunks_of(s: *mut mc_stream.Stream, cx: i32, cz: i32) {
+    var dz: i32 = 0 - 1
+    while dz <= 1 {
+        var dx: i32 = 0 - 1
+        while dx <= 1 {
+            unsafe { rt.st64((*s).sp, 27 + ((dz + 1) * 3 + (dx + 1)) as usize, mc_stream_table.col_chunk(s, cx + dx, cz + dz)) }
+            dx = dx + 1
+        }
+        dz = dz + 1
+    }
+}
+
+fn try_submit(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, e: usize) -> bool {
+    unsafe {
+        let key: u64 = rt.ld64((*s).tbl, e * mc_stream.EW)
+        let cx: i32 = mc_stream_life.key_cx(key)
+        let cz: i32 = mc_stream_life.key_cz(key)
+        let sy: i32 = mc_stream_life.key_sy(key)
+        if mc_stream_table.col_chunk(s, cx, cz) == 0 { return false }
+        if !nbr_ready(s, cx, cz) {
+            (*s).st.deferred_nbr = (*s).st.deferred_nbr + 1 as u32
+            return false
+        }
+        let r: usize = mc_stream_jobs.rec_free_index(s)
+        if r >= mc_stream.STREAM_NREC { return false }
+        let ptrs: u64 = mc_stream_jobs.rec_addr((*s).recs, r, mc_stream.R_PTR)
+        mc_stream_snap.snap_ptrs(s, cx, sy, cz, ptrs)
+        let kind: i32 = mc_stream_snap.snap_kind(s, ptrs)
+        if kind != 1 {
+            // settled on the render thread: no faces at all
+            mc_stream_life.free_sec_meshes(s, b, e)
+            rt.st64((*s).tbl, e * mc_stream.EW + 5, 0 as u64)
+            rt.st64((*s).tbl, e * mc_stream.EW + 2, mc_stream.ST_CLEAN)
+            var conn: u32 = mc_cull.CONN_ALL
+            if kind == 2 { conn = 0 as u32 }
+            mc_cull_table.cull_set(&(*s).cull, cx, sy, cz, conn)
+            (*s).st.skipped_empty = (*s).st.skipped_empty + 1 as u32
+            return true
+        }
+        rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_LIT, 0 as u64)
+        if (*s).light && (*s).wl != 0 {
+            wl_chunks_of(s, cx, cz)
+            if mc_wlight.wl_pad((*s).wl as *mut mc_wlight.WorldLight, (*s).sp + (27 * 8) as u64, cx, sy, cz, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_LPAD)) {
+                rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_LIT, 1 as u64)
+            }
+        }
+        rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY, key)
+        rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_SEQ, rt.ld64((*s).tbl, e * mc_stream.EW + 3))
+        rt.st64((*s).tbl, e * mc_stream.EW + 4, (r + 1) as u64)
+        rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_SNAP, 1 as u64) // pad fill pending (a worker or the end-of-frame barrier does it)
+        (*s).inflight = (*s).inflight + 1
+        (*s).st.submitted = (*s).st.submitted + 1 as u32
+        __atomic_add(mc_stream_jobs.rec_addr((*s).recs, r, mc_stream.R_STATE) as *mut u64, 1 as u64) // 0 -> 1 queued (publishes the snapshot)
+        if (*s).pool != 0 {
+            jobs.group_go((*s).pool as *mut jobs.Jobs, (*s).group, r as u64, (r + 1) as u64, 1 as u64, mc_stream_jobs.mesh_body, s as u64)
+        } else {
+            mc_stream_jobs.mesh_one(s, r)
+        }
+        return true
+    }
+}
+
+// needs a new job: a DIRTY entry without one
+fn wants_mesh(s: *mut mc_stream.Stream, e: usize) -> bool {
+    unsafe {
+        if rt.ld64((*s).tbl, e * mc_stream.EW + 2) != mc_stream.ST_DIRTY || rt.ld64((*s).tbl, e * mc_stream.EW + 4) != 0 as u64 { return false }
+        if (*s).lod_dist > 0 {
+            let key: u64 = rt.ld64((*s).tbl, e * mc_stream.EW)
+            if mc_stream_lod.col_mode(s, mc_stream_life.key_cx(key), mc_stream_life.key_cz(key)) == 1 as u64 { return false } // far column: LOD only
+        }
+        return true
+    }
+}
+
+fn behind_far(cam: *mut mc_camera.Camera, min_y: i32, key: u64) -> bool {
+    unsafe {
+        let ox: f64 = (mc_stream_life.key_cx(key) * 16 + 8) as f64 - (*cam).x
+        let oy: f64 = (min_y + mc_stream_life.key_sy(key) * 16 + 8) as f64 - (*cam).y
+        let oz: f64 = (mc_stream_life.key_cz(key) * 16 + 8) as f64 - (*cam).z
+        let d: f64 = ox * (*cam).fx + oy * (*cam).fy + oz * (*cam).fz
+        return d < -26.0 && ox * ox + oy * oy + oz * oz > 2304.0
+    }
+}
+
+// Uploads the finished jobs, nearest records first in round-robin order, until `deadline_ns` (at least one per call).
+fn consume(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, deadline_ns: u64) {
+    unsafe {
+        var n: usize = 0
+        var k: usize = 0
+        while k < mc_stream.STREAM_NREC {
+            let r: usize = ((*s).rr + k) % mc_stream.STREAM_NREC
+            k = k + 1
+            if __atomic_add(mc_stream_jobs.rec_addr((*s).recs, r, mc_stream.R_STATE) as *mut u64, 0 as u64) != 3 as u64 { continue }
+            if n > 0 && mc_stream.now_ns() > deadline_ns { break }
+            n = n + 1
+            let key: u64 = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY)
+            let e: i64 = mc_stream_table.sec_find(s, key)
+            if e >= 0 && key != 0 as u64 {
+                let slot: usize = e as usize
+                let old: usize = rt.ld64((*s).tbl, slot * mc_stream.EW + 1) as usize
+                if old != 0 { (*b).mesh_free((*b).obj, old) }
+                let oldt: usize = rt.ld64((*s).tbl, slot * mc_stream.EW + 7) as usize
+                if oldt != 0 { (*b).mesh_free((*b).obj, oldt) }
+                var h: usize = 0
+                var ht: usize = 0
+                let nv: usize = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_NV) as usize
+                let ni: usize = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_NI) as usize
+                var lodcol: bool = false // the column went back to LOD while the job ran: drop the mesh
+                if (*s).lod_dist > 0 && mc_stream_lod.col_mode(s, mc_stream_life.key_cx(key), mc_stream_life.key_cz(key)) == 1 as u64 { lodcol = true }
+                if nv > 0 && !lodcol {
+                    h = (*b).mesh_upload((*b).obj, key, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_VERTS), nv,
+                        rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_IDX), ni)
+                    (*s).st.upload_bytes = (*s).st.upload_bytes + (nv * 8 + ni * 4) as u64
+                }
+                let tnv: usize = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_TNV) as usize
+                let tni: usize = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_TNI) as usize
+                if tnv > 0 && !lodcol {
+                    (*b).mesh_class((*b).obj, mc_backend.MESH_TRANS)
+                    ht = (*b).mesh_upload((*b).obj, key, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_TVERTS), tnv,
+                        rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_TIDX), tni)
+                    (*b).mesh_class((*b).obj, mc_backend.MESH_OPAQUE)
+                    (*s).st.upload_bytes = (*s).st.upload_bytes + (tnv * 8 + tni * 4) as u64
+                }
+                let oldm: usize = rt.ld64((*s).tbl, slot * mc_stream.EW + 8) as usize
+                if oldm != 0 { (*b).mesh_free((*b).obj, oldm) }
+                let oldmt: usize = rt.ld64((*s).tbl, slot * mc_stream.EW + 9) as usize
+                if oldmt != 0 { (*b).mesh_free((*b).obj, oldmt) }
+                var hm: usize = 0
+                var hmt: usize = 0
+                var mdummy: u32 = 0 as u32
+                let mn: usize = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_MN) as usize
+                if mn > 0 && !lodcol {
+                    (*b).mesh_class((*b).obj, mc_backend.MESH_MODEL)
+                    hm = (*b).mesh_upload((*b).obj, key, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_MV), mn * mc_model_mesh.MQ_WORDS, (&mdummy) as u64, 1)
+                    (*b).mesh_class((*b).obj, mc_backend.MESH_OPAQUE)
+                    (*s).st.upload_bytes = (*s).st.upload_bytes + (mn * mc_model_mesh.MQ_WORDS * 8) as u64
+                }
+                let mtn: usize = rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_MTN) as usize
+                if mtn > 0 && !lodcol {
+                    (*b).mesh_class((*b).obj, mc_backend.MESH_MODEL_T)
+                    hmt = (*b).mesh_upload((*b).obj, key, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_MTV), mtn * mc_model_mesh.MQ_WORDS, (&mdummy) as u64, 1)
+                    (*b).mesh_class((*b).obj, mc_backend.MESH_OPAQUE)
+                    (*s).st.upload_bytes = (*s).st.upload_bytes + (mtn * mc_model_mesh.MQ_WORDS * 8) as u64
+                }
+                rt.st64((*s).tbl, slot * mc_stream.EW + 8, hm as u64)
+                rt.st64((*s).tbl, slot * mc_stream.EW + 9, hmt as u64)
+                rt.st64((*s).tbl, slot * mc_stream.EW + 1, h as u64)
+                rt.st64((*s).tbl, slot * mc_stream.EW + 7, ht as u64)
+                rt.st64((*s).tbl, slot * mc_stream.EW + 5, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_NQ))
+                rt.st64((*s).tbl, slot * mc_stream.EW + 4, 0 as u64)
+                if rt.ld64((*s).tbl, slot * mc_stream.EW + 3) == rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_SEQ) {
+                    rt.st64((*s).tbl, slot * mc_stream.EW + 2, mc_stream.ST_CLEAN)
+                } else {
+                    rt.st64((*s).tbl, slot * mc_stream.EW + 2, mc_stream.ST_DIRTY)
+                    mc_stream_table.pend_add(s, slot)
+                }
+                mc_cull_table.cull_set(&(*s).cull, mc_stream_life.key_cx(key), mc_stream_life.key_sy(key), mc_stream_life.key_cz(key), rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_CONN) as u32)
+                (*s).st.uploaded = (*s).st.uploaded + 1 as u32
+                (*s).mesh_rev = (*s).mesh_rev + 1 as u64
+            }
+            (*s).st.mesh_ns = (*s).st.mesh_ns + rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_NS)
+            mc_stream_life.free_result((*s).recs, r)
+            rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_STATE, 0 as u64)
+            (*s).inflight = (*s).inflight - 1
+        }
+        (*s).rr = ((*s).rr + 1) % mc_stream.STREAM_NREC
+    }
+}

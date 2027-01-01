@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_cull_graph.fi -- the cached graph and the view test on it.
+
+import std.rt
+import std.time
+import mc.mc_camera
+import mc.mc_math
+import mc.mc_world
+import mc.mc_prof
+import mc.mc_cull
+import mc.mc_cull_table
+import mc.mc_cull_sort
+import mc.mc_cull_walk
+
+export {
+    camera_section, cull_graph, cull_graph_key, cull_graph_rev, cull_run_graph, cull_set_budget, cull_view,
+    cull_view_test,
+}
+
+fn column_mask_build(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, ox: i32, oz: i32, cw: i32) {
+    unsafe {
+        let cells: usize = (cw * cw) as usize
+        if (*c).cmcap < cells {
+            if (*c).cmask != 0 { rt.heap_free((*c).cmask, (*c).cmcap) }
+            (*c).cmask = rt.heap_alloc(cells)
+            (*c).cmcap = cells
+        }
+        var cf: mc_math.SectionFrustum = mc_math.SectionFrustum { v: [0.0; 30] }
+        let hy: f64 = ((*c).nsec * 8) as f64
+        mc_math.box_frustum_prepare(&(*cam).frustum, &cf, 8.0, hy, 8.0)
+        var iz: i32 = 0
+        while iz < cw {
+            var ix: i32 = 0
+            while ix < cw {
+                let m: i32 = mc_math.box_frustum_test(&cf, ((ox + ix) * 16) as f64, (*c).min_y as f64, ((oz + iz) * 16) as f64)
+                rt.st8((*c).cmask, (iz * cw + ix) as usize, m as u8)
+                ix = ix + 1
+            }
+            iz = iz + 1
+        }
+    }
+}
+
+// `busy`: meshes are still arriving. A change of connectivity alone then waits up to GRAPH_LAZY_NS, so that loading
+// does not search the whole window again in every frame; a new camera section never waits.
+fn graph_same(c: *mut mc_cull.Cull, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i32, busy: bool) -> bool {
+    unsafe {
+        let g: *mut mc_cull.GraphSig = &(*c).gsig
+        let same_place: bool = (*g).valid && (*g).dist == dist && (*g).setback == setback
+        && (*g).cx == ccx && (*g).sy == csy && (*g).cz == ccz && (*g).open == (*c).open_all
+        if !same_place { return false }
+        if (*g).gen == (*c).gen { return true }
+        return busy && time.monotonic_ns() - (*c).gbuilt_ns < mc_cull.GRAPH_LAZY_NS
+    }
+}
+
+// Turns the finished search into the graph callers read.
+fn graph_publish(c: *mut mc_cull.Cull) {
+    unsafe {
+        let n: usize = (*c).nout
+        mc_cull_sort.out_sort(c)
+        if n > (*c).gcap {
+            if (*c).gset != 0 { rt.heap_free((*c).gset, (*c).gcap * 8) }
+            (*c).gcap = n * 2 + 1024
+            (*c).gset = rt.heap_alloc((*c).gcap * 8)
+        }
+        var k: usize = 0
+        var kn: u32 = 0 as u32
+        while k < n {
+            let key: u64 = rt.ld64((*c).out, k * 2)
+            rt.st64((*c).gset, k, key)
+            if mc_cull_table.cull_get(c, mc_cull.cull_out_cx(key), mc_cull.cull_out_sy(key), mc_cull.cull_out_cz(key)) != 4294967295 as u32 { kn = kn + 1 as u32 }
+            k = k + 1
+        }
+        (*c).gn = n
+        (*c).grev = (*c).grev + 1 as u64
+        (*c).st.known = kn
+        (*c).gsig = mc_cull.GraphSig { valid: true, gen: (*c).walk.gen, dist: (*c).walk.dist, setback: (*c).walk.setback, open: (*c).open_all,
+            cx: (*c).walk.cx, sy: (*c).walk.sy, cz: (*c).walk.cz }
+        (*c).sig.valid = false
+        (*c).gbuilt_ns = time.monotonic_ns()
+    }
+}
+
+fn next_door(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> bool {
+    return ax - bx <= 1 && bx - ax <= 1 && ay - by <= 1 && by - ay <= 1 && az - bz <= 1 && bz - az <= 1
+}
+
+// The published graph may stand in while a new one is searched only when it is from the same window next door.
+fn may_wait(c: *mut mc_cull.Cull, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i32) -> bool {
+    unsafe {
+        let g: *mut mc_cull.GraphSig = &(*c).gsig
+        return (*c).budget > 0 && (*g).valid && (*g).dist == dist && (*g).setback == setback && (*g).open == (*c).open_all
+        && next_door((*g).cx, (*g).sy, (*g).cz, ccx, csy, ccz)
+    }
+}
+
+fn camera_section(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera) -> i32 {
+    unsafe {
+        var csy: i32 = mc_world.section_index(mc_cull_sort.floor_i((*cam).y), (*c).min_y)
+        if csy < 0 { csy = 0 }
+        if csy >= (*c).nsec { csy = (*c).nsec - 1 }
+        return csy
+    }
+}
+
+// The sections reachable from the camera section, whatever the view direction, front to back. Rebuilt only when the
+// camera enters another section or the connectivity changes; `open` ignores connectivity (every window cell).
+// Front to back order as of the rebuild stays a valid painter order while the camera is in the same section.
+fn cull_graph(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, open: bool, busy: bool) -> usize {
+    unsafe {
+        (*c).open_all = open
+        let ccx: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).z))
+        let csy: i32 = camera_section(c, cam)
+        let going: bool = (*c).walk.pending && may_wait(c, dist, setback, ccx, csy, ccz)
+        && next_door((*c).walk.cx, (*c).walk.sy, (*c).walk.cz, ccx, csy, ccz)
+        if !going && graph_same(c, dist, setback, ccx, csy, ccz, busy) {
+            (*c).walk.pending = false
+            (*c).st.reused = (*c).st.reused + 1 as u32
+        } else {
+            let tl: u64 = mc_prof.prof_active_now()
+            if !going { mc_cull_walk.walk_begin(c, cam, dist, setback) }
+            let budget: usize = if may_wait(c, dist, setback, ccx, csy, ccz) { (*c).budget } else { mc_cull.WHOLE_WALK }
+            if mc_cull_walk.walk_step(c, cam, false, budget) { graph_publish(c) }
+            mc_prof.prof_add(mc_prof.PH_CBFS, mc_prof.prof_active_now() - tl)
+        }
+        return (*c).gn
+    }
+}
+
+fn cull_set_budget(c: *mut mc_cull.Cull, cells: usize) { unsafe { (*c).budget = cells } }
+
+fn cull_graph_rev(c: *mut mc_cull.Cull) -> u64 { unsafe { return (*c).grev } }
+
+fn cull_graph_key(c: *mut mc_cull.Cull, i: usize) -> u64 { unsafe { return rt.ld64((*c).gset, i) } }
+
+// Prepares cull_view_test for the current camera. The result changes only when this returns a new number.
+fn cull_view(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32) -> u64 {
+    unsafe {
+        let ox: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).x)) - dist
+        let oz: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).z)) - dist
+        if mc_cull_walk.view_same(c, cam, dist) { return (*c).vrev }
+        (*c).vox = ox
+        (*c).voz = oz
+        (*c).vcw = dist * 2 + 1
+        column_mask_build(c, cam, ox, oz, (*c).vcw)
+        mc_cull_walk.view_store(c, cam, dist)
+        (*c).vrev = (*c).vrev + 1 as u64
+        return (*c).vrev
+    }
+}
+
+// Is the section inside the frustum of the last cull_view?
+fn cull_view_test(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, key: u64) -> bool {
+    unsafe {
+        let cx: i32 = mc_cull.cull_out_cx(key)
+        let cz: i32 = mc_cull.cull_out_cz(key)
+        let ix: i32 = cx - (*c).vox
+        let iz: i32 = cz - (*c).voz
+        if ix >= 0 && ix < (*c).vcw && iz >= 0 && iz < (*c).vcw {
+            let m: u8 = rt.ld8((*c).cmask, (iz * (*c).vcw + ix) as usize)
+            if m == 0 as u8 { return false }
+            if m != 1 as u8 { return true }
+        }
+        return mc_camera.camera_section_visible(cam, cx, mc_cull.cull_out_sy(key), cz, (*c).min_y) != 0
+    }
+}
+
+// The visible part of the cached graph list, order kept. Same result contract as cull_run (c.out, returns the count).
+fn cull_run_graph(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) -> usize {
+    unsafe {
+        let n: usize = cull_graph(c, cam, dist, setback, false, false)
+        if mc_cull_walk.sig_same(c, cam, dist, setback) { return (*c).nout }
+        cull_view(c, cam, dist)
+        mc_cull_sort.ensure_out(c, n)
+        let tl: u64 = mc_prof.prof_active_now()
+        var no: usize = 0
+        var k: usize = 0
+        while k < n {
+            let key: u64 = rt.ld64((*c).gset, k)
+            if cull_view_test(c, cam, key) {
+                rt.st64((*c).out, no * 2, key)
+                no = no + 1
+            }
+            k = k + 1
+        }
+        (*c).nout = no
+        (*c).st.frustum_tests = n as u32
+        (*c).st.frustum_out = (n - no) as u32
+        (*c).st.visited = no as u32
+        mc_cull_walk.sig_store(c, cam, dist, setback)
+        mc_prof.prof_add(mc_prof.PH_CINIT, mc_prof.prof_active_now() - tl)
+        return no
+    }
+}

@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_table.fi -- section table and column index.
+
+import std.rt
+import mc.mc_stream
+import mc.mc_stream_lod
+
+export {
+    col_chunk, col_find, col_key, col_put, pend_add, sec_entry, sec_find, sec_mark,
+}
+
+fn hash_key(k: u64) -> u64 {
+    var h: u64 = k *% 0x9E3779B97F4A7C15 as u64
+    h = h ^ (h >> 29 as u64)
+    return h
+}
+
+// ---- section table ---------------------------------------------------------------------------------
+
+fn sec_find(s: *mut mc_stream.Stream, key: u64) -> i64 {
+    unsafe {
+        if (*s).cap == 0 { return 0 - 1 }
+        let mask: usize = (*s).cap - 1
+        var i: usize = (hash_key(key) as usize) & mask
+        while true {
+            let st: u64 = rt.ld64((*s).tbl, i * mc_stream.EW + 2)
+            if st == mc_stream.ST_EMPTY { return 0 - 1 }
+            if st != mc_stream.ST_TOMB && rt.ld64((*s).tbl, i * mc_stream.EW) == key { return i as i64 }
+            i = (i + 1) & mask
+        }
+        return 0 - 1
+    }
+}
+
+fn sec_rebuild(s: *mut mc_stream.Stream, ncap: usize) {
+    unsafe {
+        let ot: u64 = (*s).tbl
+        let ocap: usize = (*s).cap
+        let nt: u64 = rt.heap_alloc(ncap * mc_stream.EW * 8)
+        var i: usize = 0
+        while i < ncap * mc_stream.EW {
+            rt.st64(nt, i, 0 as u64)
+            i = i + 1
+        }
+        (*s).tbl = nt
+        (*s).cap = ncap
+        (*s).used = 0
+        (*s).live = 0
+        i = 0
+        while i < ocap {
+            let st: u64 = rt.ld64(ot, i * mc_stream.EW + 2)
+            if st != mc_stream.ST_EMPTY && st != mc_stream.ST_TOMB {
+                let slot: usize = sec_free_slot(s, rt.ld64(ot, i * mc_stream.EW))
+                var k: usize = 0
+                while k < mc_stream.EW {
+                    rt.st64(nt, slot * mc_stream.EW + k, rt.ld64(ot, i * mc_stream.EW + k))
+                    k = k + 1
+                }
+                (*s).used = (*s).used + 1
+                (*s).live = (*s).live + 1
+            }
+            i = i + 1
+        }
+        if ot != 0 { rt.heap_free(ot, ocap * mc_stream.EW * 8) }
+    }
+}
+
+// first empty slot on the probe path of key (only valid while the table has no tombstones to reuse: rebuild path)
+fn sec_free_slot(s: *mut mc_stream.Stream, key: u64) -> usize {
+    unsafe {
+        let mask: usize = (*s).cap - 1
+        var i: usize = (hash_key(key) as usize) & mask
+        while rt.ld64((*s).tbl, i * mc_stream.EW + 2) != mc_stream.ST_EMPTY {
+            i = (i + 1) & mask
+        }
+        return i
+    }
+}
+
+// entry for key; creates a DIRTY one when absent. Returns its slot.
+fn sec_entry(s: *mut mc_stream.Stream, key: u64) -> usize {
+    unsafe {
+        let f: i64 = sec_find(s, key)
+        if f >= 0 { return f as usize }
+        if (*s).cap == 0 {
+            sec_rebuild(s, 1024)
+        } else if ((*s).used + 1) * 2 > (*s).cap {
+            var ncap: usize = (*s).cap
+            if ((*s).live + 1) * 4 > (*s).cap { ncap = (*s).cap * 2 }
+            sec_rebuild(s, ncap)
+        }
+        let slot: usize = sec_free_slot(s, key)
+        (*s).table_rev = (*s).table_rev + 1 as u64
+        rt.st64((*s).tbl, slot * mc_stream.EW, key)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 1, 0 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 2, mc_stream.ST_DIRTY)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 3, 1 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 4, 0 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 5, 0 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 6, 0 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 7, 0 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 8, 0 as u64)
+        rt.st64((*s).tbl, slot * mc_stream.EW + 9, 0 as u64)
+        (*s).used = (*s).used + 1
+        (*s).live = (*s).live + 1
+        pend_add(s, slot)
+        return slot
+    }
+}
+
+fn pend_add(s: *mut mc_stream.Stream, slot: usize) {
+    unsafe {
+        if (rt.ld64((*s).tbl, slot * mc_stream.EW + 6) & 1 as u64) != 0 as u64 { return }
+        rt.st64((*s).tbl, slot * mc_stream.EW + 6, rt.ld64((*s).tbl, slot * mc_stream.EW + 6) | 1 as u64)
+        if (*s).npend >= (*s).pcap {
+            var nc: usize = (*s).pcap * 2
+            if nc == 0 { nc = 4096 }
+            let nv: u64 = rt.heap_alloc(nc * 8)
+            if (*s).pend != 0 {
+                rt.mem_copy(nv, (*s).pend, (*s).pcap * 8)
+                rt.heap_free((*s).pend, (*s).pcap * 8)
+            }
+            (*s).pend = nv
+            (*s).pcap = nc
+        }
+        rt.st64((*s).pend, (*s).npend, rt.ld64((*s).tbl, slot * mc_stream.EW))
+        (*s).npend = (*s).npend + 1
+    }
+}
+
+// dirty an existing entry (keeps an old mesh until the new one is ready)
+fn sec_mark(s: *mut mc_stream.Stream, key: u64) {
+    let f: i64 = sec_find(s, key)
+    if f < 0 { return }
+    let slot: usize = f as usize
+    unsafe { rt.st64((*s).tbl, slot * mc_stream.EW + 3, rt.ld64((*s).tbl, slot * mc_stream.EW + 3) + 1 as u64) }
+    unsafe { rt.st64((*s).tbl, slot * mc_stream.EW + 2, mc_stream.ST_DIRTY) }
+    pend_add(s, slot)
+}
+
+// ---- column index -----------------------------------------------------------------------------------
+
+fn col_key(cx: i32, cz: i32) -> u64 {
+    return ((cx + 1048576) as u64) | (((cz + 1048576) as u64) << 21 as u64)
+}
+
+fn col_find(s: *mut mc_stream.Stream, key: u64) -> i64 {
+    unsafe {
+        if (*s).ccap == 0 { return 0 - 1 }
+        let mask: usize = (*s).ccap - 1
+        var i: usize = (hash_key(key) as usize) & mask
+        while true {
+            let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+            if st == 0 as u64 { return 0 - 1 }
+            if st != mc_stream.ST_TOMB && rt.ld64((*s).ctbl, i * mc_stream.CW) == key { return i as i64 }
+            i = (i + 1) & mask
+        }
+        return 0 - 1
+    }
+}
+
+fn col_free_slot(s: *mut mc_stream.Stream, key: u64) -> usize {
+    unsafe {
+        let mask: usize = (*s).ccap - 1
+        var i: usize = (hash_key(key) as usize) & mask
+        while rt.ld64((*s).ctbl, i * mc_stream.CW + 3) != 0 as u64 {
+            i = (i + 1) & mask
+        }
+        return i
+    }
+}
+
+fn col_rebuild(s: *mut mc_stream.Stream, ncap: usize) {
+    unsafe {
+        let ot: u64 = (*s).ctbl
+        let ocap: usize = (*s).ccap
+        let nt: u64 = rt.heap_alloc(ncap * mc_stream.CW * 8)
+        var i: usize = 0
+        while i < ncap * mc_stream.CW {
+            rt.st64(nt, i, 0 as u64)
+            i = i + 1
+        }
+        (*s).ctbl = nt
+        (*s).ccap = ncap
+        (*s).cused = 0
+        (*s).clive = 0
+        i = 0
+        while i < ocap {
+            let st: u64 = rt.ld64(ot, i * mc_stream.CW + 3)
+            if st != 0 as u64 && st != mc_stream.ST_TOMB {
+                let slot: usize = col_free_slot(s, rt.ld64(ot, i * mc_stream.CW))
+                var k: usize = 0
+                while k < mc_stream.CW {
+                    rt.st64(nt, slot * mc_stream.CW + k, rt.ld64(ot, i * mc_stream.CW + k))
+                    k = k + 1
+                }
+                (*s).cused = (*s).cused + 1
+                (*s).clive = (*s).clive + 1
+            }
+            i = i + 1
+        }
+        if ot != 0 { rt.heap_free(ot, ocap * mc_stream.CW * 8) }
+    }
+}
+
+// chunk pointer of the column or 0
+fn col_chunk(s: *mut mc_stream.Stream, cx: i32, cz: i32) -> u64 {
+    let f: i64 = col_find(s, col_key(cx, cz))
+    if f < 0 { return 0 }
+    unsafe { return rt.ld64((*s).ctbl, (f as usize) * mc_stream.CW + 1) }
+}
+
+fn col_put(s: *mut mc_stream.Stream, cx: i32, cz: i32, chunk: u64) -> bool {
+    unsafe {
+        let key: u64 = col_key(cx, cz)
+        let f: i64 = col_find(s, key)
+        if f >= 0 {
+            (*s).lod_epoch = (*s).lod_epoch + 1 as u64
+            rt.st64((*s).ctbl, (f as usize) * mc_stream.CW + 1, chunk)
+            return false
+        }
+        if (*s).ccap == 0 {
+            col_rebuild(s, 256)
+        } else if ((*s).cused + 1) * 2 > (*s).ccap {
+            var ncap: usize = (*s).ccap
+            if ((*s).clive + 1) * 4 > (*s).ccap { ncap = (*s).ccap * 2 }
+            col_rebuild(s, ncap)
+        }
+        (*s).lod_epoch = (*s).lod_epoch + 1 as u64
+        let slot: usize = col_free_slot(s, key)
+        rt.st64((*s).ctbl, slot * mc_stream.CW, key)
+        rt.st64((*s).ctbl, slot * mc_stream.CW + 1, chunk)
+        rt.st64((*s).ctbl, slot * mc_stream.CW + 2, (*s).frame as u64)
+        rt.st64((*s).ctbl, slot * mc_stream.CW + 3, 1 as u64)
+        if (*s).lod_dist > 0 { mc_stream_lod.col_show(s, slot, mc_stream.C_MODE, 1 as u64) }
+        rt.st64((*s).ctbl, slot * mc_stream.CW + mc_stream.C_FLAGS, 1 as u64) // stale: LOD mesh not built
+        mc_stream_lod.col_show(s, slot, mc_stream.C_FK, 0 as u64)
+        mc_stream_lod.col_show(s, slot, mc_stream.C_FT, 0 as u64)
+        rt.st64((*s).ctbl, slot * mc_stream.CW + mc_stream.C_OLH, 0 as u64)
+        (*s).cused = (*s).cused + 1
+        (*s).clive = (*s).clive + 1
+        return true
+    }
+}
+
+// ---- loading / unloading -----------------------------------------------------------------------------

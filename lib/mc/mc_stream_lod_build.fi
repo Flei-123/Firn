@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_lod_build.fi -- building and drawing LOD meshes.
+
+import std.rt
+import mc.mc_chunk
+import mc.mc_world
+import mc.mc_camera
+import mc.mc_backend
+import mc.mc_cull
+import mc.mc_lod
+import mc.mc_lod_tint
+import mc.mc_model_mesh
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_table
+import mc.mc_stream_settings
+import mc.mc_stream_lod
+import mc.mc_stream_lod_fade
+import mc.mc_stream_lod_plan
+
+export {
+    lod_builds, lod_draw, lod_draw_trans, stream_set_lod_tint,
+}
+
+// the height map of the column slot `ci` (built on demand), 0 when the column has no chunk
+fn lod_raw(s: *mut mc_stream.Stream, ci: usize) -> u64 {
+    unsafe {
+        let flags: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FLAGS)
+        var raw: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_RAW)
+        if raw != 0 && (flags & 2 as u64) != 0 as u64 { return raw }
+        let ch: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW + 1)
+        if ch == 0 { return 0 }
+        if raw == 0 {
+            raw = rt.heap_alloc(mc_stream.RAW_BYTES)
+            if raw == 0 { return 0 }
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_RAW, raw)
+        }
+        mc_lod.lod_heights_bio(ch as *mut mc_chunk.Chunk, &(*s).tables, raw, raw + 512 as u64, raw + 1024 as u64)
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FLAGS, flags | 2 as u64)
+        return raw
+    }
+}
+
+fn stream_set_lod_tint(s: *mut mc_stream.Stream, on: bool) {
+    unsafe { (*s).lod_tint_on = on }
+}
+
+fn lod_tint_map(s: *mut mc_stream.Stream) -> u64 {
+    unsafe {
+        if (*s).models == 0 || !(*s).lod_tint_on { return 0 }
+        if (*s).lodt == 0 {
+            (*s).lodt = rt.heap_alloc(2 * mc_lod_tint.MAP_IDS)
+            if (*s).lodt == 0 { return 0 }
+            mc_lod_tint.map_build(mc_model_mesh.ms_biome_table((*s).models as *mut mc_model_mesh.ModelSet), (*s).lodt)
+        }
+        return (*s).lodt
+    }
+}
+
+fn lod_build(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, ci: usize, bin: i32) {
+    unsafe {
+        let key: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW)
+        let cx: i32 = mc_stream_life.key_cx(key)
+        let cz: i32 = mc_stream_life.key_cz(key)
+        let raw: u64 = lod_raw(s, ci)
+        let old: usize = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_LH) as usize
+        let old_y0: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_LY)
+        let old_hi: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_HI)
+        // cross-fade: a drawn LOD mesh (mode != 0, or fading out) that is replaced stays on screen while the new one fades in
+        let drawn_lod: bool = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_MODE) != 0 as u64 || rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FK) == mc_stream.FK_TOFULL
+        var keep_old: bool = false
+        if (*s).lod_fade_frames > 0 && old != 0 && drawn_lod && raw != 0 {
+            let fk0: u64 = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FK)
+            if fk0 == mc_stream.FK_BIN { mc_stream_lod_fade.lod_fade_done(s, b, ci) } // its old mesh is dropped (a pop of a half faded mesh)
+            if rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FK) == 0 as u64 { keep_old = true }
+        }
+        if old != 0 && !keep_old { (*b).mesh_free((*b).obj, old) }
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_LH, 0 as u64)
+        if raw == 0 {
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_BIN, bin as u64)
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_HI, 0 as u64)
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FLAGS, rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FLAGS) & 0xFFFFFFFFFFFFFFFE as u64)
+            return
+        }
+        let sc: u64 = (*s).lsc
+        let own_h: u64 = sc + 64 as u64 // 512 B each (bin 1 = 256 cells)
+        let own_id: u64 = sc + 576 as u64
+        let own_bio: u64 = sc + 1088 as u64
+        mc_lod.lod_bin_bio(raw, raw + 512 as u64, raw + 1024 as u64, bin, own_h, own_id, own_bio)
+        let pmap: u64 = lod_tint_map(s)
+        var f: usize = 0
+        while f < 4 {
+            var dx: i32 = 0
+            var dz: i32 = 0
+            if f == 0 { dx = 0 - 1 }
+            if f == 1 { dx = 1 }
+            if f == 2 { dz = 0 - 1 }
+            if f == 3 { dz = 1 }
+            rt.st64(sc, f, 0 as u64)
+            let nf: i64 = mc_stream_table.col_find(s, mc_stream_table.col_key(cx + dx, cz + dz))
+            if nf >= 0 {
+                let nraw: u64 = lod_raw(s, nf as usize)
+                if nraw != 0 {
+                    let nh: u64 = sc + 1600 as u64 + (f as u64) * 512 as u64
+                    mc_lod.lod_bin_min(nraw, bin, nh) // exact minimum: no crack toward a neighbour drawn at another bin
+                    rt.st64(sc, f, nh)
+                }
+            }
+            f = f + 1
+        }
+        let y0: i32 = mc_lod.lod_mesh_tint(&(*s).lodm, &(*s).tables, bin, own_h, own_id, own_bio, pmap, sc)
+        var hi: i32 = 0
+        var c: i32 = 0
+        while c < (16 / bin) * (16 / bin) {
+            let h: i32 = rt.ld16(own_h, c as usize) as i32
+            if h > hi { hi = h }
+            c = c + 1
+        }
+        var h: usize = 0
+        if (*s).lodm.nverts > 0 as u32 {
+            (*b).mesh_class((*b).obj, mc_backend.MESH_TRANS) // LOD meshes (skirts, overlaps): keep the index order
+            h = (*b).mesh_upload((*b).obj, key, (*s).lodm.verts, (*s).lodm.nverts as usize, (*s).lodm.idx, (*s).lodm.nidx as usize)
+            (*b).mesh_class((*b).obj, mc_backend.MESH_OPAQUE)
+            (*s).st.upload_bytes = (*s).st.upload_bytes + ((*s).lodm.nverts as u64) * 8 as u64 + ((*s).lodm.nidx as u64) * 4 as u64
+        }
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_LH, h as u64)
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_LY, y0 as u64)
+        if keep_old {
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_OLH, old as u64)
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_OLY, old_y0)
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_OHI, old_hi)
+            mc_stream_lod.col_show(s, ci, mc_stream.C_FK, mc_stream.FK_BIN)
+            mc_stream_lod.col_show(s, ci, mc_stream.C_FT, 0 as u64)
+        } else if (*s).lod_fade_frames > 0 && old == 0 && h != 0 && drawn_lod && rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FK) == 0 as u64 {
+            // first mesh of a column that is shown as LOD: fades in out of the background
+            rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_OLH, 0 as u64)
+            mc_stream_lod.col_show(s, ci, mc_stream.C_FK, mc_stream.FK_BIN)
+            mc_stream_lod.col_show(s, ci, mc_stream.C_FT, 0 as u64)
+        }
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_BIN, bin as u64)
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_HI, hi as u64)
+        rt.st64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FLAGS, rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_FLAGS) & 0xFFFFFFFFFFFFFFFE as u64)
+    }
+}
+
+// builds the candidates of lod_modes (nearest first) while the LOD budget lasts (at least one)
+fn lod_builds(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend) {
+    unsafe {
+        let n: usize = (*s).lncand
+        if n == 0 { return }
+        var deadline: u64 = mc_stream.now_ns() + (*s).lod_budget_us * 1000 as u64
+        if (*s).sync { deadline = 0xFFFFFFFFFFFFFFFF as u64 }
+        var k: usize = 0
+        var built: u32 = 0 as u32
+        while k < n {
+            let ck: u64 = rt.ld64((*s).lcand, k)
+            let ci: usize = (ck & 0xFFFFFFFF as u64) as usize
+            let d: i32 = (ck >> 32 as u64) as i32
+            lod_build(s, b, ci, mc_stream_lod_plan.lod_want_bin(s, ci, d))
+            built = built + 1 as u32
+            k = k + 1
+            if mc_stream.now_ns() > deadline { break }
+        }
+        (*s).st.lod_built = built
+        if (*s).st.lod_todo >= built { (*s).st.lod_todo = (*s).st.lod_todo - built }
+    }
+}
+
+// Translucent pass of the sections that fade out towards LOD (FK_TOLOD) while their column is already outside the cull window: the
+// section draw list (which the translucent loop follows) no longer contains them, so without this their water / glass would vanish at
+// the FIRST fade frame (clear pixels where the far water was) instead of dissolving with the same screen-door mask as their opaque mesh.
+// Called inside PASS_TRANS; the columns are drawn BACK TO FRONT (farthest first, ring distance squared, ties by table index), like the
+// sections of the translucent pass, so water behind water blends in the right order while the columns fade out.
+fn lod_trans_dist(s: *mut mc_stream.Stream, i: usize, ccx: i32, ccz: i32) -> i64 {
+    unsafe {
+        // -1 = not a fading-out column of the translucent ring
+        let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+        if st == 0 as u64 || st == mc_stream.ST_TOMB || rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FK) != mc_stream.FK_TOLOD { return 0 - 1 as i64 }
+        let key: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+        let dx: i32 = mc_stream_life.key_cx(key) - ccx
+        let dz: i32 = mc_stream_life.key_cz(key) - ccz
+        let d: i32 = mc_stream_lod.max_i(mc_stream_lod.abs_i(dx), mc_stream_lod.abs_i(dz))
+        if d <= (*s).lod_dist && d > (*s).dist + (*s).lod_hyst { return ((dx * dx + dz * dz) as i64) }
+        return 0 - 1 as i64
+    }
+}
+
+fn lod_trans_col(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera, i: usize) -> u64 {
+    unsafe {
+        var tris: u64 = 0
+        let key: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+        let kx: i32 = mc_stream_life.key_cx(key)
+        let kz: i32 = mc_stream_life.key_cz(key)
+        let ft: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FT)
+        var ssy: i32 = 0
+        while ssy < (*s).nsec {
+            let se: i64 = mc_stream_table.sec_find(s, mc_cull.cull_pack(kx, ssy, kz))
+            if se >= 0 {
+                let th: usize = rt.ld64((*s).tbl, (se as usize) * mc_stream.EW + 7) as usize
+                if th != 0 && mc_camera.camera_section_visible(cam, kx, ssy, kz, (*s).min_y) != 0 {
+                    mc_stream_lod_fade.fade_apply(b, mc_stream.FK_TOLOD, ft, false)
+                    tris = tris + (*b).draw((*b).obj, th, (kx * 16) as f64, ((*s).min_y + ssy * 16) as f64, (kz * 16) as f64)
+                    (*s).st.drawn_trans = (*s).st.drawn_trans + 1 as u32
+                }
+            }
+            ssy = ssy + 1
+        }
+        return tris
+    }
+}
+
+fn lod_draw_trans(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera) -> u64 {
+    unsafe {
+        if (*s).lod_dist <= 0 || (*s).st.lod_fading == 0 as u32 { return 0 as u64 }
+        let ccx: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).z))
+        var tris: u64 = 0
+        // selection by repeated maximum: the next column is the farthest one that is "before" the previous one in (distance, index)
+        var last_d: i64 = 1099511627776 as i64
+        var last_i: usize = (*s).ccap
+        var go: bool = true
+        while go {
+            var best_d: i64 = 0 - 1 as i64
+            var best_i: usize = 0
+            var i: usize = 0
+            while i < (*s).ccap {
+                let d: i64 = lod_trans_dist(s, i, ccx, ccz)
+                if d >= 0 as i64 && (d < last_d || (d == last_d && i < last_i)) {
+                    if d > best_d || (d == best_d && i > best_i) {
+                        best_d = d
+                        best_i = i
+                    }
+                }
+                i = i + 1
+            }
+            if best_d < 0 as i64 {
+                go = false
+            } else {
+                tris = tris + lod_trans_col(s, b, cam, best_i)
+                last_d = best_d
+                last_i = best_i
+            }
+        }
+        return tris
+    }
+}
+
+// draws the LOD columns (mode 1 / 2, and mode 0 while the LOD mesh fades out) that intersect the frustum; returns the triangles
+fn lod_draw(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera) -> u64 {
+    unsafe {
+        if (*s).lod_dist <= 0 { return 0 as u64 }
+        let ccx: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).z))
+        var tris: u64 = 0
+        var cols: u32 = 0 as u32
+        var i: usize = 0
+        while i < (*s).ccap {
+            let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+            let fk: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FK)
+            if st != 0 as u64 && st != mc_stream.ST_TOMB && (rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_MODE) != 0 as u64 || fk == mc_stream.FK_TOFULL) {
+                let h: usize = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_LH) as usize
+                var oh: usize = 0
+                if fk == mc_stream.FK_BIN { oh = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_OLH) as usize }
+                if h != 0 || oh != 0 {
+                    let key: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+                    let kx: i32 = mc_stream_life.key_cx(key)
+                    let kz: i32 = mc_stream_life.key_cz(key)
+                    let d: i32 = mc_stream_lod.max_i(mc_stream_lod.abs_i(kx - ccx), mc_stream_lod.abs_i(kz - ccz))
+                    if d <= (*s).lod_dist {
+                        let ft: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FT)
+                        if fk == mc_stream.FK_TOLOD && d > (*s).dist + (*s).lod_hyst {
+                            // sections -> LOD: the column left the cull window (the section draw list) when its mode switched, so its
+                            // still meshed sections fade out from here (opaque meshes here, the translucent ones in lod_draw_trans)
+                            var ssy: i32 = 0
+                            while ssy < (*s).nsec {
+                                let se: i64 = mc_stream_table.sec_find(s, mc_cull.cull_pack(kx, ssy, kz))
+                                if se >= 0 {
+                                    let sh: usize = rt.ld64((*s).tbl, (se as usize) * mc_stream.EW + 1) as usize
+                                    if sh != 0 && mc_camera.camera_section_visible(cam, kx, ssy, kz, (*s).min_y) != 0 {
+                                        mc_stream_lod_fade.fade_apply(b, fk, ft, false)
+                                        tris = tris + (*b).draw((*b).obj, sh, (kx * 16) as f64, ((*s).min_y + ssy * 16) as f64, (kz * 16) as f64)
+                                    }
+                                }
+                                ssy = ssy + 1
+                            }
+                        }
+                        if h != 0 {
+                            let y0: i32 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_LY) as i32
+                            let hi: i32 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_HI) as i32
+                            if mc_stream_lod_fade.lod_vis(s, cam, kx, kz, y0, hi) {
+                                mc_stream_lod_fade.fade_apply(b, fk, ft, true)
+                                tris = tris + (*b).draw((*b).obj, h, (kx * 16) as f64, ((*s).min_y + y0) as f64, (kz * 16) as f64)
+                                cols = cols + 1 as u32
+                            }
+                        }
+                        if oh != 0 {
+                            let y0: i32 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_OLY) as i32
+                            let hi: i32 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_OHI) as i32
+                            if mc_stream_lod_fade.lod_vis(s, cam, kx, kz, y0, hi) {
+                                mc_stream_lod_fade.fade_set(b, ft, 1)
+                                tris = tris + (*b).draw((*b).obj, oh, (kx * 16) as f64, ((*s).min_y + y0) as f64, (kz * 16) as f64)
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        mc_stream_lod_fade.fade_off(b)
+        (*s).st.lod_cols = cols
+        (*s).st.lod_tris = tris
+        return tris
+    }
+}

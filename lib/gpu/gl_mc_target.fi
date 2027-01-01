@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_target.fi -- render target, MSAA resolve and camera read-outs.
+
+import std.rt
+import gpu.gl33
+import gpu.gl_ext
+import gpu.gl_fbo
+import gpu.gl_mc_model
+import gpu.gl_mc_list
+import gpu.gl_mc
+import gpu.gl_mc_frame
+
+export {
+    glbe_max_layers,
+    draw_fbo_bind, glbe_bind_draw, glbe_camera_rv, glbe_flush, glbe_height, glbe_layers_lost, glbe_near, glbe_rebind,
+    glbe_resolve, glbe_set_msaa, glbe_width, glbe_x,
+}
+
+fn glbe_max_layers(gb: *mut gl_mc.GlBackend) -> i32 {
+    unsafe { return (*gb).max_layers }
+}
+
+fn glbe_layers_lost(gb: *mut gl_mc.GlBackend) -> i32 {
+    unsafe { return (*gb).layers_lost }
+}
+
+fn glbe_near(gb: *mut gl_mc.GlBackend) -> f64 {
+    unsafe { return (*gb).near }
+}
+
+// The framebuffer the passes draw into: the multisample target while MSAA is on, else the plain FBO.
+fn draw_fbo_bind(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        var f: gl33.Fbo = (*gb).fbo
+        if (*gb).msaa > 0 {
+            f.fbo = (*gb).mt.fbo
+        }
+        gl33.gl_fbo_bind(&(*gb).g, &f)
+    }
+}
+
+// Scene layer: bind the draw target + full viewport (a pass of its own starts here).
+fn glbe_bind_draw(gb: *mut gl_mc.GlBackend) {
+    gl_mc_model.model_run_end(gb)
+    draw_fbo_bind(gb)
+    unsafe { gl33.gl_viewport(&(*gb).g, 0, 0, (*gb).w, (*gb).h) }
+}
+
+// Scene layer: issue the draws that MODE_MULTI / MODE_INDIRECT have only collected so far (what b.end does, without the
+// flush). Call it BEFORE a pass with its own program so the collected sections are drawn with the voxel state.
+fn glbe_flush(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        if (*gb).mode >= gl_mc.MODE_MULTI {
+            gl_mc_list.flush_batch(gb)
+        }
+    }
+}
+
+// Scene layer: put the voxel pass state back (call after a sky / entity / HUD pass, before the next b.draw).
+// It does NOT issue collected draws (bind_state forgets them): call glbe_flush before the extra pass.
+fn glbe_rebind(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        let g: *mut gl33.Gl = &(*gb).g
+        glbe_bind_draw(gb)
+        gl33.gl_disable(g, gl33.GL_BLEND)
+        gl33.gl_enable(g, gl33.GL_DEPTH_TEST)
+        gl33.gl_depth_func(g, gl33.GL_LESS)
+        gl33.gl_depth_mask(g, true)
+        gl33.gl_color_mask(g, true, true, true, true)
+        if (*gb).cull {
+            gl33.gl_enable(g, gl33.GL_CULL_FACE)
+        } else {
+            gl33.gl_disable(g, gl33.GL_CULL_FACE)
+        }
+        gl_mc_frame.bind_state(gb)
+    }
+}
+
+fn glbe_x(gb: *mut gl_mc.GlBackend) -> *mut gl_ext.GlX {
+    unsafe { return &(*gb).x }
+}
+
+fn glbe_width(gb: *mut gl_mc.GlBackend) -> i32 {
+    unsafe { return (*gb).w }
+}
+
+fn glbe_height(gb: *mut gl_mc.GlBackend) -> i32 {
+    unsafe { return (*gb).h }
+}
+
+// projection * view rotation of the current frame, column-major f32 (the `u_rv` of the voxel pass); camera position f64.
+fn glbe_camera_rv(gb: *mut gl_mc.GlBackend, out: u64, cx: *mut f64, cy: *mut f64, cz: *mut f64) {
+    unsafe {
+        rt.mem_copy(out, (&(*gb).rv[0]) as u64, 64)
+        *cx = (*gb).cx
+        *cy = (*gb).cy
+        *cz = (*gb).cz
+    }
+}
+
+// MSAA: samples 0 = off, else the multisample target is built with min(samples, driver max). Returns the samples in force
+// (0 when the driver cannot do it). Draw passes go to the multisample target; `present`, `glbe_fbo_texture` and
+// `glbe_resolve` resolve it into the plain FBO first. Needs a current context; call between frames.
+fn glbe_set_msaa(gb: *mut gl_mc.GlBackend, samples: i32) -> i32 {
+    unsafe {
+        if !(*gb).ok || !(*gb).xok {
+            return 0
+        }
+        if (*gb).msaa > 0 {
+            gl_fbo.target_free(&(*gb).x, &(*gb).mt)
+            (*gb).msaa = 0
+        }
+        (*gb).dirty = false
+        if samples <= 0 {
+            return 0
+        }
+        (*gb).mt = gl_fbo.target_new(&(*gb).x, (*gb).w, (*gb).h, 1, gl_fbo.DEPTH_RENDERBUFFER, samples)
+        if !(*gb).mt.ok || (*gb).mt.samples <= 0 {
+            gl_fbo.target_free(&(*gb).x, &(*gb).mt)
+            return 0
+        }
+        (*gb).msaa = (*gb).mt.samples
+        return (*gb).msaa
+    }
+}
+
+fn glbe_msaa(gb: *mut gl_mc.GlBackend) -> i32 {
+    unsafe { return (*gb).msaa }
+}
+
+// Resolves the multisample target into the plain FBO colour texture (no-op without MSAA or when already resolved).
+fn glbe_resolve(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        if (*gb).msaa > 0 && (*gb).dirty {
+            gl_fbo.blit_fbo(&(*gb).x, (*gb).mt.fbo, (*gb).fbo.fbo, (*gb).w, (*gb).h, gl33.GL_COLOR_BUFFER_BIT)
+            (*gb).dirty = false
+            (*gb).fresh = false
+        }
+    }
+}

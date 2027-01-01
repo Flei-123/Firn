@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_cull_walk.fi -- the graph search from the camera section, in steps.
+
+import std.rt
+import mc.mc_camera
+import mc.mc_world
+import mc.mc_prof
+import mc.mc_cull
+import mc.mc_cull_conn
+import mc.mc_cull_table
+import mc.mc_cull_sort
+import mc.mc_cull_graph
+
+export {
+    cull_run, cull_run_frustum, sig_same, sig_store, view_same, view_store, walk_begin, walk_step,
+}
+
+// Frustum culling only: every section of the window (|dx|, |dz| <= dist columns around the camera, 0 <= sy < nsec) that
+// intersects the frustum. Result in c.out (front to back). The "before" of cull_run.
+fn cull_run_frustum(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32) -> usize {
+    unsafe {
+        (*c).sig.valid = false
+        (*c).nout = 0
+        (*c).st = mc_cull.CullStats { visited: 0 as u32, frustum_tests: 0 as u32, frustum_out: 0 as u32, blocked: 0 as u32,
+            known: 0 as u32, ncells: 0 as u32, reused: 0 as u32 }
+        let ccx: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).z))
+        var dz: i32 = 0 - dist
+        while dz <= dist {
+            var dx: i32 = 0 - dist
+            while dx <= dist {
+                var sy: i32 = 0
+                while sy < (*c).nsec {
+                    (*c).st.frustum_tests = (*c).st.frustum_tests + 1 as u32
+                    if mc_camera.camera_section_visible(cam, ccx + dx, sy, ccz + dz, (*c).min_y) != 0 {
+                        mc_cull_sort.out_push(c, mc_cull.cull_pack(ccx + dx, sy, ccz + dz), mc_cull_sort.center_d2(cam, (*c).min_y, ccx + dx, sy, ccz + dz))
+                    }
+                    sy = sy + 1
+                }
+                dx = dx + 1
+            }
+            dz = dz + 1
+        }
+        mc_cull_sort.out_sort(c)
+        (*c).st.visited = (*c).nout as u32
+        return (*c).nout
+    }
+}
+
+fn node_enqueue(c: *mut mc_cull.Cull, cell: usize, qh: *mut usize, qn: *mut usize) {
+    unsafe {
+        let nb: u32 = rt.ld16((*c).nodes, cell) as u32
+        if (nb & mc_cull.F_QUEUED) != 0 as u32 { return }
+        rt.st16((*c).nodes, cell, (nb | mc_cull.F_QUEUED) as u16)
+        let pos: usize = ((*qh) + (*qn)) % (*c).qcap
+        rt.st32((*c).queue, pos, cell as u32)
+        (*qn) = (*qn) + 1
+    }
+}
+
+// The visibility search. `dist` = window radius in columns (as mc_render_world), the camera section is the start.
+// `setback` false drops the set-back rule (slower to cull, strictly more conservative). Result in c.out (front to back),
+// c.st has the numbers. Returns the number of visible sections.
+fn sig_same(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) -> bool {
+    unsafe {
+        let g: *mut mc_cull.CullSig = &(*c).sig
+        if !(*g).valid || !(*c).reuse { return false }
+        return (*g).gen == (*c).gen && (*g).dist == dist && (*g).setback == setback
+        && (*g).x == (*cam).x && (*g).y == (*cam).y && (*g).z == (*cam).z
+        && (*g).yaw == (*cam).yaw && (*g).pitch == (*cam).pitch && (*g).fov == (*cam).fov
+        && (*g).near == (*cam).near && (*g).far == (*cam).far && (*g).w == (*cam).width && (*g).h == (*cam).height
+    }
+}
+
+fn sig_store(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) {
+    unsafe {
+        let g: *mut mc_cull.CullSig = &(*c).sig
+        (*g).valid = true
+        (*g).gen = (*c).gen
+        (*g).dist = dist
+        (*g).setback = setback
+        (*g).x = (*cam).x
+        (*g).y = (*cam).y
+        (*g).z = (*cam).z
+        (*g).yaw = (*cam).yaw
+        (*g).pitch = (*cam).pitch
+        (*g).fov = (*cam).fov
+        (*g).near = (*cam).near
+        (*g).far = (*cam).far
+        (*g).w = (*cam).width
+        (*g).h = (*cam).height
+    }
+}
+
+fn view_same(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32) -> bool {
+    unsafe {
+        let g: *mut mc_cull.CullSig = &(*c).vsig
+        if !(*g).valid { return false }
+        return (*g).dist == dist && (*g).x == (*cam).x && (*g).y == (*cam).y && (*g).z == (*cam).z
+        && (*g).yaw == (*cam).yaw && (*g).pitch == (*cam).pitch && (*g).fov == (*cam).fov
+        && (*g).near == (*cam).near && (*g).far == (*cam).far && (*g).w == (*cam).width && (*g).h == (*cam).height
+    }
+}
+
+fn view_store(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32) {
+    unsafe {
+        (*c).vsig = mc_cull.CullSig { valid: true, gen: 0 as u64, dist: dist, setback: false, x: (*cam).x, y: (*cam).y, z: (*cam).z,
+            yaw: (*cam).yaw, pitch: (*cam).pitch, fov: (*cam).fov, near: (*cam).near, far: (*cam).far,
+            w: (*cam).width, h: (*cam).height }
+    }
+}
+
+fn cull_run(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) -> usize {
+    if sig_same(c, cam, dist, setback) {
+        unsafe { (*c).st.reused = (*c).st.reused + 1 as u32 }
+        unsafe { return (*c).nout }
+    }
+    return cull_search(c, cam, dist, setback, true)
+}
+
+fn walk_begin(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) {
+    unsafe {
+        (*c).nout = 0
+        (*c).st = mc_cull.CullStats { visited: 0 as u32, frustum_tests: 0 as u32, frustum_out: 0 as u32, blocked: 0 as u32,
+            known: 0 as u32, ncells: 0 as u32, reused: 0 as u32 }
+        let w: i32 = dist * 2 + 1
+        let cells: usize = ((w * w) as usize) * ((*c).nsec as usize)
+        (*c).st.ncells = cells as u32
+        mc_cull_sort.ensure_window(c, cells)
+        let ccx: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_cull_sort.floor_i((*cam).z))
+        let csy: i32 = mc_cull_graph.camera_section(c, cam)
+        let ww: usize = w as usize
+        let start: usize = ((csy as usize) * ww + (dist as usize)) * ww + (dist as usize)
+        var qh: usize = 0
+        var qn: usize = 0
+        rt.st16((*c).nodes, start, (mc_cull.F_START | mc_cull.F_VISITED) as u16) // empty step history
+        mc_cull_sort.out_push(c, mc_cull.cull_pack(ccx, csy, ccz), mc_cull_sort.center_d2(cam, (*c).min_y, ccx, csy, ccz))
+        node_enqueue(c, start, &qh, &qn)
+        (*c).walk = mc_cull.Walk { pending: true, qh: qh, qn: qn, ox: ccx - dist, oz: ccz - dist, w: w, cx: ccx, sy: csy, cz: ccz,
+            dist: dist, setback: setback, gen: (*c).gen }
+    }
+}
+
+// Expands up to `budget` cells; true = the search is complete.
+fn walk_step(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, use_frustum: bool, budget: usize) -> bool {
+    unsafe {
+        let w: i32 = (*c).walk.w
+        let ww: usize = w as usize
+        let nsec: i32 = (*c).nsec
+        let ox: i32 = (*c).walk.ox
+        let oz: i32 = (*c).walk.oz
+        let setback: bool = (*c).walk.setback
+        var qh: usize = (*c).walk.qh
+        var qn: usize = (*c).walk.qn
+        var left: usize = budget
+        while qn > 0 && left > 0 {
+            left = left - 1
+            let cell: usize = rt.ld32((*c).queue, qh) as usize
+            qh = (qh + 1) % (*c).qcap
+            qn = qn - 1
+            let nb: u32 = rt.ld16((*c).nodes, cell) as u32
+            rt.st16((*c).nodes, cell, (nb & (65535 as u32 - mc_cull.F_QUEUED)) as u16)
+            let inc: u32 = nb & 63 as u32
+            let trav: u32 = (nb >> 6 as u32) & 63 as u32
+            let isstart: bool = (nb & mc_cull.F_START) != 0 as u32
+            let ix: i32 = (cell % ww) as i32
+            let iz: i32 = ((cell / ww) % ww) as i32
+            let isy: i32 = (cell / (ww * ww)) as i32
+            let cx: i32 = ox + ix
+            let cz: i32 = oz + iz
+            var conn: u32 = mc_cull_table.cull_get(c, cx, isy, cz)
+            if conn == 4294967295 as u32 || (*c).open_all { conn = mc_cull.CONN_ALL }
+            var f: usize = 0
+            while f < 6 {
+                let fb: u32 = (1 as u32) << (f as u32)
+                let opp: u32 = (1 as u32) << ((f ^ 1) as u32)
+                // set-back: never step opposite to an earlier step
+                if setback && (trav & opp) != 0 as u32 {
+                    f = f + 1
+                    continue
+                }
+                var allowed: bool = isstart
+                if !allowed {
+                    var i: usize = 0
+                    while i < 6 {
+                        if i != f && (inc & ((1 as u32) << (i as u32))) != 0 as u32 && (conn & mc_cull_conn.cull_pair_bit(i, f)) != 0 as u32 {
+                            allowed = true
+                            break
+                        }
+                        i = i + 1
+                    }
+                }
+                if !allowed {
+                    (*c).st.blocked = (*c).st.blocked + 1 as u32
+                    f = f + 1
+                    continue
+                }
+                var nx: i32 = ix
+                var ny: i32 = isy
+                var nz: i32 = iz
+                if f == 0 {
+                    nx = ix - 1
+                } else if f == 1 {
+                    nx = ix + 1
+                } else if f == 2 {
+                    ny = isy - 1
+                } else if f == 3 {
+                    ny = isy + 1
+                } else if f == 4 {
+                    nz = iz - 1
+                } else {
+                    nz = iz + 1
+                }
+                if nx < 0 || nx >= w || nz < 0 || nz >= w || ny < 0 || ny >= nsec {
+                    f = f + 1
+                    continue
+                }
+                let ncell: usize = ((ny as usize) * ww + (nz as usize)) * ww + (nx as usize)
+                let mut_nb: u32 = rt.ld16((*c).nodes, ncell) as u32
+                if (mut_nb & mc_cull.F_OUT) != 0 as u32 {
+                    f = f + 1
+                    continue
+                }
+                if (mut_nb & mc_cull.F_VISITED) == 0 as u32 {
+                    (*c).st.frustum_tests = (*c).st.frustum_tests + 1 as u32
+                    if use_frustum && mc_camera.camera_section_visible(cam, ox + nx, ny, oz + nz, (*c).min_y) == 0 {
+                        (*c).st.frustum_out = (*c).st.frustum_out + 1 as u32
+                        rt.st16((*c).nodes, ncell, (mut_nb | mc_cull.F_OUT) as u16)
+                        f = f + 1
+                        continue
+                    }
+                    // first visit: inc = entry face, trav = step history
+                    rt.st16((*c).nodes, ncell, (mc_cull.F_VISITED | opp | (((trav | fb) & 63 as u32) << 6 as u32)) as u16)
+                    mc_cull_sort.out_push(c, mc_cull.cull_pack(ox + nx, ny, oz + nz), mc_cull_sort.center_d2(cam, (*c).min_y, ox + nx, ny, oz + nz))
+                    node_enqueue(c, ncell, &qh, &qn)
+                } else {
+                    var ninc: u32 = mut_nb & 63 as u32
+                    var ntrav: u32 = (mut_nb >> 6 as u32) & 63 as u32
+                    let ninc2: u32 = ninc | opp
+                    let ntrav2: u32 = ntrav & (trav | fb)
+                    if ninc2 != ninc || ntrav2 != ntrav {
+                        ninc = ninc2
+                        ntrav = ntrav2
+                        rt.st16((*c).nodes, ncell, ((mut_nb & (mc_cull.F_QUEUED | mc_cull.F_VISITED | mc_cull.F_START)) | ninc | (ntrav << 6 as u32)) as u16)
+                        node_enqueue(c, ncell, &qh, &qn)
+                    }
+                }
+                f = f + 1
+            }
+        }
+        (*c).walk.qh = qh
+        (*c).walk.qn = qn
+        (*c).walk.pending = qn > 0
+        return qn == 0
+    }
+}
+
+fn cull_search(c: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, use_frustum: bool) -> usize {
+    unsafe {
+        var tl: u64 = mc_prof.prof_active_now()
+        walk_begin(c, cam, dist, setback)
+        tl = mc_prof.prof_lap(mc_prof.PH_CINIT, tl)
+        walk_step(c, cam, use_frustum, mc_cull.WHOLE_WALK)
+        tl = mc_prof.prof_lap(mc_prof.PH_CBFS, tl)
+        if !use_frustum { return (*c).nout }
+        mc_cull_sort.out_sort(c)
+        tl = mc_prof.prof_lap(mc_prof.PH_CSORT, tl)
+        (*c).st.visited = (*c).nout as u32
+        var k: usize = 0
+        var kn: u32 = 0 as u32
+        while k < (*c).nout {
+            let key: u64 = rt.ld64((*c).out, k * 2)
+            if mc_cull_table.cull_get(c, mc_cull.cull_out_cx(key), mc_cull.cull_out_sy(key), mc_cull.cull_out_cz(key)) != 4294967295 as u32 { kn = kn + 1 as u32 }
+            k = k + 1
+        }
+        (*c).st.known = kn
+        tl = mc_prof.prof_lap(mc_prof.PH_CKN, tl)
+        sig_store(c, cam, dist, setback)
+        return (*c).nout
+    }
+}

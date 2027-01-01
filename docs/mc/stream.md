@@ -1,5 +1,7 @@
 # mc_stream -- threaded section meshing + chunk streaming (lib/mc/mc_stream.fi)
 
+Files: `lib/mc/mc_stream.fi` (state) and `mc_stream_{life,table,load,settings,jobs,snap,submit,frame,lod*}.fi`; each names its job in its head.
+
 Design is in the head of the file. Render thread owns world + back end; per frame: cull (mc_cull) -> cancel stale queued jobs -> pick sections
 (visible front to back, then nearest pending) -> snapshot 18^3 on the render thread -> `jobs.group_go` one record per job (`max_inflight`
 cap = re-prioritisation, FIFO) -> workers mesh with a per-thread mesher slot (CAS claim) + compute the 15 bit connectivity -> render thread

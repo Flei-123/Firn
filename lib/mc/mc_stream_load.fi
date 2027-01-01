@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_load.fi -- chunks loading, unloading and the window.
+
+import std.rt
+import mc.mc_chunk
+import mc.mc_world
+import mc.mc_camera
+import mc.mc_backend
+import mc.mc_cull
+import mc.mc_cull_table
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_table
+import mc.mc_stream_settings
+import mc.mc_stream_jobs
+import mc.mc_stream_lod
+
+export {
+    mark_column, stream_chunk_loaded, stream_chunk_unloaded, stream_drop_far, stream_has_column, stream_window_sync,
+}
+
+fn mark_column(s: *mut mc_stream.Stream, cx: i32, cz: i32) {
+    unsafe {
+        let ch: u64 = mc_stream_table.col_chunk(s, cx, cz)
+        if ch == 0 { return }
+        let n: usize = (*(ch as *mut mc_chunk.Chunk)).nsec
+        var sy: usize = 0
+        while sy < n {
+            mc_stream_table.sec_mark(s, mc_cull.cull_pack(cx, sy as i32, cz))
+            sy = sy + 1
+        }
+    }
+}
+
+// The column (cx, cz) is in the world (new or replaced): its sections become candidates, the 8 neighbour columns are
+// remeshed (their border faces / AO now see this column). Returns false when the world does not have it.
+fn stream_chunk_loaded(s: *mut mc_stream.Stream, w: *mut mc_world.World, cx: i32, cz: i32) -> bool {
+    unsafe {
+        let ch: u64 = mc_world.world_find(w, cx, cz)
+        if ch == 0 { return false }
+        mc_stream_table.col_put(s, cx, cz, ch)
+        mc_stream_lod.lod_invalidate5(s, cx, cz)
+        let n: usize = (*(ch as *mut mc_chunk.Chunk)).nsec
+        var sy: usize = 0
+        while sy < n {
+            let key: u64 = mc_cull.cull_pack(cx, sy as i32, cz)
+            if mc_stream_table.sec_find(s, key) >= 0 {
+                mc_stream_table.sec_mark(s, key)
+            } else {
+                mc_stream_table.sec_entry(s, key)
+            }
+            sy = sy + 1
+        }
+        var dz: i32 = 0 - 1
+        while dz <= 1 {
+            var dx: i32 = 0 - 1
+            while dx <= 1 {
+                if dx != 0 || dz != 0 { mark_column(s, cx + dx, cz + dz) }
+                dx = dx + 1
+            }
+            dz = dz + 1
+        }
+        return true
+    }
+}
+
+// A column leaves the stream: back end meshes freed (`b`, 0 = skip), entries and connectivity dropped. The caller removes
+// the chunk from the world. Neighbour sections are NOT remeshed (their faces toward the gap stay as they were).
+fn stream_chunk_unloaded(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, cx: i32, cz: i32) {
+    unsafe {
+        let f: i64 = mc_stream_table.col_find(s, mc_stream_table.col_key(cx, cz))
+        if f >= 0 {
+            mc_stream_lod.lod_release(s, b, f as usize)
+            rt.st64((*s).ctbl, (f as usize) * mc_stream.CW + 3, mc_stream.ST_TOMB)
+            (*s).clive = (*s).clive - 1
+            mc_stream_lod.lod_invalidate5(s, cx, cz)
+        }
+        var sy: i32 = 0
+        while sy < (*s).nsec {
+            let key: u64 = mc_cull.cull_pack(cx, sy, cz)
+            let e: i64 = mc_stream_table.sec_find(s, key)
+            if e >= 0 {
+                let slot: usize = e as usize
+                mc_stream_life.free_sec_meshes(s, b, slot)
+                let job: u64 = rt.ld64((*s).tbl, slot * mc_stream.EW + 4)
+                if job != 0 as u64 { mc_stream_jobs.cancel_rec(s, (job - 1 as u64) as usize) }
+                rt.st64((*s).tbl, slot * mc_stream.EW + 2, mc_stream.ST_TOMB)
+                (*s).table_rev = (*s).table_rev + 1 as u64
+                (*s).live = (*s).live - 1
+            }
+            sy = sy + 1
+        }
+        mc_cull_table.cull_remove_column(&(*s).cull, cx, cz)
+    }
+}
+
+// Unloads (stream data, and the chunk from the world when `drop_world`) up to `max_cols` columns farther than
+// dist + extra columns from the camera column. Returns how many.
+fn stream_drop_far(s: *mut mc_stream.Stream, w: *mut mc_world.World, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera,
+    extra_in: i32, max_cols: usize, drop_world: bool) -> usize {
+    unsafe {
+        // with LOD the window reaches lod_dist + lod_ahead: those columns are kept whatever `extra` says
+        var extra: i32 = extra_in
+        if (*s).lod_dist > 0 && (*s).lod_dist + (*s).lod_ahead - (*s).dist > extra { extra = (*s).lod_dist + (*s).lod_ahead - (*s).dist }
+        let ccx: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).z))
+        var n: usize = 0
+        var i: usize = 0
+        while i < (*s).ccap && n < max_cols {
+            let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+            if st != 0 as u64 && st != mc_stream.ST_TOMB {
+                let key: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+                let kx: i32 = mc_stream_life.key_cx(key)
+                let kz: i32 = mc_stream_life.key_cz(key)
+                var ax: i32 = kx - ccx
+                var az: i32 = kz - ccz
+                if ax < 0 { ax = 0 - ax }
+                if az < 0 { az = 0 - az }
+                if ax > (*s).dist + extra || az > (*s).dist + extra {
+                    stream_chunk_unloaded(s, b, kx, kz)
+                    if drop_world { mc_world.world_remove(w, kx, kz) }
+                    n = n + 1
+                }
+            }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+// True when the column (cx, cz) is in the stream (announced and not dropped).
+fn stream_has_column(s: *mut mc_stream.Stream, cx: i32, cz: i32) -> bool {
+    return mc_stream_table.col_find(s, mc_stream_table.col_key(cx, cz)) >= 0
+}
+
+// Window logic for a client whose server sends MORE columns than the stream needs (vanilla ignores the client view and sends
+// its own radius): columns farther than dist + extra (or the LOD window) leave the STREAM (back end meshes and section entries
+// freed, the chunk stays in the world: the server owns it and unloads it by packet); world columns that came inside the window
+// again (the player walked back) are announced again. At most `max_drop` drops and `max_add` announcements per call, so
+// call it every few frames. Returns drops + announcements.
+fn stream_window_sync(s: *mut mc_stream.Stream, w: *mut mc_world.World, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera,
+    extra: i32, max_drop: usize, max_add: usize) -> usize {
+    unsafe {
+        var reach: i32 = (*s).dist + extra
+        if (*s).lod_dist > 0 && (*s).lod_dist + (*s).lod_ahead > reach { reach = (*s).lod_dist + (*s).lod_ahead }
+        let n_drop: usize = stream_drop_far(s, w, b, cam, reach - (*s).dist, max_drop, false)
+        let ccx: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).z))
+        var n_add: usize = 0
+        var i: usize = 0
+        let cnt: usize = mc_world.world_count(w)
+        while i < cnt && n_add < max_add {
+            let ch: *mut mc_chunk.Chunk = mc_world.world_chunk_at(w, i)
+            i = i + 1
+            var ax: i32 = (*ch).x - ccx
+            var az: i32 = (*ch).z - ccz
+            if ax < 0 { ax = 0 - ax }
+            if az < 0 { az = 0 - az }
+            if ax <= reach && az <= reach && !stream_has_column(s, (*ch).x, (*ch).z) {
+                if stream_chunk_loaded(s, w, (*ch).x, (*ch).z) { n_add = n_add + 1 }
+            }
+        }
+        return n_drop + n_add
+    }
+}

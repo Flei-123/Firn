@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_cull_sort.fi -- front to back sort of the result.
+
+import std.rt
+import mc.mc_camera
+import mc.mc_cull
+
+export {
+    center_d2, ensure_out, ensure_window, floor_i, out_push, out_sort,
+}
+
+fn out_push(c: *mut mc_cull.Cull, key: u64, d: u64) {
+    unsafe {
+        if (*c).nout >= (*c).ocap {
+            var nc: usize = (*c).ocap * 2
+            if nc == 0 { nc = 4096 }
+            let nv: u64 = rt.heap_alloc(nc * 16)
+            if (*c).out != 0 {
+                rt.mem_copy(nv, (*c).out, (*c).ocap * 16)
+                rt.heap_free((*c).out, (*c).ocap * 16)
+            }
+            (*c).out = nv
+            (*c).ocap = nc
+        }
+        rt.st64((*c).out, (*c).nout * 2, key)
+        rt.st64((*c).out, (*c).nout * 2 + 1, d)
+        (*c).nout = (*c).nout + 1
+    }
+}
+
+// shell sort by distance, ties by key (the order of mc_render_world)
+fn out_sort(c: *mut mc_cull.Cull) {
+    unsafe {
+        let n: usize = (*c).nout
+        var gap: usize = n / 2
+        while gap > 0 {
+            var i: usize = gap
+            while i < n {
+                let s: u64 = rt.ld64((*c).out, i * 2)
+                let d: u64 = rt.ld64((*c).out, i * 2 + 1)
+                var j: usize = i
+                while j >= gap && (rt.ld64((*c).out, (j - gap) * 2 + 1) > d
+                    || (rt.ld64((*c).out, (j - gap) * 2 + 1) == d && rt.ld64((*c).out, (j - gap) * 2) > s)) {
+                    rt.st64((*c).out, j * 2, rt.ld64((*c).out, (j - gap) * 2))
+                    rt.st64((*c).out, j * 2 + 1, rt.ld64((*c).out, (j - gap) * 2 + 1))
+                    j = j - gap
+                }
+                rt.st64((*c).out, j * 2, s)
+                rt.st64((*c).out, j * 2 + 1, d)
+                i = i + 1
+            }
+            gap = gap / 2
+        }
+    }
+}
+
+fn radix_pass(c: *mut mc_cull.Cull, src: u64, dst: u64, shift: u64) {
+    unsafe {
+        let cnt: u64 = (*c).rcnt
+        let n: usize = (*c).nout
+        rt.mem_set(cnt, 0 as u8, mc_cull.RADIX_BUCKETS * 4)
+        var i: usize = 0
+        while i < n {
+            let b: usize = ((rt.ld64(src, i * 2 + 1) >> shift) & 2047 as u64) as usize
+            rt.st32(cnt, b, rt.ld32(cnt, b) + 1 as u32)
+            i = i + 1
+        }
+        radix_scatter(c, src, dst, shift, cnt)
+    }
+}
+
+fn radix_scatter(c: *mut mc_cull.Cull, src: u64, dst: u64, shift: u64, cnt: u64) {
+    unsafe {
+        let n: usize = (*c).nout
+        var acc: u32 = 0 as u32
+        var b: usize = 0
+        while b < mc_cull.RADIX_BUCKETS {
+            let v: u32 = rt.ld32(cnt, b)
+            rt.st32(cnt, b, acc)
+            acc = acc + v
+            b = b + 1
+        }
+        var i: usize = 0
+        while i < n {
+            let d: u64 = rt.ld64(src, i * 2 + 1)
+            let bk: usize = ((d >> shift) & 2047 as u64) as usize
+            let pos: usize = rt.ld32(cnt, bk) as usize
+            rt.st32(cnt, bk, (pos + 1) as u32)
+            rt.st64(dst, pos * 2, rt.ld64(src, i * 2))
+            rt.st64(dst, pos * 2 + 1, d)
+            i = i + 1
+        }
+    }
+}
+
+fn ensure_sort_scratch(c: *mut mc_cull.Cull) {
+    unsafe {
+        if (*c).rcnt == 0 { (*c).rcnt = rt.heap_alloc(mc_cull.RADIX_BUCKETS * 8) }
+        if (*c).otcap < (*c).ocap {
+            if (*c).otmp != 0 { rt.heap_free((*c).otmp, (*c).otcap * 16) }
+            (*c).otmp = rt.heap_alloc((*c).ocap * 16)
+            (*c).otcap = (*c).ocap
+        }
+    }
+}
+
+fn ensure_out(c: *mut mc_cull.Cull, n: usize) {
+    unsafe {
+        if (*c).ocap >= n { return }
+        var nc: usize = (*c).ocap
+        if nc == 0 { nc = 4096 }
+        while nc < n { nc = nc * 2 }
+        let nv: u64 = rt.heap_alloc(nc * 16)
+        if (*c).out != 0 {
+            rt.mem_copy(nv, (*c).out, (*c).nout * 16)
+            rt.heap_free((*c).out, (*c).ocap * 16)
+        }
+        (*c).out = nv
+        (*c).ocap = nc
+    }
+}
+
+fn out_sort_stable(c: *mut mc_cull.Cull) {
+    unsafe {
+        let n: usize = (*c).nout
+        var i: usize = 0
+        while i < n {
+            if rt.ld64((*c).out, i * 2 + 1) > mc_cull.RADIX_MAX_D2 {
+                out_sort(c)
+                return
+            }
+            i = i + 1
+        }
+        ensure_sort_scratch(c)
+        radix_pass(c, (*c).out, (*c).otmp, 0 as u64)
+        radix_pass(c, (*c).otmp, (*c).out, mc_cull.RADIX_BITS)
+    }
+}
+
+fn floor_i(v: f64) -> i32 {
+    var x: i32 = v as i32
+    if (x as f64) > v { x = x - 1 }
+    return x
+}
+
+fn ensure_window(c: *mut mc_cull.Cull, cells: usize) {
+    unsafe {
+        if (*c).cells < cells {
+            if (*c).nodes != 0 { rt.heap_free((*c).nodes, (*c).cells * 2) }
+            if (*c).queue != 0 { rt.heap_free((*c).queue, (*c).qcap * 4) }
+            (*c).nodes = rt.heap_alloc(cells * 2)
+            (*c).queue = rt.heap_alloc(cells * 4)
+            (*c).cells = cells
+            (*c).qcap = cells
+        }
+        var i: usize = 0
+        while i < cells {
+            rt.st16((*c).nodes, i, 0 as u16)
+            i = i + 1
+        }
+    }
+}
+
+fn center_d2(cam: *mut mc_camera.Camera, min_y: i32, cx: i32, sy: i32, cz: i32) -> u64 {
+    unsafe {
+        let ox: f64 = (cx * 16 + 8) as f64 - (*cam).x
+        let oy: f64 = (min_y + sy * 16 + 8) as f64 - (*cam).y
+        let oz: f64 = (cz * 16 + 8) as f64 - (*cam).z
+        return (ox * ox + oy * oy + oz * oz) as u64
+    }
+}
