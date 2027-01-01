@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_rows.fi -- events of virtual list and table rows, which are not scene nodes
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.rt
+import net.dbus
+import fui.a11y
+import fui.atspi.at_model
+import fui.atspi.at_path
+import fui.atspi.at_signal
+import fui.atspi.at_state
+
+export { poll_rows }
+
+// record (u32 words): 0 first shown row, 1 end, 2 focused row + 1, 3 focused cell column + 1,
+// 4/5 selection bits of the shown rows (bit k = row first + k)
+const SEL_ROWS: usize = 64
+
+struct Rows { first: usize, end: usize, row: usize, col: usize, sel: u64 }
+
+fn row_ref(node: usize, row: usize) -> at_state.Ref {
+    return at_state.Ref { kind: at_state.K_ROW, node: node, row: row }
+}
+
+// The object that has the focus: the cell under the table's cursor column, else the row.
+fn focus_ref(node: usize, w: &Rows) -> at_state.Ref {
+    if w.col == 0 { return row_ref(node, w.row - 1) }
+    return at_state.Ref { kind: at_state.K_CELL, node: node, row: (w.row - 1) * at_state.CELL_MUL + (w.col - 1) }
+}
+
+fn focused_col(br: *mut at_state.Bridge, node: usize, row: usize) -> usize {
+    unsafe {
+        var c: usize = 0
+        while c < a11y.a11y_vcol_count((*br).ax, node) {
+            if (a11y.a11y_vcell_state((*br).sc, (*br).ax, node, row, c) & a11y.ST_FOCUSED) != 0 as u32 { return c + 1 }
+            c = c + 1
+        }
+        return 0
+    }
+}
+
+fn read_rows(br: *mut at_state.Bridge, node: usize) -> Rows {
+    unsafe {
+        var w: Rows = Rows { first: a11y.a11y_vrow_first((*br).ax, node), end: a11y.a11y_vrow_end((*br).ax, node), row: 0, col: 0, sel: 0 }
+        var row: usize = w.first
+        while row < w.end && row - w.first < SEL_ROWS {
+            let st: u32 = a11y.a11y_vrow_state((*br).sc, (*br).ax, node, row)
+            if (st & a11y.ST_SELECTED) != 0 as u32 { w.sel = w.sel | ((1 as u64) << ((row - w.first) as u64)) }
+            if (st & a11y.ST_FOCUSED) != 0 as u32 {
+                w.row = row + 1
+                w.col = focused_col(br, node, row)
+            }
+            row = row + 1
+        }
+        return w
+    }
+}
+
+fn load(q: u64) -> Rows {
+    return Rows { first: rt.ld32(q, 0) as usize, end: rt.ld32(q, 1) as usize, row: rt.ld32(q, 2) as usize, col: rt.ld32(q, 3) as usize,
+        sel: (rt.ld32(q, 4) as u64) | ((rt.ld32(q, 5) as u64) << (32 as u64)) }
+}
+
+fn store(q: u64, w: &Rows) {
+    rt.st32(q, 0, w.first as u32)
+    rt.st32(q, 1, w.end as u32)
+    rt.st32(q, 2, w.row as u32)
+    rt.st32(q, 3, w.col as u32)
+    rt.st32(q, 4, (w.sel & (4294967295 as u64)) as u32)
+    rt.st32(q, 5, (w.sel >> (32 as u64)) as u32)
+}
+
+#[allow_escape]
+fn signal(br: *mut at_state.Bridge, from: at_state.Ref, member: str, typ: str, d1: i32, child: at_state.Ref) {
+    var body: rt.Buf = rt.buf_new()
+    at_signal.emit_head(typ, d1, 0, &body)
+    dbus.w_variant(&body, "(so)")
+    at_path.w_ref(br, &body, child)
+    at_signal.emit_end(br, from, member, &body)
+    rt.buf_free(&body)
+}
+
+#[allow_escape]
+fn state(br: *mut at_state.Bridge, r: at_state.Ref, name: str, on: bool) {
+    var body: rt.Buf = rt.buf_new()
+    var d1: i32 = 0
+    if on { d1 = 1 }
+    at_signal.emit_head(name, d1, 0, &body)
+    dbus.w_variant(&body, "i")
+    dbus.w_i32(&body, 0)
+    at_signal.emit_end(br, r, "StateChanged", &body)
+    rt.buf_free(&body)
+}
+
+// rows that scrolled out of sight are removed, rows that came into sight added
+fn range_changes(br: *mut at_state.Bridge, node: usize, was: &Rows, now: &Rows) {
+    let list: at_state.Ref = at_state.Ref { kind: at_state.K_NODE, node: node, row: 0 }
+    var row: usize = was.first
+    while row < was.end {
+        if row < now.first || row >= now.end {
+            signal(br, list, "ChildrenChanged", "remove", (row - was.first) as i32, row_ref(node, row))
+        }
+        row = row + 1
+    }
+    row = now.first
+    while row < now.end {
+        if row < was.first || row >= was.end {
+            signal(br, list, "ChildrenChanged", "add", (row - now.first) as i32, row_ref(node, row))
+        }
+        row = row + 1
+    }
+}
+
+fn selected_in(w: &Rows, row: usize) -> bool {
+    return row >= w.first && row < w.end && row - w.first < SEL_ROWS && (w.sel & ((1 as u64) << ((row - w.first) as u64))) != 0
+}
+
+fn selection_changes(br: *mut at_state.Bridge, node: usize, was: &Rows, now: &Rows) {
+    var changed: bool = false
+    var row: usize = now.first
+    while row < now.end {
+        let on: bool = selected_in(now, row)
+        if on != selected_in(was, row) && row >= was.first && row < was.end {
+            state(br, row_ref(node, row), "selected", on)
+            changed = true
+        }
+        row = row + 1
+    }
+    let list: at_state.Ref = at_state.Ref { kind: at_state.K_NODE, node: node, row: 0 }
+    if changed || (was.row != now.row && was.sel != now.sel) {
+        signal(br, list, "SelectionChanged", "", 0, list)
+    }
+}
+
+fn focus_changes(br: *mut at_state.Bridge, node: usize, was: &Rows, now: &Rows) {
+    if was.row == now.row && was.col == now.col { return }
+    if was.row != 0 { state(br, focus_ref(node, was), "focused", false) }
+    if now.row == 0 { return }
+    let to: at_state.Ref = focus_ref(node, now)
+    state(br, to, "focused", true)
+    let list: at_state.Ref = at_state.Ref { kind: at_state.K_NODE, node: node, row: 0 }
+    signal(br, list, "ActiveDescendantChanged", "", at_model.index_in_parent(br, to), to)
+}
+
+// `q` = the six words of this node; `compare` false = only record.
+fn poll_rows(br: *mut at_state.Bridge, node: usize, q: u64, compare: bool) {
+    unsafe {
+        if a11y.a11y_vrow_total((*br).ax, node) == 0 && rt.ld32(q, 1) == 0 as u32 { return }
+        let now: Rows = read_rows(br, node)
+        if compare {
+            let was: Rows = load(q)
+            range_changes(br, node, &was, &now)
+            selection_changes(br, node, &was, &now)
+            focus_changes(br, node, &was, &now)
+        }
+        store(q, &now)
+    }
+}

@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_window.fi -- serving from the window loop and acting as the pointer does
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.gcobj
+import fui.scene
+import fui.a11y
+import fui.app
+import plat.fuiwirt
+import fui.control
+import std.env
+import fui.atspi.at_connect
+import fui.atspi.at_events
+import fui.atspi.at_serve
+import fui.atspi.at_state
+
+export { act_click, attach, enable_from_env, pump_fd, pump_ms, pump_step }
+
+// ---------------------------------------------------- the window loop
+
+fn pump_fd(ud: u64) -> i32 { unsafe { return at_state.bridge_fd(ud as *mut at_state.Bridge) } }
+// The loop wakes at least every 100 ms so that `bridge_poll` sees changes made without a bus call.
+fn pump_ms(ud: u64, wanted: i64) -> i64 {
+    if wanted < 0 || wanted > 100 { return 100 }
+    return wanted
+}
+fn pump_step(ud: u64) -> bool {
+    unsafe {
+        let n: i32 = at_serve.bridge_serve(ud as *mut at_state.Bridge, 0)
+        let e: usize = at_events.bridge_poll(ud as *mut at_state.Bridge)
+        return n > 0 || e > 0
+    }
+}
+
+// Serve `br` from the window loop of `a` (like looppump.attach; one pump per window).
+fn attach(a: *mut app.App, br: *mut at_state.Bridge) {
+    unsafe {
+        app.set_pump(a, br as u64, pump_fd, pump_ms, pump_step)
+    }
+}
+
+// DoAction on a node = a click in its middle through the host's pointer path, exactly what a
+// mouse does (so a check box flips, a button calls back). `ud` is the *mut app.App.
+fn act_click(ud: u64, node: usize, row: usize) -> bool {
+    unsafe {
+        let a: *mut app.App = ud as *mut app.App
+        let w: *mut fuiwirt.Host = app.app_host(a)
+        let sc: *mut scene.Scene = app.app_scene(a)
+        if node >= scene.scene_count(sc) {
+            return false
+        }
+        var x: f64 = scene.node_x(sc, node) + scene.node_w(sc, node) / 2.0
+        var y: f64 = scene.node_y(sc, node) + scene.node_h(sc, node) / 2.0
+        if row != at_state.NONE {
+            // a virtual row: the middle of the row (selects it); a column header: the middle of its cell
+            // (a click on it sorts the table, like the mouse)
+            var q: [i64; 4] = [0; 4]
+            if row >= at_state.ACT_HEAD {
+                a11y.a11y_vhead_rect(sc, app.ax(a), node, row - at_state.ACT_HEAD, &q)
+            } else {
+                a11y.a11y_vrow_rect(sc, app.ax(a), node, row, &q)
+            }
+            if q[2] <= 0 || q[3] <= 0 {
+                return false
+            }
+            x = (q[0] as f64) + (q[2] as f64) / 2.0
+            y = (q[1] as f64) + (q[3] as f64) / 2.0
+        }
+        let c1: u32 = fuiwirt.host_pointer_move(w, x, y)
+        let c2: u32 = fuiwirt.host_pointer_down(w, x, y, fuiwirt.BTN_LEFT)
+        let c3: u32 = fuiwirt.host_pointer_up(w, x, y, fuiwirt.BTN_LEFT)
+        let i: usize = fuiwirt.host_take_activated(w)
+        if i != fuiwirt.KEINER {
+            app.app_act(a as u64, i)
+        }
+        fuiwirt.host_touch(w)
+        return true
+    }
+}
+
+fn focus_node(ud: u64, node: usize) -> bool {
+    unsafe {
+        let pn: *mut control.Panel = fuiwirt.host_panel(app.app_host(ud as *mut app.App))
+        let r: u32 = control.panel_set_focus(pn, node)
+        fuiwirt.host_touch(app.app_host(ud as *mut app.App))
+        return true
+    }
+}
+
+// The one call a program needs: with FUI_ATSPI set in the environment ("1" = the accessibility
+// bus of the session, anything else = a bus address) the window's tree is served on that bus
+// from the window loop. Without the variable nothing happens (no cost). Call before `app.run`.
+// `title` must stay valid while the window runs. The bridge lives as long as the program.
+#[allow_escape]
+fn enable_from_env(a: *mut app.App, title: str) -> bool {
+    unsafe {
+        let v: str = env.get("FUI_ATSPI")
+        if v.n == 0 {
+            return false
+        }
+        let br: *mut at_state.Bridge = gcobj.alloc[at_state.Bridge](65536) as *mut at_state.Bridge
+        *br = at_state.bridge_new(app.app_scene(a), app.ax(a), title)
+        at_state.bridge_set_actions(br, a as u64, act_click, focus_node)
+        at_events.bridge_set_app(br, a)
+        var ok: bool = false
+        if v == "1" {
+            ok = at_connect.bridge_open(br)
+        } else {
+            ok = at_connect.bridge_open_address(br, v)
+        }
+        if !ok {
+            return false
+        }
+        attach(a, br)
+        return true
+    }
+}

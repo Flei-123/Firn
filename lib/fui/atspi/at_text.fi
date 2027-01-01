@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_text.fi -- Text and EditableText
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.rt
+import net.dbus
+import fui.scene
+import fui.a11y
+import fui.app
+import fui.widget
+import fui.atspi.at_model
+import fui.atspi.at_path
+import fui.atspi.at_props
+import fui.atspi.at_state
+
+export { raw_text, byte_cp, cp_total, handle_text, is_cont, is_text, node_text, s_byte, text_caret_cp, text_cp_count, clip, cp_arg, cp_byte }
+
+// ------------------------------------------------------------ Text / EditableText (r219)
+//
+// Offsets in AT-SPI are CODEPOINTS; the editor holds UTF-8 bytes. These helpers convert.
+
+fn is_cont(b: u8) -> bool { return (b & 192 as u8) == 128 as u8 }
+
+fn s_byte(s: str, i: usize) -> u8 { unsafe { return rt.ld8((s.p) as u64, i) } }
+
+fn cp_total(s: str) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < s.n {
+        if !is_cont(s_byte(s, i)) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// Byte offset of codepoint index `cp` (clamped to the end).
+fn cp_byte(s: str, cp: usize) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < s.n {
+        if !is_cont(s_byte(s, i)) {
+            if n == cp { return i }
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return s.n
+}
+
+// Codepoint index of byte offset `b`.
+fn byte_cp(s: str, b: usize) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < s.n && i < b {
+        if !is_cont(s_byte(s, i)) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn is_ws(b: u8) -> bool { return b == 32 as u8 || b == 9 as u8 || b == 10 as u8 || b == 13 as u8 }
+
+// A text field node of a program (needs bridge_set_app): the Text interfaces apply.
+fn is_text(br: *mut at_state.Bridge, r: at_state.Ref) -> bool {
+    unsafe {
+        if r.kind != at_state.K_NODE || !at_model.node_ok(br, r.node) {
+            return false
+        }
+        if (*br).app == 0 {
+            return a11y.a11y_role((*br).sc, (*br).ax, r.node) == a11y.ROLE_TEXTBOX
+        }
+        var c: usize = 0
+        var an: usize = 0
+        return app.text_caret((*br).app as *mut app.App, r.node, &c, &an)
+    }
+}
+
+fn raw_text(br: *mut at_state.Bridge, r: at_state.Ref) -> str {
+    unsafe {
+        if (*br).app == 0 {
+            let e: *mut widget.Widget = scene.node_widget((*br).sc, r.node)
+            return str { p: widget.w_text(e) as *mut u8, n: widget.w_text_len(e) }
+        }
+        return app.text((*br).app as *mut app.App, r.node)
+    }
+}
+
+// What a screen reader may read: a password field gives out bullets only, one per character.
+#[allow_escape]
+fn node_text(br: *mut at_state.Bridge, r: at_state.Ref) -> str {
+    unsafe {
+        let s: str = raw_text(br, r)
+        if !a11y.a11y_is_secret((*br).sc, r.node) { return s }
+        var bullet: [u8; 3] = [226, 128, 162]
+        rt.buf_clear(&(*br).mask)
+        var i: usize = 0
+        while i < cp_total(s) {
+            rt.buf_push_bytes(&(*br).mask, (&bullet[0]) as u64, 3)
+            i = i + 1
+        }
+        return str { p: rt.buf_data(&(*br).mask), n: rt.buf_len(&(*br).mask) }
+    }
+}
+
+fn text_cp_count(br: *mut at_state.Bridge, r: at_state.Ref) -> usize { return cp_total(raw_text(br, r)) }
+
+// caret / anchor as codepoint offsets
+fn text_caret_cp(br: *mut at_state.Bridge, r: at_state.Ref, caret: *mut usize, anchor: *mut usize) {
+    unsafe {
+        var c: usize = 0
+        var an: usize = 0
+        *caret = 0
+        *anchor = 0
+        if (*br).app == 0 {
+            if ((*br).getcaret)((*br).ud, r.node, &c, &an) {
+                let s0: str = raw_text(br, r)
+                *caret = byte_cp(s0, c)
+                *anchor = byte_cp(s0, an)
+            }
+            return
+        }
+        if app.text_caret((*br).app as *mut app.App, r.node, &c, &an) {
+            let s: str = raw_text(br, r)
+            *caret = byte_cp(s, c)
+            *anchor = byte_cp(s, an)
+        }
+    }
+}
+
+fn put_caret_cp(br: *mut at_state.Bridge, r: at_state.Ref, anchor_cp: usize, caret_cp: usize) -> bool {
+    unsafe {
+        let s: str = raw_text(br, r)
+        if (*br).app == 0 { return ((*br).setcaret)((*br).ud, r.node, cp_byte(s, anchor_cp), cp_byte(s, caret_cp)) }
+        return app.set_text_caret((*br).app as *mut app.App, r.node, cp_byte(s, anchor_cp), cp_byte(s, caret_cp))
+    }
+}
+
+// codepoint argument -> clamped index; -1 = the end
+fn cp_arg(s: str, v: i32) -> usize {
+    let tot: usize = cp_total(s)
+    if v < 0 { return tot }
+    if (v as usize) > tot { return tot }
+    return v as usize
+}
+
+fn cp_at(s: str, b: usize) -> i32 {
+    if b >= s.n { return 0 - 1 }
+    let c0: u32 = s_byte(s, b) as u32
+    if c0 < 128 as u32 { return c0 as i32 }
+    var n: usize = 1
+    var v: u32 = 0 as u32
+    if c0 >= 240 as u32 { n = 4; v = c0 & 7 as u32 }
+    else if c0 >= 224 as u32 { n = 3; v = c0 & 15 as u32 }
+    else { n = 2; v = c0 & 31 as u32 }
+    var k: usize = 1
+    while k < n && b + k < s.n {
+        v = (v << (6 as u32)) | ((s_byte(s, b + k) as u32) & 63 as u32)
+        k = k + 1
+    }
+    return v as i32
+}
+
+// The box of the codepoints [from, to); without an app only the whole field is known.
+fn char_box(br: *mut at_state.Bridge, r: at_state.Ref, from: usize, to: usize, out: *mut [i64; 4]) {
+    unsafe {
+        let s: str = raw_text(br, r)
+        if (*br).app != 0 && app.text_char_box((*br).app as *mut app.App, r.node, cp_byte(s, from), cp_byte(s, to), out) { return }
+        at_props.extents_of(br, r, &(*out)[0], &(*out)[1], &(*out)[2], &(*out)[3])
+    }
+}
+
+// The codepoint under a window point, -1 outside the text.
+fn offset_at(br: *mut at_state.Bridge, r: at_state.Ref, x: i32, y: i32) -> i32 {
+    unsafe {
+        if (*br).app == 0 { return 0 - 1 }
+        let b: usize = app.text_offset_at((*br).app as *mut app.App, r.node, x as f64, y as f64)
+        if b == app.NONE { return 0 - 1 }
+        return byte_cp(raw_text(br, r), b) as i32
+    }
+}
+
+// CopyText / CutText / PasteText through the field's own editor; false without an app.
+fn clip(br: *mut at_state.Bridge, r: at_state.Ref, op: u32, from: usize, to: usize) -> bool {
+    unsafe {
+        if (*br).app == 0 { return false }
+        let s: str = raw_text(br, r)
+        return app.text_clip((*br).app as *mut app.App, r.node, op, cp_byte(s, from), cp_byte(s, to))
+    }
+}
+
+#[allow_escape]
+fn handle_text(br: *mut at_state.Bridge, m: *mut dbus.Msg, r: at_state.Ref) {
+    unsafe {
+        let member: str = (*m).f.member
+        var body: rt.Buf = rt.buf_new()
+        var rd: dbus.Rd = dbus.msg_body(m)
+        let s: str = node_text(br, r)
+        var car: usize = 0
+        var anc: usize = 0
+        text_caret_cp(br, r, &car, &anc)
+        if member == "GetText" {
+            let a0: i32 = dbus.rd_i32(&rd)
+            let a1: i32 = dbus.rd_i32(&rd)
+            let st: usize = cp_arg(s, a0)
+            let en: usize = cp_arg(s, a1)
+            let bs: usize = cp_byte(s, st)
+            var be: usize = cp_byte(s, en)
+            if be < bs { be = bs }
+            at_path.w_raw_str(&body, ((s.p) as u64) + (bs as u64), be - bs)
+            dbus.bus_reply(&(*br).bus, m, "s", &body)
+        } else if member == "GetCaretOffset" {
+            dbus.w_i32(&body, car as i32)
+            dbus.bus_reply(&(*br).bus, m, "i", &body)
+        } else if member == "SetCaretOffset" {
+            let o: i32 = dbus.rd_i32(&rd)
+            var ok: bool = false
+            if o >= 0 && (o as usize) <= cp_total(s) {
+                ok = put_caret_cp(br, r, o as usize, o as usize)
+            }
+            dbus.w_bool(&body, ok)
+            dbus.bus_reply(&(*br).bus, m, "b", &body)
+        } else if member == "GetNSelections" {
+            var n: i32 = 0
+            if car != anc { n = 1 }
+            dbus.w_i32(&body, n)
+            dbus.bus_reply(&(*br).bus, m, "i", &body)
+        } else if member == "GetSelection" {
+            let ix: i32 = dbus.rd_i32(&rd)
+            if ix != 0 || car == anc {
+                dbus.bus_reply_error(&(*br).bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "no such selection")
+            } else {
+                var lo: usize = car
+                var hi: usize = anc
+                if anc < car { lo = anc; hi = car }
+                dbus.w_i32(&body, lo as i32)
+                dbus.w_i32(&body, hi as i32)
+                dbus.bus_reply(&(*br).bus, m, "ii", &body)
+            }
+        } else if member == "SetSelection" || member == "AddSelection" {
+            var ix: i32 = 0
+            if member == "SetSelection" { ix = dbus.rd_i32(&rd) }
+            let a0: i32 = dbus.rd_i32(&rd)
+            let a1: i32 = dbus.rd_i32(&rd)
+            var ok: bool = false
+            let tot: usize = cp_total(s)
+            if ix == 0 && a0 >= 0 && a1 >= 0 && (a0 as usize) <= tot && (a1 as usize) <= tot {
+                ok = put_caret_cp(br, r, a0 as usize, a1 as usize)
+            }
+            dbus.w_bool(&body, ok)
+            dbus.bus_reply(&(*br).bus, m, "b", &body)
+        } else if member == "RemoveSelection" {
+            let ix: i32 = dbus.rd_i32(&rd)
+            var ok: bool = false
+            if ix == 0 && car != anc { ok = put_caret_cp(br, r, car, car) }
+            dbus.w_bool(&body, ok)
+            dbus.bus_reply(&(*br).bus, m, "b", &body)
+        } else if member == "GetCharacterAtOffset" {
+            let o: i32 = dbus.rd_i32(&rd)
+            var v: i32 = 0 - 1
+            if o >= 0 && (o as usize) < cp_total(s) { v = cp_at(s, cp_byte(s, o as usize)) }
+            dbus.w_i32(&body, v)
+            dbus.bus_reply(&(*br).bus, m, "i", &body)
+        } else if member == "GetStringAtOffset" {
+            // granularity: 0 char, 1 word (with its trailing blanks), 2.. line/sentence/paragraph = whole
+            // text (a text field of fUi is one line)
+            let o: i32 = dbus.rd_i32(&rd)
+            let gr: u32 = dbus.rd_u32(&rd)
+            var b0: usize = 0
+            var b1: usize = s.n
+            if o < 0 || (o as usize) > cp_total(s) {
+                b0 = 0
+                b1 = 0
+            } else if gr == 0 as u32 {
+                b0 = cp_byte(s, o as usize)
+                b1 = cp_byte(s, (o as usize) + 1)
+            } else if gr == 1 as u32 {
+                var p: usize = cp_byte(s, o as usize)
+                if p < s.n && is_ws(s_byte(s, p)) {
+                    while p > 0 && is_ws(s_byte(s, p - 1)) { p = p - 1 }
+                }
+                while p > 0 && !is_ws(s_byte(s, p - 1)) { p = p - 1 }
+                b0 = p
+                var q: usize = p
+                while q < s.n && !is_ws(s_byte(s, q)) { q = q + 1 }
+                while q < s.n && is_ws(s_byte(s, q)) { q = q + 1 }
+                b1 = q
+            }
+            at_path.w_raw_str(&body, ((s.p) as u64) + (b0 as u64), b1 - b0)
+            dbus.w_i32(&body, byte_cp(s, b0) as i32)
+            dbus.w_i32(&body, byte_cp(s, b1) as i32)
+            dbus.bus_reply(&(*br).bus, m, "sii", &body)
+        } else if member == "GetCharacterExtents" || member == "GetRangeExtents" {
+            let a0: i32 = dbus.rd_i32(&rd)
+            var a1: i32 = a0 + 1
+            if member == "GetRangeExtents" { a1 = dbus.rd_i32(&rd) }
+            var q: [i64; 4] = [0; 4]
+            char_box(br, r, cp_arg(s, a0), cp_arg(s, a1), &q)
+            dbus.w_i32(&body, q[0] as i32)
+            dbus.w_i32(&body, q[1] as i32)
+            dbus.w_i32(&body, q[2] as i32)
+            dbus.w_i32(&body, q[3] as i32)
+            dbus.bus_reply(&(*br).bus, m, "iiii", &body)
+        } else if member == "GetOffsetAtPoint" {
+            let x: i32 = dbus.rd_i32(&rd)
+            let y: i32 = dbus.rd_i32(&rd)
+            dbus.w_i32(&body, offset_at(br, r, x, y))
+            dbus.bus_reply(&(*br).bus, m, "i", &body)
+        } else if member == "GetDefaultAttributes" {
+            let at: usize = dbus.w_array_begin(&body, 8)
+            dbus.w_array_end(&body, at, 8)
+            dbus.bus_reply(&(*br).bus, m, "a{ss}", &body)
+        } else if member == "GetAttributes" || member == "GetAttributeRun" {
+            let at: usize = dbus.w_array_begin(&body, 8)
+            dbus.w_array_end(&body, at, 8)
+            dbus.w_i32(&body, 0)
+            dbus.w_i32(&body, cp_total(s) as i32)
+            dbus.bus_reply(&(*br).bus, m, "a{ss}ii", &body)
+        } else {
+            at_path.unknown_method(br, m)
+        }
+        rt.buf_free(&body)
+    }
+}

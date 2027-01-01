@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_model.fi -- the object tree: children, roles, states, names, values
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.rt
+import net.dbus
+import fui.scene
+import fui.a11y
+import fui.atspi.at_path
+import fui.atspi.at_state
+
+export { bridge_node_total, desc_into, has_value, index_in_parent, is_operable, kid_at, kid_count, name_into, node_ok, parent_of, valid, value_prop, w_double }
+
+// ------------------------------------------------------------- the model
+
+fn node_ok(br: *mut at_state.Bridge, i: usize) -> bool {
+    unsafe {
+        return i < scene.scene_count((*br).sc)
+    }
+}
+
+fn valid(br: *mut at_state.Bridge, r: at_state.Ref) -> bool {
+    unsafe {
+        if r.kind == at_state.K_APP {
+            return true
+        }
+        if r.kind == at_state.K_NONE || !node_ok(br, r.node) {
+            return false
+        }
+        if r.kind == at_state.K_ROW {
+            return r.row >= a11y.a11y_vrow_first((*br).ax, r.node)
+            && r.row < a11y.a11y_vrow_end((*br).ax, r.node)
+        }
+        if r.kind == at_state.K_CELL {
+            return r.row / at_state.CELL_MUL >= a11y.a11y_vrow_first((*br).ax, r.node)
+            && r.row / at_state.CELL_MUL < a11y.a11y_vrow_end((*br).ax, r.node)
+            && r.row % at_state.CELL_MUL < a11y.a11y_vcol_count((*br).ax, r.node)
+        }
+        if r.kind == at_state.K_HEAD {
+            return r.row < a11y.a11y_vhead_count((*br).ax, r.node)
+        }
+        return true
+    }
+}
+
+fn vrow_n(br: *mut at_state.Bridge, i: usize) -> usize {
+    unsafe {
+        let a: usize = a11y.a11y_vrow_first((*br).ax, i)
+        let z: usize = a11y.a11y_vrow_end((*br).ax, i)
+        if z > a {
+            return z - a
+        }
+        return 0
+    }
+}
+
+fn kid_count(br: *mut at_state.Bridge, r: at_state.Ref) -> usize {
+    unsafe {
+        if r.kind == at_state.K_APP {
+            if scene.scene_root((*br).sc) != scene.SCENE_NONE && scene.scene_count((*br).sc) > 0 {
+                return 1
+            }
+            return 0
+        }
+        if r.kind == at_state.K_ROW {
+            return a11y.a11y_vcol_count((*br).ax, r.node)
+        }
+        if r.kind != at_state.K_NODE {
+            return 0
+        }
+        var n: usize = vrow_n(br, r.node)
+        var c: usize = a11y.a11y_kid_first((*br).sc, (*br).ax, r.node)
+        while c != scene.SCENE_NONE {
+            n = n + 1
+            c = a11y.a11y_kid_next((*br).sc, (*br).ax, c)
+        }
+        return n + a11y.a11y_vhead_count((*br).ax, r.node)
+    }
+}
+
+fn kid_at(br: *mut at_state.Bridge, r: at_state.Ref, k: usize) -> at_state.Ref {
+    unsafe {
+        if r.kind == at_state.K_APP {
+            if k == 0 && kid_count(br, r) == 1 {
+                return at_state.Ref { kind: at_state.K_NODE, node: scene.scene_root((*br).sc), row: 0 }
+            }
+            return at_state.ref_none()
+        }
+        if r.kind == at_state.K_ROW {
+            if k < a11y.a11y_vcol_count((*br).ax, r.node) {
+                return at_state.Ref { kind: at_state.K_CELL, node: r.node, row: r.row * at_state.CELL_MUL + k }
+            }
+            return at_state.ref_none()
+        }
+        if r.kind != at_state.K_NODE {
+            return at_state.ref_none()
+        }
+        let vn: usize = vrow_n(br, r.node)
+        if k < vn {
+            return at_state.Ref { kind: at_state.K_ROW, node: r.node, row: a11y.a11y_vrow_first((*br).ax, r.node) + k }
+        }
+        var j: usize = k - vn
+        var c: usize = a11y.a11y_kid_first((*br).sc, (*br).ax, r.node)
+        while c != scene.SCENE_NONE {
+            if j == 0 {
+                return at_state.Ref { kind: at_state.K_NODE, node: c, row: 0 }
+            }
+            j = j - 1
+            c = a11y.a11y_kid_next((*br).sc, (*br).ax, c)
+        }
+        // after the scene children: the header cells of a table
+        if j < a11y.a11y_vhead_count((*br).ax, r.node) {
+            return at_state.Ref { kind: at_state.K_HEAD, node: r.node, row: j }
+        }
+        return at_state.ref_none()
+    }
+}
+
+// The parent; kind K_NONE for the application (its parent is the desktop).
+fn parent_of(br: *mut at_state.Bridge, r: at_state.Ref) -> at_state.Ref {
+    unsafe {
+        if r.kind == at_state.K_CELL {
+            return at_state.Ref { kind: at_state.K_ROW, node: r.node, row: r.row / at_state.CELL_MUL }
+        }
+        if r.kind == at_state.K_ROW || r.kind == at_state.K_HEAD {
+            return at_state.Ref { kind: at_state.K_NODE, node: r.node, row: 0 }
+        }
+        if r.kind == at_state.K_NODE {
+            let p: usize = scene.scene_parent((*br).sc, r.node)
+            if p == scene.SCENE_NONE || p >= scene.scene_count((*br).sc) {
+                return at_state.Ref { kind: at_state.K_APP, node: 0, row: 0 }
+            }
+            return at_state.Ref { kind: at_state.K_NODE, node: p, row: 0 }
+        }
+        return at_state.ref_none()
+    }
+}
+
+fn index_in_parent(br: *mut at_state.Bridge, r: at_state.Ref) -> i32 {
+    unsafe {
+        if r.kind == at_state.K_APP {
+            return -1
+        }
+        let p: at_state.Ref = parent_of(br, r)
+        if r.kind == at_state.K_CELL {
+            return (r.row % at_state.CELL_MUL) as i32
+        }
+        if r.kind == at_state.K_ROW {
+            return (r.row - a11y.a11y_vrow_first((*br).ax, r.node)) as i32
+        }
+        if r.kind == at_state.K_HEAD {
+            var hk: usize = vrow_n(br, r.node)
+            var hc: usize = a11y.a11y_kid_first((*br).sc, (*br).ax, r.node)
+            while hc != scene.SCENE_NONE {
+                hk = hk + 1
+                hc = a11y.a11y_kid_next((*br).sc, (*br).ax, hc)
+            }
+            return (hk + r.row) as i32
+        }
+        if p.kind == at_state.K_APP {
+            return 0
+        }
+        var k: usize = vrow_n(br, p.node)
+        var c: usize = a11y.a11y_kid_first((*br).sc, (*br).ax, p.node)
+        while c != scene.SCENE_NONE {
+            if c == r.node {
+                return k as i32
+            }
+            k = k + 1
+            c = a11y.a11y_kid_next((*br).sc, (*br).ax, c)
+        }
+        return -1
+    }
+}
+
+// How many objects the bridge reaches from the root (application included).
+fn count_from(br: *mut at_state.Bridge, r: at_state.Ref, depth: usize) -> usize {
+    var n: usize = 1
+    if depth > 40 {
+        return n
+    }
+    let kc: usize = kid_count(br, r)
+    var k: usize = 0
+    while k < kc {
+        n = n + count_from(br, kid_at(br, r, k), depth + 1)
+        k = k + 1
+    }
+    return n
+}
+
+fn bridge_node_total(br: *mut at_state.Bridge) -> usize {
+    return count_from(br, at_state.Ref { kind: at_state.K_APP, node: 0, row: 0 }, 0)
+}
+
+// ----------------------------------------------------------- the roles
+
+// ------------------------------------------------------ names and values
+
+#[allow_escape]
+fn name_into(br: *mut at_state.Bridge, r: at_state.Ref, b: *mut rt.Buf) {
+    unsafe {
+        var nb: [u8; 512] = [0; 512]
+        var n: usize = 0
+        if r.kind == at_state.K_APP {
+            rt.buf_push_bytes(b, ((*br).title.p) as u64, (*br).title.n)
+            return
+        }
+        if r.kind == at_state.K_HEAD {
+            n = a11y.a11y_vhead_name((*br).ax, r.node, r.row, (&nb[0]) as u64, 512)
+        } else if r.kind == at_state.K_CELL {
+            n = a11y.a11y_vcell_name((*br).ax, r.node, r.row / at_state.CELL_MUL, r.row % at_state.CELL_MUL, (&nb[0]) as u64, 512)
+        } else if r.kind == at_state.K_ROW {
+            n = a11y.a11y_vrow_name((*br).ax, r.node, r.row, (&nb[0]) as u64, 512)
+        } else {
+            n = a11y.a11y_name((*br).sc, (*br).ax, r.node, (&nb[0]) as u64, 512)
+            if n == 0 && r.node == scene.scene_root((*br).sc) {
+                rt.buf_push_bytes(b, ((*br).title.p) as u64, (*br).title.n)
+                return
+            }
+        }
+        rt.buf_push_bytes(b, (&nb[0]) as u64, n)
+    }
+}
+
+#[allow_escape]
+fn desc_into(br: *mut at_state.Bridge, r: at_state.Ref, b: *mut rt.Buf) {
+    unsafe {
+        if r.kind != at_state.K_NODE {
+            return
+        }
+        var nb: [u8; 512] = [0; 512]
+        let n: usize = a11y.a11y_description((*br).sc, (*br).ax, r.node, (&nb[0]) as u64, 512)
+        rt.buf_push_bytes(b, (&nb[0]) as u64, n)
+    }
+}
+
+fn has_value(br: *mut at_state.Bridge, r: at_state.Ref) -> bool {
+    unsafe {
+        return r.kind == at_state.K_NODE && a11y.a11y_has_range((*br).sc, (*br).ax, r.node)
+    }
+}
+
+fn is_operable(br: *mut at_state.Bridge, r: at_state.Ref) -> bool {
+    unsafe {
+        if r.kind == at_state.K_ROW || r.kind == at_state.K_HEAD {
+            return true
+        }
+        if r.kind != at_state.K_NODE {
+            return false
+        }
+        let st: u32 = a11y.a11y_state((*br).sc, (*br).ax, r.node)
+        if (st & a11y.ST_DISABLED) != 0 as u32 {
+            return false
+        }
+        return a11y.role_is_widget(a11y.a11y_role((*br).sc, (*br).ax, r.node))
+    }
+}
+
+fn pow2(n: u64) -> u64 {
+    var r: u64 = 1
+    var k: u64 = 0
+    while k < n {
+        r = r * 2
+        k = k + 1
+    }
+    return r
+}
+
+fn w_double(b: *mut rt.Buf, v: f64) {
+    var cell: [f64; 1] = [v]
+    dbus.w_pad(b, 8)
+    unsafe { dbus.w_u64(b, *((&cell[0]) as *mut u64)) }
+}
+
+// ------------------------------------------------- Value
+// Real units: the range, the step and "4 pt" as text all come from the a11y node.
+fn value_prop(br: *mut at_state.Bridge, r: at_state.Ref, name: str, b: *mut rt.Buf) -> bool {
+    unsafe {
+        if name == "Text" {
+            var text: [u8; 64] = [0 as u8; 64]
+            let n: usize = a11y.a11y_value_text((*br).sc, (*br).ax, r.node, (&text[0]) as u64, 64)
+            dbus.w_variant(b, "s")
+            at_path.w_raw_str(b, (&text[0]) as u64, n)
+            return true
+        }
+        dbus.w_variant(b, "d")
+        if name == "CurrentValue" {
+            w_double(b, a11y.a11y_value((*br).sc, (*br).ax, r.node))
+        } else if name == "MinimumValue" {
+            w_double(b, a11y.a11y_min((*br).ax, r.node))
+        } else if name == "MaximumValue" {
+            w_double(b, a11y.a11y_max((*br).ax, r.node))
+        } else if name == "MinimumIncrement" {
+            w_double(b, a11y.a11y_step((*br).ax, r.node))
+        } else {
+            return false
+        }
+        return true
+    }
+}

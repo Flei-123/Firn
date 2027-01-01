@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/inoutcheck.fi -- "exactly one inout" (SPEC 3.2), the twin of `check_exclusive`
+// in compiler/src/refparam.rs: while a call holds `inout` access to a place, no other
+// argument of the same call may touch an overlapping place. Purely syntactic.
+
+import rt
+import intern
+import ast
+import vec
+import report
+import astwalk
+
+export { run }
+
+// The operators of `E_UN` as the parser numbers them.
+const U_DEREF: u32 = 3
+const U_INOUT: u32 = 5
+// A step of a place: a field name, or this for a dereference (no name is that large).
+const STEP_DEREF: u32 = 4294967295
+
+struct Check {
+    tree: *mut ast.Tree,
+    names: *mut intern.Interner,
+    pend: *mut report.Pend,
+}
+
+// Appends the place `e` names to `out` (root first); false if it names none.
+fn place_path(b: *mut ast.Tree, e: u32, out: *mut Vec[u32]) -> bool {
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_ID {
+        vec_push[u32](out, ast.e_a(b, e))
+        return true
+    }
+    if k == ast.E_FIELD {
+        if !place_path(b, ast.e_a(b, e), out) { return false }
+        vec_push[u32](out, ast.e_b(b, e))
+        return true
+    }
+    // an index counts as the whole array
+    if k == ast.E_IDX { return place_path(b, ast.e_a(b, e), out) }
+    if k == ast.E_UN && ast.e_a(b, e) == U_DEREF {
+        if !place_path(b, ast.e_b(b, e), out) { return false }
+        vec_push[u32](out, STEP_DEREF)
+        return true
+    }
+    return false
+}
+
+// One of the two places contains the other.
+fn overlap(a: *mut Vec[u32], b: *mut Vec[u32]) -> bool {
+    var i: usize = 0
+    while i < vec_len[u32](a) && i < vec_len[u32](b) {
+        if vec_at[u32](a, i) != vec_at[u32](b, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The index expressions inside a place that does not itself overlap.
+fn index_touches(b: *mut ast.Tree, e: u32, path: *mut Vec[u32]) -> bool {
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_IDX {
+        return touches(b, ast.e_b(b, e), path) || index_touches(b, ast.e_a(b, e), path)
+    }
+    if k == ast.E_FIELD { return index_touches(b, ast.e_a(b, e), path) }
+    if k == ast.E_UN && ast.e_a(b, e) == U_DEREF { return index_touches(b, ast.e_b(b, e), path) }
+    return false
+}
+
+fn touches(b: *mut ast.Tree, e: u32, path: *mut Vec[u32]) -> bool {
+    var own: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&own)
+    if place_path(b, e, &own) {
+        return overlap(&own, path) || index_touches(b, e, path)
+    }
+    var children: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&children)
+    astwalk.expr_children(b, e, &children)
+    var i: usize = 0
+    while i < vec_len[u32](&children) {
+        if touches(b, vec_at[u32](&children, i), path) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn say_shared(c: *mut Check, pos: u64, root: u32) {
+    unsafe {
+        var msg: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&msg)
+        var head: str = "'"
+        var tail: str = "' is passed as 'inout' and used again in the same call"
+        rt.buf_push_bytes(&msg, head.p as u64, head.n)
+        rt.buf_push_bytes(&msg, intern.intern_ptr((*c).names, root), intern.intern_length((*c).names, root))
+        rt.buf_push_bytes(&msg, tail.p as u64, tail.n)
+        report.pend_add((*c).pend, pos, 1, &msg)
+    }
+}
+
+fn check_call(c: *mut Check, args: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).tree
+        var i: usize = 0
+        while i < vec_len[u32](args) {
+            let a: u32 = vec_at[u32](args, i)
+            var path: Vec[u32] = vec_new[u32]()
+            if ast.e_kind(b, a) == ast.E_UN && ast.e_a(b, a) == U_INOUT && place_path(b, ast.e_b(b, a), &path) {
+                var j: usize = 0
+                while j < vec_len[u32](args) {
+                    if i != j && touches(b, vec_at[u32](args, j), &path) {
+                        say_shared(c, ast.expr_pos(b, a), vec_at[u32](&path, 0))
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            vec_free[u32](&path)
+            i = i + 1
+        }
+    }
+}
+
+fn run(tree: *mut ast.Tree, names: *mut intern.Interner, pend: *mut report.Pend) {
+    var check: Check = Check { tree: tree, names: names, pend: pend }
+    var exprs: Vec[u32] = vec_new[u32]()
+    var args: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&exprs)
+    defer vec_free[u32](&args)
+    var f: usize = 0
+    while f < ast.fn_count(tree) {
+        if !ast.fn_removed(tree, f) {
+            vec_clear[u32](&exprs)
+            astwalk.block_exprs(tree, ast.fn_body(tree, f), &exprs)
+            var i: usize = 0
+            while i < vec_len[u32](&exprs) {
+                let e: u32 = vec_at[u32](&exprs, i)
+                if ast.e_kind(tree, e) == ast.E_CALL {
+                    vec_clear[u32](&args)
+                    astwalk.expr_children(tree, e, &args)
+                    check_call(&check, &args)
+                }
+                i = i + 1
+            }
+        }
+        f = f + 1
+    }
+}

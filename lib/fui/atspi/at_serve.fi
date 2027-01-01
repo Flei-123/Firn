@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/atspi/at_serve.fi -- method calls and dispatch
+// Part of the fui.atspi split; the public door is lib/fui/atspi.fi (see lib/fui/atspi/README.md).
+
+import std.rt
+import net.dbus
+import fui.scene
+import fui.a11y
+import fui.atspi.at_model
+import fui.atspi.at_path
+import fui.atspi.at_props
+import fui.atspi.at_state
+import fui.atspi.at_table
+import fui.atspi.at_text
+import fui.atspi.at_roles
+import fui.atspi.at_etext
+
+export { bridge_serve }
+
+// one entry of the a{ss} attribute dictionary with a number as its value
+fn write_attr(body: *mut rt.Buf, name: str, value: usize, scratch: *mut rt.Buf) {
+    dbus.w_struct_begin(body)
+    dbus.w_str(body, name)
+    rt.buf_clear(scratch)
+    rt.buf_push_dec_u64(scratch, value as u64)
+    at_path.w_raw_str(body, rt.buf_ptr(scratch), rt.buf_len(scratch))
+}
+
+fn handle_acc(br: *mut at_state.Bridge, m: *mut dbus.Msg, r: at_state.Ref) {
+    unsafe {
+        let member: str = (*m).f.member
+        var body: rt.Buf = rt.buf_new()
+        var t: rt.Buf = rt.buf_new()
+        if member == "GetChildren" {
+            let at: usize = dbus.w_array_begin(&body, 8)
+            let kc: usize = at_model.kid_count(br, r)
+            var k: usize = 0
+            while k < kc {
+                at_path.w_ref(br, &body, at_model.kid_at(br, r, k))
+                k = k + 1
+            }
+            dbus.w_array_end(&body, at, 8)
+            dbus.bus_reply(&(*br).bus, m, "a(so)", &body)
+        } else if member == "GetChildAtIndex" {
+            var rd: dbus.Rd = dbus.msg_body(m)
+            let ix: i32 = dbus.rd_i32(&rd)
+            var c: at_state.Ref = at_state.ref_none()
+            if ix >= 0 {
+                c = at_model.kid_at(br, r, ix as usize)
+            }
+            if c.kind == at_state.K_NONE {
+                dbus.bus_reply_error(&(*br).bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "no such child")
+            } else {
+                at_path.w_ref(br, &body, c)
+                dbus.bus_reply(&(*br).bus, m, "(so)", &body)
+            }
+        } else if member == "GetIndexInParent" {
+            dbus.w_i32(&body, at_model.index_in_parent(br, r))
+            dbus.bus_reply(&(*br).bus, m, "i", &body)
+        } else if member == "GetRole" {
+            dbus.w_u32(&body, at_roles.bridge_role_number(br, r))
+            dbus.bus_reply(&(*br).bus, m, "u", &body)
+        } else if member == "GetRoleName" || member == "GetLocalizedRoleName" {
+            at_roles.role_name_into(br, r, &t)
+            at_path.w_raw_str(&body, rt.buf_ptr(&t), rt.buf_len(&t))
+            dbus.bus_reply(&(*br).bus, m, "s", &body)
+        } else if member == "GetState" {
+            var lo: u32 = 0 as u32
+            var hi: u32 = 0 as u32
+            at_roles.bridge_state_bits(br, r, &lo, &hi)
+            let at: usize = dbus.w_array_begin(&body, 4)
+            dbus.w_u32(&body, lo)
+            dbus.w_u32(&body, hi)
+            dbus.w_array_end(&body, at, 4)
+            dbus.bus_reply(&(*br).bus, m, "au", &body)
+        } else if member == "GetAttributes" {
+            let at: usize = dbus.w_array_begin(&body, 8)
+            dbus.w_struct_begin(&body)
+            dbus.w_str(&body, "toolkit")
+            dbus.w_str(&body, "fUi")
+            // without these a screen reader counts the shown rows as the whole list
+            if r.kind == at_state.K_ROW {
+                write_attr(&body, "posinset", r.row + 1, &t)
+                write_attr(&body, "setsize", a11y.a11y_vrow_total((*br).ax, r.node), &t)
+            }
+            if r.kind == at_state.K_NODE {
+                // a screen reader reads the length of a virtual list here, not from the rows that show
+                let rows: usize = a11y.a11y_vrow_total((*br).ax, r.node)
+                if rows > 0 && !a11y.a11y_vtable((*br).ax, r.node) { write_attr(&body, "setsize", rows, &t) }
+                let lv: u32 = a11y.a11y_level((*br).sc, (*br).ax, r.node)
+                if at_roles.bridge_role_number(br, r) == 83 as u32 && lv > 0 as u32 {
+                    dbus.w_struct_begin(&body)
+                    dbus.w_str(&body, "level")
+                    rt.buf_clear(&t)
+                    rt.buf_push_dec_u64(&t, lv as u64)
+                    at_path.w_raw_str(&body, rt.buf_ptr(&t), rt.buf_len(&t))
+                }
+                let lm: u32 = a11y.a11y_live((*br).sc, (*br).ax, r.node)
+                if lm != a11y.LIVE_OFF {
+                    dbus.w_struct_begin(&body)
+                    dbus.w_str(&body, "live")
+                    at_path.w_raw_str(&body, (a11y.a11y_live_name(lm).p) as u64, a11y.a11y_live_name(lm).n)
+                }
+                let pos: usize = a11y.a11y_pos((*br).sc, (*br).ax, r.node)
+                if pos > 0 {
+                    write_attr(&body, "posinset", pos, &t)
+                    write_attr(&body, "setsize", a11y.a11y_set_size((*br).sc, (*br).ax, r.node), &t)
+                }
+            }
+            dbus.w_array_end(&body, at, 8)
+            dbus.bus_reply(&(*br).bus, m, "a{ss}", &body)
+        } else if member == "GetApplication" {
+            at_path.w_ref(br, &body, at_state.Ref { kind: at_state.K_APP, node: 0, row: 0 })
+            dbus.bus_reply(&(*br).bus, m, "(so)", &body)
+        } else if member == "GetInterfaces" {
+            at_props.iface_list(br, r, &body)
+            dbus.bus_reply(&(*br).bus, m, "as", &body)
+        } else if member == "GetRelationSet" {
+            let at: usize = dbus.w_array_begin(&body, 8)
+            dbus.w_array_end(&body, at, 8)
+            dbus.bus_reply(&(*br).bus, m, "a(ua(so))", &body)
+        } else {
+            at_path.unknown_method(br, m)
+        }
+        rt.buf_free(&t)
+        rt.buf_free(&body)
+    }
+}
+
+fn handle_comp(br: *mut at_state.Bridge, m: *mut dbus.Msg, r: at_state.Ref) {
+    unsafe {
+        let member: str = (*m).f.member
+        var body: rt.Buf = rt.buf_new()
+        var x: i64 = 0
+        var y: i64 = 0
+        var w: i64 = 0
+        var h: i64 = 0
+        at_props.extents_of(br, r, &x, &y, &w, &h)
+        if member == "GetExtents" {
+            dbus.w_struct_begin(&body)
+            dbus.w_i32(&body, x as i32)
+            dbus.w_i32(&body, y as i32)
+            dbus.w_i32(&body, w as i32)
+            dbus.w_i32(&body, h as i32)
+            dbus.bus_reply(&(*br).bus, m, "(iiii)", &body)
+        } else if member == "GetPosition" {
+            dbus.w_i32(&body, x as i32)
+            dbus.w_i32(&body, y as i32)
+            dbus.bus_reply(&(*br).bus, m, "ii", &body)
+        } else if member == "GetSize" {
+            dbus.w_i32(&body, w as i32)
+            dbus.w_i32(&body, h as i32)
+            dbus.bus_reply(&(*br).bus, m, "ii", &body)
+        } else if member == "Contains" {
+            var rd: dbus.Rd = dbus.msg_body(m)
+            let px: i32 = dbus.rd_i32(&rd)
+            let py: i32 = dbus.rd_i32(&rd)
+            let inside: bool = (px as i64) >= x && (px as i64) < x + w && (py as i64) >= y && (py as i64) < y + h
+            dbus.w_bool(&body, inside)
+            dbus.bus_reply(&(*br).bus, m, "b", &body)
+        } else if member == "GetAccessibleAtPoint" {
+            var rd: dbus.Rd = dbus.msg_body(m)
+            let px: i32 = dbus.rd_i32(&rd)
+            let py: i32 = dbus.rd_i32(&rd)
+            let hit: usize = a11y.a11y_hit((*br).sc, (*br).ax, px as f64, py as f64)
+            if hit == scene.SCENE_NONE {
+                at_path.w_ref(br, &body, at_state.Ref { kind: at_state.K_NONE, node: 0, row: 0 })
+            } else {
+                at_path.w_ref(br, &body, at_state.Ref { kind: at_state.K_NODE, node: hit, row: 0 })
+            }
+            dbus.bus_reply(&(*br).bus, m, "(so)", &body)
+        } else if member == "GetLayer" {
+            dbus.w_u32(&body, 3 as u32)
+            dbus.bus_reply(&(*br).bus, m, "u", &body)
+        } else if member == "GetMDIZOrder" {
+            dbus.w_i16(&body, 0 as i16)
+            dbus.bus_reply(&(*br).bus, m, "n", &body)
+        } else if member == "GrabFocus" {
+            var done: bool = false
+            if r.kind == at_state.K_NODE {
+                let f: fn(u64, usize) -> bool = (*br).focus
+                done = f((*br).ud, r.node)
+            }
+            dbus.w_bool(&body, done)
+            dbus.bus_reply(&(*br).bus, m, "b", &body)
+        } else {
+            at_path.unknown_method(br, m)
+        }
+        rt.buf_free(&body)
+    }
+}
+
+fn handle_act(br: *mut at_state.Bridge, m: *mut dbus.Msg, r: at_state.Ref) {
+    unsafe {
+        let member: str = (*m).f.member
+        var body: rt.Buf = rt.buf_new()
+        var rd: dbus.Rd = dbus.msg_body(m)
+        let n: i32 = 1
+        if !at_model.is_operable(br, r) {
+            dbus.bus_reply_error(&(*br).bus, m, "org.freedesktop.DBus.Error.UnknownMethod", "no actions")
+        } else if member == "GetNActions" {
+            dbus.w_i32(&body, n)
+            dbus.bus_reply(&(*br).bus, m, "i", &body)
+        } else if member == "GetName" || member == "GetLocalizedName" {
+            dbus.w_str(&body, "click")
+            dbus.bus_reply(&(*br).bus, m, "s", &body)
+        } else if member == "GetDescription" || member == "GetKeyBinding" {
+            dbus.w_str(&body, "")
+            dbus.bus_reply(&(*br).bus, m, "s", &body)
+        } else if member == "GetActions" {
+            let at: usize = dbus.w_array_begin(&body, 8)
+            dbus.w_struct_begin(&body)
+            dbus.w_str(&body, "click")
+            dbus.w_str(&body, "")
+            dbus.w_str(&body, "")
+            dbus.w_array_end(&body, at, 8)
+            dbus.bus_reply(&(*br).bus, m, "a(sss)", &body)
+        } else if member == "DoAction" {
+            let ix: i32 = dbus.rd_i32(&rd)
+            var done: bool = false
+            if ix == 0 {
+                let f: fn(u64, usize, usize) -> bool = (*br).act
+                if r.kind == at_state.K_ROW {
+                    done = f((*br).ud, r.node, r.row)
+                } else if r.kind == at_state.K_HEAD {
+                    done = f((*br).ud, r.node, at_state.ACT_HEAD + r.row)
+                } else {
+                    done = f((*br).ud, r.node, at_state.NONE)
+                }
+            }
+            dbus.w_bool(&body, done)
+            dbus.bus_reply(&(*br).bus, m, "b", &body)
+        } else {
+            at_path.unknown_method(br, m)
+        }
+        rt.buf_free(&body)
+    }
+}
+
+fn handle_intro(br: *mut at_state.Bridge, m: *mut dbus.Msg, r: at_state.Ref) {
+    unsafe {
+        var body: rt.Buf = rt.buf_new()
+        dbus.w_str(&body, "<node><interface name=\"org.a11y.atspi.Accessible\"/><interface name=\"org.a11y.atspi.Component\"/><interface name=\"org.a11y.atspi.Action\"/><interface name=\"org.a11y.atspi.Value\"/><interface name=\"org.a11y.atspi.Application\"/><interface name=\"org.a11y.atspi.Table\"/><interface name=\"org.a11y.atspi.TableCell\"/><interface name=\"org.freedesktop.DBus.Properties\"/></node>")
+        dbus.bus_reply(&(*br).bus, m, "s", &body)
+        rt.buf_free(&body)
+    }
+}
+
+fn handle(br: *mut at_state.Bridge, m: *mut dbus.Msg) {
+    unsafe {
+        (*br).calls = (*br).calls + 1 as u64
+        let r: at_state.Ref = at_path.parse_path((*m).f.path)
+        if r.kind == at_state.K_NONE || !at_model.valid(br, r) {
+            dbus.bus_reply_error(&(*br).bus, m, "org.freedesktop.DBus.Error.UnknownObject", "no such object")
+            return
+        }
+        let iface: str = (*m).f.iface
+        if iface == at_state.IF_PROPS {
+            at_props.handle_props(br, m, r)
+        } else if iface == at_state.IF_INTRO {
+            handle_intro(br, m, r)
+        } else if iface == at_state.IF_ACC {
+            handle_acc(br, m, r)
+        } else if iface == at_state.IF_COMP && r.kind != at_state.K_APP {
+            handle_comp(br, m, r)
+        } else if iface == at_state.IF_ACT {
+            handle_act(br, m, r)
+        } else if iface == at_state.IF_TABLE && at_table.is_table(br, r) {
+            at_table.handle_table(br, m, r)
+        } else if iface == at_state.IF_TCELL && r.kind == at_state.K_CELL {
+            at_table.handle_tcell(br, m, r)
+        } else if iface == at_state.IF_TEXT && at_text.is_text(br, r) {
+            at_text.handle_text(br, m, r)
+        } else if iface == at_state.IF_ETEXT && at_text.is_text(br, r) {
+            at_etext.handle_etext(br, m, r)
+        } else {
+            dbus.bus_reply_error(&(*br).bus, m, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
+        }
+    }
+}
+
+// Serve what has arrived: waits up to `timeout_ms` for the first message, then drains
+// the queue without waiting. Returns the number of calls answered; -1 = connection broken.
+fn bridge_serve(br: *mut at_state.Bridge, timeout_ms: i64) -> i32 {
+    unsafe {
+        if !(*br).open {
+            return -1
+        }
+        var served: i32 = 0
+        var wait: i64 = timeout_ms
+        var m: dbus.Msg = dbus.msg_new()
+        var more: bool = true
+        while more {
+            let r: i32 = dbus.bus_recv(&(*br).bus, &m, wait)
+            wait = 0
+            if r < 0 {
+                dbus.msg_free(&m)
+                return -1
+            }
+            if r == 0 {
+                more = false
+            } else {
+                if dbus.msg_is_call(&m) {
+                    handle(br, &m)
+                    served = served + 1
+                }
+                if served >= 64 {
+                    more = false
+                }
+            }
+        }
+        dbus.msg_free(&m)
+        return served
+    }
+}

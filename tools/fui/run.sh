@@ -1342,6 +1342,8 @@ grep -q "FONTPICK choice=inter loaded=0 .* files=0" "$W/fontpick.out" || { echo 
 # exit 77 = prerequisites missing (not testable), anything else but 0 fails the run
 gate_or_skip tools/fui/atspi.sh
 gate_or_skip tools/fui/atspiset.sh
+# a real Orca in a throwaway container reads the same window (77 = no docker image, ORCA_BUILD=1 builds it)
+gate_or_skip tools/fui/orca/run.sh
 # W23-c: the UIA COM glue (Windows-only program), cross-built and run under Wine; skipped without Wine
 if [ -x /usr/lib/wine/wine64 ]; then
     rc=0

@@ -18,7 +18,9 @@ import nameidx
 import byfile
 import scopedroles
 
-export { sn_fragment, Scoped, sn_new, sn_free, sn_file, sn_import, sn_apply, SN_KEEPS_NAME }
+import hidden_members
+
+export { sn_hidden, sn_fragment, Scoped, sn_new, sn_free, sn_file, sn_import, sn_apply, SN_KEEPS_NAME }
 
 // the module name of a file whose declarations keep the bare spelling
 const SN_KEEPS_NAME: u32 = 4294967295
@@ -47,6 +49,7 @@ const DECL_GENERIC_FN: u32 = 3
 
 struct Scoped {
     it: *mut intern.Interner,
+    hidden: hidden_members.Hidden,
     lexers: Vec[u64], // per file
     modules: Vec[u32], // per file: internal module name or SN_KEEPS_NAME
     // declarations, parallel vectors
@@ -79,6 +82,7 @@ fn sn_new(it: *mut intern.Interner) -> Scoped {
     return Scoped {
         it: it, lexers: vec_new[u64](), modules: vec_new[u32](),
         decl_file: vec_new[u32](), decl_name: vec_new[u32](), decl_kind: vec_new[u32](),
+        hidden: hidden_members.hidden_new(),
         export_file: vec_new[u32](), export_name: vec_new[u32](),
         imp_file: vec_new[u32](), imp_alias: vec_new[u32](), imp_target: vec_new[u32](),
         files_of: vec_new[u32](), last_file: vec_new[u32](), owner: vec_new[u32](), owners: vec_new[u32](),
@@ -95,6 +99,7 @@ fn sn_free(s: *mut Scoped) {
         vec_free[u32](&(*s).decl_file)
         vec_free[u32](&(*s).decl_name)
         vec_free[u32](&(*s).decl_kind)
+        hidden_members.hidden_free(&(*s).hidden)
         vec_free[u32](&(*s).export_file)
         vec_free[u32](&(*s).export_name)
         vec_free[u32](&(*s).imp_file)
@@ -292,6 +297,34 @@ fn target_of(s: *mut Scoped, file: u32, alias: u32) -> u32 {
     return nameidx.NAMEIDX_NONE
 }
 
+fn sn_hidden(s: *mut Scoped) -> *mut hidden_members.Hidden {
+    unsafe { return &(*s).hidden }
+}
+
+fn declares(s: *mut Scoped, file: u32, name: u32) -> bool {
+    unsafe {
+        for k in byfile.byfile_first(&(*s).decls_by, file)..byfile.byfile_behind(&(*s).decls_by, file) {
+            if vec_at[u32](&(*s).decl_name, byfile.byfile_at(&(*s).decls_by, k)) == name { return true }
+        }
+    }
+    return false
+}
+
+// `alias . name` at `at` where the module declares `name` but does not export it.
+fn note_hidden(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, roles: *mut Vec[u32], at: usize) {
+    if at < 2 || lexer.lex_kind(l, at - 1) != T_DOT { return }
+    if vec_at[u32](roles, at - 2) != scopedroles.ROLE_PLAIN || lexer.lex_kind(l, at - 2) != T_IDENT { return }
+    let alias: u32 = lexer.lex_nr(l, at - 2)
+    let target: u32 = target_of(s, file, alias)
+    let name: u32 = lexer.lex_nr(l, at)
+    if target == nameidx.NAMEIDX_NONE || !declares(s, target, name) || exported(s, target, name) { return }
+    unsafe {
+        hidden_members.hidden_add(&(*s).hidden, hidden_members.Use {
+                file: file, line: lexer.lex_line(l, at - 2), col: lexer.lex_col(l, at - 2), alias: alias, name: name,
+            })
+    }
+}
+
 // `alias . name` at `at`, with `name` a scoped declaration of that module.
 // Returns the number of tokens joined into the name.
 fn qualified(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, roles: *mut Vec[u32], at: usize) -> usize {
@@ -383,6 +416,7 @@ fn rewrite(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, outer: *mut Vec[u32])
             if role == scopedroles.ROLE_PLAIN {
                 bare(s, file, l, i)
             } else if role == scopedroles.ROLE_MEMBER {
+                note_hidden(s, file, l, &roles, i)
                 i = i - qualified(s, file, l, &roles, i)
             }
         }

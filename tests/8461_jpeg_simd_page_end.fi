@@ -1,0 +1,164 @@
+// expect_exit: 0
+// The vector loops of the JPEG colour conversion and upsampling against scalar formulas,
+// with every input row ending on the last octet before an unmapped page.
+import jpeg.jpeg_color
+import jpeg.jpeg_upsample
+import std.rt
+
+const PAGE_OCTETS: u64 = 4096
+const LONGEST: usize = 80
+// The x86-64 number; the compiler translates it for other targets.
+const SYS_MUNMAP: i64 = 11
+
+// A page whose successor is unmapped; returns the first octet behind it.
+fn edge_page() -> u64 {
+    unsafe {
+        let base: u64 = rt.heap_alloc((PAGE_OCTETS * 2) as usize)
+        if base == 0 {
+            return 0
+        }
+        if syscall(SYS_MUNMAP, (base + PAGE_OCTETS) as i64, PAGE_OCTETS as i64, 0, 0, 0, 0) != 0 {
+            return 0
+        }
+        return base + PAGE_OCTETS
+    }
+}
+
+fn clamp255(v: i32) -> u32 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v as u32
+}
+
+fn expected_rgba(y: i32, cb: i32, cr: i32) -> u32 {
+    let x: i32 = cr - 128
+    let z: i32 = cb - 128
+    let r: u32 = clamp255(y + ((91881 * x + 32768) >> 16))
+    let g: u32 = clamp255(y + (((0 - 22554) * z + 32768 + (0 - 46802) * x) >> 16))
+    let b: u32 = clamp255(y + ((116130 * z + 32768) >> 16))
+    return r | (g << 8) | (b << 16) | (0xFF000000 as u32)
+}
+
+static mut pixels: [u32; 80] = [0 as u32; 80]
+
+// Every (cb, cr) pair at a spread of luma values.
+fn check_colour(luma: u64, cb: u64, cr: u64) -> bool {
+    unsafe {
+        var pair: u32 = 0
+        while pair < 65536 {
+            let n: usize = LONGEST - (pair % 8) as usize
+            let l: u64 = luma - n as u64
+            var i: usize = 0
+            while i < n {
+                rt.st8(l, i, ((pair + i as u32 * 37) % 256) as u8)
+                rt.st8(cb - n as u64, i, ((pair + i as u32) % 256) as u8)
+                rt.st8(cr - n as u64, i, (((pair + i as u32) >> 8) % 256) as u8)
+                i = i + 1
+            }
+            jpeg_color.ycc_to_rgba(l, cb - n as u64, cr - n as u64, (&pixels[0]) as u64, n)
+            i = 0
+            while i < n {
+                let want: u32 = expected_rgba(rt.ld8(l, i) as i32, rt.ld8(cb - n as u64, i) as i32,
+                    rt.ld8(cr - n as u64, i) as i32)
+                if pixels[i] != want {
+                    return false
+                }
+                i = i + 1
+            }
+            pair = pair + LONGEST as u32 - 8
+        }
+    }
+    return true
+}
+
+static mut full: [u8; 512] = [0 as u8; 512]
+
+fn sample(plane: u64, stride: u32, x: u32, y: u32) -> i32 {
+    return rt.ld8(plane, (y * stride + x) as usize) as i32
+}
+
+fn column(plane: u64, dw: u32, x: u32, y: u32, dh: u32) -> i32 {
+    var near: u32 = y / 2
+    var far: u32 = near
+    if y % 2 == 0 && near > 0 {
+        far = near - 1
+    }
+    if y % 2 != 0 && near + 1 < dh {
+        far = near + 1
+    }
+    return sample(plane, dw, x, near) * 3 + sample(plane, dw, x, far)
+}
+
+// jdsample.c: h2v1 (vmax 1) and h2v2 (vmax 2) triangle filters.
+fn expected_sample(plane: u64, dw: u32, dh: u32, x: u32, y: u32, vmax: u32) -> i32 {
+    let c: u32 = x / 2
+    var other: u32 = c
+    if x % 2 == 0 && c > 0 {
+        other = c - 1
+    }
+    if x % 2 != 0 && c + 1 < dw {
+        other = c + 1
+    }
+    if vmax == 1 {
+        if other == c {
+            return sample(plane, dw, c, y)
+        }
+        return (sample(plane, dw, c, y) * 3 + sample(plane, dw, other, y) + 1 + (x % 2) as i32) >> 2
+    }
+    return (column(plane, dw, c, y, dh) * 3 + column(plane, dw, other, y, dh) + 8 - (x % 2) as i32) >> 4
+}
+
+fn check_upsample(edge: u64, w: u32, vmax: u32) -> bool {
+    unsafe {
+        let h: u32 = 4
+        let dw: u32 = (w + 1) / 2
+        let dh: u32 = (h + vmax - 1) / vmax
+        let plane: u64 = edge - (dw * dh) as u64
+        var i: u32 = 0
+        while i < dw * dh {
+            rt.st8(plane, i as usize, ((i * 73 + w * 11) % 256) as u8)
+            i = i + 1
+        }
+        let s: jpeg_upsample.Shape = jpeg_upsample.Shape { w: w, h: h, stride: dw, h_samp: 1, v_samp: 1, h_max: 2, v_max: vmax }
+        jpeg_upsample.upsample(&s, plane, (&full[0]) as u64)
+        var y: u32 = 0
+        while y < h {
+            var x: u32 = 0
+            while x < w {
+                if full[(y * w + x) as usize] as i32 != expected_sample(plane, dw, dh, x, y, vmax) {
+                    return false
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return true
+}
+
+fn main() -> i32 {
+    let luma: u64 = edge_page()
+    let cb: u64 = edge_page()
+    let cr: u64 = edge_page()
+    if luma == 0 || cb == 0 || cr == 0 {
+        return 1
+    }
+    if !check_colour(luma, cb, cr) {
+        return 2
+    }
+    var w: u32 = 5
+    while w <= 100 {
+        if !check_upsample(cr, w, 1) {
+            return 3
+        }
+        if !check_upsample(cr, w, 2) {
+            return 4
+        }
+        w = w + 1
+    }
+    return 0
+}
