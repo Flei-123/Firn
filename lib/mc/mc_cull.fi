@@ -29,7 +29,7 @@ import mc.mc_prof
 export {
     Cull, CullStats, CONN_ALL, cull_new, cull_free, cull_conn, cull_conn_ref, cull_pair_bit, cull_connected,
     cull_set, cull_get, cull_remove_column, cull_clear, cull_known, cull_run, cull_run_frustum,
-    cull_out_key, cull_out_cx, cull_out_sy, cull_out_cz, cull_pack, cull_run_graph, cull_graph, cull_graph_rev, cull_graph_key, cull_view, cull_view_test,
+    cull_out_key, cull_out_cx, cull_out_sy, cull_out_cz, cull_pack, cull_run_graph, cull_graph, cull_graph_rev, cull_graph_key, cull_view, cull_view_test, cull_set_budget,
 }
 
 const CONN_ALL: u32 = 32767
@@ -41,6 +41,7 @@ const F_VISITED: u32 = 8192
 const F_START: u32 = 16384
 const F_OUT: u32 = 32768 // rejected by the frustum
 const GRAPH_LAZY_NS: u64 = 50000000 // 50 ms: 20 searches a second while meshes arrive
+const WHOLE_WALK: usize = 0xFFFFFFFF as usize
 
 struct CullStats {
     visited: u32, // sections reached by the search (= result length)
@@ -59,6 +60,17 @@ struct GraphSig {
     setback: bool,
     open: bool,
     cx: i32, sy: i32, cz: i32,
+}
+
+// A graph search that may be spread over frames: its queue lives in `queue` / `nodes`, these are its parameters.
+struct Walk {
+    pending: bool,
+    qh: usize, qn: usize,
+    ox: i32, oz: i32, w: i32,
+    cx: i32, sy: i32, cz: i32, // camera section it started from
+    dist: i32,
+    setback: bool,
+    gen: u64
 }
 
 struct CullSig {
@@ -105,6 +117,8 @@ struct Cull {
     rcnt: u64,
     cmask: u64,
     cmcap: usize,
+    walk: Walk,
+    budget: usize, // cells per cull_graph call while an older graph can stand in; 0 = always the whole search
 }
 
 fn cull_new(min_y: i32, nsec: i32) -> Cull {
@@ -116,7 +130,9 @@ fn cull_new(min_y: i32, nsec: i32) -> Cull {
         grev: 0 as u64, gbuilt_ns: 0 as u64, open_all: false,
         vsig: CullSig { valid: false, gen: 0 as u64, dist: 0, setback: false, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, fov: 0.0, near: 0.0, far: 0.0, w: 0, h: 0 },
         vrev: 0 as u64, vox: 0, voz: 0, vcw: 0, gsig: GraphSig { valid: false, gen: 0 as u64, dist: 0, setback: false, open: false, cx: 0, sy: 0, cz: 0 },
-        gset: 0, gn: 0, gcap: 0, otmp: 0, otcap: 0, rcnt: 0, cmask: 0, cmcap: 0 }
+        gset: 0, gn: 0, gcap: 0, otmp: 0, otcap: 0, rcnt: 0, cmask: 0, cmcap: 0,
+        walk: Walk { pending: false, qh: 0, qn: 0, ox: 0, oz: 0, w: 0, cx: 0, sy: 0, cz: 0, dist: 0, setback: false, gen: 0 as u64 },
+        budget: 0 }
 }
 
 fn cull_free(c: *mut Cull) {
@@ -138,6 +154,7 @@ fn cull_free(c: *mut Cull) {
         (*c).gn = 0
         (*c).gcap = 0
         (*c).gsig.valid = false
+        (*c).walk.pending = false
         (*c).tbl = 0
         (*c).nodes = 0
         (*c).queue = 0
@@ -839,33 +856,44 @@ fn cull_run(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) 
     return cull_search(c, cam, dist, setback, true)
 }
 
-fn cull_search(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, use_frustum: bool) -> usize {
+fn walk_begin(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool) {
     unsafe {
-        var tl: u64 = mc_prof.prof_active_now()
         (*c).nout = 0
         (*c).st = CullStats { visited: 0 as u32, frustum_tests: 0 as u32, frustum_out: 0 as u32, blocked: 0 as u32,
             known: 0 as u32, ncells: 0 as u32, reused: 0 as u32 }
         let w: i32 = dist * 2 + 1
-        let nsec: i32 = (*c).nsec
-        let cells: usize = ((w * w) as usize) * (nsec as usize)
+        let cells: usize = ((w * w) as usize) * ((*c).nsec as usize)
         (*c).st.ncells = cells as u32
         ensure_window(c, cells)
         let ccx: i32 = mc_world.block_to_chunk(floor_i((*cam).x))
         let ccz: i32 = mc_world.block_to_chunk(floor_i((*cam).z))
-        let ox: i32 = ccx - dist
-        let oz: i32 = ccz - dist
-        var csy: i32 = mc_world.section_index(floor_i((*cam).y), (*c).min_y)
-        if csy < 0 { csy = 0 }
-        if csy >= nsec { csy = nsec - 1 }
+        let csy: i32 = camera_section(c, cam)
         let ww: usize = w as usize
         let start: usize = ((csy as usize) * ww + (dist as usize)) * ww + (dist as usize)
-        tl = mc_prof.prof_lap(mc_prof.PH_CINIT, tl)
         var qh: usize = 0
         var qn: usize = 0
         rt.st16((*c).nodes, start, (F_START | F_VISITED) as u16) // empty step history
         out_push(c, cull_pack(ccx, csy, ccz), center_d2(cam, (*c).min_y, ccx, csy, ccz))
         node_enqueue(c, start, &qh, &qn)
-        while qn > 0 {
+        (*c).walk = Walk { pending: true, qh: qh, qn: qn, ox: ccx - dist, oz: ccz - dist, w: w, cx: ccx, sy: csy, cz: ccz,
+            dist: dist, setback: setback, gen: (*c).gen }
+    }
+}
+
+// Expands up to `budget` cells; true = the search is complete.
+fn walk_step(c: *mut Cull, cam: *mut mc_camera.Camera, use_frustum: bool, budget: usize) -> bool {
+    unsafe {
+        let w: i32 = (*c).walk.w
+        let ww: usize = w as usize
+        let nsec: i32 = (*c).nsec
+        let ox: i32 = (*c).walk.ox
+        let oz: i32 = (*c).walk.oz
+        let setback: bool = (*c).walk.setback
+        var qh: usize = (*c).walk.qh
+        var qn: usize = (*c).walk.qn
+        var left: usize = budget
+        while qn > 0 && left > 0 {
+            left = left - 1
             let cell: usize = rt.ld32((*c).queue, qh) as usize
             qh = (qh + 1) % (*c).qcap
             qn = qn - 1
@@ -959,6 +987,19 @@ fn cull_search(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: boo
                 f = f + 1
             }
         }
+        (*c).walk.qh = qh
+        (*c).walk.qn = qn
+        (*c).walk.pending = qn > 0
+        return qn == 0
+    }
+}
+
+fn cull_search(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, use_frustum: bool) -> usize {
+    unsafe {
+        var tl: u64 = mc_prof.prof_active_now()
+        walk_begin(c, cam, dist, setback)
+        tl = mc_prof.prof_lap(mc_prof.PH_CINIT, tl)
+        walk_step(c, cam, use_frustum, WHOLE_WALK)
         tl = mc_prof.prof_lap(mc_prof.PH_CBFS, tl)
         if !use_frustum { return (*c).nout }
         out_sort(c)
@@ -1015,9 +1056,10 @@ fn graph_same(c: *mut Cull, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i
     }
 }
 
-fn graph_rebuild(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i32) {
+// Turns the finished search into the graph callers read.
+fn graph_publish(c: *mut Cull) {
     unsafe {
-        let n: usize = cull_search(c, cam, dist, setback, false)
+        let n: usize = (*c).nout
         out_sort(c)
         if n > (*c).gcap {
             if (*c).gset != 0 { rt.heap_free((*c).gset, (*c).gcap * 8) }
@@ -1035,7 +1077,23 @@ fn graph_rebuild(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: b
         (*c).gn = n
         (*c).grev = (*c).grev + 1 as u64
         (*c).st.known = kn
-        (*c).gsig = GraphSig { valid: true, gen: (*c).gen, dist: dist, setback: setback, open: (*c).open_all, cx: ccx, sy: csy, cz: ccz }
+        (*c).gsig = GraphSig { valid: true, gen: (*c).walk.gen, dist: (*c).walk.dist, setback: (*c).walk.setback, open: (*c).open_all,
+            cx: (*c).walk.cx, sy: (*c).walk.sy, cz: (*c).walk.cz }
+        (*c).sig.valid = false
+        (*c).gbuilt_ns = time.monotonic_ns()
+    }
+}
+
+fn next_door(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> bool {
+    return ax - bx <= 1 && bx - ax <= 1 && ay - by <= 1 && by - ay <= 1 && az - bz <= 1 && bz - az <= 1
+}
+
+// The published graph may stand in while a new one is searched only when it is from the same window next door.
+fn may_wait(c: *mut Cull, dist: i32, setback: bool, ccx: i32, csy: i32, ccz: i32) -> bool {
+    unsafe {
+        let g: *mut GraphSig = &(*c).gsig
+        return (*c).budget > 0 && (*g).valid && (*g).dist == dist && (*g).setback == setback && (*g).open == (*c).open_all
+        && next_door((*g).cx, (*g).sy, (*g).cz, ccx, csy, ccz)
     }
 }
 
@@ -1057,19 +1115,23 @@ fn cull_graph(c: *mut Cull, cam: *mut mc_camera.Camera, dist: i32, setback: bool
         let ccx: i32 = mc_world.block_to_chunk(floor_i((*cam).x))
         let ccz: i32 = mc_world.block_to_chunk(floor_i((*cam).z))
         let csy: i32 = camera_section(c, cam)
-        if graph_same(c, dist, setback, ccx, csy, ccz, busy) {
+        let going: bool = (*c).walk.pending && may_wait(c, dist, setback, ccx, csy, ccz)
+        && next_door((*c).walk.cx, (*c).walk.sy, (*c).walk.cz, ccx, csy, ccz)
+        if !going && graph_same(c, dist, setback, ccx, csy, ccz, busy) {
+            (*c).walk.pending = false
             (*c).st.reused = (*c).st.reused + 1 as u32
         } else {
             let tl: u64 = mc_prof.prof_active_now()
-            graph_rebuild(c, cam, dist, setback, ccx, csy, ccz)
-            (*c).sig.valid = false
-            (*c).gbuilt_ns = time.monotonic_ns()
+            if !going { walk_begin(c, cam, dist, setback) }
+            let budget: usize = if may_wait(c, dist, setback, ccx, csy, ccz) { (*c).budget } else { WHOLE_WALK }
+            if walk_step(c, cam, false, budget) { graph_publish(c) }
             mc_prof.prof_add(mc_prof.PH_CBFS, mc_prof.prof_active_now() - tl)
         }
         return (*c).gn
     }
 }
 
+fn cull_set_budget(c: *mut Cull, cells: usize) { unsafe { (*c).budget = cells } }
 fn cull_graph_rev(c: *mut Cull) -> u64 { unsafe { return (*c).grev } }
 
 fn cull_graph_key(c: *mut Cull, i: usize) -> u64 { unsafe { return rt.ld64((*c).gset, i) } }
