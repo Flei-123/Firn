@@ -24,7 +24,7 @@ app.label | A line of text; long text wraps. Size 0 is the default. | let id: us
 app.button | A push button; the callback runs on click. | app.button(a, "Save", clicked)
 + app.node_set_click app.node_clear_click app.activated app.bind_action
 app.entry | A one line text field; the argument is the hint. | let name: usize = app.entry(a, "Your name")
-+ app.set_secret app.set_ime_next app.set_focus app.focus app.focused_field app.set_invalid app.text_caret app.set_text_caret app.drop_focus app.rebuild_begin app.rebuild_end
++ app.set_secret app.set_ime_next app.set_focus app.focus app.focused_field app.set_invalid app.text_caret app.set_text_caret app.text_char_box app.text_offset_at app.text_clip app.drop_focus app.rebuild_begin app.rebuild_end
 app.textarea | A text field with several lines. | let note: usize = app.textarea(a, "Notes", 4)
 + app.textarea_big app.textarea_auto app.area_height_pt app.area_set_metrics app.lines_of app.append_text
 
