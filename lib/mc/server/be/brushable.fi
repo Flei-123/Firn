@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/brushable.fi -- suspicious sand and gravel (vanilla BrushableBlockEntity): ten sweeps dig the find out,
+// a break lets the dust settle again.
+
+import std.bytes
+import std.nbt
+import mc.server.be.be_access
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.be_sync
+import mc.server.be.be_unpack
+import mc.server.be.record_nbt
+import mc.server.block.bk_query
+import mc.server.ent.ent_item
+import mc.server.item.stack
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.sv_state
+
+export { sweep, settle_tick, write_shown }
+
+// Record data slots.
+const SWEEPS: usize = 0
+const COOL_UNTIL: usize = 1
+const RESET_AT: usize = 2
+const FACE: usize = 3
+
+const NEEDED: i32 = 10
+const COOLDOWN: i32 = 10
+const REST_BEFORE_SETTLE: i32 = 40
+const SETTLE_STEP: i32 = 4
+const SETTLE_SWEEPS: i32 = 2
+const FLAGS_ALL: i32 = 3
+const EVENT_BRUSHED: i32 = 3008
+
+fn now(srv: *mut sv_state.Server) -> i32 { unsafe { return ((*sv_state.srv_root(srv)).ticks_run & 0x7fffffff) as i32 } }
+
+// Vanilla getCompletionState: how much of the find shows.
+fn dusted(sweeps: i32) -> i32 {
+    if sweeps == 0 { return 0 }
+    if sweeps < 3 { return 1 }
+    if sweeps < 6 { return 2 }
+    return 3
+}
+
+fn show(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let state: i32 = rs_core.rs_get(rs, (*r).x, (*r).y, (*r).z)
+        let next: i32 = bk_query.with_int(rs, state, "dusted", dusted((*r).data[SWEEPS]))
+        if next != state { rs_core.rs_set(rs, (*r).x, (*r).y, (*r).z, next, FLAGS_ALL) }
+    }
+}
+
+// The find pops out of the brushed face and plain sand or gravel stays.
+fn reveal(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let face: i32 = (*r).data[FACE]
+        let x: i32 = (*r).x
+        let y: i32 = (*r).y
+        let z: i32 = (*r).z
+        let found: stack.Stack = (*r).items[0]
+        // Emptied first: replacing the block would otherwise drop the find a second time.
+        (*r).items[0] = stack.none()
+        if !stack.is_none(found) {
+            ent_item.item_spawn(srv, (x + rs_dir.dir_dx(face)) as f64 + 0.5, (y + rs_dir.dir_dy(face)) as f64 + 0.5,
+                (z + rs_dir.dir_dz(face)) as f64 + 0.5, found)
+        }
+        let state: i32 = rs_core.rs_get(rs, x, y, z)
+        var into: str = "sand"
+        if bk_query.is_named(rs, state, "suspicious_gravel") { into = "gravel" }
+        let event: fn(u64, i32, i32, i32, i32, i32) = (*rs).event
+        event((*rs).ctx, EVENT_BRUSHED, x, y, z, state)
+        rs_core.rs_set(rs, x, y, z, bk_query.default_of(rs, into), FLAGS_ALL)
+    }
+}
+
+// One stroke of the brush; true when it dug the find out.
+fn sweep(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, face: i32) -> bool {
+    if be_access.kind_at(srv, x, y, z) != be_kind.BE_BRUSHABLE { return false }
+    let r: *mut be_store.Record = be_access.record_at(srv, x, y, z)
+    let at: i32 = now(srv)
+    unsafe {
+        if (*r).data[SWEEPS] == 0 { (*r).data[FACE] = face }
+        (*r).data[RESET_AT] = at + REST_BEFORE_SETTLE
+        if at < (*r).data[COOL_UNTIL] { return false }
+        (*r).data[COOL_UNTIL] = at + COOLDOWN
+        be_unpack.unpack(srv, r)
+        (*r).data[SWEEPS] += 1
+        if (*r).data[SWEEPS] >= NEEDED {
+            reveal(srv, r)
+            return true
+        }
+    }
+    show(srv, r)
+    be_sync.broadcast(srv, r)
+    return false
+}
+
+// Left alone, a brushed block loses two sweeps every few ticks (vanilla checkReset).
+fn settle_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        if (*r).data[SWEEPS] == 0 || now(srv) < (*r).data[RESET_AT] { return }
+        (*r).data[SWEEPS] -= SETTLE_SWEEPS
+        if (*r).data[SWEEPS] < 0 { (*r).data[SWEEPS] = 0 }
+        (*r).data[RESET_AT] = now(srv) + SETTLE_STEP
+        if (*r).data[SWEEPS] == 0 { (*r).data[COOL_UNTIL] = 0 }
+    }
+    show(srv, r)
+    be_sync.broadcast(srv, r)
+}
+
+// What the client draws: the find and the side it shows on.
+fn write_shown(srv: *mut sv_state.Server, out: *mut bytes.Bytes, r: *mut be_store.Record) {
+    record_nbt.write_find(srv, out, r)
+    unsafe {
+        if (*r).data[SWEEPS] > 0 { nbt.nbt_int(out, "hit_direction".p as u64, 13, (*r).data[FACE]) }
+    }
+}

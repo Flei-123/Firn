@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/random/rt_precipitation.fi -- the weather part of vanilla ServerLevel.tickChunk: water freezes, snow
+// piles up and empty cauldrons catch rain or snow.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.random.rt_cauldron_fill
+import mc.server.rs.rs_core
+import mc.server.sv_blocks
+import mc.server.sv_state
+import mc.server.vitals.gamerules
+import mc.server.world.climate
+
+export { precipitation_tick }
+
+// Vanilla: one chunk in sixteen gets a weather position per tick.
+const CHUNK_CHANCE: i32 = 16
+// Vanilla: block light from here on keeps water liquid and the ground free of snow.
+const WARM_LIGHT: i32 = 10
+const MAX_LAYERS: i32 = 8
+const RAIN_FILL_CHANCE: f32 = 0.05f
+const SNOW_FILL_CHANCE: f32 = 0.1f
+const FLAGS_ALL: i32 = 3
+
+// The first free cell above everything that stops movement or holds a fluid (vanilla MOTION_BLOCKING heightmap).
+fn surface_y(rs: *mut rs_core.Rs, x: i32, z: i32) -> i32 {
+    unsafe {
+        var y: i32 = rs_core.rs_column_top(rs, x, z)
+        if y >= (*rs).max_y { y = (*rs).max_y - 1 }
+        while y >= (*rs).min_y {
+            if bk_query.stops_rain(rs, x, y, z) { break }
+            y -= 1
+        }
+        return y + 1
+    }
+}
+
+fn dark(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        if y < (*rs).min_y || y >= (*rs).max_y { return false }
+    }
+    return rs_core.rs_lamp_light(rs, x, y, z, WARM_LIGHT) < WARM_LIGHT
+}
+
+// Only a source block with at least one neighbour that is not water freezes.
+fn freezes(rs: *mut rs_core.Rs, biome: i32, x: i32, y: i32, z: i32) -> bool {
+    if !climate.freezes_at(biome, x, y, z) || !dark(rs, x, y, z) { return false }
+    if !bk_query.is_named(rs, rs_core.rs_get(rs, x, y, z), "water") || !bk_query.water_source_at(rs, x, y, z) { return false }
+    return !(bk_query.water_at(rs, x - 1, y, z) && bk_query.water_at(rs, x + 1, y, z) && bk_query.water_at(rs, x, y, z - 1) &&
+        bk_query.water_at(rs, x, y, z + 1))
+}
+
+// One more snow layer, up to `height` of them.
+fn pile_snow(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, height: i32) {
+    let state: i32 = rs_core.rs_get(rs, x, y, z)
+    if bk_query.family(rs, state) == mc_bfamily.FAM_SNOW_LAYER {
+        let layers: i32 = bk_query.int_of(rs, state, "layers")
+        var limit: i32 = height
+        if limit > MAX_LAYERS { limit = MAX_LAYERS }
+        if layers < limit { rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, state, "layers", layers + 1), FLAGS_ALL) }
+        return
+    }
+    if !bk_query.is_air(rs, state) { return }
+    let snow: i32 = bk_query.default_of(rs, "snow")
+    if bk_query.survives_at(rs, x, y, z, snow) { rs_core.rs_set(rs, x, y, z, snow, FLAGS_ALL) }
+}
+
+// The cauldron below the sky fills a little (vanilla Block.handlePrecipitation).
+fn catch_precipitation(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, kind: i32) {
+    let family: i32 = bk_query.family(rs, rs_core.rs_get(rs, x, y, z))
+    if family != mc_bfamily.FAM_CAULDRON && family != mc_bfamily.FAM_LAYERED_CAULDRON && family != mc_bfamily.FAM_POWDER_SNOW_CAULDRON {
+        return
+    }
+    var chance: f32 = RAIN_FILL_CHANCE
+    var fluid: i32 = rt_cauldron_fill.WATER
+    if kind == climate.SNOW {
+        chance = SNOW_FILL_CHANCE
+        fluid = rt_cauldron_fill.POWDER_SNOW
+    }
+    if rs_core.rs_unit(rs) < chance { rt_cauldron_fill.fill(rs, x, y, z, fluid) }
+}
+
+fn weather_at(srv: *mut sv_state.Server, x: i32, z: i32, snow_height: i32) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let y: i32 = surface_y(rs, x, z)
+        let biome: i32 = sv_blocks.biome_at(srv, x, y, z)
+        if freezes(rs, biome, x, y - 1, z) { rs_core.rs_set(rs, x, y - 1, z, bk_query.default_of(rs, "ice"), FLAGS_ALL) }
+        if !(*rs).raining { return }
+        if snow_height > 0 && climate.precipitation_at(biome, x, y, z) == climate.SNOW && dark(rs, x, y, z) {
+            pile_snow(rs, x, y, z, snow_height)
+        }
+        let kind: i32 = climate.precipitation_at(biome, x, y - 1, z)
+        if kind != climate.NONE { catch_precipitation(rs, x, y - 1, z, kind) }
+    }
+}
+
+fn precipitation_tick(srv: *mut sv_state.Server, cx: i32, cz: i32) {
+    if !sv_blocks.chunk_present(srv, cx, cz) { return }
+    unsafe {
+        if rs_core.rs_random(&(*srv).rs, CHUNK_CHANCE) != 0 { return }
+        let x: i32 = cx * 16 + rs_core.rs_random(&(*srv).rs, 16)
+        let z: i32 = cz * 16 + rs_core.rs_random(&(*srv).rs, 16)
+        let root: *mut sv_state.Server = sv_state.srv_root(srv)
+        weather_at(srv, x, z, gamerules.get(&(*root).rules, gamerules.SNOW_ACCUMULATION_HEIGHT) as i32)
+    }
+}

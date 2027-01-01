@@ -14,8 +14,10 @@ ticks; `rt_bind.random_bind` fills the registry from `sv_block_kinds.fi`.
 | `rt_bamboo.fi` | bamboo (also its bone meal) |
 | `rt_mineral.fi` | budding amethyst, copper oxidation |
 | `rt_melt.fi` | ice, snow layers, leaf decay |
+| `rt_precipitation.fi` | weather ticks: water freezes, snow piles up, cauldrons catch rain and snow (763 only) |
+| `rt_dripstone.fi`, `rt_cauldron_fill.fi` | stalactites dripping into cauldrons |
 | `rt_light.fi` | the light readings of the growth rules (approximated, there is no light engine) |
 
 Sections without tickable blocks are skipped, their random numbers are still used up (`rs_core.rs_skip`).
 
-Gate: `tools/mc/server/rs_run.sh tick` (against vanilla 1.20.1).
+Gates: `tools/mc/server/rs_run.sh tick`, `tools/mc/server/world_run.sh snow|rain` (against vanilla 1.20.1).
