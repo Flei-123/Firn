@@ -7,17 +7,27 @@ Shaders: `*.glsl`; Vulkan versions in `vk_glsl/`, compiled SPIR-V in `spv/` (`ba
 ## Voxel back end (mc_backend for mcplay)
 | file | what |
 |---|---|
-| `gl_mc.fi` | context, frame begin / end, the back end table |
+| `gl_mc.fi` | back end state and constants |
+| `gl_mc_open.fi` | context, programs and initial state of the back end |
+| `gl_mc_stats.fi` | counters and read-outs for gates and F3 |
+| `gl_mc_config.fi` | run time settings (draw mode, pages, filter, light, fog, culling) |
+| `gl_mc_close.fi` | resize, shutdown, defragmentation and pool read-outs |
+| `gl_mc_frame.fi` | frame begin, pass and fade state |
+| `gl_mc_target.fi` | render target, MSAA resolve and camera read-outs |
+| `gl_mc_draw.fi` | draw calls, frame end and the back end table |
+| `gl_mc_place.fi` | finds room for a mesh in a pool page (face buckets, model pages) |
+| `gl_mc_upload.fi` | mesh upload and release, trailing empty pages are freed |
 | `gl_mc_pool.fi` | vertex / index pages, slots, uploads (`glpool.fi` = the free list) |
 | `gl_mc_atlas.fi` | texture array |
 | `gl_mc_model.fi` | block model program, quad sorting of translucent models |
-| `gl_mc_list.fi` | draw lists compiled into runs and multi draw commands |
+| `gl_mc_list.fi` | GL side of the shared command compiler (`lib/mc/draw/`) |
 | `gl_mc_replay.fi` | per frame submission of a compiled list |
 | `gl_mc_origin.fi` | section origins relative to an anchor (buffer texture) |
 
 Rule: a picture that did not change costs no list building and no upload. Callers: `lib/mc/client/cl_frame_gl.fi`,
-`lib/mc/mc_stream.fi` (through `lib/mc/mc_backend.fi`).
+`lib/mc/mc_stream_frame.fi` (through `lib/mc/mc_backend.fi`).
 
 Gates: `tools/gpu/run.sh` (GL against the CPU rasterizer), `tools/gpu/list_gate.sh` (calls and bytes per frame),
+`tools/gpu/list_vk_gate.sh` (Vulkan pages and lists),
 `tools/gpu/vk/run.sh` and `vkmodel_run.sh` (Vulkan), `tests/2770_gpu_pool.fi`, `tests/3992_mc_gl_models.fi`,
 `tests/7980_mc_quad_sort.fi`.

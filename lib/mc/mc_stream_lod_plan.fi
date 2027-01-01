@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_lod_plan.fi -- which LOD bin each column wants.
+
+import std.rt
+import mc.mc_world
+import mc.mc_camera
+import mc.mc_backend
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_load
+import mc.mc_stream_settings
+import mc.mc_stream_lod
+import mc.mc_stream_lod_fade
+
+export {
+    lod_modes, lod_want_bin,
+}
+
+fn lod_want_bin(s: *mut mc_stream.Stream, ci: usize, d: i32) -> i32 {
+    unsafe {
+        let built: i32 = rt.ld64((*s).ctbl, ci * mc_stream.CW + mc_stream.C_BIN) as i32
+        // near ring: exact height field (bin 1); the cells of coarser bins are MAXIMA, so around the camera they bulge over the
+        // real terrain (the eye sits inside a cell, tests/2861 holes)
+        var near_lim: i32 = (*s).dist + (*s).lod_hyst + 1
+        if built == (*s).lod_bin_near { near_lim = near_lim + 1 }
+        if d <= near_lim { return (*s).lod_bin_near }
+        if (*s).lod_bin_mid > 0 && (*s).lod_mid_w > 0 {
+            var mid_lim: i32 = (*s).dist + (*s).lod_hyst + 1 + (*s).lod_mid_w
+            if built == (*s).lod_bin_mid { mid_lim = mid_lim + 1 }
+            if d <= mid_lim { return (*s).lod_bin_mid }
+        }
+        if built == (*s).lod_bin_far {
+            if d > (*s).lod_far_at { return (*s).lod_bin_far }
+            return (*s).lod_bin
+        }
+        if d > (*s).lod_far_at + (*s).lod_hyst { return (*s).lod_bin_far }
+        return (*s).lod_bin
+    }
+}
+
+// ring state machine + collects the build candidates (nearest first) for lod_builds
+fn lod_cfg_sig(s: *mut mc_stream.Stream) -> u64 {
+    unsafe {
+        var h: u64 = (*s).dist as u64
+        h = h *% 1000003 as u64 +% ((*s).lod_dist as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_hyst as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_bin_near as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_bin as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_bin_mid as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_mid_w as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_bin_far as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_far_at as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_fade_frames as u64)
+        h = h *% 1000003 as u64 +% ((*s).lod_ahead as u64)
+        return h
+    }
+}
+
+fn lod_modes(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera) {
+    unsafe {
+        (*s).lncand = 0
+        if (*s).lod_dist <= 0 { return }
+        let ccx: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).x))
+        let ccz: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).z))
+        let cfg: u64 = lod_cfg_sig(s)
+        if (*s).lq_valid && (*s).lq_cx == ccx && (*s).lq_cz == ccz && (*s).lq_sig == cfg && (*s).lq_epoch == (*s).lod_epoch {
+            (*s).st.lod_todo = 0 as u32
+            (*s).st.lod_fading = 0 as u32
+            return
+        }
+        (*s).lq_valid = false
+        var busy: bool = false
+        var nfade: u32 = 0 as u32
+        let hy: i32 = (*s).lod_hyst
+        var fstep: u64 = 256 as u64
+        if (*s).lod_fade_frames > 0 { fstep = (256 as u64 + ((*s).lod_fade_frames as u64) - 1 as u64) / ((*s).lod_fade_frames as u64) }
+        var todo: u32 = 0 as u32
+        var i: usize = 0
+        while i < (*s).ccap {
+            let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+            if st != 0 as u64 && st != mc_stream.ST_TOMB {
+                let key: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+                let kx: i32 = mc_stream_life.key_cx(key)
+                let kz: i32 = mc_stream_life.key_cz(key)
+                let d: i32 = mc_stream_lod.max_i(mc_stream_lod.abs_i(kx - ccx), mc_stream_lod.abs_i(kz - ccz))
+                let mode: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_MODE)
+                let built: bool = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_BIN) != 0 as u64
+                let fade_on: bool = (*s).lod_fade_frames > 0
+                // running cross-fade: advance, finish
+                if rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FK) != 0 as u64 {
+                    let nft: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FT) + fstep
+                    if nft >= 256 as u64 || !fade_on { mc_stream_lod_fade.lod_fade_done(s, b, i) } else { mc_stream_lod.col_show(s, i, mc_stream.C_FT, nft) }
+                }
+                if mode == 1 as u64 {
+                    if d <= (*s).dist {
+                        mc_stream_lod.col_show(s, i, mc_stream.C_MODE, 2 as u64)
+                        if rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FK) == mc_stream.FK_TOLOD {
+                            // came back while the sections still fade out: keep them, no fade
+                            mc_stream_lod.col_show(s, i, mc_stream.C_FK, 0 as u64)
+                            mc_stream_lod.col_show(s, i, mc_stream.C_FT, 0 as u64)
+                        }
+                        mc_stream_load.mark_column(s, kx, kz)
+                    }
+                } else if mode == 2 as u64 {
+                    if d > (*s).dist + hy && built {
+                        mc_stream_lod.col_show(s, i, mc_stream.C_MODE, 1 as u64)
+                        mc_stream_lod.lod_free_sections(s, b, kx, kz)
+                    } else if mc_stream_lod.lod_col_ready(s, kx, kz) {
+                        mc_stream_lod.col_show(s, i, mc_stream.C_MODE, 0 as u64)
+                        // LOD -> sections: the sections fade in over the LOD mesh
+                        if fade_on && rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_LH) != 0 as u64 { mc_stream_lod_fade.lod_fade_start(s, b, i, mc_stream.FK_TOFULL) }
+                    }
+                } else if d > (*s).dist + hy && built {
+                    mc_stream_lod.col_show(s, i, mc_stream.C_MODE, 1 as u64)
+                    // sections -> LOD: the sections stay meshed until the fade ended
+                    if fade_on && rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_LH) != 0 as u64 {
+                        mc_stream_lod_fade.lod_fade_start(s, b, i, mc_stream.FK_TOLOD)
+                    } else {
+                        mc_stream_lod.lod_free_sections(s, b, kx, kz)
+                    }
+                }
+                if d > (*s).dist && d <= (*s).lod_dist + (*s).lod_ahead && rt.ld64((*s).ctbl, i * mc_stream.CW + 1) != 0 as u64 {
+                    let flags: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FLAGS)
+                    if !built || (flags & 1 as u64) != 0 as u64 || lod_want_bin(s, i, d) != (rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_BIN) as i32) {
+                        todo = todo + 1 as u32
+                        // insertion into the sorted candidate list (distance, slot)
+                        let ck: u64 = ((d as u64) << 32 as u64) | (i as u64)
+                        var n: usize = (*s).lncand
+                        if n < mc_stream.LOD_MAXQ || ck < rt.ld64((*s).lcand, n - 1) {
+                            if n < mc_stream.LOD_MAXQ { (*s).lncand = n + 1 } else { n = n - 1 }
+                            var j: usize = n
+                            while j > 0 && rt.ld64((*s).lcand, j - 1) > ck {
+                                rt.st64((*s).lcand, j, rt.ld64((*s).lcand, j - 1))
+                                j = j - 1
+                            }
+                            rt.st64((*s).lcand, j, ck)
+                        }
+                    }
+                }
+                if mode == 2 as u64 || rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_MODE) != mode { busy = true }
+                if rt.ld64((*s).ctbl, i * mc_stream.CW + mc_stream.C_FK) != 0 as u64 { nfade = nfade + 1 as u32 }
+            }
+            i = i + 1
+        }
+        (*s).st.lod_todo = todo
+        (*s).st.lod_fading = nfade
+        if !busy && todo == 0 as u32 && nfade == 0 as u32 {
+            (*s).lq_valid = true
+            (*s).lq_cx = ccx
+            (*s).lq_cz = ccz
+            (*s).lq_sig = cfg
+            (*s).lq_epoch = (*s).lod_epoch
+        }
+    }
+}

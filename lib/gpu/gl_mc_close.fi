@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/gl_mc_close.fi -- resize, shutdown, defragmentation and pool read-outs.
+
+import std.rt
+import mc.mc_drawlist
+import mc.mc_quad_sort
+import gpu.glctx
+import gpu.gl33
+import gpu.glpool
+import gpu.gl_fbo
+import gpu.gl_mc_pool
+import gpu.gl_mc_upload
+import gpu.gl_mc_place
+import gpu.gl_mc_atlas
+import gpu.gl_mc_model
+import gpu.gl_mc_list
+import gpu.gl_mc_origin
+import gpu.gl_mc
+import gpu.gl_mc_target
+
+export {
+    glbe_pool_used_bytes,
+    glbe_atlas_pages, glbe_atlas_tiles_sent, glbe_close, glbe_defrag, glbe_fbo_texture, glbe_flush_uploads,
+    glbe_pool_frag_permille, glbe_resize, glbe_set_layer_limit,
+}
+
+// New frame size (window resize): the FBO and the read back buffers are made again; meshes, atlas and program stay.
+// The caller adapts its camera (mc_camera aspect) itself. False = the new FBO is incomplete (backend not ok then).
+fn glbe_resize(gb: *mut gl_mc.GlBackend, w: i32, h: i32) -> bool {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        if !(*gb).ok || w <= 0 || h <= 0 {
+            return false
+        }
+        gl33.gl_fbo_free(&(*gb).g, &(*gb).fbo)
+        (*gb).fbo = gl33.gl_fbo_new(&(*gb).g, w, h)
+        if (*gb).fbo.fbo == 0 as u32 {
+            (*gb).ok = false
+            return false
+        }
+        let on: usize = ((*gb).w as usize) * ((*gb).h as usize) * 4
+        rt.heap_free((*gb).pix, on)
+        rt.heap_free((*gb).tmp, on)
+        let n: usize = (w as usize) * (h as usize) * 4
+        (*gb).pix = rt.heap_alloc(n)
+        (*gb).tmp = rt.heap_alloc(n)
+        (*gb).w = w
+        (*gb).h = h
+        (*gb).fresh = false
+        (*gb).dirty = false
+        if (*gb).msaa > 0 {
+            if !gl_fbo.target_resize(&(*gb).x, &(*gb).mt, w, h) {
+                (*gb).msaa = 0
+            }
+        }
+        return (*gb).pix != 0 && (*gb).tmp != 0
+    }
+}
+
+// The colour texture of the frame (bottom row first): glshow.show_draw(.., flip = false) puts it into a window
+// without read back.
+fn glbe_fbo_texture(gb: *mut gl_mc.GlBackend) -> u32 {
+    gl_mc_target.glbe_resolve(gb)
+    unsafe { return (*gb).fbo.color }
+}
+
+fn glbe_close(gb: *mut gl_mc.GlBackend) {
+    unsafe {
+        if (*gb).ctx.ok {
+            var s: usize = 0
+            while s < (*gb).slot_cap {
+                gl_mc_upload.free_slot(gb, s + 1)
+                s = s + 1
+            }
+            var p: usize = 0
+            while p < (*gb).npages {
+                gl_mc_pool.page_destroy(gb, p)
+                p = p + 1
+            }
+            gl_mc_origin.org_free(&(*gb).org, &(*gb).g)
+            gl_mc_list.cl_free(&(*gb).cmd_imm, &(*gb).g)
+            gl_mc_list.cl_free(&(*gb).cmd_opaque, &(*gb).g)
+            gl_mc_list.cl_free(&(*gb).cmd_trans, &(*gb).g)
+            mc_drawlist.dl_free(&(*gb).imm)
+            gl_mc_atlas.free_atlas_pages(gb)
+            if (*gb).prog != 0 as u32 {
+                gl33.gl_delete_program(&(*gb).g, (*gb).prog)
+            }
+            if (*gb).mprog != 0 as u32 {
+                gl33.gl_delete_program(&(*gb).g, (*gb).mprog)
+            }
+            if (*gb).msaa > 0 {
+                gl_fbo.target_free(&(*gb).x, &(*gb).mt)
+                (*gb).msaa = 0
+            }
+            gl33.gl_fbo_free(&(*gb).g, &(*gb).fbo)
+            glctx.ctx_close(&(*gb).ctx)
+        }
+        let n: usize = ((*gb).w as usize) * ((*gb).h as usize) * 4
+        if (*gb).pix != 0 {
+            rt.heap_free((*gb).pix, n)
+        }
+        if (*gb).tmp != 0 {
+            rt.heap_free((*gb).tmp, n)
+        }
+        if (*gb).slots != 0 {
+            rt.heap_free((*gb).slots, (*gb).slot_cap * gl_mc.SLOT_WORDS * 8)
+        }
+        if (*gb).pages != 0 {
+            rt.heap_free((*gb).pages, (*gb).page_cap * gl_mc.PAGE_WORDS * 8)
+        }
+        mc_quad_sort.qs_free(&(*gb).sorts)
+        (*gb).pix = 0
+        (*gb).tmp = 0
+        (*gb).slots = 0
+        (*gb).slot_cap = 0
+        (*gb).pages = 0
+        (*gb).npages = 0
+        (*gb).ok = false
+    }
+}
+
+// Compacts every page whose free space is fragmented by at least `min_permille` (1/1000 of the free units not in the
+// largest free block). Returns the number of pages rebuilt.
+fn glbe_defrag(gb: *mut gl_mc.GlBackend, min_permille: usize) -> usize {
+    unsafe {
+        var n: usize = 0
+        var p: usize = 0
+        while p < (*gb).npages {
+            let fv: usize = glpool.pool_frag_permille(gl_mc_pool.pw(gb, p, gl_mc.P_VPOOL))
+            let fi: usize = glpool.pool_frag_permille(gl_mc_pool.pw(gb, p, gl_mc.P_IPOOL))
+            if gl_mc_pool.pw(gb, p, gl_mc.P_KIND) == gl_mc.KIND_VOXEL && (fv >= min_permille || fi >= min_permille) {
+                if glpool.pool_free_total(gl_mc_pool.pw(gb, p, gl_mc.P_VPOOL)) > 0 && gl_mc_pool.page_defrag(gb, p) {
+                    n = n + 1
+                }
+            }
+            p = p + 1
+        }
+        return n
+    }
+}
+
+fn glbe_pool_used_bytes(gb: *mut gl_mc.GlBackend) -> usize {
+    unsafe {
+        var n: usize = 0
+        var p: usize = 0
+        while p < (*gb).npages {
+            n = n + glpool.pool_used(gl_mc_pool.pw(gb, p, gl_mc.P_VPOOL)) * 8 + glpool.pool_used(gl_mc_pool.pw(gb, p, gl_mc.P_IPOOL)) * 4
+            p = p + 1
+        }
+        return n
+    }
+}
+
+fn glbe_pool_cap_bytes(gb: *mut gl_mc.GlBackend) -> usize {
+    unsafe {
+        var n: usize = 0
+        var p: usize = 0
+        while p < (*gb).npages {
+            n = n + glpool.pool_cap(gl_mc_pool.pw(gb, p, gl_mc.P_VPOOL)) * 8 + glpool.pool_cap(gl_mc_pool.pw(gb, p, gl_mc.P_IPOOL)) * 4
+            p = p + 1
+        }
+        return n
+    }
+}
+
+// Worst fragmentation of any page's vertex pool, 1/1000.
+fn glbe_pool_frag_permille(gb: *mut gl_mc.GlBackend) -> usize {
+    unsafe {
+        var m: usize = 0
+        var p: usize = 0
+        while p < (*gb).npages {
+            let f: usize = glpool.pool_frag_permille(gl_mc_pool.pw(gb, p, gl_mc.P_VPOOL))
+            if f > m {
+                m = f
+            }
+            p = p + 1
+        }
+        return m
+    }
+}
+
+// Test hook: caps the driver's array layer limit (0 = driver limit) so the multi-page path can be exercised on a driver that allows
+// thousands of layers. Takes effect on the next upload_atlas.
+fn glbe_set_layer_limit(gb: *mut gl_mc.GlBackend, n: i32) {
+    unsafe { (*gb).limit_set = n }
+}
+
+fn glbe_atlas_tiles_sent(gb: *mut gl_mc.GlBackend) -> u64 {
+    unsafe { return (*gb).atlas_tiles_sent }
+}
+
+fn glbe_atlas_pages(gb: *mut gl_mc.GlBackend) -> i32 {
+    unsafe { return (*gb).n_apages }
+}
+
+// Uploads staged sections (slot order) until `budget` bytes of this frame are used (at least one per call, so a big
+// section cannot starve). budget 0 = all. Returns the number of sections uploaded.
+fn glbe_flush_uploads(gb: *mut gl_mc.GlBackend, budget: usize) -> usize {
+    unsafe {
+        gl_mc_model.model_run_end(gb)
+        var n: usize = 0
+        if (*gb).staged == 0 {
+            return 0
+        }
+        var s: usize = 0
+        while s < (*gb).slot_cap && (*gb).staged > 0 {
+            let b: usize = s * gl_mc.SLOT_WORDS
+            if rt.ld64((*gb).slots, b + gl_mc.S_USED) != 0 as u64 && rt.ld64((*gb).slots, b + gl_mc.S_STAGED) != 0 as u64 {
+                if budget > 0 && n > 0 && (*gb).frame_up >= budget as u64 {
+                    break
+                }
+                let sv: u64 = rt.ld64((*gb).slots, b + gl_mc.S_SV)
+                let si: u64 = rt.ld64((*gb).slots, b + gl_mc.S_SI)
+                gl_mc_place.upload_block(gb, s, sv, si)
+                (*gb).layout_rev = (*gb).layout_rev + 1 as u64
+                rt.heap_free(sv, (rt.ld64((*gb).slots, b + gl_mc.S_NV) as usize) * 8)
+                rt.heap_free(si, (rt.ld64((*gb).slots, b + gl_mc.S_NIDX) as usize) * 4)
+                rt.st64((*gb).slots, b + gl_mc.S_STAGED, 0 as u64)
+                rt.st64((*gb).slots, b + gl_mc.S_SV, 0 as u64)
+                rt.st64((*gb).slots, b + gl_mc.S_SI, 0 as u64)
+                (*gb).staged = (*gb).staged - 1
+                n = n + 1
+            }
+            s = s + 1
+        }
+        return n
+    }
+}

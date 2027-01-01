@@ -30,15 +30,21 @@ vec4 fetch_page(int pg, ivec3 c) {
     if (pg == 2) return texelFetch(u_atlas2, c, 0);
     return texelFetch(u_atlas3, c, 0);
 }
-vec3 vanilla_light(float sl, float bl, float skyd256, float gamma256) {
+// env = u_light.z, as in lib/mc/mc_lightmap.fi: 1 = Nether (ambient light 0.1), 2 = End (forced bright lightmap)
+vec3 vanilla_light(float sl, float bl, float skyd256, float gamma256, float env) {
     float sd = skyd256 / 256.0;
     float fs = sl / 15.0;
     float fb = bl / 15.0;
-    float m = (fs / (4.0 - 3.0 * fs)) * (sd * 0.95 + 0.05);
-    float n = (fb / (4.0 - 3.0 * fb)) * 1.5;
+    float amb = env > 0.5 && env < 1.5 ? 0.1 : 0.0;
+    float m = mix(fs / (4.0 - 3.0 * fs), 1.0, amb) * (sd * 0.95 + 0.05);
+    float n = mix(fb / (4.0 - 3.0 * fb), 1.0, amb) * 1.5;
     vec3 v = vec3(n, n * ((n * 0.6 + 0.4) * 0.6 + 0.4), n * (n * n * 0.6 + 0.4));
-    v += mix(vec3(sd, sd, 1.0), vec3(1.0), 0.35) * m;
-    v = mix(v, vec3(0.75), 0.04);
+    if (env > 1.5) {
+        v = mix(v, vec3(0.99, 1.12, 1.0), 0.25);
+    } else {
+        v += mix(vec3(sd, sd, 1.0), vec3(1.0), 0.35) * m;
+        v = mix(v, vec3(0.75), 0.04);
+    }
     v = clamp(v, 0.0, 1.0);
     vec3 q = vec3(1.0) - v;
     q = q * q;
@@ -73,7 +79,7 @@ void main() {
     ivec3 tot;
     if (u_light.x < 0.0) {
         if (fkv == 204) fkv = 153; else if (fkv == 153) fkv = 204;
-        ivec3 lmc = ivec3(floor(vanilla_light(v_light.x, v_light.y, -1.0 - u_light.x, u_light.y) * 256.0 + 0.5));
+        ivec3 lmc = ivec3(floor(vanilla_light(v_light.x, v_light.y, -1.0 - u_light.x, u_light.y, u_light.z) * 256.0 + 0.5));
         tot = (((fq * fkv) >> 8) * lmc) >> 8;
     } else {
         int total = (fq * fkv) >> 8;

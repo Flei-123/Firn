@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_draw/vk_list.fi -- the Vulkan side of the retained draw commands (mc.draw.draw_cmds): describes the mesh
+// table to the compiler, keeps one indirect buffer per list and frame in flight, and records the draw of a pooled run.
+
+import std.rt
+import std.vec
+import mc.mc_drawlist
+import mc.draw.draw_cmds
+import mc.draw.draw_anchor
+import mc.vk_draw.vk_pool
+import mc.vk_draw.vk_tables
+import mc.vk_draw.vk_words
+import gpu.vk_mem
+
+export { VkDraw, VkCmdList, draw_none, draw_close, draw_reap, list_prepare, run_record, mesh_pool, mesh_unpool, mesh_bind }
+
+struct VkCmdList {
+    core: draw_cmds.CmdList,
+    ind: [vk_mem.Buf; 2], // per frame in flight
+    ver: [u64; 2] // core.ver each copy holds
+}
+
+struct VkDraw {
+    pool: vk_pool.Pool,
+    tables: vk_tables.Tables,
+    opaque: VkCmdList,
+    trans: VkCmdList,
+    anchor: draw_anchor.Anchor,
+    layout_rev: u64, // bumped when a mesh is placed or freed
+    builds: u64,
+    meshes: u64, // the back end's mesh table (vk_words), refreshed before every compile
+    mcap: usize,
+    multi: bool // drawCount > 1 is allowed
+}
+
+fn list_none() -> VkCmdList {
+    return VkCmdList { core: draw_cmds.cmds_new(), ind: [vk_mem.buf_none(); 2], ver: [0 as u64; 2] }
+}
+
+fn draw_none() -> VkDraw {
+    return VkDraw { pool: vk_pool.pool_new(), tables: vk_tables.tables_none(), opaque: list_none(), trans: list_none(),
+        anchor: draw_anchor.anchor_new(), layout_rev: 1 as u64, builds: 0 as u64, meshes: 0 as u64, mcap: 0, multi: false }
+}
+
+fn list_close(l: *mut VkCmdList, x: *mut vk_mem.X) {
+    unsafe {
+        draw_cmds.cmds_free(&(*l).core)
+        var i: usize = 0
+        while i < vk_tables.COPIES {
+            if (*l).ind[i].ok { vk_mem.buf_free(x, &(*l).ind[i]) }
+            i = i + 1
+        }
+    }
+}
+
+// Only after the device is idle.
+fn draw_close(d: *mut VkDraw, x: *mut vk_mem.X) {
+    unsafe {
+        list_close(&(*d).opaque, x)
+        list_close(&(*d).trans, x)
+        vk_tables.tables_close(&(*d).tables, x)
+        vk_pool.pool_close(&(*d).pool, x)
+    }
+}
+
+fn draw_reap(d: *mut VkDraw, x: *mut vk_mem.X, done: u64) {
+    unsafe { vk_pool.pool_reap(&(*d).pool, x, done) }
+}
+
+// Sorted translucent meshes draw on their own (they bring their own index order), as do meshes outside the pool.
+fn mesh_ref(obj: u64, handle: u32, out: u64) -> bool {
+    unsafe {
+        let d: *mut VkDraw = obj as *mut VkDraw
+        let m: *mut draw_cmds.MeshRef = out as *mut draw_cmds.MeshRef
+        let h: usize = handle as usize
+        if h < 1 || h > (*d).mcap { return false }
+        let q: usize = (h - 1) * vk_words.MW
+        let t: u64 = (*d).meshes
+        if rt.ld64(t, q + vk_words.M_USED) == 0 as u64 { return false }
+        let model: bool = rt.ld64(t, q + vk_words.M_CLS) != 0 as u64
+        (*m).quads = rt.ld64(t, q + vk_words.M_NQ)
+        (*m).count = rt.ld64(t, q + vk_words.M_NIDX) as u32
+        if model { (*m).count = ((*m).quads * 6 as u64) as u32 }
+        if rt.ld64(t, q + vk_words.M_BUF) != 0 as u64 || h > vk_tables.MAX_SLOTS {
+            (*m).kind = draw_cmds.RUN_SINGLE
+            return true
+        }
+        (*m).kind = if model { draw_cmds.RUN_MODEL } else { draw_cmds.RUN_VOXEL }
+        (*m).page = rt.ld64(t, q + vk_words.M_PAGE) as u32
+        (*m).base = rt.ld64(t, q + vk_words.M_VOFF) as u32
+        (*m).first = rt.ld64(t, q + vk_words.M_POFF) as u32
+        return true
+    }
+}
+
+fn set_origin(obj: u64, slot: u32, x: f64, y: f64, z: f64) {
+    unsafe {
+        let d: *mut VkDraw = obj as *mut VkDraw
+        vk_tables.org_set(&(*d).tables, slot as usize, (x - (*d).anchor.x) as f32, (y - (*d).anchor.y) as f32,
+            (z - (*d).anchor.z) as f32)
+    }
+}
+
+// Copies the commands into the indirect buffer of frame slot `s` (its frame has finished, so it may be replaced).
+fn indirect_sync(c: *mut VkCmdList, x: *mut vk_mem.X, s: usize) {
+    unsafe {
+        if (*c).ver[s] == (*c).core.ver { return }
+        let bytes: usize = vec.vec_len[draw_cmds.Cmd](&(*c).core.cmds) * draw_cmds.CMD_BYTES
+        if bytes == 0 {
+            (*c).ver[s] = (*c).core.ver
+            return
+        }
+        if !(*c).ind[s].ok || (*c).ind[s].size < bytes as u64 {
+            if (*c).ind[s].ok { vk_mem.buf_free(x, &(*c).ind[s]) }
+            (*c).ind[s] = vk_mem.buf_make(x, (bytes * 2) as u64, vk_mem.U_INDIRECT, vk_mem.MEM_UPLOAD)
+            if !(*c).ind[s].ok { return }
+        }
+        rt.mem_copy((*c).ind[s].ptr, vec.vec_ptr[draw_cmds.Cmd](&(*c).core.cmds), bytes)
+        (*c).ver[s] = (*c).core.ver
+    }
+}
+
+// The commands of `l`, compiled only when something they depend on changed, ready for frame slot `s`.
+fn list_prepare(d: *mut VkDraw, x: *mut vk_mem.X, l: *mut mc_drawlist.DrawList, s: usize, cx: f64, cy: f64, cz: f64) -> *mut VkCmdList {
+    unsafe {
+        let c: *mut VkCmdList = if (*l).id == 0 as u32 { &(*d).opaque } else { &(*d).trans }
+        var src: draw_cmds.Source = draw_cmds.Source { obj: d as u64, mesh: mesh_ref, origin: set_origin,
+            cx: cx, cy: cy, cz: cz, facecull: false }
+        if !draw_cmds.cmds_current(&(*c).core, l, &src, (*d).layout_rev, (*d).anchor.rev) {
+            draw_cmds.cmds_compile(&(*c).core, l, &src, (*d).layout_rev, (*d).anchor.rev)
+            (*d).builds = (*d).builds + 1 as u64
+        }
+        indirect_sync(c, x, s)
+        vk_tables.org_sync(&(*d).tables, s)
+        return c
+    }
+}
+
+// Binds the run's page and records its draws. Pipeline, descriptor set and push constants are the caller's.
+fn run_record(d: *mut VkDraw, x: *mut vk_mem.X, cmd: u64, c: *mut VkCmdList, r: *mut draw_cmds.Run, s: usize, vb: u64) {
+    unsafe {
+        let g: *mut vk_pool.Page = vk_pool.pool_page(&(*d).pool, (*r).page as usize)
+        vk_mem.w64(vb, 0, (*g).vbuf.buf)
+        vk_mem.w64(vb, 8, 0)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_VB, cmd, 0, 1, vb, vb + 8, 0, 0, 0, 0, 0)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_IB, cmd, (*g).ibuf.buf, 0, 1, 0, 0, 0, 0, 0, 0)
+        if (*d).multi && (*c).ind[s].ok {
+            vk_mem.cx(x, vk_mem.X_CMD_DRAW_IDX_INDIRECT, cmd, (*c).ind[s].buf, ((*r).first as usize * draw_cmds.CMD_BYTES) as u64,
+                (*r).count as u64, draw_cmds.CMD_BYTES as u64, 0, 0, 0, 0, 0)
+            return
+        }
+        var i: usize = (*r).first as usize
+        let end: usize = i + (*r).count as usize
+        while i < end {
+            let k: *mut draw_cmds.Cmd = vec.vec_elem_ptr[draw_cmds.Cmd](&(*c).core.cmds, i)
+            vk_mem.cx(x, vk_mem.X_CMD_DRAW_IDX, cmd, (*k).count as u64, 1, (*k).first as u64, (*k).base_vertex as u64, 0, 0, 0, 0, 0)
+            i = i + 1
+        }
+    }
+}
+
+// Records the copy of a staged mesh (vertices at 0, indices at `src_ioff`) into a pool page; ok = false when it does
+// not fit one.
+fn mesh_pool(d: *mut VkDraw, x: *mut vk_mem.X, cmd: u64, st: u64, kind: u32, stride: u64, nverts: usize, nidx: usize,
+             src_ioff: u64, slot: usize) -> vk_pool.Place {
+    unsafe {
+        let at: vk_pool.Place = vk_pool.pool_place(&(*d).pool, x, kind, stride, nverts, nidx)
+        if !at.ok { return at }
+        let g: *mut vk_pool.Page = vk_pool.pool_page(&(*d).pool, at.page as usize)
+        copy_region(x, cmd, st, (*g).vbuf.buf, 0 as u64, at.voff as u64 * stride, nverts as u64 * stride)
+        copy_region(x, cmd, st, (*g).ibuf.buf, src_ioff, at.ioff as u64 * 4 as u64, nidx as u64 * 4 as u64)
+        vk_tables.gran_set(&(*d).tables, at, slot)
+        (*d).layout_rev = (*d).layout_rev + 1 as u64
+        return at
+    }
+}
+
+fn copy_region(x: *mut vk_mem.X, cmd: u64, src: u64, dst: u64, src_off: u64, dst_off: u64, size: u64) {
+    unsafe {
+        (*x).top = 0
+        let rg: u64 = vk_mem.xsa(x, 24)
+        vk_mem.w64(rg, 0, src_off)
+        vk_mem.w64(rg, 8, dst_off)
+        vk_mem.w64(rg, 16, size)
+        vk_mem.cx(x, vk_mem.X_CMD_COPY_BUF, cmd, src, dst, 1, rg, 0, 0, 0, 0, 0)
+    }
+}
+
+// Gives the pooled mesh at table offset `q` back once the frames up to `tag` are done.
+fn mesh_unpool(d: *mut VkDraw, q: usize, tag: u64) {
+    unsafe {
+        let t: u64 = (*d).meshes
+        let at: vk_pool.Place = vk_pool.Place { ok: true, page: rt.ld64(t, q + vk_words.M_PAGE) as u32,
+            voff: rt.ld64(t, q + vk_words.M_VOFF) as usize, ioff: rt.ld64(t, q + vk_words.M_POFF) as usize,
+            nverts: rt.ld64(t, q + vk_words.M_NV) as usize, nidx: rt.ld64(t, q + vk_words.M_NIDX) as usize }
+        vk_pool.pool_release(&(*d).pool, at, tag)
+        (*d).layout_rev = (*d).layout_rev + 1 as u64
+    }
+}
+
+// Binds the buffers of one mesh (pooled or its own); `first` / `base` receive the draw offsets.
+fn mesh_bind(d: *mut VkDraw, x: *mut vk_mem.X, cmd: u64, q: usize, vb: u64, first: *mut u64, base: *mut u64) {
+    unsafe {
+        let t: u64 = (*d).meshes
+        var vbuf: u64 = rt.ld64(t, q + vk_words.M_BUF)
+        var ibuf: u64 = vbuf
+        var ibytes: u64 = rt.ld64(t, q + vk_words.M_IOFF)
+        *first = 0 as u64
+        *base = 0 as u64
+        if vbuf == 0 as u64 {
+            let g: *mut vk_pool.Page = vk_pool.pool_page(&(*d).pool, rt.ld64(t, q + vk_words.M_PAGE) as usize)
+            vbuf = (*g).vbuf.buf
+            ibuf = (*g).ibuf.buf
+            ibytes = 0 as u64
+            *first = rt.ld64(t, q + vk_words.M_POFF)
+            *base = rt.ld64(t, q + vk_words.M_VOFF)
+        }
+        vk_mem.w64(vb, 0, vbuf)
+        vk_mem.w64(vb, 8, 0)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_VB, cmd, 0, 1, vb, vb + 8, 0, 0, 0, 0, 0)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_IB, cmd, ibuf, ibytes, 1, 0, 0, 0, 0, 0, 0)
+    }
+}

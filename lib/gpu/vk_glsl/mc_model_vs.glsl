@@ -8,8 +8,10 @@
 #include "vk_frame.glsl"
 layout(push_constant) uniform Obj {
     vec3 u_origin;      // section origin minus camera (f64 on the CPU)
-    int u_pool;         // unused by the model pass (kept so the push range is the same as the voxel pass)
+    int u_pool;         // as in mc_vs.glsl
 };
+layout(set = 0, binding = 5) uniform usamplerBuffer u_gran;
+layout(set = 0, binding = 6) uniform samplerBuffer u_org;
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec4 a_uvt;   // u, v in tile units, tile id, face brightness 0..256
 layout(location = 2) in vec4 a_lt;    // sky, block light 0..15, tint (R | G << 8 | B << 16, -1 none), ao 0..3
@@ -20,7 +22,12 @@ layout(location = 3) flat out int v_fk;
 layout(location = 4) out float v_depth;
 layout(location = 5) flat out int v_tint;
 void main() {
-    gl_Position = u_rv * vec4(a_pos + u_origin, 1.0);
+    vec3 org = u_origin;
+    if (u_pool != 0) {
+        int slot = int(texelFetch(u_gran, u_pool - 1 + (gl_VertexIndex >> 6)).r);
+        org = texelFetch(u_org, slot).xyz + u_origin;
+    }
+    gl_Position = u_rv * vec4(a_pos + org, 1.0);
     v_depth = gl_Position.w;
     // r261: snap the vertex to the 1/16 pixel grid of lib/mc/mc_raster.fi (snap()), so llvmpipe / lavapipe / a GPU (1/256 or 1/4096 px) see the
     // same triangle corners as the CPU rasterizer. u_fade.w = frame width in pixels (0 = off); u_fade.z = frame height.

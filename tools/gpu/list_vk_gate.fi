@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/gpu/list_vk_gate.fi -- gate of the Vulkan pool pages and retained draw lists (lib/mc/vk_draw, lib/mc/draw).
+//   * every pose, the high one that moves the anchor included: Vulkan picture == CPU picture (PSNR)
+//   * standing camera and turning by a hair: no list is compiled again
+//   * unloading and loading the world again and again does not grow the resident memory or the page memory
+// LIST_GATE_SINGLE=1 draws without multiDrawIndirect (the fallback must give the same picture).
+// LIST_GATE_BREAK=1 forces a recompile per frame (negative control, must fail). Run: bash tools/gpu/list_vk_gate.sh
+
+import std.env
+import std.io
+import std.rt
+import mc.mc_backend
+import mc.mc_camera
+import mc.mc_mesh
+import mc.mc_raster
+import mc.mc_stream_life
+import mc.mc_texture
+import mc.vk_mc
+import mc.vk_draw.vk_pool
+import list_scene
+
+const SKIP_EXIT: i32 = 4
+
+fn standing(gpu: *mut list_scene.Side, v: *mut vk_mc.VkBackend, cam: *mut mc_camera.Camera, step: f64, broken: bool, label: str) {
+    list_scene.pose(cam, 8.0, 70.0, 30.0, 25.0)
+    list_scene.frame(gpu, cam)
+    unsafe {
+        let builds: u64 = (*v).lists.builds
+        var i: i32 = 0
+        while i < list_scene.STILL_FRAMES {
+            i = i + 1
+            list_scene.pose(cam, 8.0, 70.0, 30.0 + step * (i as f64), 25.0)
+            if broken { (*v).lists.layout_rev = (*v).lists.layout_rev + 1 as u64 }
+            list_scene.frame(gpu, cam)
+        }
+        list_scene.check((*v).lists.builds == builds, "lists compiled again although nothing in view changed")
+    }
+    io.fmt_print_line(f"  {label}: {list_scene.STILL_FRAMES} frames, 0 lists compiled")
+}
+
+#[allow_escape]
+fn main() -> i32 {
+    var tb: mc_mesh.MeshTables = list_scene.side_tables()
+    var atlas: mc_texture.Atlas = mc_texture.atlas_default()
+    let ids: u64 = rt.heap_alloc(list_scene.NSEC as usize * 4096 * 2)
+    var r: mc_raster.Raster = mc_raster.raster_new(list_scene.W, list_scene.H)
+    mc_raster.backend_upload_atlas(&r, &atlas)
+    var cpu: list_scene.Side = list_scene.side_new(mc_backend.backend_cpu(&r), &tb)
+    var v: vk_mc.VkBackend = vk_mc.vkbe_open(list_scene.W, list_scene.H)
+    if !v.ok { return SKIP_EXIT }
+    if env.has("LIST_GATE_SINGLE") { v.lists.multi = false }
+    io.fmt_print_line(f"  multi draw indirect {v.lists.multi}")
+    var gpu: list_scene.Side = list_scene.side_new(vk_mc.vkbe_backend(&v), &tb)
+    unsafe {
+        gpu.b.upload_atlas(gpu.b.obj, (&atlas) as u64)
+    }
+    list_scene.load_world(&cpu, ids, list_scene.BASE_CX)
+    list_scene.load_world(&gpu, ids, list_scene.BASE_CX)
+    var cam: mc_camera.Camera = mc_camera.camera_new(list_scene.W, list_scene.H)
+    mc_camera.camera_set_lens(&cam, 70.0, 0.05, 900.0)
+    list_scene.pose(&cam, 8.0, 70.0, 30.0, 25.0)
+    list_scene.compare(&cpu, &gpu, &cam, "start")
+    let broken: bool = env.has("LIST_GATE_BREAK")
+    standing(&gpu, &v, &cam, 0.0, broken, "standing")
+    standing(&gpu, &v, &cam, 0.00001, broken, "turning by a hair")
+    list_scene.pose(&cam, 8.0, 70.0, 200.0, 30.0)
+    list_scene.compare(&cpu, &gpu, &cam, "turned")
+    list_scene.pose(&cam, 30.0, 62.0, 100.0, 35.0)
+    list_scene.compare(&cpu, &gpu, &cam, "moved")
+    list_scene.pose(&cam, 8.0, 420.0, 30.0, 89.0)
+    list_scene.compare(&cpu, &gpu, &cam, "high above (anchor moved)")
+    list_scene.teleports(&gpu, &cam, ids)
+    let held: u64 = vk_pool.pool_bytes(&v.lists.pool)
+    mc_stream_life.stream_free(&cpu.s, &cpu.b)
+    mc_stream_life.stream_free(&gpu.s, &gpu.b)
+    var i: i32 = 0
+    while i < 4 {
+        list_scene.frame_empty(&gpu, &cam)
+        i = i + 1
+    }
+    let left: u64 = vk_pool.pool_bytes(&v.lists.pool)
+    io.fmt_print_line(f"  page memory {held} bytes with the world, {left} after unloading it")
+    list_scene.check(held > 0 as u64 && left == 0 as u64, "empty pool pages were not released")
+    vk_mc.vkbe_close(&v)
+    io.fmt_print_line(f"ok")
+    return 0
+}

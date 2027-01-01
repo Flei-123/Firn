@@ -9,249 +9,69 @@
 // LIST_GATE_BREAK=1 forces a recompile per frame (negative control, must fail). Run: bash tools/gpu/list_gate.sh
 
 import std.env
-import std.fs
 import std.io
-import std.math
 import std.rt
 import mc.mc_backend
 import mc.mc_camera
 import mc.mc_mesh
 import mc.mc_raster
-import mc.mc_render_world
-import mc.mc_stream
-import mc.mc_terrain
+import mc.mc_stream_life
 import mc.mc_texture
-import mc.mc_world
 import gpu.gl_mc
+import gpu.gl_mc_close
+import gpu.gl_mc_config
+import gpu.gl_mc_draw
+import gpu.gl_mc_open
+import gpu.gl_mc_stats
+import list_scene
 
-const NSEC: i32 = 6
-const RAD: i32 = 4
-const BASE_CX: i32 = 64 // the world lies 1024 blocks from the origin: the anchor has to follow
-const W: i32 = 320
-const H: i32 = 180
-const CLEAR: u32 = 0xFF3C2814 as u32
-const WATER_Y: usize = 44
-const MIN_PSNR: f64 = 29.0
-const MAX_BIG: i32 = 12
 const MAX_CALLS: u64 = 16 as u64 // per frame; hundreds of sections are drawn
-const STILL_FRAMES: i32 = 20
-const CYCLES: i32 = 24 // multiple of 6: both measurements at the same place
-const MAX_GROWTH_KIB: i64 = 4096 as i64
 
-struct Side {
-    w: mc_world.World,
-    s: mc_stream.Stream,
-    b: mc_backend.Backend
-}
-
-fn check(ok: bool, what: str) {
-    if !ok {
-        io.fmt_print_line(f"FAIL {what}")
-        rt.finish(1 as i64)
-    }
-}
-
-#[allow_escape]
-fn load_world(side: *mut Side, ids: u64, at: i32) {
-    var cz: i32 = 0 - RAD
-    while cz <= RAD {
-        var cx: i32 = 0 - RAD
-        while cx <= RAD {
-            mc_terrain.terrain_column(cx, cz, NSEC, ids)
-            var i: usize = 0
-            while i < WATER_Y * 256 {
-                if rt.ld16(ids, i) == 0 as u16 { rt.st16(ids, i, 4 as u16) } // lake
-                i = i + 1
-            }
-            var z: usize = 4
-            while z < 10 {
-                var x: usize = 4
-                while x < 10 {
-                    rt.st16(ids, 58 * 256 + z * 16 + x, 5 as u16) // glass slab over every column
-                    x = x + 1
-                }
-                z = z + 1
-            }
-            unsafe {
-                check(mc_world.world_put(&(*side).w, mc_render_world.wr_make_chunk(at + cx, cz, NSEC as usize, ids)), "world_put")
-                check(mc_stream.stream_chunk_loaded(&(*side).s, &(*side).w, at + cx, cz), "stream_chunk_loaded")
-            }
-            cx = cx + 1
-        }
-        cz = cz + 1
-    }
-}
-
-#[allow_escape]
-fn unload_world(side: *mut Side, at: i32) {
-    var cz: i32 = 0 - RAD
-    while cz <= RAD {
-        var cx: i32 = 0 - RAD
-        while cx <= RAD {
-            unsafe {
-                mc_stream.stream_chunk_unloaded(&(*side).s, &(*side).b, at + cx, cz)
-                check(mc_world.world_remove(&(*side).w, at + cx, cz), "world_remove")
-            }
-            cx = cx + 1
-        }
-        cz = cz + 1
-    }
-}
-
-fn resident_kib() -> i64 {
-    var b: rt.Buf = rt.buf_new()
-    fs.read_file("/proc/self/statm", &b) catch 0
-    let p: u64 = rt.buf_ptr(&b)
-    var i: usize = 0
-    while i < rt.buf_len(&b) && rt.ld8(p, i) != 32 as u8 { i = i + 1 }
-    i = i + 1
-    var pages: i64 = 0 as i64
-    while i < rt.buf_len(&b) && rt.ld8(p, i) >= 48 as u8 && rt.ld8(p, i) <= 57 as u8 {
-        pages = pages * 10 as i64 + (rt.ld8(p, i) - 48 as u8) as i64
-        i = i + 1
-    }
-    rt.buf_free(&b)
-    return pages * 4 as i64
-}
-
-// Teleport cycles: the world is unloaded and loaded at another of three places. Once every place was visited, the
-// resident memory must not grow any more (meshes, section and column tables, draw set, cull graph, GL pages).
-fn teleports(gpu: *mut Side, cam: *mut mc_camera.Camera, ids: u64) {
-    var at: i32 = BASE_CX
-    var warm: i64 = 0 as i64
-    var i: i32 = 0
-    while i < CYCLES {
-        unload_world(gpu, at)
-        at = BASE_CX + ((i + 1) % 3) * 200
-        load_world(gpu, ids, at)
-        pose(cam, ((at - BASE_CX) * 16 + 8) as f64, 70.0, 30.0, 25.0)
-        unsafe {
-            mc_stream.stream_flush(&(*gpu).s, &(*gpu).w, &(*gpu).b, cam, 600)
-        }
-        frame(gpu, cam)
-        check(drawable(gpu) > 50 as u64, "nothing drawn after a teleport")
-        if i == CYCLES / 2 - 1 { warm = resident_kib() }
-        i = i + 1
-    }
-    let grown: i64 = resident_kib() - warm
-    io.fmt_print_line(f"  {CYCLES} teleports: resident memory {warm} KiB after {CYCLES / 2}, {grown} KiB more at the end")
-    check(grown <= MAX_GROWTH_KIB, "memory grows with every teleport")
-}
-
-fn pose(cam: *mut mc_camera.Camera, x: f64, y: f64, yaw: f64, pitch: f64) {
-    mc_camera.camera_set_pos(cam, (BASE_CX * 16) as f64 + x, y, 8.0)
-    mc_camera.camera_set_angles(cam, yaw, pitch)
-    mc_camera.camera_update(cam)
-}
-
-#[allow_escape]
-fn frame(side: *mut Side, cam: *mut mc_camera.Camera) {
-    unsafe {
-        (*side).b.begin((*side).b.obj, cam as u64, CLEAR)
-        mc_stream.stream_frame(&(*side).s, &(*side).w, &(*side).b, cam)
-        (*side).b.end((*side).b.obj)
-    }
-}
-
-fn psnr(a: u64, b: u64) -> f64 {
-    var sum: f64 = 0.0
-    var i: usize = 0
-    let n: usize = (W * H) as usize * 4
-    while i < n {
-        if i % 4 != 3 {
-            let d: f64 = (rt.ld8(a, i) as i32 - rt.ld8(b, i) as i32) as f64
-            sum = sum + d * d
-        }
-        i = i + 1
-    }
-    if sum == 0.0 { return 99.0 }
-    return 10.0 * math.log10(255.0 * 255.0 * ((W * H * 3) as f64) / sum)
-}
-
-// Pixels that are plainly different (a missing or misplaced section), per thousand. PSNR alone is dominated by
-// texel-edge noise of nearest sampling between llvmpipe and the reference.
-fn big_permille(a: u64, b: u64) -> i32 {
-    let n: usize = (W * H) as usize
-    var big: usize = 0
-    var i: usize = 0
-    while i < n {
-        var k: usize = 0
-        while k < 3 {
-            if math.abs((rt.ld8(a, i * 4 + k) as i64) - (rt.ld8(b, i * 4 + k) as i64)) > 32 as i64 {
-                big = big + 1
-                k = 3
-            }
-            k = k + 1
-        }
-        i = i + 1
-    }
-    return (big * 1000 / n) as i32
-}
-
-fn compare(cpu: *mut Side, gpu: *mut Side, cam: *mut mc_camera.Camera, label: str) {
-    unsafe {
-        mc_stream.stream_flush(&(*cpu).s, &(*cpu).w, &(*cpu).b, cam, 600)
-        mc_stream.stream_flush(&(*gpu).s, &(*gpu).w, &(*gpu).b, cam, 600)
-        frame(cpu, cam)
-        frame(gpu, cam)
-        let db: f64 = psnr((*cpu).b.present((*cpu).b.obj), (*gpu).b.present((*gpu).b.obj))
-        io.fmt_print_line(f"  picture {label}: psnr {db as i64} dB, sections {(*gpu).s.st.visible}, translucent {(*gpu).s.st.drawn_trans}")
-        check(db >= MIN_PSNR, "GL picture differs from the CPU reference")
-        check((*gpu).s.st.drawn > 50 as u32 && (*gpu).s.st.drawn_trans > 10 as u32, "too few sections for a meaningful frame")
-    }
-}
-
-fn draw_rev(gpu: *mut Side) -> u64 {
+fn draw_rev(gpu: *mut list_scene.Side) -> u64 {
     unsafe {
         return (*gpu).s.draw.opaque.rev
     }
 }
 
-fn drawable(gpu: *mut Side) -> u64 {
-    unsafe {
-        return (*gpu).s.st.visible as u64
-    }
-}
-
 // One frame on the GL side; returns its draw calls and checks the bound.
-fn counted(gpu: *mut Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, broken: bool) -> u64 {
-    if broken { gl_mc.glbe_set_facecull(g, true) } // any change of the settings compiles the lists again
-    let before: u64 = gl_mc.glbe_calls(g)
-    frame(gpu, cam)
-    let calls: u64 = gl_mc.glbe_calls(g) - before
-    check(calls > 0 as u64 && calls <= MAX_CALLS, "draw calls per frame out of bounds")
+fn counted(gpu: *mut list_scene.Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, broken: bool) -> u64 {
+    if broken { gl_mc_stats.glbe_set_facecull(g, true) } // any change of the settings compiles the lists again
+    let before: u64 = gl_mc_stats.glbe_calls(g)
+    list_scene.frame(gpu, cam)
+    let calls: u64 = gl_mc_stats.glbe_calls(g) - before
+    list_scene.check(calls > 0 as u64 && calls <= MAX_CALLS, "draw calls per frame out of bounds")
     return calls
 }
 
-fn standing(gpu: *mut Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, step: f64, broken: bool, label: str) {
-    pose(cam, 8.0, 70.0, 30.0, 25.0)
+fn standing(gpu: *mut list_scene.Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, step: f64, broken: bool, label: str) {
+    list_scene.pose(cam, 8.0, 70.0, 30.0, 25.0)
     counted(gpu, g, cam, broken)
-    let builds: u64 = gl_mc.glbe_list_builds(g)
+    let builds: u64 = gl_mc_stats.glbe_list_builds(g)
     let rev: u64 = draw_rev(gpu)
     var i: i32 = 0
-    while i < STILL_FRAMES {
+    while i < list_scene.STILL_FRAMES {
         i = i + 1
-        pose(cam, 8.0, 70.0, 30.0 + step * (i as f64), 25.0)
+        list_scene.pose(cam, 8.0, 70.0, 30.0 + step * (i as f64), 25.0)
         counted(gpu, g, cam, broken)
-        check(gl_mc.glbe_frame_list_bytes(g) == 0 as u64, "bytes uploaded although nothing in view changed")
+        list_scene.check(gl_mc_stats.glbe_frame_list_bytes(g) == 0 as u64, "bytes uploaded although nothing in view changed")
     }
-    check(gl_mc.glbe_list_builds(g) == builds, "lists compiled again although nothing in view changed")
-    check(draw_rev(gpu) == rev, "draw list written again although nothing in view changed")
-    io.fmt_print_line(f"  {label}: {STILL_FRAMES} frames, 0 lists compiled, 0 bytes")
+    list_scene.check(gl_mc_stats.glbe_list_builds(g) == builds, "lists compiled again although nothing in view changed")
+    list_scene.check(draw_rev(gpu) == rev, "draw list written again although nothing in view changed")
+    io.fmt_print_line(f"  {label}: {list_scene.STILL_FRAMES} frames, 0 lists compiled, 0 bytes")
 }
 
-fn turning(gpu: *mut Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, broken: bool) {
+fn turning(gpu: *mut list_scene.Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, broken: bool) {
     var most_calls: u64 = 0 as u64
     var most_bytes: u64 = 0 as u64
     var i: i32 = 0
     while i < 72 {
-        pose(cam, 8.0, 70.0, (i * 5) as f64, 25.0)
+        list_scene.pose(cam, 8.0, 70.0, (i * 5) as f64, 25.0)
         let calls: u64 = counted(gpu, g, cam, broken)
-        let bytes: u64 = gl_mc.glbe_frame_list_bytes(g)
+        let bytes: u64 = gl_mc_stats.glbe_frame_list_bytes(g)
         if calls > most_calls { most_calls = calls }
         if bytes > most_bytes { most_bytes = bytes }
         // commands (20 bytes) and sorted indices of the sections in view, never the meshes or the origin table
-        check(bytes <= drawable(gpu) * 256 as u64, "too many bytes uploaded while turning")
+        list_scene.check(bytes <= list_scene.drawable(gpu) * 256 as u64, "too many bytes uploaded while turning")
         i = i + 1
     }
     io.fmt_print_line(f"  turning: at most {most_calls} draw calls and {most_bytes} bytes in a frame")
@@ -260,53 +80,46 @@ fn turning(gpu: *mut Side, g: *mut gl_mc.GlBackend, cam: *mut mc_camera.Camera, 
 #[allow_escape]
 fn main() -> i32 {
     let broken: bool = env.has("LIST_GATE_BREAK")
-    var tb: mc_mesh.MeshTables = mc_mesh.MeshTables { opaque: 0, tiles: 0 }
-    mc_terrain.terrain_tables(&tb)
-    var f: usize = 0
-    while f < 6 {
-        rt.st16(tb.tiles, 24 + f, mc_texture.T_WATER as u16) // id 4 water
-        rt.st16(tb.tiles, 30 + f, mc_texture.T_GLASS as u16) // id 5 glass
-        f = f + 1
-    }
+    var tb: mc_mesh.MeshTables = list_scene.side_tables()
     var atlas: mc_texture.Atlas = mc_texture.atlas_default()
-    let ids: u64 = rt.heap_alloc(NSEC as usize * 4096 * 2)
+    let ids: u64 = rt.heap_alloc(list_scene.NSEC as usize * 4096 * 2)
 
-    var r: mc_raster.Raster = mc_raster.raster_new(W, H)
+    var r: mc_raster.Raster = mc_raster.raster_new(list_scene.W, list_scene.H)
     mc_raster.backend_upload_atlas(&r, &atlas)
-    var cpu: Side = Side { w: mc_world.world_new(), s: mc_stream.stream_new(0, NSEC, RAD, &tb, 0), b: mc_backend.backend_cpu(&r) }
-    var g: gl_mc.GlBackend = gl_mc.glbe_open(W, H)
-    check(g.ok, "no GL context")
+    var cpu: list_scene.Side = list_scene.side_new(mc_backend.backend_cpu(&r), &tb)
+    var g: gl_mc.GlBackend = gl_mc_open.glbe_open(list_scene.W, list_scene.H)
+    list_scene.check(g.ok, "no GL context")
     let want_mode: i32 = env.get_int("LIST_GATE_MODE", 2 as i64) as i32 // 2 multi draw, 3 indirect (GL 4.3)
-    let mode: i32 = gl_mc.glbe_set_mode(&g, want_mode)
+    let mode: i32 = gl_mc_config.glbe_set_mode(&g, want_mode)
     io.fmt_print_line(f"  mode {mode}")
-    check(mode == want_mode, "draw mode not available")
-    var gpu: Side = Side { w: mc_world.world_new(), s: mc_stream.stream_new(0, NSEC, RAD, &tb, 0), b: gl_mc.glbe_backend(&g) }
+    list_scene.check(mode == want_mode, "draw mode not available")
+    var gpu: list_scene.Side = list_scene.side_new(gl_mc_draw.glbe_backend(&g), &tb)
     unsafe {
         gpu.b.upload_atlas(gpu.b.obj, (&atlas) as u64)
     }
-    gl_mc.glbe_set_facecull(&g, true)
-    mc_stream.stream_set_translucent(&cpu.s, true, mc_texture.T_WATER, mc_texture.T_ICE, mc_texture.T_GLASS)
-    mc_stream.stream_set_translucent(&gpu.s, true, mc_texture.T_WATER, mc_texture.T_ICE, mc_texture.T_GLASS)
-    load_world(&cpu, ids, BASE_CX)
-    load_world(&gpu, ids, BASE_CX)
+    gl_mc_stats.glbe_set_facecull(&g, true)
+    list_scene.load_world(&cpu, ids, list_scene.BASE_CX)
+    list_scene.load_world(&gpu, ids, list_scene.BASE_CX)
 
-    var cam: mc_camera.Camera = mc_camera.camera_new(W, H)
+    var cam: mc_camera.Camera = mc_camera.camera_new(list_scene.W, list_scene.H)
     mc_camera.camera_set_lens(&cam, 70.0, 0.05, 900.0)
-    pose(&cam, 8.0, 70.0, 30.0, 25.0)
-    compare(&cpu, &gpu, &cam, "start")
+    list_scene.pose(&cam, 8.0, 70.0, 30.0, 25.0)
+    list_scene.compare(&cpu, &gpu, &cam, "start")
     standing(&gpu, &g, &cam, 0.0, broken, "standing")
     standing(&gpu, &g, &cam, 0.00001, broken, "turning by a hair")
     turning(&gpu, &g, &cam, broken)
-    pose(&cam, 8.0, 70.0, 200.0, 30.0)
-    compare(&cpu, &gpu, &cam, "turned")
-    pose(&cam, 30.0, 62.0, 100.0, 35.0)
-    compare(&cpu, &gpu, &cam, "moved")
-    pose(&cam, 8.0, 420.0, 30.0, 89.0)
-    compare(&cpu, &gpu, &cam, "high above (anchor moved)")
-    teleports(&gpu, &cam, ids)
-    mc_stream.stream_free(&cpu.s, &cpu.b)
-    mc_stream.stream_free(&gpu.s, &gpu.b)
-    gl_mc.glbe_close(&g)
+    list_scene.pose(&cam, 8.0, 70.0, 200.0, 30.0)
+    list_scene.compare(&cpu, &gpu, &cam, "turned")
+    list_scene.pose(&cam, 30.0, 62.0, 100.0, 35.0)
+    list_scene.compare(&cpu, &gpu, &cam, "moved")
+    list_scene.pose(&cam, 8.0, 420.0, 30.0, 89.0)
+    list_scene.compare(&cpu, &gpu, &cam, "high above (anchor moved)")
+    list_scene.teleports(&gpu, &cam, ids)
+    mc_stream_life.stream_free(&cpu.s, &cpu.b)
+    mc_stream_life.stream_free(&gpu.s, &gpu.b)
+    io.fmt_print_line(f"  pages after unloading: {gl_mc_stats.glbe_pages(&g)}")
+    list_scene.check(gl_mc_stats.glbe_pages(&g) <= 1 as usize, "empty pool pages were not released")
+    gl_mc_close.glbe_close(&g)
     io.fmt_print_line(f"ok")
     return 0
 }

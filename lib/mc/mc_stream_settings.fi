@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_settings.fi -- translucency, light, models, marking what needs a new mesh.
+
+import std.rt
+import mc.mc_lightmap
+import mc.mc_world
+import mc.mc_mesh
+import mc.mc_backend
+import mc.mc_cull
+import mc.mc_lod_tint
+import mc.mc_wlight
+import mc.mc_model_mesh
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_table
+import mc.mc_stream_load
+import mc.mc_stream_lod
+
+export {
+    floor_i, stream_light_sync, stream_mark_biomes, stream_mark_block, stream_mark_section, stream_pending,
+    stream_sections, stream_set_daylight, stream_set_light, stream_set_look_flags, stream_set_models,
+    stream_set_translucent,
+}
+
+// Transparency pass on / off (like mc_render_world.wr_set_translucent): block states whose face tile is `water`, `ice` or `glass`
+// are meshed separately (F_TRANS) into a second mesh per section and drawn after everything opaque, back to front, via
+// Backend.set_pass. Call BEFORE the first stream_frame (sections that are already meshed keep their single mesh until remeshed).
+// `tables.opaque` bit 0 = opaque (the cave search and the shortcuts only look at bit 0).
+fn stream_set_translucent(s: *mut mc_stream.Stream, on: bool, water: u32, ice: u32, glass: u32) {
+    unsafe {
+        if (*s).trans_tab != 0 {
+            rt.heap_free((*s).trans_tab, mc_mesh.STATE_N)
+            (*s).trans_tab = 0
+            (*s).tables.opaque = (*s).src_opaque
+        }
+        if !on { return }
+        (*s).src_opaque = (*s).tables.opaque
+        let tab: u64 = rt.heap_alloc(mc_mesh.STATE_N)
+        var id: usize = 0
+        while id < mc_mesh.STATE_N {
+            var v: u8 = rt.ld8((*s).src_opaque, id)
+            var f: usize = 0
+            while f < 6 {
+                let tl: u32 = rt.ld16((*s).tables.tiles, id * 6 + f) as u32
+                if tl != 0 as u32 && (tl == water || tl == ice || tl == glass) { v = (v & 1 as u8) | 2 as u8 }
+                f = f + 1
+            }
+            rt.st8(tab, id, v)
+            id = id + 1
+        }
+        (*s).trans_tab = tab
+        (*s).tables.opaque = tab
+    }
+}
+
+// Light on / off. `wl` = a mc_wlight.WorldLight (same min_y / nsec as the stream; its region volume and the Chunk.light of the
+// columns are the light sources). Call before the columns load; with columns already loaded they are all remeshed.
+// Without any light data around a section the mesh is identical to the unlit one (sky 15, block 0).
+fn stream_set_look_flags(s: *mut mc_stream.Stream, flags: u32) {
+    let mask: u32 = mc_mesh.F_AO | mc_mesh.F_FLAT_LIGHT
+    unsafe { (*s).flags = ((*s).flags | mask) ^ mask | (flags & mask) }
+}
+
+fn stream_set_light(s: *mut mc_stream.Stream, on: bool, wl: u64) {
+    unsafe {
+        (*s).light = on
+        (*s).wl = wl
+        if on { (*s).flags = (*s).flags | mc_mesh.F_LIGHT } else { (*s).flags = ((*s).flags | mc_mesh.F_LIGHT) ^ mc_mesh.F_LIGHT }
+        var i: usize = 0
+        while i < (*s).ccap {
+            let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+            if st != 0 as u64 && st != mc_stream.ST_TOMB {
+                let k: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+                mc_stream_load.mark_column(s, mc_stream_life.key_cx(k), mc_stream_life.key_cz(k))
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Resource pack models on / off (`ms` = a mc_model_mesh.ModelSet, or 0): sections are meshed with their model quads too (CPU back end only; the
+// mesh jobs of all workers share the ModelSet, its bake is locked). Call before the columns load; with columns already loaded they are all remeshed.
+// After a pack reload: stream_flush, mc_model_mesh.ms_reset, stream_set_models again (no job may run while the ModelSet is reset).
+fn stream_set_models(s: *mut mc_stream.Stream, ms: u64) {
+    unsafe {
+        (*s).models = ms
+        if (*s).lodt != 0 {
+            rt.heap_free((*s).lodt, 2 * mc_lod_tint.MAP_IDS)
+            (*s).lodt = 0
+        }
+        var i: usize = 0
+        while i < (*s).ccap {
+            let st: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW + 3)
+            if st != 0 as u64 && st != mc_stream.ST_TOMB {
+                let k: u64 = rt.ld64((*s).ctbl, i * mc_stream.CW)
+                mc_stream_load.mark_column(s, mc_stream_life.key_cx(k), mc_stream_life.key_cz(k))
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Day/night: light uniform of the back end (mc_sky.daylight 0..256), the block light tint stays warm. No remesh needed.
+fn stream_set_daylight(s: *mut mc_stream.Stream, b: *mut mc_backend.Backend, day: i32) {
+    if mc_lightmap.lm_is_packed(day) {
+        unsafe { (*b).set_light((*b).obj, day, mc_lightmap.lm_gamma(), mc_lightmap.lm_env(), 0) }
+        return
+    }
+    unsafe { (*b).set_light((*b).obj, day, 256, 224, 176) }
+}
+
+// Dirty one section (cx, sy relative to min_y, cz) - the 18^3 shell is already part of the light dirty list.
+fn stream_mark_section(s: *mut mc_stream.Stream, cx: i32, sy: i32, cz: i32) {
+    mc_stream_table.sec_mark(s, mc_cull.cull_pack(cx, sy, cz))
+}
+
+// Takes the dirty sections of the region volume (edits through mc_wlight.wl_edit) and marks them. Returns how many.
+fn stream_light_sync(s: *mut mc_stream.Stream) -> usize {
+    unsafe {
+        if (*s).wl == 0 { return 0 }
+        let wl: *mut mc_wlight.WorldLight = (*s).wl as *mut mc_wlight.WorldLight
+        let buf: u64 = rt.heap_alloc(256 * 12)
+        var total: usize = 0
+        var n: usize = 1
+        while n > 0 {
+            n = mc_wlight.wl_take_dirty(wl, buf, 256)
+            var i: usize = 0
+            while i < n {
+                let cx: i32 = (*wl).cx0 + (rt.ld32(buf, i * 3) as i32)
+                let cz: i32 = (*wl).cz0 + (rt.ld32(buf, i * 3 + 2) as i32)
+                stream_mark_section(s, cx, rt.ld32(buf, i * 3 + 1) as i32, cz)
+                i = i + 1
+            }
+            total = total + n
+        }
+        rt.heap_free(buf, 256 * 12)
+        return total
+    }
+}
+
+// Block (x, y, z) changed: dirty its section and the neighbours that see it in their 18^3 shell.
+fn stream_mark_block(s: *mut mc_stream.Stream, x: i32, y: i32, z: i32) {
+    unsafe {
+        mc_stream_lod.lod_invalidate5(s, mc_world.block_to_chunk(x), mc_world.block_to_chunk(z))
+        var dz: i32 = 0 - 1
+        while dz <= 1 {
+            var dy: i32 = 0 - 1
+            while dy <= 1 {
+                var dx: i32 = 0 - 1
+                while dx <= 1 {
+                    mc_stream_table.sec_mark(s, mc_cull.cull_pack(mc_world.block_to_chunk(x + dx), mc_world.section_index(y + dy, (*s).min_y),
+                            mc_world.block_to_chunk(z + dz)))
+                    dx = dx + 1
+                }
+                dy = dy + 1
+            }
+            dz = dz + 1
+        }
+    }
+}
+
+fn stream_mark_biomes(s: *mut mc_stream.Stream, cx: i32, cz: i32, nsec: usize) {
+    mc_stream_lod.lod_invalidate5(s, cx, cz)
+    var dz: i32 = 0 - 1
+    while dz <= 1 {
+        var dx: i32 = 0 - 1
+        while dx <= 1 {
+            var sy: usize = 0
+            while sy < nsec {
+                mc_stream_table.sec_mark(s, mc_cull.cull_pack(cx + dx, sy as i32, cz + dz))
+                sy = sy + 1
+            }
+            dx = dx + 1
+        }
+        dz = dz + 1
+    }
+}
+
+fn stream_pending(s: *mut mc_stream.Stream) -> usize { unsafe { return (*s).npend } }
+
+fn stream_sections(s: *mut mc_stream.Stream) -> usize { unsafe { return (*s).live } }
+
+fn floor_i(v: f64) -> i32 {
+    var x: i32 = v as i32
+    if (x as f64) > v { x = x - 1 }
+    return x
+}
+
+// ---- jobs ------------------------------------------------------------------------------------------------

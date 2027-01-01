@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/vk_draw/vk_pool.fi -- shared vertex / index pages of the Vulkan voxel back end, so one indirect draw can
+// cover many sections. A freed range is only reused (and an empty page only destroyed) after the frames that may
+// still read it have finished.
+
+import std.vec
+import gpu.glpool
+import gpu.vk_mem
+
+export { Pool, Page, Place, pool_new, pool_close, pool_place, pool_release, pool_reap, pool_page, pool_bytes,
+    PAGE_VOXEL, PAGE_MODEL, GRAN, GRANS_PER_PAGE, MAX_PAGES }
+
+const PAGE_VOXEL: u32 = 0
+const PAGE_MODEL: u32 = 1
+const GRAN: usize = 64 // vertices per entry of the section lookup table (mc_vs.glsl shifts by 6)
+const VOXEL_PAGE_VERTS: usize = 524288
+const MODEL_PAGE_VERTS: usize = 131072
+const GRANS_PER_PAGE: usize = 8192 // VOXEL_PAGE_VERTS / GRAN, the largest page
+const MAX_PAGES: usize = 128
+
+struct Page {
+    kind: u32,
+    live: u32, // meshes placed and not yet reaped
+    stride: u64,
+    vbuf: vk_mem.Buf,
+    ibuf: vk_mem.Buf,
+    vpool: u64, // 0 = the entry is free
+    ipool: u64
+}
+
+struct Place { ok: bool, page: u32, voff: usize, ioff: usize, nverts: usize, nidx: usize }
+
+struct Freed { at: Place, tag: u64 }
+
+struct Pool {
+    pages: vec.Vec[Page],
+    freed: vec.Vec[Freed]
+}
+
+fn pool_new() -> Pool {
+    return Pool { pages: vec.vec_new[Page](), freed: vec.vec_new[Freed]() }
+}
+
+fn no_place() -> Place {
+    return Place { ok: false, page: 0 as u32, voff: 0, ioff: 0, nverts: 0, nidx: 0 }
+}
+
+fn no_page() -> Page {
+    return Page { kind: 0 as u32, live: 0 as u32, stride: 0 as u64, vbuf: vk_mem.buf_none(), ibuf: vk_mem.buf_none(), vpool: 0 as u64, ipool: 0 as u64 }
+}
+
+fn pool_page(p: *mut Pool, i: usize) -> *mut Page {
+    unsafe { return vec.vec_elem_ptr[Page](&(*p).pages, i) }
+}
+
+// Device memory held by the pages.
+fn pool_bytes(p: *mut Pool) -> u64 {
+    var sum: u64 = 0 as u64
+    var i: usize = 0
+    unsafe {
+        while i < vec.vec_len[Page](&(*p).pages) {
+            let g: *mut Page = pool_page(p, i)
+            if (*g).vpool != 0 as u64 { sum = sum + (*g).vbuf.size + (*g).ibuf.size }
+            i = i + 1
+        }
+    }
+    return sum
+}
+
+fn page_cap(kind: u32) -> usize {
+    if kind == PAGE_VOXEL { return VOXEL_PAGE_VERTS }
+    return MODEL_PAGE_VERTS
+}
+
+// 1.5 indices per vertex: four vertices and six indices per quad.
+fn index_cap(kind: u32) -> usize {
+    return (page_cap(kind) / 4) * 6
+}
+
+fn page_destroy(g: *mut Page, x: *mut vk_mem.X) {
+    unsafe {
+        glpool.pool_destroy((*g).vpool)
+        glpool.pool_destroy((*g).ipool)
+        vk_mem.buf_free(x, &(*g).vbuf)
+        vk_mem.buf_free(x, &(*g).ibuf)
+        *g = no_page()
+    }
+}
+
+fn page_make(x: *mut vk_mem.X, kind: u32, stride: u64) -> Page {
+    var g: Page = no_page()
+    g.vbuf = vk_mem.buf_make(x, page_cap(kind) as u64 * stride, vk_mem.U_VERTEX | vk_mem.U_DST, vk_mem.MEM_DEVICE)
+    g.ibuf = vk_mem.buf_make(x, index_cap(kind) as u64 * 4 as u64, vk_mem.U_INDEX | vk_mem.U_DST, vk_mem.MEM_DEVICE)
+    if !g.vbuf.ok || !g.ibuf.ok {
+        page_destroy(&g, x)
+        return no_page()
+    }
+    g.kind = kind
+    g.stride = stride
+    g.vpool = glpool.pool_new(page_cap(kind), GRAN)
+    g.ipool = glpool.pool_new(index_cap(kind), 1)
+    return g
+}
+
+// A new page in a free entry; MAX_PAGES = none left.
+fn page_add(p: *mut Pool, x: *mut vk_mem.X, kind: u32, stride: u64) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < vec.vec_len[Page](&(*p).pages) && (*pool_page(p, i)).vpool != 0 as u64 { i = i + 1 }
+        if i >= MAX_PAGES { return MAX_PAGES }
+        let g: Page = page_make(x, kind, stride)
+        if g.vpool == 0 as u64 { return MAX_PAGES }
+        if i == vec.vec_len[Page](&(*p).pages) { vec.vec_push[Page](&(*p).pages, g) } else { *pool_page(p, i) = g }
+        return i
+    }
+}
+
+fn page_try(g: *mut Page, i: usize, nverts: usize, nidx: usize) -> Place {
+    unsafe {
+        let v: usize = glpool.pool_alloc((*g).vpool, nverts)
+        if v == glpool.NONE { return no_place() }
+        let n: usize = glpool.pool_alloc((*g).ipool, nidx)
+        if n == glpool.NONE {
+            glpool.pool_free((*g).vpool, v, nverts)
+            return no_place()
+        }
+        (*g).live = (*g).live + 1 as u32
+        return Place { ok: true, page: i as u32, voff: v, ioff: n, nverts: nverts, nidx: nidx }
+    }
+}
+
+// Room for one mesh; ok = false when it does not fit a page (the caller gives it buffers of its own).
+fn pool_place(p: *mut Pool, x: *mut vk_mem.X, kind: u32, stride: u64, nverts: usize, nidx: usize) -> Place {
+    if nverts > page_cap(kind) || nidx > index_cap(kind) { return no_place() }
+    var i: usize = 0
+    unsafe {
+        while i < vec.vec_len[Page](&(*p).pages) {
+            let g: *mut Page = pool_page(p, i)
+            if (*g).vpool != 0 as u64 && (*g).kind == kind {
+                let at: Place = page_try(g, i, nverts, nidx)
+                if at.ok { return at }
+            }
+            i = i + 1
+        }
+    }
+    let n: usize = page_add(p, x, kind, stride)
+    if n >= MAX_PAGES { return no_place() }
+    return page_try(pool_page(p, n), n, nverts, nidx)
+}
+
+fn pool_release(p: *mut Pool, at: Place, tag: u64) {
+    unsafe { vec.vec_push[Freed](&(*p).freed, Freed { at: at, tag: tag }) }
+}
+
+// Gives back the ranges of finished frames and destroys pages that became empty.
+fn pool_reap(p: *mut Pool, x: *mut vk_mem.X, done: u64) {
+    unsafe {
+        var keep: vec.Vec[Freed] = vec.vec_new[Freed]()
+        var i: usize = 0
+        while i < vec.vec_len[Freed](&(*p).freed) {
+            let f: Freed = *vec.vec_elem_ptr[Freed](&(*p).freed, i)
+            if f.tag > done { vec.vec_push[Freed](&keep, f) } else { release_now(p, x, f.at) }
+            i = i + 1
+        }
+        vec.vec_clear[Freed](&(*p).freed)
+        i = 0
+        while i < vec.vec_len[Freed](&keep) {
+            vec.vec_push[Freed](&(*p).freed, *vec.vec_elem_ptr[Freed](&keep, i))
+            i = i + 1
+        }
+        vec.vec_free[Freed](&keep)
+    }
+}
+
+fn release_now(p: *mut Pool, x: *mut vk_mem.X, at: Place) {
+    unsafe {
+        let g: *mut Page = pool_page(p, at.page as usize)
+        glpool.pool_free((*g).vpool, at.voff, at.nverts)
+        glpool.pool_free((*g).ipool, at.ioff, at.nidx)
+        (*g).live = (*g).live - 1 as u32
+        if (*g).live == 0 as u32 { page_destroy(g, x) }
+    }
+}
+
+// Only after the device is idle.
+fn pool_close(p: *mut Pool, x: *mut vk_mem.X) {
+    unsafe {
+        var i: usize = 0
+        while i < vec.vec_len[Page](&(*p).pages) {
+            let g: *mut Page = pool_page(p, i)
+            if (*g).vpool != 0 as u64 { page_destroy(g, x) }
+            i = i + 1
+        }
+        vec.vec_free[Page](&(*p).pages)
+        vec.vec_free[Freed](&(*p).freed)
+    }
+}

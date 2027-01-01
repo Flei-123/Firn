@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_frame.fi -- one frame: visibility, scheduling, draw lists.
+
+import std.rt
+import jobs.jobs
+import mc.mc_world
+import mc.mc_camera
+import mc.mc_backend
+import mc.mc_cull_graph
+import mc.mc_cull_walk
+import mc.mc_drawlist
+import mc.mc_stream_draw
+import mc.mc_stream_map
+import mc.mc_prof
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_table
+import mc.mc_stream_settings
+import mc.mc_stream_jobs
+import mc.mc_stream_snap
+import mc.mc_stream_submit
+import mc.mc_stream_lod
+import mc.mc_stream_lod_fade
+import mc.mc_stream_lod_plan
+import mc.mc_stream_lod_build
+
+export {
+    stream_flush, stream_frame,
+}
+
+fn stream_frame(s: *mut mc_stream.Stream, w: *mut mc_world.World, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera) -> u64 {
+    unsafe {
+        (*s).frame = (*s).frame + 1 as u32
+        let keep_up: u64 = (*s).st.upload_bytes
+        (*s).st = mc_stream.zero_stats()
+        (*s).st.upload_bytes = keep_up
+        let t0: u64 = mc_stream.now_ns()
+        // 1 visibility: the cached section graph and the column masks of this view
+        let reach: i32 = (*s).dist + mc_stream_lod.lod_extra(s)
+        // a synchronous frame wants the final picture, so it never shows an older graph
+        mc_cull_graph.cull_set_budget(&(*s).cull, if (*s).sync { 0 as usize } else { mc_stream.GRAPH_STEP_CELLS })
+        let ngraph: usize = mc_cull_graph.cull_graph(&(*s).cull, cam, reach, (*s).setback, !(*s).use_cull, (*s).inflight > 0)
+        let view: u64 = mc_cull_graph.cull_view(&(*s).cull, cam, reach)
+        let t1: u64 = mc_stream.now_ns()
+        (*s).st.cull_us = (t1 - t0) / 1000 as u64
+        // 1b LOD ring state machine (before scheduling: far columns stop meshing, near ones start)
+        let tl0: u64 = mc_stream.now_ns()
+        mc_stream_lod_plan.lod_modes(s, b, cam)
+        let tl0b: u64 = mc_stream.now_ns()
+        (*s).st.lod_us = (tl0b - tl0) / 1000 as u64
+        mc_prof.prof_add(mc_prof.PH_SLODM, tl0b - tl0)
+        let ts0: u64 = mc_stream.now_ns()
+        var r: usize = 0
+        while r < mc_stream.STREAM_NREC {
+            if rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_STATE) == 1 as u64 {
+                if mc_stream_submit.behind_far(cam, (*s).min_y, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY)) { mc_stream_jobs.cancel_rec(s, r) }
+            }
+            r = r + 1
+        }
+        let ts1: u64 = mc_stream.now_ns()
+        mc_prof.prof_add(mc_prof.PH_SSTALE, ts1 - ts0)
+        // 3 schedule: visible sections front to back, then the nearest pending ones
+        let snap_deadline: u64 = t1 + (*s).snap_budget_us * 1000 as u64
+        let pcx: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).x))
+        let pcz: i32 = mc_world.block_to_chunk(mc_stream_settings.floor_i((*cam).z))
+        var started: usize = 0
+        var k: usize = 0
+        // the walk over the graph costs as much as a frame has room for; skip it when nothing in reach wants a mesh
+        let idle_sched: bool = !any_wanted(s, pcx, pcz, reach)
+        if !idle_sched { graph_map_sync(s, ngraph) }
+        while !idle_sched && k < ngraph && started < (*s).max_submit && (*s).inflight < (*s).max_inflight {
+            let e: i64 = mc_stream_map.gm_at(&(*s).gmap, k)
+            k = k + 1
+            if e < 0 || !mc_stream_submit.wants_mesh(s, e as usize) { continue }
+            if !mc_cull_graph.cull_view_test(&(*s).cull, cam, mc_cull_graph.cull_graph_key(&(*s).cull, k - 1)) { continue }
+            if mc_stream_submit.try_submit(s, b, e as usize) { started = started + 1 }
+            if mc_stream.now_ns() > snap_deadline { break }
+        }
+        let ts2: u64 = mc_stream.now_ns()
+        mc_prof.prof_add(mc_prof.PH_SSCHED, ts2 - ts1)
+        if started < (*s).max_submit && (*s).inflight < (*s).max_inflight && mc_stream.now_ns() <= snap_deadline && (*s).npend > 0 {
+            // pending sections outside the draw list (behind the camera, culled): nearest first. ONE pass over the list collects
+            // the nearest candidates (sorted by distance, ties in list order = the order the one-by-one search would pick them).
+            var cap: usize = (*s).max_submit - started
+            if cap > 64 { cap = 64 }
+            let cd: u64 = rt.heap_alloc(64 * 8 * 2)
+            let ce: u64 = cd + (64 * 8) as u64
+            var nc: usize = 0
+            var i: usize = 0
+            while i < (*s).npend {
+                let key: u64 = rt.ld64((*s).pend, i)
+                i = i + 1
+                if mc_stream_lod.abs_i(mc_stream_life.key_cx(key) - pcx) > (*s).dist || mc_stream_lod.abs_i(mc_stream_life.key_cz(key) - pcz) > (*s).dist { continue }
+                let e: i64 = mc_stream_table.sec_find(s, key)
+                if e >= 0 && mc_stream_submit.wants_mesh(s, e as usize) {
+                    let ox: f64 = (mc_stream_life.key_cx(key) * 16 + 8) as f64 - (*cam).x
+                    let oz: f64 = (mc_stream_life.key_cz(key) * 16 + 8) as f64 - (*cam).z
+                    let oy: f64 = ((*s).min_y + mc_stream_life.key_sy(key) * 16 + 8) as f64 - (*cam).y
+                    let d: u64 = (ox * ox + oy * oy + oz * oz) as u64
+                    if nc < cap || d < rt.ld64(cd, nc - 1) {
+                        if nbr_peek(s, key) {
+                            var pos: usize = nc
+                            if nc == cap { pos = nc - 1 } else { nc = nc + 1 }
+                            while pos > 0 && d < rt.ld64(cd, pos - 1) {
+                                rt.st64(cd, pos, rt.ld64(cd, pos - 1))
+                                rt.st64(ce, pos, rt.ld64(ce, pos - 1))
+                                pos = pos - 1
+                            }
+                            rt.st64(cd, pos, d)
+                            rt.st64(ce, pos, e as u64)
+                        }
+                    }
+                }
+            }
+            var ci: usize = 0
+            while ci < nc && started < (*s).max_submit && (*s).inflight < (*s).max_inflight && mc_stream.now_ns() <= snap_deadline {
+                let e: usize = rt.ld64(ce, ci) as usize
+                ci = ci + 1
+                if !mc_stream_submit.wants_mesh(s, e) { continue }
+                if mc_stream_submit.try_submit(s, b, e) { started = started + 1 } else { break }
+            }
+            rt.heap_free(cd, 64 * 8 * 2)
+        }
+        let t2: u64 = mc_stream.now_ns()
+        mc_prof.prof_add(mc_prof.PH_SPSCAN, t2 - ts2)
+        (*s).st.submit_us = (t2 - t1) / 1000 as u64
+        // 4 inline wait (tests / no pool)
+        if (*s).sync && (*s).pool != 0 {
+            jobs.group_wait((*s).pool as *mut jobs.Jobs, (*s).group)
+        }
+        // 5 uploads within the budget
+        let t3: u64 = mc_stream.now_ns()
+        if (*s).sync {
+            mc_stream_submit.consume(s, b, 0xFFFFFFFFFFFFFFFF as u64)
+        } else {
+            mc_stream_submit.consume(s, b, t3 + (*s).upload_budget_us * 1000 as u64)
+        }
+        let t4: u64 = mc_stream.now_ns()
+        (*s).st.upload_us = (t4 - t3) / 1000 as u64
+        var wi: usize = 0
+        var ri: usize = 0
+        let full_check: bool = (*s).sync || (*s).frame % mc_stream.PEND_CHECK_EVERY == 0 as u32
+        while ri < (*s).npend {
+            let key: u64 = rt.ld64((*s).pend, ri)
+            if !full_check && (mc_stream_lod.abs_i(mc_stream_life.key_cx(key) - pcx) > (*s).dist || mc_stream_lod.abs_i(mc_stream_life.key_cz(key) - pcz) > (*s).dist) {
+                rt.st64((*s).pend, wi, key)
+                wi = wi + 1
+                ri = ri + 1
+                continue
+            }
+            let e: i64 = mc_stream_table.sec_find(s, key)
+            if e >= 0 {
+                var gated: bool = false
+                if (*s).lod_dist > 0 && mc_stream_lod.col_mode(s, mc_stream_life.key_cx(key), mc_stream_life.key_cz(key)) == 1 as u64 { gated = true }
+                if rt.ld64((*s).tbl, (e as usize) * mc_stream.EW + 2) == mc_stream.ST_DIRTY && !gated {
+                    rt.st64((*s).pend, wi, key)
+                    wi = wi + 1
+                } else {
+                    rt.st64((*s).tbl, (e as usize) * mc_stream.EW + 6, rt.ld64((*s).tbl, (e as usize) * mc_stream.EW + 6) & 0xFFFFFFFFFFFFFFFE as u64)
+                }
+            }
+            ri = ri + 1
+        }
+        (*s).npend = wi
+        let tcp: u64 = mc_prof.prof_lap(mc_prof.PH_COMPACT, t4)
+        (*s).st.pending = wi as u32
+        (*s).st.inflight = (*s).inflight as u32
+        // 5b LOD builds (nearest first, own budget)
+        let tl1: u64 = mc_stream.now_ns()
+        mc_stream_lod_build.lod_builds(s, b)
+        (*s).st.lod_us = (*s).st.lod_us + (mc_stream.now_ns() - tl1) / 1000 as u64
+        // 6 draw: opaque sections front to back
+        refresh_draw_set(s, cam, ngraph, view)
+        var tris: u64 = mc_backend.draw_items(b, &(*s).draw.opaque)
+        mc_stream_lod_fade.fade_off(b)
+        var tpl: u64 = mc_prof.prof_active_now()
+        (*b).set_pass((*b).obj, mc_backend.PASS_LOD)
+        tris = tris + mc_stream_lod_build.lod_draw(s, b, cam)
+        (*b).set_pass((*b).obj, mc_backend.PASS_OPAQUE)
+        tpl = mc_prof.prof_lap(mc_prof.PH_LODD, tpl)
+        if (*s).trans_tab != 0 {
+            // translucent pass: every opaque mesh and LOD column is in the frame; sections BACK TO FRONT
+            (*b).set_pass((*b).obj, mc_backend.PASS_TRANS)
+            tris = tris + mc_backend.draw_items(b, &(*s).draw.trans)
+            tris = tris + mc_stream_lod_build.lod_draw_trans(s, b, cam)
+            (*b).set_pass((*b).obj, mc_backend.PASS_OPAQUE)
+            mc_stream_lod_fade.fade_off(b)
+        }
+        tpl = mc_prof.prof_lap(mc_prof.PH_TRANSD, tpl)
+        (*s).st.drawn = mc_stream_draw.ds_drawn(&(*s).draw)
+        if (*s).trans_tab != 0 { (*s).st.drawn_trans = mc_stream_draw.ds_drawn_trans(&(*s).draw) }
+        (*s).st.tris = tris
+        (*s).st.visible = mc_stream_draw.ds_visible(&(*s).draw)
+        (*s).st.draw_us = (mc_stream.now_ns() - t4) / 1000 as u64
+        let tb0: u64 = mc_stream.now_ns()
+        mc_stream_snap.snap_barrier(s)
+        (*s).st.snap_wait_us = (mc_stream.now_ns() - tb0) / 1000 as u64
+        if (*s).measure {
+            (*s).st.frustum = mc_cull_walk.cull_run_frustum(&(*s).cull, cam, (*s).dist) as u32
+        }
+        return tris
+    }
+}
+
+// Looks every graph index up in the section table, only after one of the two changed.
+fn graph_map_sync(s: *mut mc_stream.Stream, ngraph: usize) {
+    unsafe {
+        let grev: u64 = mc_cull_graph.cull_graph_rev(&(*s).cull)
+        if !mc_stream_map.gm_stale(&(*s).gmap, grev, (*s).table_rev) { return }
+        mc_stream_map.gm_begin(&(*s).gmap, grev, (*s).table_rev)
+        var k: usize = 0
+        while k < ngraph {
+            mc_stream_map.gm_push(&(*s).gmap, mc_stream_table.sec_find(s, mc_cull_graph.cull_graph_key(&(*s).cull, k)))
+            k = k + 1
+        }
+    }
+}
+
+// Collects the draw records again when the graph or a mesh changed, then brings the lists up to date with the view.
+fn refresh_draw_set(s: *mut mc_stream.Stream, cam: *mut mc_camera.Camera, ngraph: usize, view: u64) {
+    unsafe {
+        let grev: u64 = mc_cull_graph.cull_graph_rev(&(*s).cull)
+        if mc_stream_draw.ds_stale(&(*s).draw, grev, (*s).mesh_rev) {
+            mc_stream_draw.ds_begin(&(*s).draw, grev, (*s).mesh_rev)
+            graph_map_sync(s, ngraph)
+            var k: usize = 0
+            while k < ngraph {
+                let e: i64 = mc_stream_map.gm_at(&(*s).gmap, k)
+                if e >= 0 { collect_section(s, e as usize, mc_cull_graph.cull_graph_key(&(*s).cull, k)) }
+                k = k + 1
+            }
+        }
+        mc_stream_draw.ds_update(&(*s).draw, &(*s).cull, cam, view)
+    }
+}
+
+// One section of the graph: skipped without a mesh and while its column is shown as LOD.
+fn collect_section(s: *mut mc_stream.Stream, slot: usize, key: u64) {
+    unsafe {
+        let h: u64 = rt.ld64((*s).tbl, slot * mc_stream.EW + 1)
+        let ht: u64 = rt.ld64((*s).tbl, slot * mc_stream.EW + 7)
+        let hm: u64 = rt.ld64((*s).tbl, slot * mc_stream.EW + 8)
+        let hmt: u64 = rt.ld64((*s).tbl, slot * mc_stream.EW + 9)
+        if (h | ht | hm | hmt) == 0 as u64 { return }
+        var fade: u32 = mc_drawlist.FADE_NONE
+        if (*s).lod_dist > 0 {
+            let inf: u64 = mc_stream_lod_fade.col_draw_info(s, mc_stream_life.key_cx(key), mc_stream_life.key_cz(key))
+            let fk: u64 = (inf >> 8 as u64) & 255 as u64
+            if (inf & 255 as u64) != 0 as u64 && fk != mc_stream.FK_TOLOD { return }
+            fade = section_fade(fk, inf >> 16 as u64)
+        }
+        mc_stream_draw.ds_add(&(*s).draw, mc_stream_draw.Rec { key: key, x: (mc_stream_life.key_cx(key) * 16) as f64,
+                y: ((*s).min_y + mc_stream_life.key_sy(key) * 16) as f64, z: (mc_stream_life.key_cz(key) * 16) as f64, opaque: h as u32, model: hm as u32,
+                trans: ht as u32, trans_model: hmt as u32, fade: fade })
+    }
+}
+
+// Screen-door of the sections of a column with the running fade `fk` (the LOD mesh gets the complement, fade_apply).
+fn section_fade(fk: u64, ft: u64) -> u32 {
+    if fk == 0 as u64 { return mc_drawlist.FADE_NONE }
+    var inv: i32 = 1
+    if fk == mc_stream.FK_BIN || fk == mc_stream.FK_TOFULL { inv = 0 }
+    return mc_drawlist.fade_word((ft >> 2 as u64) as i32, inv)
+}
+
+// Every section that wants a mesh is on the pending list (pend_add), so the list answers this without the graph.
+fn any_wanted(s: *mut mc_stream.Stream, pcx: i32, pcz: i32, reach: i32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*s).npend {
+            let key: u64 = rt.ld64((*s).pend, i)
+            i = i + 1
+            if mc_stream_lod.abs_i(mc_stream_life.key_cx(key) - pcx) > reach || mc_stream_lod.abs_i(mc_stream_life.key_cz(key) - pcz) > reach { continue }
+            let e: i64 = mc_stream_table.sec_find(s, key)
+            if e >= 0 && mc_stream_submit.wants_mesh(s, e as usize) { return true }
+        }
+        return false
+    }
+}
+
+// is the neighbourhood of the section ready (or waited long enough)? (for the pending scan)
+fn nbr_peek(s: *mut mc_stream.Stream, key: u64) -> bool {
+    return mc_stream_submit.nbr_ready(s, mc_stream_life.key_cx(key), mc_stream_life.key_cz(key))
+}
+
+// Runs frames until nothing is pending or in flight (or `max_frames` passed). Synchronous: waits for the workers every
+// frame. For tests and the loading screen. Returns the frames used.
+fn stream_flush(s: *mut mc_stream.Stream, w: *mut mc_world.World, b: *mut mc_backend.Backend, cam: *mut mc_camera.Camera,
+    max_frames: usize) -> usize {
+    unsafe {
+        let old_sync: bool = (*s).sync
+        let old_submit: usize = (*s).max_submit
+        let old_infl: usize = (*s).max_inflight
+        let old_wait: u32 = (*s).nbr_wait
+        let old_snap: u64 = (*s).snap_budget_us
+        (*s).sync = true
+        (*s).max_submit = mc_stream.STREAM_NREC
+        (*s).max_inflight = mc_stream.STREAM_NREC
+        (*s).snap_budget_us = 1000000000 as u64
+        var n: usize = 0
+        while n < max_frames {
+            stream_frame(s, w, b, cam)
+            n = n + 1
+            if (*s).npend == 0 && (*s).inflight == 0 && (*s).st.lod_todo == 0 as u32 && (*s).st.lod_fading == 0 as u32 { break }
+            // stalled: nothing started, nothing finished, nobody waits for a neighbour (the rest is outside the window)
+            if (*s).st.submitted == 0 as u32 && (*s).st.uploaded == 0 as u32 && (*s).st.skipped_empty == 0 as u32 &&
+            (*s).st.deferred_nbr == 0 as u32 && (*s).inflight == 0 && (*s).st.lod_built == 0 as u32 && (*s).st.lod_fading == 0 as u32 { break }
+        }
+        (*s).sync = old_sync
+        (*s).max_submit = old_submit
+        (*s).max_inflight = old_infl
+        (*s).nbr_wait = old_wait
+        (*s).snap_budget_us = old_snap
+        return n
+    }
+}
+
+// ---- LOD layer (docs/mc/lod.md) ------------------------------------------------------------------------
+// Per column (words C_* of the column table): mode 0 = full detail (sections drawn), 1 = LOD only (its sections are neither
+// meshed nor drawn, their meshes are freed), 2 = still drawn as LOD while the sections mesh again. A switch never leaves
+// a hole: full -> LOD only once the LOD mesh is uploaded, LOD -> full only once every section of the column is meshed.
+// Ring radii have hysteresis (lod_hyst): full -> LOD beyond dist + hyst, LOD -> full within dist; LOD meshes are built
+// from distance dist + 1 on, so they are ready before the switch.

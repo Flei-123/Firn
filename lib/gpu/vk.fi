@@ -144,6 +144,10 @@ const F_ACQUIRE: usize = 65
 const F_PRESENT: usize = 66
 const F_SURF_MODES: usize = 67
 const F_PHYS_FEATURES2: usize = 68
+const F_PHYS_FEATURES: usize = 69
+const FEATURES_BYTES: usize = 220 // VkPhysicalDeviceFeatures: 55 VkBool32
+const FEAT_MULTI_DRAW: usize = 36 // byte offset of multiDrawIndirect in it
+const FEATURES2_HEAD: usize = 16 // VkPhysicalDeviceFeatures2: sType, pNext, then the features
 const F_COUNT: usize = 72
 
 const SCRATCH: usize = 16384
@@ -180,6 +184,7 @@ struct Vk {
     inj_res: u64,
     want: u64, // gpu.vk_feat bits the caller wants (set before open; 0 = plain Vulkan 1.0 device)
     have: u64, // the wanted bits that are switched on
+    multi_draw: bool // multiDrawIndirect is switched on (drawCount > 1 allowed)
 }
 
 struct Target {
@@ -240,7 +245,7 @@ struct Sc {
 fn vk_new() -> Vk {
     return Vk { ok: false, step: 0, lib: 0, gipa: 0, ft: 0, scratch: 0, top: 0, inst: 0, phys: 0, dev: 0, queue: 0, qfam: 0,
         pool: 0, cmd: 0, fence: 0, dev_type: 0, api_ver: 0, vendor: 0, name: 0, mprops: 0, ext_mask: 0, swapchain: false, dmabuf: false, validation: false,
-        plat: vkplat.plat_new(), cache: 0, last_res: 0, inj_site: 0, inj_res: 0, want: 0, have: 0 }
+        plat: vkplat.plat_new(), cache: 0, last_res: 0, inj_site: 0, inj_res: 0, want: 0, have: 0, multi_draw: false }
 }
 
 fn target_new_blank() -> Target {
@@ -673,6 +678,26 @@ fn feature_chain(v: *mut Vk) -> u64 {
     }
 }
 
+// Switches multiDrawIndirect on when the device has it. With a Features2 chain it goes into the chain (pEnabledFeatures
+// must then be null), else into the returned struct.
+fn core_features(v: *mut Vk, chain: u64) -> u64 {
+    unsafe {
+        (*v).multi_draw = false
+        if !isym(v, F_PHYS_FEATURES, "vkGetPhysicalDeviceFeatures") { return 0 }
+        let p: u64 = sa(v, FEATURES_BYTES)
+        c(v, F_PHYS_FEATURES, (*v).phys, p, 0, 0, 0, 0)
+        if r32(p, FEAT_MULTI_DRAW) == 0 { return 0 }
+        (*v).multi_draw = true
+        if chain != 0 {
+            w32(chain, FEATURES2_HEAD + FEAT_MULTI_DRAW, 1)
+            return 0
+        }
+        rt.mem_set(p, 0 as u8, FEATURES_BYTES)
+        w32(p, FEAT_MULTI_DRAW, 1)
+        return p
+    }
+}
+
 // swapchain (only with a surface) and dma-buf import (needs a 1.1 device for external memory + dedicated allocations)
 fn find_device_extensions(v: *mut Vk) {
     unsafe {
@@ -720,6 +745,7 @@ fn make_device(v: *mut Vk) -> bool {
             cnt = cnt + 2
         }
         let feats: u64 = feature_chain(v)
+        let core: u64 = core_features(v, feats)
         let dci: u64 = sa(v, 72)
         w32(dci, 0, 3) // DEVICE_CREATE_INFO
         w64(dci, 8, feats)
@@ -727,6 +753,7 @@ fn make_device(v: *mut Vk) -> bool {
         w64(dci, 24, qci)
         w32(dci, 48, cnt)
         w64(dci, 56, names)
+        w64(dci, 64, core)
         let out: u64 = sa(v, 8)
         let r: u64 = c(v, F_CREATE_DEVICE, (*v).phys, dci, 0, out, 0, 0)
         if !good(r) {

@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_stream_jobs.fi -- mesh jobs and their records.
+
+import std.rt
+import mc.mc_mesh
+import mc.mc_cull_conn
+import mc.mc_model_mesh
+import mc.mc_stream
+import mc.mc_stream_life
+import mc.mc_stream_table
+import mc.mc_stream_snap
+
+export {
+    cancel_rec, mesh_body, mesh_one, rec_addr, rec_free_index,
+}
+
+fn rec_addr(recs: u64, r: usize, f: usize) -> u64 {
+    return recs + ((r * mc_stream.REC_WORDS + f) * 8) as u64
+}
+
+fn claim_slot(slots: u64) -> usize {
+    unsafe {
+        while true {
+            var i: usize = 0
+            while i < mc_stream.NSLOT {
+                if __atomic_swap((slots + ((i * mc_stream.SLOT_WORDS) * 8) as u64) as *mut u64, 0 as u64, 1 as u64) == 0 as u64 {
+                    return i
+                }
+                i = i + 1
+            }
+        }
+        return 0
+    }
+}
+
+fn release_slot(slots: u64, i: usize) {
+    unsafe { __atomic_swap((slots + ((i * mc_stream.SLOT_WORDS) * 8) as u64) as *mut u64, 1 as u64, 0 as u64) }
+}
+
+// Runs on any thread: mesh the snapshot of record r. A record whose job was canceled is skipped.
+fn mesh_one(s: *mut mc_stream.Stream, r: usize) {
+    unsafe {
+        let recs: u64 = (*s).recs
+        if __atomic_swap(rec_addr(recs, r, mc_stream.R_STATE) as *mut u64, 1 as u64, 2 as u64) != 1 as u64 { return }
+        let t0: u64 = mc_stream.now_ns()
+        mc_stream_snap.snap_ensure(s, r)
+        let si: usize = claim_slot((*s).slots)
+        let sb: usize = si * mc_stream.SLOT_WORDS
+        var m: mc_mesh.Mesher = mc_mesh.Mesher { pad: rt.ld64((*s).slots, sb + 1), mask: rt.ld64((*s).slots, sb + 2), lpad: rt.ld64((*s).slots, sb + 6),
+            verts: rt.ld64((*s).slots, sb + 3), idx: rt.ld64((*s).slots, sb + 4),
+            nverts: 0 as u32, nidx: 0 as u32, nquads: 0 as u32, nfaces: 0 as u32 }
+        let pad: u64 = rt.ld64(recs, r * mc_stream.REC_WORDS + mc_stream.R_PAD)
+        if (*s).models != 0 {
+            // model states leave the cube mesher (the same answer for every section, so concurrent writers write the same values)
+            mc_model_mesh.ms_prepare((*s).models as *mut mc_model_mesh.ModelSet, pad, &(*s).tables)
+        }
+        if rt.ld64(recs, r * mc_stream.REC_WORDS + mc_stream.R_LIT) != 0 as u64 {
+            mc_mesh.mesh_padded_lit(&m, pad, rt.ld64(recs, r * mc_stream.REC_WORDS + mc_stream.R_LPAD), &(*s).tables, (*s).flags | mc_mesh.F_LIGHT)
+        } else {
+            // no light data around the section: identical to the unlit mesh, and cheaper
+            mc_mesh.mesh_padded(&m, pad, &(*s).tables, ((*s).flags | mc_mesh.F_LIGHT) ^ mc_mesh.F_LIGHT)
+        }
+        let conn: u32 = mc_cull_conn.cull_conn(pad, (*s).tables.opaque, rt.ld64((*s).slots, sb + 5))
+        var verts: u64 = 0
+        var idx: u64 = 0
+        if m.nverts > 0 as u32 {
+            verts = rt.heap_alloc((m.nverts as usize) * 8)
+            idx = rt.heap_alloc((m.nidx as usize) * 4)
+            rt.mem_copy(verts, m.verts, (m.nverts as usize) * 8)
+            rt.mem_copy(idx, m.idx, (m.nidx as usize) * 4)
+        }
+        let nq: u32 = m.nquads
+        let nv0: u32 = m.nverts
+        let ni0: u32 = m.nidx
+        // translucent pass (water, glass, ice): a second mesh of the same snapshot, drawn after all opaque sections
+        var tverts: u64 = 0
+        var tidx: u64 = 0
+        var tnv: u32 = 0 as u32
+        var tni: u32 = 0 as u32
+        if (*s).trans_tab != 0 {
+            mc_mesh.mesh_padded(&m, pad, &(*s).tables, (*s).flags | mc_mesh.F_TRANS)
+            if m.nverts > 0 as u32 {
+                tverts = rt.heap_alloc((m.nverts as usize) * 8)
+                tidx = rt.heap_alloc((m.nidx as usize) * 4)
+                rt.mem_copy(tverts, m.verts, (m.nverts as usize) * 8)
+                rt.mem_copy(tidx, m.idx, (m.nidx as usize) * 4)
+                tnv = m.nverts
+                tni = m.nidx
+            }
+        }
+        // model quads (opaque + translucent) of the same snapshot
+        var mverts: u64 = 0
+        var mnq: usize = 0
+        var mtverts: u64 = 0
+        var mtnq: usize = 0
+        if (*s).models != 0 {
+            var mb: rt.Buf = rt.buf_new()
+            var mbt: rt.Buf = rt.buf_new()
+            var lp: u64 = 0
+            if rt.ld64(recs, r * mc_stream.REC_WORDS + mc_stream.R_LIT) != 0 as u64 { lp = rt.ld64(recs, r * mc_stream.REC_WORDS + mc_stream.R_LPAD) }
+            let mkey: u64 = rt.ld64(recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY)
+            var bio: u64 = 0
+            if mc_model_mesh.ms_has_biomes((*s).models as *mut mc_model_mesh.ModelSet) { bio = pad + (mc_model_mesh.BIO_OFF as u64) }
+            mnq = mc_model_mesh.ms_mesh_split_bio((*s).models as *mut mc_model_mesh.ModelSet, pad, lp, &(*s).tables, mc_stream_life.key_cx(mkey) * 16,
+                (*s).min_y + mc_stream_life.key_sy(mkey) * 16, mc_stream_life.key_cz(mkey) * 16, &mb, &mbt, bio)
+            mtnq = rt.buf_len(&mbt) / (mc_model_mesh.MQ_WORDS * 8)
+            if (*s).trans_tab == 0 && mtnq > 0 {
+                // no translucent pass: drawn cut out with the opaque quads
+                rt.buf_push_bytes(&mb, rt.buf_ptr(&mbt), rt.buf_len(&mbt))
+                mnq = mnq + mtnq
+                mtnq = 0
+            }
+            if mnq > 0 {
+                mverts = rt.heap_alloc(mnq * mc_model_mesh.MQ_WORDS * 8)
+                rt.mem_copy(mverts, rt.buf_ptr(&mb), mnq * mc_model_mesh.MQ_WORDS * 8)
+            }
+            if mtnq > 0 {
+                mtverts = rt.heap_alloc(mtnq * mc_model_mesh.MQ_WORDS * 8)
+                rt.mem_copy(mtverts, rt.buf_ptr(&mbt), mtnq * mc_model_mesh.MQ_WORDS * 8)
+            }
+            rt.buf_free(&mb)
+            rt.buf_free(&mbt)
+        }
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_MV, mverts)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_MN, mnq as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_MTV, mtverts)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_MTN, mtnq as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_VERTS, verts)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_NV, nv0 as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_IDX, idx)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_NI, ni0 as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_TVERTS, tverts)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_TNV, tnv as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_TIDX, tidx)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_TNI, tni as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_NQ, (nq as u64) + (mnq as u64) + (mtnq as u64))
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_CONN, conn as u64)
+        rt.st64(recs, r * mc_stream.REC_WORDS + mc_stream.R_NS, mc_stream.now_ns() - t0)
+        release_slot((*s).slots, si)
+        __atomic_add(rec_addr(recs, r, mc_stream.R_STATE) as *mut u64, 1 as u64) // 2 -> 3 = done (publishes the fields)
+    }
+}
+
+fn mesh_body(ctx: u64, lo: u64, hi: u64) {
+    var r: u64 = lo
+    while r < hi {
+        unsafe { mesh_one(ctx as *mut mc_stream.Stream, r as usize) }
+        r = r + 1 as u64
+    }
+}
+
+fn rec_free_index(s: *mut mc_stream.Stream) -> usize {
+    var i: usize = 0
+    while i < mc_stream.STREAM_NREC {
+        unsafe { if rt.ld64((*s).recs, i * mc_stream.REC_WORDS + mc_stream.R_STATE) == 0 as u64 { return i } }
+        i = i + 1
+    }
+    return mc_stream.STREAM_NREC
+}
+
+// Cancels a queued job (not yet picked up by a worker). A running one is left to finish; its result is dropped when the
+// entry is gone.
+fn cancel_rec(s: *mut mc_stream.Stream, r: usize) {
+    unsafe {
+        if r >= mc_stream.STREAM_NREC { return }
+        let st: u64 = __atomic_add(rec_addr((*s).recs, r, mc_stream.R_STATE) as *mut u64, 0 as u64)
+        if st == 1 as u64 {
+            if __atomic_swap(rec_addr((*s).recs, r, mc_stream.R_STATE) as *mut u64, 1 as u64, 4 as u64) == 1 as u64 {
+                // the worker will see state 4 (or a reused record) and skip; free the record at once
+                rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_SNAP, 0 as u64) // the pointers may be stale next frame: never fill
+                rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_STATE, 0 as u64)
+                (*s).inflight = (*s).inflight - 1
+                (*s).st.canceled = (*s).st.canceled + 1 as u32
+                let e: i64 = mc_stream_table.sec_find(s, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY))
+                if e >= 0 { rt.st64((*s).tbl, (e as usize) * mc_stream.EW + 4, 0 as u64) }
+            }
+        } else if st == 2 as u64 || st == 3 as u64 {
+            // drop the result when it arrives: forget the entry link
+            let e: i64 = mc_stream_table.sec_find(s, rt.ld64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY))
+            if e >= 0 { rt.st64((*s).tbl, (e as usize) * mc_stream.EW + 4, 0 as u64) }
+            rt.st64((*s).recs, r * mc_stream.REC_WORDS + mc_stream.R_KEY, 0 as u64)
+        }
+    }
+}
+
+// ---- snapshot --------------------------------------------------------------------------------------------

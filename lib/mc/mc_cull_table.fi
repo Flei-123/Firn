@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_cull_table.fi -- hash table of section connectivity.
+
+import std.rt
+import mc.mc_cull
+
+export {
+    cull_get, cull_known, cull_remove_column, cull_set,
+}
+
+fn hash_key(k: u64) -> u64 {
+    var h: u64 = k *% 0x9E3779B97F4A7C15 as u64
+    h = h ^ (h >> 29 as u64)
+    return h
+}
+
+// slot holding `key`, or -1 (as usize::MAX) when absent
+fn find_slot(c: *mut mc_cull.Cull, key: u64) -> i64 {
+    unsafe {
+        if (*c).cap == 0 { return 0 - 1 }
+        let mask: usize = (*c).cap - 1
+        var i: usize = (hash_key(key) as usize) & mask
+        while true {
+            let v: u64 = rt.ld64((*c).tbl, i * 2 + 1)
+            if v == 0 as u64 { return 0 - 1 }
+            if v > 1 as u64 && rt.ld64((*c).tbl, i * 2) == key { return i as i64 }
+            i = (i + 1) & mask
+        }
+        return 0 - 1
+    }
+}
+
+fn rebuild(c: *mut mc_cull.Cull, ncap: usize) {
+    unsafe {
+        let ot: u64 = (*c).tbl
+        let ocap: usize = (*c).cap
+        let nt: u64 = rt.heap_alloc(ncap * 16)
+        var i: usize = 0
+        while i < ncap * 2 {
+            rt.st64(nt, i, 0 as u64)
+            i = i + 1
+        }
+        (*c).tbl = nt
+        (*c).cap = ncap
+        (*c).used = 0
+        (*c).live = 0
+        i = 0
+        while i < ocap {
+            let v: u64 = rt.ld64(ot, i * 2 + 1)
+            if v > 1 as u64 {
+                insert_raw(c, rt.ld64(ot, i * 2), v)
+            }
+            i = i + 1
+        }
+        if ot != 0 { rt.heap_free(ot, ocap * 16) }
+    }
+}
+
+fn insert_raw(c: *mut mc_cull.Cull, key: u64, v: u64) {
+    unsafe {
+        let mask: usize = (*c).cap - 1
+        var i: usize = (hash_key(key) as usize) & mask
+        while rt.ld64((*c).tbl, i * 2 + 1) != 0 as u64 {
+            i = (i + 1) & mask
+        }
+        rt.st64((*c).tbl, i * 2, key)
+        rt.st64((*c).tbl, i * 2 + 1, v)
+        (*c).used = (*c).used + 1
+        (*c).live = (*c).live + 1
+    }
+}
+
+// Records the connectivity of a section (CONN_ALL for an air section). Replaces an earlier value.
+fn cull_set(c: *mut mc_cull.Cull, cx: i32, sy: i32, cz: i32, conn: u32) {
+    unsafe {
+        let key: u64 = mc_cull.cull_pack(cx, sy, cz)
+        let v: u64 = (conn as u64) | 65536 as u64
+        let s: i64 = find_slot(c, key)
+        if s >= 0 {
+            if rt.ld64((*c).tbl, (s as usize) * 2 + 1) == v { return }
+            (*c).gen = (*c).gen + 1 as u64
+            rt.st64((*c).tbl, (s as usize) * 2 + 1, v)
+            return
+        }
+        if conn != mc_cull.CONN_ALL { (*c).gen = (*c).gen + 1 as u64 }
+        if (*c).cap == 0 {
+            rebuild(c, 1024)
+        } else if ((*c).used + 1) * 2 > (*c).cap {
+            var ncap: usize = (*c).cap
+            if ((*c).live + 1) * 4 > (*c).cap { ncap = (*c).cap * 2 }
+            rebuild(c, ncap)
+        }
+        insert_raw(c, key, v)
+    }
+}
+
+// Connectivity of a section, or 0xFFFFFFFF when the graph does not know it.
+fn cull_get(c: *mut mc_cull.Cull, cx: i32, sy: i32, cz: i32) -> u32 {
+    let s: i64 = find_slot(c, mc_cull.cull_pack(cx, sy, cz))
+    if s < 0 { return 4294967295 as u32 }
+    unsafe { return (rt.ld64((*c).tbl, (s as usize) * 2 + 1) & 65535 as u64) as u32 }
+}
+
+fn cull_known(c: *mut mc_cull.Cull) -> usize { unsafe { return (*c).live } }
+
+// Forgets the sections 0..nsec-1 of a chunk column (it was unloaded).
+fn cull_remove_column(c: *mut mc_cull.Cull, cx: i32, cz: i32) {
+    unsafe {
+        (*c).gen = (*c).gen + 1 as u64
+        var sy: i32 = 0
+        while sy < (*c).nsec {
+            let s: i64 = find_slot(c, mc_cull.cull_pack(cx, sy, cz))
+            if s >= 0 {
+                rt.st64((*c).tbl, (s as usize) * 2 + 1, 1 as u64)
+                (*c).live = (*c).live - 1
+            }
+            sy = sy + 1
+        }
+    }
+}
+
+fn cull_clear(c: *mut mc_cull.Cull) {
+    unsafe {
+        (*c).gen = (*c).gen + 1 as u64
+        if (*c).tbl != 0 {
+            var i: usize = 0
+            while i < (*c).cap * 2 {
+                rt.st64((*c).tbl, i, 0 as u64)
+                i = i + 1
+            }
+        }
+        (*c).used = 0
+        (*c).live = 0
+    }
+}
+
+// ---- the search --------------------------------------------------------------------------------------
