@@ -1,0 +1,114 @@
+// lib/str/search_blocks_simd.fi -- find_char_ab and find_pair for std.str.
+//
+// Thirty-two positions per step with SSE2/NEON/wasm SIMD. A block is loaded only when all
+// of it lies inside the text, so nothing past the last octet is ever read.
+
+const SEARCH_REPEAT: u64 = 0x0101010101010101
+const SEARCH_STEP: usize = 32
+const SEARCH_WIDE: usize = 64
+
+#[inline]
+fn octet_vector(c: u8) -> v128 {
+    let word: u64 = (c as u64) *% SEARCH_REPEAT
+    unsafe {
+        return __v128_from_u64(word, word)
+    }
+}
+
+#[inline]
+fn vector_at(p: *mut u8, i: usize) -> v128 {
+    unsafe {
+        return __v128_load((p as usize + i) as *u8)
+    }
+}
+
+fn find_char_ab(s: Span, c: u8, ab: usize) -> usize {
+    if ab >= s.n {
+        return npos()
+    }
+    var i: usize = ab
+    unsafe {
+        let want: v128 = octet_vector(c)
+        while s.n - i >= SEARCH_STEP {
+            let low: v128 = __v128_cmpeq8(vector_at(s.p, i), want)
+            let high: v128 = __v128_cmpeq8(vector_at(s.p, i + 16), want)
+            if (__v128_movemask8(__v128_or(low, high)) as u32) != 0 {
+                let mask: u32 = (__v128_movemask8(low) as u32) | ((__v128_movemask8(high) as u32) << 16)
+                return i + __ctz64(mask as u64) as usize
+            }
+            i = i + SEARCH_STEP
+        }
+    }
+    while i < s.n {
+        if ld8(s.p, i) == c {
+            return i
+        }
+        i = i + 1
+    }
+    return npos()
+}
+
+// The first match among the positions `base + bit` for the bits set in `mask`.
+fn match_marked(s: Span, part: Span, base: usize, mask: u32) -> usize {
+    var rest: u32 = mask
+    while rest != 0 {
+        let at: usize = base + __ctz64(rest as u64) as usize
+        unsafe {
+            if mem_eq((s.p as usize + at) as *mut u8, part.p, part.n) {
+                return at
+            }
+        }
+        rest = rest & (rest - 1)
+    }
+    return npos()
+}
+
+// WHY its own function with few locals: the register allocator keeps this loop tight,
+// inside find_pair every value would live on the stack. Returns the first block of
+// SEARCH_WIDE positions in `from..stop` that may hold a match, or the first one not looked at.
+#[no_inline]
+fn skip_blocks(from: u64, stop: u64, tail: u64, ends: u64) -> u64 {
+    var p: u64 = from
+    unsafe {
+        let first: v128 = octet_vector((ends & 255) as u8)
+        let last: v128 = octet_vector((ends >> 8) as u8)
+        while p < stop {
+            let q: u64 = p +% tail
+            let a: v128 = __v128_and(__v128_cmpeq8(__v128_load(p as *u8), first),
+            __v128_cmpeq8(__v128_load(q as *u8), last))
+            let b: v128 = __v128_and(__v128_cmpeq8(__v128_load((p +% 16) as *u8), first),
+            __v128_cmpeq8(__v128_load((q +% 16) as *u8), last))
+            let c: v128 = __v128_and(__v128_cmpeq8(__v128_load((p +% 32) as *u8), first),
+            __v128_cmpeq8(__v128_load((q +% 32) as *u8), last))
+            let d: v128 = __v128_and(__v128_cmpeq8(__v128_load((p +% 48) as *u8), first),
+            __v128_cmpeq8(__v128_load((q +% 48) as *u8), last))
+            if (__v128_movemask8(__v128_or(__v128_or(a, b), __v128_or(c, d))) as u32) != 0 {
+                break
+            }
+            p = p +% SEARCH_WIDE as u64
+        }
+    }
+    return p
+}
+
+// Only positions that have both the first and the last octet of `part` are compared.
+// Needs part.n >= 2 and part.n <= s.n.
+fn find_pair(s: Span, part: Span, ab: usize) -> usize {
+    let tail: usize = part.n - 1
+    let end: usize = s.n - part.n + 1
+    let base: u64 = s.p as u64
+    let ends: u64 = (ld8(part.p, 0) as u64) | ((ld8(part.p, tail) as u64) << 8)
+    var i: usize = ab
+    while i < end && end - i >= SEARCH_WIDE {
+        let stop: u64 = base + (end - SEARCH_WIDE + 1) as u64
+        i = (skip_blocks(base + i as u64, stop, tail as u64, ends) - base) as usize
+        if i < end && end - i >= SEARCH_WIDE {
+            let found: usize = match_in(s, part, i, i + SEARCH_WIDE)
+            if found != npos() {
+                return found
+            }
+            i = i + SEARCH_WIDE
+        }
+    }
+    return match_in(s, part, i, end)
+}

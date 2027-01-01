@@ -88,6 +88,10 @@ pub(crate) fn v128_ra_kind(k: crate::simd::SimdKind) -> bool {
             | K::Add32
             | K::Sub32
             | K::Sub64
+            | K::ShuffleB
+            | K::AlignR
+            | K::Blend16
+            | K::Pclmul
     )
 }
 
@@ -182,7 +186,10 @@ pub(super) fn int_commutative_bin(op: BinOp) -> bool {
 /// The instructions that read their vector from its `xmm` register and give an integer.
 pub(super) fn vector_to_scalar(k: crate::simd::SimdKind) -> bool {
     use crate::simd::SimdKind as K;
-    matches!(k, K::GetU32 | K::GetU16 | K::GetU64 | K::MoveMaskF32 | K::MoveMaskF64)
+    matches!(
+        k,
+        K::GetU32 | K::GetU16 | K::GetU64 | K::MoveMaskF32 | K::MoveMaskF64 | K::MoveMask8
+    )
 }
 
 /// Does this type belong in the SSE class (floating-point number or vector)?
