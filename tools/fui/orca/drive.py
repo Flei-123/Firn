@@ -110,7 +110,7 @@ def main():
     xdotool("type", "--delay", "200", "hello")
     step(log, "caret left reads the character", r"(^|\| )o($| \|)", "key", "Left")
     tab_to(log, "virtual list is named with its whole length", r"Big list.*50 items")
-    step(log, "arrow down speaks the first row", r"Row 00", "key", "Down")
+    step(log, "arrow down speaks the first row and its description", r"Row 00.*ready to send", "key", "Down")
     step(log, "arrow down speaks the next row", r"Row 01", "key", "Down")
     tab_to(log, "table is entered", r"People|Anna")
     step(log, "arrow down speaks the first table row", r"Anna", "key", "Down")

@@ -627,13 +627,23 @@ self.onmessage = (ev) => {
     // the server says what it is (application/wasm) -- otherwise the old
     // way, whole, then compiled.
     const wasm = q.get('wasm') || firnTag.dataset.wasm || 'gallery9.wasm';
-    const fontAsked = fetch(q.get('font') || firnTag.dataset.font || 'DejaVuSans.ttf').then((r) => r.arrayBuffer());
+    // Fonts may be stored gzip'ed (tools/wasm/webfonts.py). The magic bytes
+    // decide, not the name: a server that sends Content-Encoding: gzip has
+    // already inflated the file.
+    const fetchFont = async (url) => {
+        const raw = await (await fetch(url)).arrayBuffer();
+        const head = new Uint8Array(raw, 0, Math.min(2, raw.byteLength));
+        if (head[0] !== 0x1f || head[1] !== 0x8b) return raw;
+        const inflated = new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
+        return new Response(inflated).arrayBuffer();
+    };
+    const fontAsked = fetchFont(q.get('font') || firnTag.dataset.font || 'DejaVuSans.ttf');
     // More faces (a monospace one, a bold one): data-fonts="a.ttf,b.ttf",
     // handed over into slots 0, 1, ... before the main font (web_font_extra).
     // Separated by commas or blanks; a data: URL (it has a comma of its
     // own) is taken whole up to the next blank.
     const extraAsked = ((firnTag.dataset.fonts || '').match(/data:\S+|[^\s,]+/g) || [])
-        .map((f) => fetch(f).then((r) => r.arrayBuffer()));
+        .map(fetchFont);
     const assetAsked = ((firnTag.dataset.assets || '').match(/[^\s,]+/g) || [])
         .map((f) => fetch(f).then((r) => r.arrayBuffer()).then((b) => [f.split('/').pop(), new Uint8Array(b)]));
     const loadScript = (name) => new Promise((done) => {

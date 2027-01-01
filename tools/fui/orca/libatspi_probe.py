@@ -76,6 +76,10 @@ def main():
     check("cell row header", lambda: Atspi.TableCell.get_row_header_cells(cell)[0].get_name(), lambda r: r == "Bruno")
     big = find(app, "Big list")
     check("list reports its whole size", lambda: big.get_attributes().get("setsize"), lambda r: r == "50")
+    row = big.get_child_at_index(1)
+    check("list row position", lambda: (row.get_attributes().get("posinset"), row.get_attributes().get("setsize")),
+          lambda r: r == ("2", "50"))
+    check("list row description", lambda: row.get_description(), lambda r: r == "ready to send")
     quit_button = find(app, "Quit")
     Atspi.Action.do_action(quit_button, 0)
     print("LIBATSPI PROBE " + ("PASSED" if bad == 0 else "FAILED (%d)" % bad))
