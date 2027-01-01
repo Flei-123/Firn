@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/crossbow.fi -- attacking with a crossbow (vanilla 1.20.1 RangedCrossbowAttackGoal): close in until the
+// victim is in range and seen, draw, wait a moment, loose.
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.goal.shoot
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+
+export { crossbow_goal }
+
+const RANGE_SQ: f64 = 64.0
+const SEEN_ENOUGH: f64 = 5.0
+const DRAW_TICKS: i32 = 25
+const HOLD_MIN: i32 = 20
+const HOLD_SPREAD: i32 = 20
+const REPATH_MIN: i32 = 20
+const REPATH_SPREAD: i32 = 21
+const DRAWING_SPEED_SHARE: f64 = 0.5
+const ARROW_SPEED: f64 = 1.6
+const ARROW_DAMAGE: f64 = 2.0
+
+// `eid` is the step, `timer` counts it down, `x` is the time the victim was seen (negative: hidden), `y` the repath delay.
+const STEP_EMPTY: i32 = 0
+const STEP_DRAWING: i32 = 1
+const STEP_HOLDING: i32 = 2
+const STEP_READY: i32 = 3
+
+fn armed(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        if gear.name_of(srv, e, gear.SLOT_MAINHAND) != "crossbow" { return false }
+        return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) as u64 != 0 as u64
+    }
+}
+
+fn set_charging(e: *mut ent_table.Entity, on: bool) {
+    unsafe {
+        (*mob_rec.mob_of(e)).charging = on
+        (*e).meta_dirty = true
+    }
+}
+
+fn begin(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).eid = STEP_EMPTY
+        (*g).x = 0.0
+        (*g).y = 0.0
+    }
+}
+
+fn lower(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    set_charging(e, false)
+    nav.nav_stop(st.ai_of(e))
+}
+
+fn note_sight(g: *mut st.Goal, seen: bool) {
+    unsafe {
+        if seen != ((*g).x > 0.0) { (*g).x = 0.0 }
+        if seen { (*g).x = (*g).x + 1.0 } else { (*g).x = (*g).x - 1.0 }
+    }
+}
+
+// True while it still has to move closer.
+fn approach(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, p: *mut ent_table.Entity, near: bool) -> bool {
+    unsafe {
+        let closing: bool = (!near || (*g).x < SEEN_ENOUGH) && (*g).timer == 0
+        if !closing {
+            (*g).y = 0.0
+            nav.nav_stop(st.ai_of(e))
+            return false
+        }
+        (*g).y = (*g).y - 1.0
+        if (*g).y <= 0.0 {
+            var speed: f64 = (*g).speed
+            if (*g).eid != STEP_EMPTY { speed = speed * DRAWING_SPEED_SHARE }
+            nav.nav_to(srv, e, (*p).x, (*p).y, (*p).z, 1, speed)
+            (*g).y = (REPATH_MIN + sense.roll(srv, REPATH_SPREAD)) as f64
+        }
+        return true
+    }
+}
+
+fn reload(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, p: *mut ent_table.Entity, closing: bool, seen: bool) {
+    unsafe {
+        if (*g).eid == STEP_EMPTY && !closing {
+            (*g).eid = STEP_DRAWING
+            (*g).timer = DRAW_TICKS
+            set_charging(e, true)
+        } else if (*g).eid == STEP_DRAWING {
+            (*g).timer = (*g).timer - 1
+            if (*g).timer > 0 { return }
+            (*g).eid = STEP_HOLDING
+            (*g).timer = HOLD_MIN + sense.roll(srv, HOLD_SPREAD)
+            set_charging(e, false)
+        } else if (*g).eid == STEP_HOLDING {
+            (*g).timer = (*g).timer - 1
+            if (*g).timer <= 0 {
+                (*g).timer = 0
+                (*g).eid = STEP_READY
+            }
+        } else if (*g).eid == STEP_READY && seen {
+            shoot.loose(srv, e, p, ARROW_SPEED, ARROW_DAMAGE)
+            (*g).eid = STEP_EMPTY
+        }
+    }
+}
+
+fn aim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let p: *mut ent_table.Entity = sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid)
+        if p as u64 == 0 as u64 { return }
+        let seen: bool = sense.sees(srv, e, p)
+        note_sight(g, seen)
+        let dx: f64 = (*p).x - (*e).x
+        let dy: f64 = (*p).y - (*e).y
+        let dz: f64 = (*p).z - (*e).z
+        let closing: bool = approach(srv, e, g, p, dx * dx + dy * dy + dz * dz <= RANGE_SQ)
+        controls.look_at(st.ai_of(e), (*p).x, sense.eye_of(srv, p), (*p).z)
+        reload(srv, e, g, p, closing, seen)
+    }
+}
+
+fn crossbow_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, armed)
+    g.start = begin
+    g.stop = lower
+    g.tick = aim
+    g.speed = speed
+    g.every_tick = true
+    return g
+}

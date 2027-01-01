@@ -41,9 +41,9 @@ Water: `SP_AQUATIC` swims (`mob_travel`), drowns in air (`mob_environment`) and 
 |---|---|---|
 | farm and tame animals | pig, cow, mooshroom, sheep, chicken, cat, wolf, ocelot, rabbit, fox | horse, donkey, mule, skeleton/zombie horse, camel, llama, trader llama, bee, parrot, panda, polar bear, goat, turtle, axolotl, frog, tadpole, sniffer |
 | water and air | squid, glow squid, cod, salmon, pufferfish, tropical fish | dolphin, guardian, elder guardian, bat, allay, phantom |
-| overworld monsters | zombie, husk, drowned, zombie villager, skeleton, stray, creeper, spider, cave spider, slime, silverfish, enderman, witch | warden, vex |
+| overworld monsters | zombie, husk, drowned, zombie villager, skeleton, stray, creeper, spider, cave spider, slime, silverfish, enderman, witch | warden |
 | nether and end | magma cube, wither skeleton, zombified piglin, endermite, blaze, ghast, piglin, piglin brute, hoglin, zoglin, strider | shulker, wither, ender dragon |
-| villagers and raids | villager (professions and trading, see villager/), wandering trader, iron golem, snow golem | pillager, vindicator, evoker, illusioner, ravager, zombie horse riders |
+| villagers and raids | villager (professions and trading, see villager/), wandering trader, iron golem, snow golem, pillager, vindicator, evoker, ravager, vex (see illager/) | illusioner, zombie horse riders |
 
 Also not simulated: swimming and flying path finding (swimmers steer straight), mob sounds, swing animation, attribute packets, leads, riding,
 enchantments on spawned equipment.

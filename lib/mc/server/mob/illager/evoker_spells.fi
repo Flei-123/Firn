@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/illager/evoker_spells.fi -- the three spells of the evoker: fangs, vexes and turning blue sheep red.
+
+import std.math
+import mc.server.ent.ent_index
+import mc.server.ent.ent_move
+import mc.server.ent.ent_table
+import mc.server.ent.ent_world
+import mc.server.mob.ai.sense
+import mc.server.mob.illager.casting
+import mc.server.mob.illager.vex_drive
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_world
+import mc.server.proj.proj_fangs
+import mc.server.vitals.gamerules
+import mc.server.sv_state
+
+export { fangs_spell, vex_spell, wololo_spell }
+
+const SPELL_VEX: i32 = 1
+const SPELL_FANGS: i32 = 2
+const SPELL_WOLOLO: i32 = 3
+const CIRCLE_RANGE_SQ: f64 = 9.0
+const LINE_FANGS: i32 = 16
+const LINE_STEP: f64 = 1.25
+const VEX_RANGE: f64 = 16.0
+const VEX_ROLL: i32 = 8
+const VEX_COUNT: i32 = 3
+const BLUE: i32 = 11
+const RED: i32 = 14
+const COLOR_MASK: i32 = 15
+const PROBE: f64 = 0.01
+
+fn solid_at(srv: *mut sv_state.Server, x: f64, y: f64, z: f64) -> bool {
+    var w: ent_move.MoveWorld = ent_world.world_for_entities(srv)
+    return !ent_move.box_free(&w, ent_move.Aabb { lo: [x - PROBE, y - PROBE, z - PROBE], hi: [x + PROBE, y + PROBE, z + PROBE] })
+}
+
+// A fang comes up on the highest floor between one block above the higher one and one below the lower one.
+fn fang_at(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: f64, z: f64, low: f64, high: f64, yaw: f64, delay: i32) {
+    var y: f64 = math.floor(high)
+    while y >= math.floor(low) - 1.0 {
+        if solid_at(srv, x, y - 0.5, z) && !solid_at(srv, x, y + 0.25, z) {
+            proj_fangs.fangs_spawn(srv, e, [x, y, z], (yaw * 180.0 / math.PI()) as f32, delay)
+            return
+        }
+        y = y - 1.0
+    }
+}
+
+fn ring(srv: *mut sv_state.Server, e: *mut ent_table.Entity, low: f64, high: f64, first: f64, count: i32, radius: f64, delay: i32) {
+    var i: i32 = 0
+    while i < count {
+        let a: f64 = first + i as f64 * math.PI() * 2.0 / count as f64
+        unsafe { fang_at(srv, e, (*e).x + math.cos(a) * radius, (*e).z + math.sin(a) * radius, low, high, a, delay) }
+        i = i + 1
+    }
+}
+
+fn cast_fangs(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity) {
+    if t as u64 == 0 as u64 { return }
+    unsafe {
+        let low: f64 = math.fmin((*t).y, (*e).y)
+        let high: f64 = math.fmax((*t).y, (*e).y) + 1.0
+        let dx: f64 = (*t).x - (*e).x
+        let dz: f64 = (*t).z - (*e).z
+        let heading: f64 = math.atan2(dz, dx)
+        if dx * dx + dz * dz + ((*t).y - (*e).y) * ((*t).y - (*e).y) < CIRCLE_RANGE_SQ {
+            ring(srv, e, low, high, heading, 5, 1.5, 0)
+            ring(srv, e, low, high, heading + math.PI() * 0.4, 8, 2.5, 3)
+            return
+        }
+        var i: i32 = 0
+        while i < LINE_FANGS {
+            let reach: f64 = LINE_STEP * (i + 1) as f64
+            fang_at(srv, e, (*e).x + math.cos(heading) * reach, (*e).z + math.sin(heading) * reach, low, high, heading, i)
+            i = i + 1
+        }
+    }
+}
+
+fn count_near(srv: *mut sv_state.Server, e: *mut ent_table.Entity, name: str, range: f64) -> i32 {
+    unsafe {
+        var n: i32 = 0
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*e).x - range, (*e).z - range, (*e).x + range, (*e).z + range)
+        while true {
+            let o: *mut ent_table.Entity = ent_index.query_next(&q)
+            if o as u64 == 0 as u64 { break }
+            if !(*o).dead && mob_rec.is_mob(o) && (*mob_world.species_of(o)).name == name { n = n + 1 }
+        }
+        return n
+    }
+}
+
+fn has_victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) as u64 != 0 as u64 }
+}
+
+fn may_summon(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    return has_victim(srv, e) && sense.roll(srv, VEX_ROLL) + 1 > count_near(srv, e, "vex", VEX_RANGE)
+}
+
+fn summon_vexes(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity) {
+    var i: i32 = 0
+    while i < VEX_COUNT {
+        unsafe {
+            let x: f64 = math.floor((*e).x) + (sense.roll(srv, 5) - 2) as f64
+            let y: f64 = math.floor((*e).y) + 1.0
+            let z: f64 = math.floor((*e).z) + (sense.roll(srv, 5) - 2) as f64
+            let vex: *mut ent_table.Entity = mob_spawn.mob_named(srv, "vex", x + 0.5, y, z + 0.5, 0.0f)
+            if vex as u64 != 0 as u64 { vex_drive.bind_to(srv, vex, (*e).eid) }
+        }
+        i = i + 1
+    }
+}
+
+fn blue_sheep(srv: *mut sv_state.Server, e: *mut ent_table.Entity, o: *mut ent_table.Entity) -> bool {
+    unsafe {
+        if (*o).dead || !mob_rec.is_mob(o) || (*mob_world.species_of(o)).name != "sheep" { return false }
+        return ((*mob_rec.mob_of(o)).variant & COLOR_MASK) == BLUE
+    }
+}
+
+fn is_blue_sheep(srv: *mut sv_state.Server, o: *mut ent_table.Entity) -> bool { return blue_sheep(srv, o, o) }
+
+fn may_wololo(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        if has_victim(srv, e) || !gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING) { return false }
+        return sense.nearest_entity(srv, e, VEX_RANGE, is_blue_sheep) as u64 != 0 as u64
+    }
+}
+
+fn wololo(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity) {
+    let sheep: *mut ent_table.Entity = sense.nearest_entity(srv, e, VEX_RANGE, is_blue_sheep)
+    if sheep as u64 == 0 as u64 { return }
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(sheep)
+        (*m).variant = ((*m).variant & (0 - 1 - COLOR_MASK)) | RED
+        (*sheep).meta_dirty = true
+    }
+}
+
+fn fangs_spell() -> casting.Spell {
+    return casting.Spell { id: SPELL_FANGS, warmup: 20, casting: 40, interval: 100, allowed: has_victim, perform: cast_fangs }
+}
+
+fn vex_spell() -> casting.Spell {
+    return casting.Spell { id: SPELL_VEX, warmup: 20, casting: 100, interval: 340, allowed: may_summon, perform: summon_vexes }
+}
+
+fn wololo_spell() -> casting.Spell {
+    return casting.Spell { id: SPELL_WOLOLO, warmup: 40, casting: 60, interval: 140, allowed: may_wololo, perform: wololo }
+}
