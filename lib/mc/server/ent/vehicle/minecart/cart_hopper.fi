@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/minecart/cart_hopper.fi -- the hopper cart taking items from above and around (vanilla MinecartHopper).
+
+import std.math
+import mc.server.be.be_store
+import mc.server.be.transfer
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.ent.vehicle.vehicle_rec
+import mc.server.inv.sv_inv
+import mc.server.item.stack
+import mc.server.sv_state
+
+export { hopper_cart_tick }
+
+const SLOTS: usize = 5
+const REACH: f64 = 0.25
+
+// Puts as much of the stack into the cart as fits and returns the rest.
+fn load(srv: *mut sv_state.Server, v: *mut vehicle_rec.Vehicle, st: stack.Stack) -> stack.Stack {
+    var left: stack.Stack = st
+    let max: i32 = sv_inv.stack_max(srv, st.item)
+    var i: usize = 0
+    while i < SLOTS && !stack.is_none(left) {
+        unsafe {
+            let have: stack.Stack = (*v).cargo[i]
+            var held: i32 = 0
+            if !stack.is_none(have) { held = have.count }
+            var moved: i32 = max - held
+            if moved > left.count { moved = left.count }
+            if moved > 0 && (held == 0 || stack.same_kind(have, left)) {
+                (*v).cargo[i] = stack.with_count(left, held + moved)
+                (*v).version = (*v).version +% (1 as u32)
+                (*srv).ent_dirty = true
+                left = stack.with_count(left, left.count - moved)
+            }
+        }
+        i += 1
+    }
+    return left
+}
+
+// One item from the container over the cart; false when there is no container.
+fn pull_from_block(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    var from: transfer.Box = transfer.box_of(0 as *mut be_store.Record)
+    unsafe { from = transfer.box_at(srv, math.floor((*e).x) as i32, math.floor((*e).y + 1.5) as i32, math.floor((*e).z) as i32) }
+    if !transfer.found(from) { return false }
+    for i in 0..transfer.size(from) {
+        let slot: i32 = i as i32
+        if !transfer.gives(srv, from, slot) { continue }
+        let st: stack.Stack = transfer.get(from, slot)
+        if stack.is_none(st) { continue }
+        if !stack.is_none(load(srv, vehicle_rec.vehicle_of(e), stack.with_count(st, 1))) { continue }
+        transfer.put(from, slot, stack.with_count(st, st.count - 1))
+        break
+    }
+    return true
+}
+
+fn near(e: *mut ent_table.Entity, o: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let reach: f64 = ((*e).width + (*o).width) / 2.0 + REACH
+        // The pickup area is the cart's box widened sideways, plus the block above it.
+        return math.fabs((*o).x - (*e).x) < reach && math.fabs((*o).z - (*e).z) < reach && (*o).y < (*e).y + 2.0
+        && (*o).y + (*o).height > (*e).y
+    }
+}
+
+fn collect_items(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*e).x - 1.0, (*e).z - 1.0, (*e).x + 1.0, (*e).z + 1.0)
+        var o: *mut ent_table.Entity = ent_index.query_next(&q)
+        while o as u64 != 0 as u64 {
+            if (*o).used && !(*o).dead && (*o).kind == ent_table.KIND_ITEM && near(e, o) {
+                let left: stack.Stack = load(srv, vehicle_rec.vehicle_of(e), (*o).stack)
+                if stack.is_none(left) {
+                    (*o).dead = true
+                    return
+                }
+                if left.count != (*o).stack.count {
+                    (*o).stack = left
+                    (*o).meta_dirty = true
+                    return
+                }
+            }
+            o = ent_index.query_next(&q)
+        }
+    }
+}
+
+fn hopper_cart_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { if !(*vehicle_rec.vehicle_of(e)).enabled { return } }
+    if !pull_from_block(srv, e) { collect_items(srv, e) }
+}

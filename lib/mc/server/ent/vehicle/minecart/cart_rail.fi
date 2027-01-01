@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/vehicle/minecart/cart_rail.fi -- one tick of a cart on a rail (vanilla AbstractMinecart.moveAlongTrack,
+// MinecartFurnace's overrides).
+
+import std.math
+import mc.server.block.bk_query
+import mc.server.ent.ent_move
+import mc.server.ent.ent_table
+import mc.server.ent.ent_world
+import mc.server.ent.ride.ride
+import mc.server.ent.vehicle.minecart.cart_track
+import mc.server.ent.vehicle.minecart.cart_types
+import mc.server.ent.vehicle.vehicle_rec
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { cart_on_rail, cart_max_speed, cart_move }
+
+const SLOPE_PULL: f64 = 0.0078125
+const BOOST: f64 = 0.06
+const START_PUSH: f64 = 0.02
+// What one tick of the walking keys gives a seated player: 0.98 input times 0.02 air speed times 0.91 drag.
+const RIDER_KEY_SPEED: f64 = 0.017836
+const DEG: f64 = 0.017453292519943295
+
+fn cart_max_speed(e: *mut ent_table.Entity) -> f64 {
+    var limit: f64 = 8.0
+    unsafe {
+        if (*e).kind == cart_types.KIND_FURNACE_CART { limit = 4.0 }
+        if (*e).water_depth > 0.0 { limit = limit / 2.0 }
+        if (*e).kind == cart_types.KIND_FURNACE_CART && (*e).water_depth > 0.0 { limit = 3.0 }
+    }
+    return limit / 20.0
+}
+
+fn clamp(v: f64, limit: f64) -> f64 { return math.fmax(0.0 - limit, math.fmin(v, limit)) }
+
+// Moves against the blocks; a stopped axis loses its speed. True when a wall was in the way.
+fn cart_move(srv: *mut sv_state.Server, e: *mut ent_table.Entity, want: [f64; 3]) -> bool {
+    var w: ent_move.MoveWorld = ent_world.world_for_entities(srv)
+    unsafe {
+        let box: ent_move.Aabb = ent_move.aabb_at((*e).x, (*e).y, (*e).z, (*e).width, (*e).height)
+        let m: ent_move.Motion = ent_move.move_box(&w, box, want, 0.0, (*e).on_ground)
+        (*e).x = (*e).x + m.d[0]
+        (*e).y = (*e).y + m.d[1]
+        (*e).z = (*e).z + m.d[2]
+        (*e).on_ground = m.landed
+        if m.d[0] != want[0] { (*e).vx = 0.0 }
+        if m.d[1] != want[1] { (*e).vy = 0.0 }
+        if m.d[2] != want[2] { (*e).vz = 0.0 }
+        return m.blocked
+    }
+}
+
+fn speed(e: *mut ent_table.Entity) -> f64 {
+    unsafe { return math.sqrt((*e).vx * (*e).vx + (*e).vz * (*e).vz) }
+}
+
+fn scale_flat(e: *mut ent_table.Entity, f: f64) {
+    unsafe {
+        (*e).vx = (*e).vx * f
+        (*e).vz = (*e).vz * f
+    }
+}
+
+fn pull_downhill(e: *mut ent_table.Entity, t: cart_track.Track) {
+    var pull: f64 = SLOPE_PULL
+    unsafe {
+        if (*e).water_depth > 0.0 { pull = pull * 0.2 }
+        // The low end is the one marked -1; gravity points towards it.
+        if t.from[1] < 0 {
+            (*e).vx = (*e).vx + t.from[0] as f64 * pull
+            (*e).vz = (*e).vz + t.from[2] as f64 * pull
+        }
+        if t.to[1] < 0 {
+            (*e).vx = (*e).vx + t.to[0] as f64 * pull
+            (*e).vz = (*e).vz + t.to[2] as f64 * pull
+        }
+    }
+}
+
+// Turns the motion along the rail, keeping its speed.
+fn follow(e: *mut ent_table.Entity, t: cart_track.Track) {
+    var dx: f64 = (t.to[0] - t.from[0]) as f64
+    var dz: f64 = (t.to[2] - t.from[2]) as f64
+    let len: f64 = math.sqrt(dx * dx + dz * dz)
+    unsafe {
+        if (*e).vx * dx + (*e).vz * dz < 0.0 {
+            dx = 0.0 - dx
+            dz = 0.0 - dz
+        }
+        let v: f64 = math.fmin(2.0, speed(e))
+        (*e).vx = v * dx / len
+        (*e).vz = v * dz / len
+    }
+}
+
+// A player in the first seat can start a cart that barely moves. True when he did.
+fn rider_push(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    if !ride.player_at_seat_zero(srv, e) { return false }
+    let first: *mut ent_table.Entity = ride.rider_in_seat(srv, e, 0)
+    unsafe {
+        let forward: f64 = (*vehicle_rec.vehicle_of(e)).forward as f64
+        let v: f64 = speed(e)
+        if forward == 0.0 || v * v >= 0.01 { return false }
+        let yaw: f64 = (*first).yaw as f64 * DEG
+        (*e).vx = (*e).vx - math.sin(yaw) * forward * RIDER_KEY_SPEED * 0.1
+        (*e).vz = (*e).vz + math.cos(yaw) * forward * RIDER_KEY_SPEED * 0.1
+        return true
+    }
+}
+
+// An unpowered powered rail stops the cart.
+fn brake(e: *mut ent_table.Entity) {
+    if speed(e) < 0.03 {
+        scale_flat(e, 0.0)
+    } else {
+        scale_flat(e, 0.5)
+    }
+    unsafe { (*e).vy = 0.0 }
+}
+
+// Puts the cart onto the line between the two ends.
+fn snap(e: *mut ent_table.Entity, t: cart_track.Track) {
+    let ax: f64 = t.x as f64 + 0.5 + t.from[0] as f64 * 0.5
+    let az: f64 = t.z as f64 + 0.5 + t.from[2] as f64 * 0.5
+    let dx: f64 = t.x as f64 + 0.5 + t.to[0] as f64 * 0.5 - ax
+    let dz: f64 = t.z as f64 + 0.5 + t.to[2] as f64 * 0.5 - az
+    unsafe {
+        var along: f64 = 0.0
+        if dx == 0.0 {
+            along = (*e).z - t.z as f64
+        } else if dz == 0.0 {
+            along = (*e).x - t.x as f64
+        } else {
+            along = (((*e).x - ax) * dx + ((*e).z - az) * dz) * 2.0
+        }
+        (*e).x = ax + dx * along
+        (*e).z = az + dz * along
+        (*e).y = t.y as f64
+        if t.climbing { (*e).y = (*e).y + 1.0 }
+    }
+}
+
+// Down a block once the cart left the cell by the lower end.
+fn step_off_slope(e: *mut ent_table.Entity, t: cart_track.Track) {
+    unsafe {
+        let cx: i32 = math.floor((*e).x) as i32 - t.x
+        let cz: i32 = math.floor((*e).z) as i32 - t.z
+        if t.from[1] != 0 && cx == t.from[0] && cz == t.from[2] {
+            (*e).y = (*e).y + t.from[1] as f64
+        } else if t.to[1] != 0 && cx == t.to[0] && cz == t.to[2] {
+            (*e).y = (*e).y + t.to[1] as f64
+        }
+    }
+}
+
+// The furnace cart drives itself; a pushed one loses less speed.
+fn furnace_drag(e: *mut ent_table.Entity) {
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        var p: f64 = (*v).push_x * (*v).push_x + (*v).push_z * (*v).push_z
+        if p <= 0.0000001 {
+            scale_flat(e, 0.98)
+            return
+        }
+        p = math.sqrt(p)
+        (*v).push_x = (*v).push_x / p
+        (*v).push_z = (*v).push_z / p
+        (*e).vx = (*e).vx * 0.8 + (*v).push_x
+        (*e).vz = (*e).vz * 0.8 + (*v).push_z
+        if (*e).water_depth > 0.0 { scale_flat(e, 0.1) }
+    }
+}
+
+fn slow_down(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).kind == cart_types.KIND_FURNACE_CART { furnace_drag(e) }
+        var keep: f64 = 0.96
+        if ride.passenger_count(srv, e) > 0 { keep = 0.997 }
+        scale_flat(e, keep)
+        (*e).vy = 0.0
+        if (*e).water_depth > 0.0 { scale_flat(e, 0.95) }
+    }
+}
+
+// The push of a furnace cart keeps pointing the way it drives.
+fn aim_push(e: *mut ent_table.Entity) {
+    unsafe {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(e)
+        let moving: f64 = speed(e)
+        let p: f64 = (*v).push_x * (*v).push_x + (*v).push_z * (*v).push_z
+        if p <= 0.0001 || moving * moving <= 0.001 { return }
+        (*v).push_x = (*e).vx / moving * math.sqrt(p)
+        (*v).push_z = (*e).vz / moving * math.sqrt(p)
+    }
+}
+
+// Height lost along the track turns into speed and back.
+fn level_out(srv: *mut sv_state.Server, e: *mut ent_table.Entity, before: [f64; 3], had: bool) {
+    var after: [f64; 3] = [0.0; 3]
+    unsafe {
+        if !had || !cart_track.track_point(srv, [(*e).x, (*e).y, (*e).z], &after) { return }
+        let gain: f64 = (before[1] - after[1]) * 0.05
+        let v: f64 = speed(e)
+        if v > 0.0 { scale_flat(e, (v + gain) / v) }
+        (*e).y = after[1]
+    }
+}
+
+fn conducts(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return bk_query.full_cube(&(*srv).rs, sv_blocks.block_get(srv, x, y, z)) }
+}
+
+// A lit powered rail speeds a cart up, or starts it away from the block at its end.
+fn boost(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: cart_track.Track) {
+    let v: f64 = speed(e)
+    unsafe {
+        if v > 0.01 {
+            (*e).vx = (*e).vx + (*e).vx / v * BOOST
+            (*e).vz = (*e).vz + (*e).vz / v * BOOST
+        } else if t.from[0] == 0 - 1 && t.to[0] == 1 && !t.climbing {
+            if conducts(srv, t.x - 1, t.y, t.z) { (*e).vx = START_PUSH } else if conducts(srv, t.x + 1, t.y, t.z) { (*e).vx = 0.0 - START_PUSH }
+        } else if t.from[2] == 0 - 1 && t.to[2] == 1 && !t.climbing {
+            if conducts(srv, t.x, t.y, t.z - 1) { (*e).vz = START_PUSH } else if conducts(srv, t.x, t.y, t.z + 1) { (*e).vz = 0.0 - START_PUSH }
+        }
+    }
+}
+
+// Returns true when a wall stopped the cart.
+fn cart_on_rail(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: cart_track.Track) -> bool {
+    var before: [f64; 3] = [0.0; 3]
+    var had: bool = false
+    unsafe { had = cart_track.track_point(srv, [(*e).x, (*e).y, (*e).z], &before) }
+    var powered: bool = false
+    let golden: bool = cart_track.is_powered_rail(srv, t.state)
+    unsafe { powered = golden && bk_query.flag_of(&(*srv).rs, t.state, "powered") }
+    pull_downhill(e, t)
+    follow(e, t)
+    let pushed: bool = rider_push(srv, e)
+    if golden && !powered && !pushed { brake(e) }
+    snap(e, t)
+    var damp: f64 = 1.0
+    if ride.passenger_count(srv, e) > 0 { damp = 0.75 }
+    let limit: f64 = cart_max_speed(e)
+    var blocked: bool = false
+    unsafe { blocked = cart_move(srv, e, [clamp(damp * (*e).vx, limit), 0.0, clamp(damp * (*e).vz, limit)]) }
+    step_off_slope(e, t)
+    slow_down(srv, e)
+    level_out(srv, e, before, had)
+    unsafe {
+        // Leaving the cell points the motion at the next one.
+        let cx: i32 = math.floor((*e).x) as i32
+        let cz: i32 = math.floor((*e).z) as i32
+        if cx != t.x || cz != t.z {
+            let v: f64 = speed(e)
+            (*e).vx = v * (cx - t.x) as f64
+            (*e).vz = v * (cz - t.z) as f64
+        }
+        if (*e).kind == cart_types.KIND_FURNACE_CART { aim_push(e) }
+    }
+    if powered { boost(srv, e, t) }
+    return blocked
+}

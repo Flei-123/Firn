@@ -32,6 +32,7 @@ vanilla's scheduled ticks. Put new support rules there instead of into a `shape`
 | `bk_coral.fi` | corals, including death out of water |
 | `bk_terrain.fi` | snowy ground, leaves, mushroom caps, campfires, scaffolding |
 | `bk_rail.fi` | rail shapes and curves |
+| `bk_rail_power.fi`, `bk_rail_detector.fi` | powered and activator rail current, detector rail (carts report through `ent/vehicle/minecart`) |
 | `bk_misc.fi` | dripstone, bamboo, note block, jigsaw |
 
 Gates: `tools/mc/server/rs_run.sh place` (every block item against vanilla 1.20.1), `rs_run.sh support` (losing the
