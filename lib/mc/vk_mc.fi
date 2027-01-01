@@ -25,6 +25,7 @@
 // THREADS: main thread only.
 
 import std.rt
+import std.vec
 import std.time
 import mc.mc_backend
 import mc.mc_camera
@@ -33,6 +34,13 @@ import mc.mc_atlas_shadow
 import mc.mc_math
 import mc.mc_quad_sort
 import mc.vk_mc_order
+import mc.mc_drawlist
+import mc.draw.draw_cmds
+import mc.draw.draw_anchor
+import mc.vk_draw.vk_words
+import mc.vk_draw.vk_pool
+import mc.vk_draw.vk_tables
+import mc.vk_draw.vk_list
 import mc.mc_sky
 import gpu.vk
 import gpu.vk_mem
@@ -60,25 +68,11 @@ const UBO_STRIDE: usize = 512 // one `Frame` slice (320 octets used); >= minUnif
 const UBO_SLICES: usize = 256 // slices per frame slot: one per (pass / fade / light) state change
 const UBO_BYTES: u64 = 131072 // UBO_STRIDE * UBO_SLICES
 const DYN_BYTES: u64 = 4194304 // per frame slot: HUD rectangles + entity instances
-const TB_BYTES: u64 = 256 // dummy texel buffers (pool mode off): zero filled
 const PAGEL_SINGLE: u64 = 1073741824 // u_pagel >= 1048576: the whole atlas is ONE array (page 0)
 const HUD_REC_BYTES: usize = 24 // one mc_hud.hud_record rectangle: x0 y0 x1 y1 colour mode (u32 each)
 const CUBE_IB: u64 = 384 // byte offset of the 36 u16 cube indices (24 vertices * 16 octets before it)
 const CUBE_BYTES: u64 = 512
 const ENT_INST_BYTES: usize = 48 // 3 x vec4 per box instance
-const MW: usize = 12 // words per mesh slot
-const M_USED: usize = 0
-const M_BUF: usize = 1
-const M_BLK: usize = 2
-const M_OFF: usize = 3
-const M_SIZE: usize = 4
-const M_IOFF: usize = 5
-const M_NIDX: usize = 6
-const M_KEY: usize = 7
-const M_CLS: usize = 8 // 0 = voxel mesh, 2 = MESH_MODEL, 3 = MESH_MODEL_T (model quads, float vertices, own pipeline)
-const M_NQ: usize = 9 // model quads
-const M_IB: usize = 11 // MESH_MODEL_T: its sorted index buffer in VkBackend.orders, 0 = none
-const M_ORD: usize = 10 // MESH_MODEL_T: section id in VkBackend.sorts (far to near draw order), QS_NONE = none
 const MQW: usize = 30 // f64 per model quad (mc_model_mesh.MQ_WORDS)
 const MV_BYTES: usize = 48 // per model vertex: pos xyz | u v tile fk | sky block tint ao (12 f32)
 const DW: usize = 6 // words per deferred release
@@ -112,10 +106,7 @@ struct VkBackend {
     slice_off: u64, // dynamic offset of the newest slice
     ubo_over: u64, // slices that did not fit (state changes beyond UBO_SLICES in one frame)
     dirty: bool, // pass / fade / light changed since the last bake
-    gran: vk_mem.Buf, // dummy texel buffers for bindings 5 / 6
-    org: vk_mem.Buf,
-    gran_view: u64,
-    org_view: u64,
+    lists: vk_list.VkDraw, // pool pages and retained draw lists
     w: i32,
     h: i32,
     rp: u64,
@@ -147,7 +138,7 @@ struct VkBackend {
     atlas_tiles_sent: u64,
     tile: i32,
     layers_lost: i32,
-    meshes: u64, // mcap * MW words
+    meshes: u64, // mcap * vk_words.MW words
     mcap: usize,
     live: usize,
     dfr: u64, // dcap * DW words
@@ -207,7 +198,7 @@ fn blank() -> VkBackend {
     return VkBackend { ok: false, step: 0, v: vk.vk_new(), x: vk_mem.x_new(),
         fr: vk_frame.Frames { ok: false, pool: 0, n: 0, w: 0, icmd: 0, ifence: 0, serial: 0, done: 0, tpending: false },
         d: vk_desc.desc_none(), life: vk_life.life_new(), cache_path: "", base: 0, nslice: 0, slice_off: 0, ubo_over: 0, dirty: true,
-        gran: vk_mem.buf_none(), org: vk_mem.buf_none(), gran_view: 0, org_view: 0, w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), quads: vk_quad.quad_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), orders: vk_mc_order.ord_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
+        lists: vk_list.draw_none(), w: 0, h: 0, rp: 0, playout: 0, pipe_op: vk_desc.vpipe_none(), pipe_tr: vk_desc.vpipe_none(), pipe_sky: vk_desc.vpipe_none(), pipe_tint: vk_desc.vpipe_none(), pipe_clear: vk_desc.vpipe_none(), pipe_hud: vk_desc.vpipe_none(), pipe_ent: vk_desc.vpipe_none(), quads: vk_quad.quad_none(), pipe_mod_op: vk_desc.vpipe_none(), pipe_mod_tr: vk_desc.vpipe_none(), mcls: 0, sorts: mc_quad_sort.qs_new(), orders: vk_mc_order.ord_new(), cube: vk_mem.buf_none(), ents_drawn: 0, pipe_hud_inv: vk_desc.vpipe_none(), dyn_top: 0, dyn_over: 0, inv_on: false, bound: 0,
         fs: [fslot_none(); 2], atlas: vk_mem.img_none(), ash: mc_atlas_shadow.shadow_new(), alayers: 0, atlas_tiles_sent: 0 as u64, tile: 0, layers_lost: 0, meshes: 0, mcap: 0, live: 0, dfr: 0, dcap: 0,
         dn: 0, cur: 0, next: 0, in_frame: false, has_last: false, last: 0, trec: false, readback: true, lost: false, inject_lost: false, trans: false,
         cx: 0.0, cy: 0.0, cz: 0.0, fade_a: 64.0, fade_inv: 0.0, day: 256.0, tr: 256.0, tg: 256.0, tb: 256.0, fog_on: false,
@@ -315,30 +306,6 @@ fn targets_make(b: *mut VkBackend) -> bool {
 
 // Bindings 5 / 6 (pool mode) are not used by this backend yet (one draw per section): zero filled dummy texel buffers keep the
 // descriptor sets complete.
-fn texel_dummies(b: *mut VkBackend) -> bool {
-    unsafe {
-        (*b).gran = vk_mem.buf_make(&(*b).x, TB_BYTES, vk_mem.U_TEXEL, vk_mem.MEM_STAGING)
-        (*b).org = vk_mem.buf_make(&(*b).x, TB_BYTES, vk_mem.U_TEXEL, vk_mem.MEM_STAGING)
-        if !(*b).gran.ok || !(*b).org.ok {
-            return false
-        }
-        rt.mem_set((*b).gran.ptr, 0 as u8, TB_BYTES as usize)
-        rt.mem_set((*b).org.ptr, 0 as u8, TB_BYTES as usize)
-        (*b).gran_view = vk_desc.bview_make(&(*b).x, (*b).gran.buf, vk_desc.FMT_R32UI, TB_BYTES)
-        (*b).org_view = vk_desc.bview_make(&(*b).x, (*b).org.buf, vk_desc.FMT_RGBA32F, TB_BYTES)
-        if (*b).gran_view == 0 || (*b).org_view == 0 {
-            return false
-        }
-        var i: usize = 0
-        while i < NFR {
-            vk_desc.desc_write_texel(&(*b).x, &(*b).d, i, vk_shaders.B_GRAN as u64, (*b).gran_view)
-            vk_desc.desc_write_texel(&(*b).x, &(*b).d, i, vk_shaders.B_ORG as u64, (*b).org_view)
-            i = i + 1
-        }
-        return true
-    }
-}
-
 fn vkbe_open(w: i32, h: i32) -> VkBackend {
     return vkbe_open_cache(w, h, "")
 }
@@ -385,7 +352,8 @@ fn vkbe_open_win_v(b: *mut VkBackend, w: i32, h: i32, cache_path: str, xid: u64,
             (*b).step = 3
             return false
         }
-        if !texel_dummies(b) {
+        (*b).lists.multi = (*b).v.multi_draw
+        if !vk_tables.tables_open(&(*b).lists.tables, &(*b).x, &(*b).d) {
             (*b).step = 3
             return false
         }
@@ -460,8 +428,8 @@ fn vkbe_open_win_v(b: *mut VkBackend, w: i32, h: i32, cache_path: str, xid: u64,
             return false
         }
         (*b).mcap = 64
-        (*b).meshes = rt.heap_alloc((*b).mcap * MW * 8)
-        rt.mem_set((*b).meshes, 0 as u8, (*b).mcap * MW * 8)
+        (*b).meshes = rt.heap_alloc((*b).mcap * vk_words.MW * 8)
+        rt.mem_set((*b).meshes, 0 as u8, (*b).mcap * vk_words.MW * 8)
         (*b).dcap = 1024
         (*b).dfr = rt.heap_alloc((*b).dcap * DW * 8)
         (*b).push = rt.heap_alloc(64)
@@ -656,6 +624,7 @@ fn vkbe_set_fog(b: *mut VkBackend, on: bool, start: f64, end: f64, r: u32, g: u3
 // ---- deferred releases ---------------------------------------------------------------------------------------------------
 fn reap(b: *mut VkBackend) {
     unsafe {
+        vk_list.draw_reap(&(*b).lists, &(*b).x, (*b).fr.done)
         var i: usize = 0
         var keep: usize = 0
         while i < (*b).dn {
@@ -877,6 +846,15 @@ fn ensure_tcmd(b: *mut VkBackend) -> u64 {
     }
 }
 
+fn copy_whole(b: *mut VkBackend, cmd: u64, src: u64, dst: u64, size: u64) {
+    unsafe {
+        (*b).x.top = 0
+        let rg: u64 = vk_mem.xsa(&(*b).x, 24)
+        vk_mem.w64(rg, 16, size)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_COPY_BUF, cmd, src, dst, 1, rg, 0, 0, 0, 0, 0)
+    }
+}
+
 fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize) -> usize {
     unsafe {
         let b: *mut VkBackend = o as *mut VkBackend
@@ -905,58 +883,73 @@ fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize)
         if !st.ok {
             return 0
         }
-        var dv: vk_mem.Buf = vk_mem.buf_make(&(*b).x, total, vk_mem.U_VERTEX | vk_mem.U_INDEX | vk_mem.U_DST, vk_mem.MEM_DEVICE)
-        if !dv.ok {
-            vk_mem.buf_free(&(*b).x, &st)
-            return 0
-        }
         if cls >= 2 {
             model_fill(st.ptr, st.ptr + ioff, verts, nq)
         } else {
             rt.mem_copy(st.ptr, verts, nverts * 8)
             rt.mem_copy(st.ptr + ioff, idx, nidx * 4)
         }
-        (*b).x.top = 0
-        let rg: u64 = vk_mem.xsa(&(*b).x, 24)
-        vk_mem.w64(rg, 16, total)
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_COPY_BUF, c, st.buf, dv.buf, 1, rg, 0, 0, 0, 0, 0)
         (*b).upload_bytes = (*b).upload_bytes + total
-        // the staging buffer goes away once the frame that carries this copy has finished
-        defer_add(b, 1, st.buf, st.a.blk, st.a.off, st.a.size)
         // slot in the mesh table
         var s: usize = 0
-        while s < (*b).mcap && rt.ld64((*b).meshes, s * MW + M_USED) != 0 {
+        while s < (*b).mcap && rt.ld64((*b).meshes, s * vk_words.MW + vk_words.M_USED) != 0 {
             s = s + 1
         }
         if s >= (*b).mcap {
             let ncap: usize = (*b).mcap * 2
-            let nm: u64 = rt.heap_alloc(ncap * MW * 8)
-            rt.mem_set(nm, 0 as u8, ncap * MW * 8)
-            rt.mem_copy(nm, (*b).meshes, (*b).mcap * MW * 8)
-            rt.heap_free((*b).meshes, (*b).mcap * MW * 8)
+            let nm: u64 = rt.heap_alloc(ncap * vk_words.MW * 8)
+            rt.mem_set(nm, 0 as u8, ncap * vk_words.MW * 8)
+            rt.mem_copy(nm, (*b).meshes, (*b).mcap * vk_words.MW * 8)
+            rt.heap_free((*b).meshes, (*b).mcap * vk_words.MW * 8)
             (*b).meshes = nm
             (*b).mcap = ncap
         }
-        let q: usize = s * MW
-        rt.st64((*b).meshes, q + M_USED, 1)
-        rt.st64((*b).meshes, q + M_BUF, dv.buf)
-        rt.st64((*b).meshes, q + M_BLK, dv.a.blk as u64)
-        rt.st64((*b).meshes, q + M_OFF, dv.a.off)
-        rt.st64((*b).meshes, q + M_SIZE, dv.a.size)
-        rt.st64((*b).meshes, q + M_IOFF, ioff)
-        rt.st64((*b).meshes, q + M_NIDX, nid as u64)
-        rt.st64((*b).meshes, q + M_KEY, key)
-        rt.st64((*b).meshes, q + M_CLS, 0)
-        rt.st64((*b).meshes, q + M_NQ, 0)
-        rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.QS_NONE)
-        rt.st64((*b).meshes, q + M_IB, 0 as u64)
+        let q: usize = s * vk_words.MW
+        var nv: usize = nverts
+        var stride: u64 = 8 as u64
+        var kind: u32 = vk_pool.PAGE_VOXEL
         if cls >= 2 {
-            rt.st64((*b).meshes, q + M_CLS, cls as u64)
-            rt.st64((*b).meshes, q + M_NQ, nq as u64)
+            nv = nq * 4
+            stride = MV_BYTES as u64
+            kind = vk_pool.PAGE_MODEL
+        }
+        var at: vk_pool.Place = vk_pool.Place { ok: false, page: 0 as u32, voff: 0, ioff: 0, nverts: 0, nidx: 0 }
+        // sorted translucent meshes bring their own index order and stay out of the pages
+        if cls != 3 && s < vk_tables.MAX_SLOTS { at = vk_list.mesh_pool(&(*b).lists, &(*b).x, c, st.buf, kind, stride, nv, nid, ioff, s) }
+        var dv: vk_mem.Buf = vk_mem.buf_none()
+        if !at.ok {
+            dv = vk_mem.buf_make(&(*b).x, total, vk_mem.U_VERTEX | vk_mem.U_INDEX | vk_mem.U_DST, vk_mem.MEM_DEVICE)
+            if !dv.ok {
+                vk_mem.buf_free(&(*b).x, &st)
+                return 0
+            }
+            copy_whole(b, c, st.buf, dv.buf, total)
+        }
+        // the staging buffer goes away once the frame that carries this copy has finished
+        defer_add(b, 1, st.buf, st.a.blk, st.a.off, st.a.size)
+        rt.st64((*b).meshes, q + vk_words.M_USED, 1)
+        rt.st64((*b).meshes, q + vk_words.M_BUF, dv.buf)
+        rt.st64((*b).meshes, q + vk_words.M_BLK, dv.a.blk as u64)
+        rt.st64((*b).meshes, q + vk_words.M_OFF, dv.a.off)
+        rt.st64((*b).meshes, q + vk_words.M_SIZE, dv.a.size)
+        rt.st64((*b).meshes, q + vk_words.M_IOFF, ioff)
+        rt.st64((*b).meshes, q + vk_words.M_PAGE, at.page as u64)
+        rt.st64((*b).meshes, q + vk_words.M_VOFF, at.voff as u64)
+        rt.st64((*b).meshes, q + vk_words.M_POFF, at.ioff as u64)
+        rt.st64((*b).meshes, q + vk_words.M_NV, at.nverts as u64)
+        rt.st64((*b).meshes, q + vk_words.M_NIDX, nid as u64)
+        rt.st64((*b).meshes, q + vk_words.M_KEY, key)
+        rt.st64((*b).meshes, q + vk_words.M_CLS, 0)
+        rt.st64((*b).meshes, q + vk_words.M_NQ, 0)
+        rt.st64((*b).meshes, q + vk_words.M_ORD, mc_quad_sort.QS_NONE)
+        rt.st64((*b).meshes, q + vk_words.M_IB, 0 as u64)
+        if cls >= 2 {
+            rt.st64((*b).meshes, q + vk_words.M_CLS, cls as u64)
+            rt.st64((*b).meshes, q + vk_words.M_NQ, nq as u64)
             if cls == 3 {
-                rt.st64((*b).meshes, q + M_IB, vk_mc_order.ord_add(&(*b).orders, &(*b).x, nq))
-                if rt.ld64((*b).meshes, q + M_IB) != 0 as u64 {
-                    rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.qs_add_quads(&(*b).sorts, verts, nq, MQW))
+                rt.st64((*b).meshes, q + vk_words.M_IB, vk_mc_order.ord_add(&(*b).orders, &(*b).x, nq))
+                if rt.ld64((*b).meshes, q + vk_words.M_IB) != 0 as u64 {
+                    rt.st64((*b).meshes, q + vk_words.M_ORD, mc_quad_sort.qs_add_quads(&(*b).sorts, verts, nq, MQW))
                 }
             }
         }
@@ -967,13 +960,13 @@ fn be_upload(o: u64, key: u64, verts: u64, nverts: usize, idx: u64, nidx: usize)
 
 fn mesh_drop_order(b: *mut VkBackend, q: usize) {
     unsafe {
-        mc_quad_sort.qs_remove(&(*b).sorts, rt.ld64((*b).meshes, q + M_ORD))
-        rt.st64((*b).meshes, q + M_ORD, mc_quad_sort.QS_NONE)
-        let ib: u64 = rt.ld64((*b).meshes, q + M_IB)
+        mc_quad_sort.qs_remove(&(*b).sorts, rt.ld64((*b).meshes, q + vk_words.M_ORD))
+        rt.st64((*b).meshes, q + vk_words.M_ORD, mc_quad_sort.QS_NONE)
+        let ib: u64 = rt.ld64((*b).meshes, q + vk_words.M_IB)
         if ib != 0 as u64 {
             let buf: vk_mem.Buf = vk_mc_order.ord_take(&(*b).orders, ib)
             defer_add(b, 0, buf.buf, buf.a.blk, buf.a.off, buf.a.size)
-            rt.st64((*b).meshes, q + M_IB, 0 as u64)
+            rt.st64((*b).meshes, q + vk_words.M_IB, 0 as u64)
         }
     }
 }
@@ -1044,14 +1037,19 @@ fn be_free(o: u64, h: usize) {
         if h < 1 || h > (*b).mcap {
             return
         }
-        let q: usize = (h - 1) * MW
-        if rt.ld64((*b).meshes, q + M_USED) == 0 {
+        let q: usize = (h - 1) * vk_words.MW
+        if rt.ld64((*b).meshes, q + vk_words.M_USED) == 0 {
             return
         }
-        defer_add(b, 0, rt.ld64((*b).meshes, q + M_BUF), rt.ld64((*b).meshes, q + M_BLK) as usize, rt.ld64((*b).meshes, q + M_OFF),
-            rt.ld64((*b).meshes, q + M_SIZE))
+        if rt.ld64((*b).meshes, q + vk_words.M_BUF) == 0 as u64 {
+            (*b).lists.meshes = (*b).meshes
+            vk_list.mesh_unpool(&(*b).lists, q, (*b).fr.serial + 1)
+        } else {
+            defer_add(b, 0, rt.ld64((*b).meshes, q + vk_words.M_BUF), rt.ld64((*b).meshes, q + vk_words.M_BLK) as usize,
+                rt.ld64((*b).meshes, q + vk_words.M_OFF), rt.ld64((*b).meshes, q + vk_words.M_SIZE))
+        }
         mesh_drop_order(b, q)
-        rt.st64((*b).meshes, q + M_USED, 0)
+        rt.st64((*b).meshes, q + vk_words.M_USED, 0)
         (*b).live = (*b).live - 1
     }
 }
@@ -1102,6 +1100,7 @@ fn be_begin(o: u64, cam: u64, rgba: u32) {
         vk_mem.w32(u, vk_shaders.U_PAGEL, PAGEL_SINGLE)
         vk_mem.w32(u, vk_shaders.U_FILTER, 0)
         vk_mem.wf(u, vk_shaders.U_H, (*b).h as f64)
+        draw_anchor.anchor_follow(&(*b).lists.anchor, (*b).cx, (*b).cy, (*b).cz)
         (*b).nslice = 0
         (*b).dyn_top = 0
         (*b).inv_on = false
@@ -1320,8 +1319,8 @@ fn vkbe_hud(b: *mut VkBackend, rec: *mut rt.Buf) {
 // Draws a model slot (MESH_MODEL / MESH_MODEL_T) in submission order: own pipeline (float vertices), the same pass state as the voxel draws.
 fn draw_model(b: *mut VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
     unsafe {
-        let q: usize = (h - 1) * MW
-        let nq: usize = rt.ld64((*b).meshes, q + M_NQ) as usize
+        let q: usize = (h - 1) * vk_words.MW
+        let nq: usize = rt.ld64((*b).meshes, q + vk_words.M_NQ) as usize
         if nq == 0 || !(*b).pipe_mod_op.ok || !(*b).pipe_mod_tr.ok {
             return 0 as u64
         }
@@ -1340,40 +1339,28 @@ fn draw_model(b: *mut VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
         vk_mem.wf(p, 8, oz - (*b).cz)
         vk_mem.w32(p, 12, 0)
         vk_mem.cx(&(*b).x, vk_mem.X_CMD_PUSH, cmd, (*b).playout, 0x1, 0, vk_desc.PUSH_BYTES, p, 0, 0, 0, 0)
-        let buf: u64 = rt.ld64((*b).meshes, q + M_BUF)
-        vk_mem.w64((*b).vb, 0, buf)
-        vk_mem.w64((*b).vb, 8, 0)
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_VB, cmd, 0, 1, (*b).vb, (*b).vb + 8, 0, 0, 0, 0, 0)
-        var ib: u64 = buf
-        var ioff: u64 = rt.ld64((*b).meshes, q + M_IOFF)
-        let ord: u64 = rt.ld64((*b).meshes, q + M_ORD)
+        var first: u64 = 0 as u64
+        var base: u64 = 0 as u64
+        (*b).lists.meshes = (*b).meshes
+        vk_list.mesh_bind(&(*b).lists, &(*b).x, cmd, q, (*b).vb, &first, &base)
+        let ord: u64 = rt.ld64((*b).meshes, q + vk_words.M_ORD)
         if ord != mc_quad_sort.QS_NONE {
-            vk_mc_order.ord_sync(&(*b).orders, rt.ld64((*b).meshes, q + M_IB), &(*b).sorts, ord, (*b).cur,
+            var ib: u64 = rt.ld64((*b).meshes, q + vk_words.M_BUF)
+            var ioff: u64 = rt.ld64((*b).meshes, q + vk_words.M_IOFF)
+            vk_mc_order.ord_sync(&(*b).orders, rt.ld64((*b).meshes, q + vk_words.M_IB), &(*b).sorts, ord, (*b).cur,
                 (*b).cx - ox, (*b).cy - oy, (*b).cz - oz, &ib, &ioff)
+            vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_IB, cmd, ib, ioff, 1, 0, 0, 0, 0, 0, 0)
         }
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_IB, cmd, ib, ioff, 1, 0, 0, 0, 0, 0, 0)
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, (nq * 6) as u64, 1, 0, 0, 0, 0, 0, 0, 0)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, (nq * 6) as u64, 1, first, base, 0, 0, 0, 0, 0)
         return (nq * 2) as u64
     }
 }
 
-fn be_draw(o: u64, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
+fn draw_mesh(b: *mut VkBackend, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
     unsafe {
-        let b: *mut VkBackend = o as *mut VkBackend
-        if !(*b).in_frame || h < 1 || h > (*b).mcap {
-            return 0 as u64
-        }
-        let q: usize = (h - 1) * MW
-        if rt.ld64((*b).meshes, q + M_USED) == 0 {
-            return 0 as u64
-        }
-        if rt.ld64((*b).meshes, q + M_CLS) != 0 {
-            let mt: u64 = draw_model(b, h, ox, oy, oz)
-            (*b).draws = (*b).draws + 1 as u64
-            (*b).tris = (*b).tris + mt
-            return mt
-        }
-        let nidx: u64 = rt.ld64((*b).meshes, q + M_NIDX)
+        let q: usize = (h - 1) * vk_words.MW
+        if rt.ld64((*b).meshes, q + vk_words.M_CLS) != 0 { return draw_model(b, h, ox, oy, oz) }
+        let nidx: u64 = rt.ld64((*b).meshes, q + vk_words.M_NIDX)
         let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
         if (*b).dirty {
             bake(b, cmd)
@@ -1385,16 +1372,88 @@ fn be_draw(o: u64, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
         vk_mem.wf(p, 8, oz - (*b).cz)
         vk_mem.w32(p, 12, 0) // u_pool: one draw per section
         vk_mem.cx(&(*b).x, vk_mem.X_CMD_PUSH, cmd, (*b).playout, 0x1, 0, vk_desc.PUSH_BYTES, p, 0, 0, 0, 0)
-        let buf: u64 = rt.ld64((*b).meshes, q + M_BUF)
-        vk_mem.w64((*b).vb, 0, buf)
-        vk_mem.w64((*b).vb, 8, 0)
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_VB, cmd, 0, 1, (*b).vb, (*b).vb + 8, 0, 0, 0, 0, 0)
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_BIND_IB, cmd, buf, rt.ld64((*b).meshes, q + M_IOFF), 1, 0, 0, 0, 0, 0, 0)
-        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, nidx, 1, 0, 0, 0, 0, 0, 0, 0)
+        var first: u64 = 0 as u64
+        var base: u64 = 0 as u64
+        (*b).lists.meshes = (*b).meshes
+        vk_list.mesh_bind(&(*b).lists, &(*b).x, cmd, q, (*b).vb, &first, &base)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_DRAW_IDX, cmd, nidx, 1, first, base, 0, 0, 0, 0, 0)
+        return nidx / 3
+    }
+}
+
+fn be_draw(o: u64, h: usize, ox: f64, oy: f64, oz: f64) -> u64 {
+    unsafe {
+        let b: *mut VkBackend = o as *mut VkBackend
+        if !(*b).in_frame || h < 1 || h > (*b).mcap {
+            return 0 as u64
+        }
+        if rt.ld64((*b).meshes, (h - 1) * vk_words.MW + vk_words.M_USED) == 0 {
+            return 0 as u64
+        }
+        let t: u64 = draw_mesh(b, h, ox, oy, oz)
         (*b).draws = (*b).draws + 1 as u64
-        let t: u64 = nidx / 3
         (*b).tris = (*b).tris + t
         return t
+    }
+}
+
+// One multi draw over the sections of a pool page: their origins come from the table, not from push constants.
+fn draw_pooled(b: *mut VkBackend, c: *mut vk_list.VkCmdList, r: *mut draw_cmds.Run) {
+    unsafe {
+        let cmd: u64 = vk_frame.frame_cmd(&(*b).fr, (*b).cur)
+        var pipe: u64 = voxel_pipe(b)
+        if (*r).kind == draw_cmds.RUN_MODEL {
+            if !(*b).pipe_mod_op.ok || !(*b).pipe_mod_tr.ok { return }
+            pipe = if (*b).trans { (*b).pipe_mod_tr.pipe } else { (*b).pipe_mod_op.pipe }
+        }
+        if (*b).dirty { bake(b, cmd) }
+        bind_pipe(b, cmd, pipe)
+        let p: u64 = (*b).push
+        vk_mem.wf(p, 0, (*b).lists.anchor.x - (*b).cx)
+        vk_mem.wf(p, 4, (*b).lists.anchor.y - (*b).cy)
+        vk_mem.wf(p, 8, (*b).lists.anchor.z - (*b).cz)
+        vk_mem.w32(p, 12, (1 as u32 + (*r).page * (vk_pool.GRANS_PER_PAGE as u32)) as u64)
+        vk_mem.cx(&(*b).x, vk_mem.X_CMD_PUSH, cmd, (*b).playout, 0x1, 0, vk_desc.PUSH_BYTES, p, 0, 0, 0, 0)
+        vk_list.run_record(&(*b).lists, &(*b).x, cmd, c, r, (*b).cur, (*b).vb)
+    }
+}
+
+fn set_run_fade(b: *mut VkBackend, a: f64, inv: f64) {
+    unsafe {
+        if (*b).fade_a == a && (*b).fade_inv == inv { return }
+        (*b).fade_a = a
+        (*b).fade_inv = inv
+        (*b).dirty = true
+    }
+}
+
+fn be_draw_list(o: u64, list: u64) -> u64 {
+    unsafe {
+        let b: *mut VkBackend = o as *mut VkBackend
+        if !(*b).in_frame { return 0 as u64 }
+        (*b).lists.meshes = (*b).meshes
+        (*b).lists.mcap = (*b).mcap
+        let c: *mut vk_list.VkCmdList = vk_list.list_prepare(&(*b).lists, &(*b).x, list as *mut mc_drawlist.DrawList, (*b).cur,
+            (*b).cx, (*b).cy, (*b).cz)
+        let keep_a: f64 = (*b).fade_a
+        let keep_inv: f64 = (*b).fade_inv
+        var i: usize = 0
+        while i < vec.vec_len[draw_cmds.Run](&(*c).core.runs) {
+            let r: *mut draw_cmds.Run = vec.vec_elem_ptr[draw_cmds.Run](&(*c).core.runs, i)
+            if (*r).fade == mc_drawlist.FADE_NONE { set_run_fade(b, keep_a, keep_inv) }
+            else { set_run_fade(b, mc_drawlist.fade_a((*r).fade) as f64, mc_drawlist.fade_inv((*r).fade) as f64) }
+            if (*r).kind == draw_cmds.RUN_SINGLE {
+                let one: *mut draw_cmds.SortRef = vec.vec_elem_ptr[draw_cmds.SortRef](&(*c).core.singles, (*r).first as usize)
+                draw_mesh(b, (*one).slot as usize + 1, (*one).x, (*one).y, (*one).z)
+            } else {
+                draw_pooled(b, c, r)
+            }
+            i = i + 1
+        }
+        set_run_fade(b, keep_a, keep_inv)
+        (*b).draws = (*b).draws + (*c).core.draws
+        (*b).tris = (*b).tris + (*c).core.tris
+        return (*c).core.tris
     }
 }
 
@@ -1694,10 +1753,11 @@ fn vkbe_close(b: *mut VkBackend) {
             (*b).sc_on = false
             var s: usize = 0
             while s < (*b).mcap && (*b).meshes != 0 {
-                if rt.ld64((*b).meshes, s * MW + M_USED) != 0 {
-                    mesh_drop_order(b, s * MW)
-                    vk_mem.cx(&(*b).x, vk_mem.X_DESTROY_BUFFER, (*b).x.dev, rt.ld64((*b).meshes, s * MW + M_BUF), 0, 0, 0, 0, 0, 0, 0, 0)
-                    rt.st64((*b).meshes, s * MW + M_USED, 0)
+                if rt.ld64((*b).meshes, s * vk_words.MW + vk_words.M_USED) != 0 {
+                    mesh_drop_order(b, s * vk_words.MW)
+                    let own: u64 = rt.ld64((*b).meshes, s * vk_words.MW + vk_words.M_BUF)
+                    if own != 0 as u64 { vk_mem.cx(&(*b).x, vk_mem.X_DESTROY_BUFFER, (*b).x.dev, own, 0, 0, 0, 0, 0, 0, 0, 0) }
+                    rt.st64((*b).meshes, s * vk_words.MW + vk_words.M_USED, 0)
                 }
                 s = s + 1
             }
@@ -1707,10 +1767,7 @@ fn vkbe_close(b: *mut VkBackend) {
             targets_free(b)
             vk_mem.img_free(&(*b).x, &(*b).atlas)
             mc_atlas_shadow.shadow_free(&(*b).ash)
-            vk_desc.bview_free(&(*b).x, (*b).gran_view)
-            vk_desc.bview_free(&(*b).x, (*b).org_view)
-            vk_mem.buf_free(&(*b).x, &(*b).gran)
-            vk_mem.buf_free(&(*b).x, &(*b).org)
+            vk_list.draw_close(&(*b).lists, &(*b).x)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_op)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_tr)
             vk_desc.vpipe_free(&(*b).x, &(*b).pipe_sky)
@@ -1757,6 +1814,8 @@ fn vkbe_backend(b: *mut VkBackend) -> mc_backend.Backend {
     t.mesh_free = be_free
     t.begin = be_begin
     t.draw = be_draw
+    t.has_lists = true
+    t.draw_list = be_draw_list
     t.end = be_end
     t.present = be_present
     t.read_pixels = be_read

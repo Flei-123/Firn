@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/gpu/list_scene.fi -- the streamed world both draw list gates look at (list_gate.fi GL, list_vk_gate.fi Vulkan).
+
+import std.fs
+import std.io
+import std.math
+import std.rt
+import mc.mc_backend
+import mc.mc_camera
+import mc.mc_mesh
+import mc.mc_render_world
+import mc.mc_stream
+import mc.mc_terrain
+import mc.mc_texture
+import mc.mc_world
+
+export { Side, check, load_world, unload_world, resident_kib, teleports, pose, frame, compare, side_tables, side_new, frame_empty, drawable,
+    W, H, NSEC, RAD, BASE_CX, STILL_FRAMES }
+
+const NSEC: i32 = 6
+const RAD: i32 = 4
+const BASE_CX: i32 = 64 // the world lies 1024 blocks from the origin: the anchor has to follow
+const W: i32 = 320
+const H: i32 = 180
+const CLEAR: u32 = 0xFF3C2814 as u32
+const WATER_Y: usize = 44
+const MIN_PSNR: f64 = 29.0
+const MAX_BIG: i32 = 12
+const STILL_FRAMES: i32 = 20
+const CYCLES: i32 = 24 // multiple of 6: both measurements at the same place
+const MAX_GROWTH_KIB: i64 = 4096 as i64
+
+struct Side {
+    w: mc_world.World,
+    s: mc_stream.Stream,
+    b: mc_backend.Backend
+}
+
+fn check(ok: bool, what: str) {
+    if !ok {
+        io.fmt_print_line(f"FAIL {what}")
+        rt.finish(1 as i64)
+    }
+}
+
+#[allow_escape]
+fn load_world(side: *mut Side, ids: u64, at: i32) {
+    var cz: i32 = 0 - RAD
+    while cz <= RAD {
+        var cx: i32 = 0 - RAD
+        while cx <= RAD {
+            mc_terrain.terrain_column(cx, cz, NSEC, ids)
+            var i: usize = 0
+            while i < WATER_Y * 256 {
+                if rt.ld16(ids, i) == 0 as u16 { rt.st16(ids, i, 4 as u16) } // lake
+                i = i + 1
+            }
+            var z: usize = 4
+            while z < 10 {
+                var x: usize = 4
+                while x < 10 {
+                    rt.st16(ids, 58 * 256 + z * 16 + x, 5 as u16) // glass slab over every column
+                    x = x + 1
+                }
+                z = z + 1
+            }
+            unsafe {
+                check(mc_world.world_put(&(*side).w, mc_render_world.wr_make_chunk(at + cx, cz, NSEC as usize, ids)), "world_put")
+                check(mc_stream.stream_chunk_loaded(&(*side).s, &(*side).w, at + cx, cz), "stream_chunk_loaded")
+            }
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+}
+
+#[allow_escape]
+fn unload_world(side: *mut Side, at: i32) {
+    var cz: i32 = 0 - RAD
+    while cz <= RAD {
+        var cx: i32 = 0 - RAD
+        while cx <= RAD {
+            unsafe {
+                mc_stream.stream_chunk_unloaded(&(*side).s, &(*side).b, at + cx, cz)
+                check(mc_world.world_remove(&(*side).w, at + cx, cz), "world_remove")
+            }
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+}
+
+fn resident_kib() -> i64 {
+    var b: rt.Buf = rt.buf_new()
+    fs.read_file("/proc/self/statm", &b) catch 0
+    let p: u64 = rt.buf_ptr(&b)
+    var i: usize = 0
+    while i < rt.buf_len(&b) && rt.ld8(p, i) != 32 as u8 { i = i + 1 }
+    i = i + 1
+    var pages: i64 = 0 as i64
+    while i < rt.buf_len(&b) && rt.ld8(p, i) >= 48 as u8 && rt.ld8(p, i) <= 57 as u8 {
+        pages = pages * 10 as i64 + (rt.ld8(p, i) - 48 as u8) as i64
+        i = i + 1
+    }
+    rt.buf_free(&b)
+    return pages * 4 as i64
+}
+
+// Teleport cycles: the world is unloaded and loaded at another of three places. Once every place was visited, the
+// resident memory must not grow any more (meshes, section and column tables, draw set, cull graph, GL pages).
+fn teleports(gpu: *mut Side, cam: *mut mc_camera.Camera, ids: u64) {
+    var at: i32 = BASE_CX
+    var warm: i64 = 0 as i64
+    var i: i32 = 0
+    while i < CYCLES {
+        unload_world(gpu, at)
+        at = BASE_CX + ((i + 1) % 3) * 200
+        load_world(gpu, ids, at)
+        pose(cam, ((at - BASE_CX) * 16 + 8) as f64, 70.0, 30.0, 25.0)
+        unsafe {
+            mc_stream.stream_flush(&(*gpu).s, &(*gpu).w, &(*gpu).b, cam, 600)
+        }
+        frame(gpu, cam)
+        check(drawable(gpu) > 50 as u64, "nothing drawn after a teleport")
+        if i == CYCLES / 2 - 1 { warm = resident_kib() }
+        i = i + 1
+    }
+    let grown: i64 = resident_kib() - warm
+    io.fmt_print_line(f"  {CYCLES} teleports: resident memory {warm} KiB after {CYCLES / 2}, {grown} KiB more at the end")
+    check(grown <= MAX_GROWTH_KIB, "memory grows with every teleport")
+}
+
+fn pose(cam: *mut mc_camera.Camera, x: f64, y: f64, yaw: f64, pitch: f64) {
+    mc_camera.camera_set_pos(cam, (BASE_CX * 16) as f64 + x, y, 8.0)
+    mc_camera.camera_set_angles(cam, yaw, pitch)
+    mc_camera.camera_update(cam)
+}
+
+#[allow_escape]
+fn frame(side: *mut Side, cam: *mut mc_camera.Camera) {
+    unsafe {
+        (*side).b.begin((*side).b.obj, cam as u64, CLEAR)
+        mc_stream.stream_frame(&(*side).s, &(*side).w, &(*side).b, cam)
+        (*side).b.end((*side).b.obj)
+    }
+}
+
+fn psnr(a: u64, b: u64) -> f64 {
+    var sum: f64 = 0.0
+    var i: usize = 0
+    let n: usize = (W * H) as usize * 4
+    while i < n {
+        if i % 4 != 3 {
+            let d: f64 = (rt.ld8(a, i) as i32 - rt.ld8(b, i) as i32) as f64
+            sum = sum + d * d
+        }
+        i = i + 1
+    }
+    if sum == 0.0 { return 99.0 }
+    return 10.0 * math.log10(255.0 * 255.0 * ((W * H * 3) as f64) / sum)
+}
+
+// Pixels that are plainly different (a missing or misplaced section), per thousand. PSNR alone is dominated by
+// texel-edge noise of nearest sampling between llvmpipe and the reference.
+fn big_permille(a: u64, b: u64) -> i32 {
+    let n: usize = (W * H) as usize
+    var big: usize = 0
+    var i: usize = 0
+    while i < n {
+        var k: usize = 0
+        while k < 3 {
+            if math.abs((rt.ld8(a, i * 4 + k) as i64) - (rt.ld8(b, i * 4 + k) as i64)) > 32 as i64 {
+                big = big + 1
+                k = 3
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return (big * 1000 / n) as i32
+}
+
+// A frame without the stream: lets the back end release what finished frames held.
+#[allow_escape]
+fn frame_empty(side: *mut Side, cam: *mut mc_camera.Camera) {
+    unsafe {
+        (*side).b.begin((*side).b.obj, cam as u64, CLEAR)
+        (*side).b.end((*side).b.obj)
+    }
+}
+
+fn drawable(gpu: *mut Side) -> u64 {
+    unsafe {
+        return (*gpu).s.st.visible as u64
+    }
+}
+
+fn compare(cpu: *mut Side, gpu: *mut Side, cam: *mut mc_camera.Camera, label: str) {
+    unsafe {
+        mc_stream.stream_flush(&(*cpu).s, &(*cpu).w, &(*cpu).b, cam, 600)
+        mc_stream.stream_flush(&(*gpu).s, &(*gpu).w, &(*gpu).b, cam, 600)
+        frame(cpu, cam)
+        frame(gpu, cam)
+        let db: f64 = psnr((*cpu).b.present((*cpu).b.obj), (*gpu).b.present((*gpu).b.obj))
+        io.fmt_print_line(f"  picture {label}: psnr {db as i64} dB, sections {(*gpu).s.st.visible}, translucent {(*gpu).s.st.drawn_trans}")
+        check(db >= MIN_PSNR, "GPU picture differs from the CPU reference")
+        check((*gpu).s.st.drawn > 50 as u32 && (*gpu).s.st.drawn_trans > 10 as u32, "too few sections for a meaningful frame")
+    }
+}
+
+// Water is id 4, glass id 5.
+fn side_tables() -> mc_mesh.MeshTables {
+    var tb: mc_mesh.MeshTables = mc_mesh.MeshTables { opaque: 0, tiles: 0 }
+    mc_terrain.terrain_tables(&tb)
+    var f: usize = 0
+    while f < 6 {
+        rt.st16(tb.tiles, 24 + f, mc_texture.T_WATER as u16)
+        rt.st16(tb.tiles, 30 + f, mc_texture.T_GLASS as u16)
+        f = f + 1
+    }
+    return tb
+}
+
+#[allow_escape]
+fn side_new(b: mc_backend.Backend, tb: *mut mc_mesh.MeshTables) -> Side {
+    var side: Side = Side { w: mc_world.world_new(), s: mc_stream.stream_new(0, NSEC, RAD, tb, 0), b: b }
+    mc_stream.stream_set_translucent(&side.s, true, mc_texture.T_WATER, mc_texture.T_ICE, mc_texture.T_GLASS)
+    return side
+}

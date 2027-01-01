@@ -11,7 +11,7 @@
 #include "vk_frame.glsl"
 layout(push_constant) uniform Obj {
     vec3 u_origin;      // section origin minus camera (f64 on the CPU); pool == 0: one draw per section
-    int u_pool;         // 1: origin = u_org[u_gran[vertex / 64]] (one multi-draw for many sections)
+    int u_pool;         // > 0: origin = u_org[u_gran[u_pool - 1 + vertex / 64]] + u_origin (one multi-draw for many sections)
 };
 layout(set = 0, binding = 5) uniform usamplerBuffer u_gran;
 layout(set = 0, binding = 6) uniform samplerBuffer u_org;
@@ -27,7 +27,7 @@ void main() {
     uint w1 = a_w.y;
     vec3 org = u_origin;
     if (u_pool != 0) {
-        int slot = int(texelFetch(u_gran, gl_VertexIndex >> 6).r);
+        int slot = int(texelFetch(u_gran, u_pool - 1 + (gl_VertexIndex >> 6)).r);
         org = texelFetch(u_org, slot).xyz + u_origin;
     }
     vec3 p = vec3(float(w0 & 255u), float((w0 >> 8) & 255u), float((w0 >> 16) & 255u)) + org;
