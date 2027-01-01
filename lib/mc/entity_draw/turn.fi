@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_draw/turn.fi -- the angles a mob is drawn with: steps its facing and applies what vanilla's renderer does on top.
+
+import std.env
+import std.io
+import mc.mc_entity
+import mc.entity_data.baby
+import mc.entity_data.facing
+import mc.entity_data.state
+
+export { Turned, turn_mob, turn_player }
+
+const POSE_SITTING: i32 = 10
+const SEAT_MAX_HEAD: f64 = 85.0 // LivingEntityRenderer for a rider of a living vehicle
+const SEAT_DRAG_FROM: f64 = 50.0
+const SEAT_DRAG: f64 = 0.2
+const LOG_STEP: f64 = 0.5
+
+// -1 unread, else whether MCPLAY_FACING_LOG is set (run_head_turn.sh reads the lines)
+static mut logging: i32 = -1
+
+struct Turned {
+    body: f64, // degrees, world
+    head: f64, // degrees, relative to the body
+}
+
+// `p`, `n`: registry name of the entity without namespace.
+fn turn_mob(s: *mut mc_entity.Store, e: *mut mc_entity.Entity, p: u64, n: usize, now: u64) -> Turned {
+    unsafe {
+        var rule: facing.Rule = facing.mob_rule(p, n)
+        // Camel.refuseToMove: a sitting camel does not run its body control
+        if baby.named(p, n, "camel") && state.num(&(*e).data, state.IDX_POSE, state.POSE_STANDING) == POSE_SITTING {
+            rule.kind = facing.KIND_FIXED
+        }
+        var seen: facing.Seen = facing.Seen { yaw: (*e).yaw, head: (*e).head_yaw, x: (*e).x, z: (*e).z, attacking: false,
+            carries: (*e).data.motion.carries_mob, now: now }
+        if (*e).rinit {
+            seen.yaw = (*e).ryaw
+            seen.x = (*e).rx
+            seen.z = (*e).rz
+        }
+        let before: facing.Facing = (*e).facing
+        (*e).facing = facing.step(&before, &rule, &seen)
+        log_change((*e).id, &before, &(*e).facing)
+        let head: f64 = facing.head_at(&(*e).facing, now)
+        var body: f64 = facing.body_at(&(*e).facing, now)
+        if (*e).data.vehicle >= 0 { body = seated_body(s, (*e).data.vehicle, head, body, now) }
+        return Turned { body: body, head: facing.wrap(head - body) }
+    }
+}
+
+fn log_change(id: i32, old: &facing.Facing, new: &facing.Facing) {
+    unsafe {
+        if logging < 0 {
+            logging = 0
+            if env.has("MCPLAY_FACING_LOG") { logging = 1 }
+        }
+    }
+    unsafe { if logging == 0 { return } }
+    let turned: f64 = facing.wrap(new.head - old.head)
+    let followed: f64 = facing.wrap(new.body - old.body)
+    let still: bool = turned < LOG_STEP && turned > 0.0 - LOG_STEP && followed < LOG_STEP && followed > 0.0 - LOG_STEP
+    if still && facing.facing_started(old) { return }
+    let head: i32 = facing.wrap(new.head) as i32
+    let body: i32 = facing.wrap(new.body) as i32
+    io.print_line(f"mcplay: facing id={id} head={head} body={body}")
+}
+
+// A remote player: LivingEntity's body rule, the renderer's seat rule on top.
+fn turn_player(s: *mut mc_entity.Store, e: *mut mc_entity.Entity, now: u64) -> Turned {
+    unsafe {
+        let rule: facing.Rule = facing.living_rule()
+        var seen: facing.Seen = facing.Seen { yaw: (*e).yaw, head: (*e).head_yaw, x: (*e).x, z: (*e).z, attacking: false, carries: false, now: now }
+        if (*e).rinit {
+            seen.yaw = (*e).ryaw
+            seen.x = (*e).rx
+            seen.z = (*e).rz
+        }
+        (*e).facing = facing.step(&(*e).facing, &rule, &seen)
+        let head: f64 = facing.head_at(&(*e).facing, now)
+        var body: f64 = facing.body_at(&(*e).facing, now)
+        if (*e).data.vehicle >= 0 { body = seated_body(s, (*e).data.vehicle, head, body, now) }
+        return Turned { body: body, head: facing.wrap(head - body) }
+    }
+}
+
+// On a living vehicle the body turns with the vehicle and follows the head only beyond the neck's reach.
+fn seated_body(s: *mut mc_entity.Store, vehicle: i32, head: f64, body: f64, now: u64) -> f64 {
+    unsafe {
+        let v: *mut mc_entity.Entity = mc_entity.store_get(s, vehicle)
+        if v as u64 == 0 as u64 || !facing.facing_started(&(*v).facing) { return body }
+        var rel: f64 = facing.wrap(head - facing.body_at(&(*v).facing, now))
+        if rel > SEAT_MAX_HEAD { rel = SEAT_MAX_HEAD }
+        if rel < 0.0 - SEAT_MAX_HEAD { rel = 0.0 - SEAT_MAX_HEAD }
+        var seated: f64 = head - rel
+        if rel > SEAT_DRAG_FROM || rel < 0.0 - SEAT_DRAG_FROM { seated = seated + rel * SEAT_DRAG }
+        return seated
+    }
+}

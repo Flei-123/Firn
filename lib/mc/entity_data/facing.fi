@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/entity_data/facing.fi -- where head and body of a living thing point on the client. The server only sends the look yaw
+// and the head yaw; the body yaw is simulated per client tick like vanilla's LivingEntity.tick and BodyRotationControl.
+
+import std.math
+import mc.entity_data.baby
+
+export {
+    Facing, Rule, Seen, facing_new, facing_started, step, body_at, head_at, wrap, mob_rule, living_rule,
+    KIND_MOB, KIND_LIVING, KIND_PHANTOM, KIND_FIXED,
+}
+
+const KIND_MOB: i32 = 0 // BodyRotationControl
+const KIND_LIVING: i32 = 1 // LivingEntity.tickHeadTurn: players
+const KIND_PHANTOM: i32 = 2 // head and body follow the flight direction
+const KIND_FIXED: i32 = 3 // shulker: the body never turns
+
+const MS_PER_TICK: u64 = 50
+const MAX_CATCH_UP: u64 = 20
+const HEAD_LERP_TICKS: i32 = 3 // ClientPacketListener.handleRotateMob
+const DEFAULT_MAX_HEAD: f64 = 75.0 // Mob.getMaxHeadYRot
+const STABLE_ANGLE: f64 = 15.0
+const FRONT_DELAY_TICKS: i32 = 10
+const FRONT_TURN_TICKS: f64 = 10.0
+const MOB_MOVING_SQR: f64 = 0.00000025000003
+const LIVING_MOVING_SQR: f64 = 0.0025000002
+const LIVING_BODY_SHARE: f64 = 0.3
+const LIVING_MAX_HEAD: f64 = 50.0
+const DEG_PER_RAD: f64 = 57.29577951308232
+
+struct Facing {
+    tick: u64, // last client tick stepped, 0 = never
+    body: f64,
+    head: f64,
+    prev_body: f64,
+    prev_head: f64,
+    target: f64, // head yaw of the newest packet
+    steps: i32, // lerp ticks left toward target
+    x: f64, // position at the last stepped tick
+    z: f64,
+    stable_head: f64,
+    stable_ticks: i32,
+}
+
+struct Rule {
+    kind: i32,
+    max_head: f64,
+}
+
+// What the network and the world say about the entity this frame.
+struct Seen {
+    yaw: f64, // look yaw, degrees
+    head: f64, // head yaw of the server, degrees
+    x: f64,
+    z: f64,
+    attacking: bool,
+    carries: bool, // somebody rides it: a standing mob then keeps its body
+    now: u64,
+}
+
+fn facing_new() -> Facing {
+    return Facing { tick: 0 as u64, body: 0.0, head: 0.0, prev_body: 0.0, prev_head: 0.0, target: 0.0, steps: 0, x: 0.0, z: 0.0,
+        stable_head: 0.0, stable_ticks: 0 }
+}
+
+fn facing_started(f: &Facing) -> bool { return f.tick != 0 as u64 }
+
+// The shortest equivalent of an angle in degrees, [-180, 180).
+fn wrap(a: f64) -> f64 {
+    var r: f64 = math.fmod(a, 360.0)
+    if r >= 180.0 { r = r - 360.0 }
+    if r < 0.0 - 180.0 { r = r + 360.0 }
+    return r
+}
+
+// Mth.rotateIfNecessary: `from` is pulled to within `max` degrees of `to`.
+fn within(from: f64, to: f64, max: f64) -> f64 {
+    var d: f64 = wrap(to - from)
+    if d > max { d = max }
+    if d < 0.0 - max { d = 0.0 - max }
+    return to - d
+}
+
+fn living_rule() -> Rule { return Rule { kind: KIND_LIVING, max_head: LIVING_MAX_HEAD } }
+
+// The overrides of getMaxHeadYRot / createBodyControl in 1.20.1; `p`, `n`: registry name without namespace.
+fn mob_rule(p: u64, n: usize) -> Rule {
+    if baby.named(p, n, "phantom") { return Rule { kind: KIND_PHANTOM, max_head: DEFAULT_MAX_HEAD } }
+    if baby.named(p, n, "shulker") { return Rule { kind: KIND_FIXED, max_head: 180.0 } }
+    var max: f64 = DEFAULT_MAX_HEAD
+    if baby.named(p, n, "dolphin") || baby.named(p, n, "axolotl") { max = 1.0 }
+    else if baby.named(p, n, "frog") { max = 5.0 }
+    else if baby.named(p, n, "goat") { max = 15.0 }
+    else if baby.named(p, n, "camel") { max = 30.0 }
+    else if baby.named(p, n, "ravager") { max = 45.0 }
+    else if baby.named(p, n, "sniffer") { max = 50.0 }
+    return Rule { kind: KIND_MOB, max_head: max }
+}
+
+fn start(s: &Seen) -> Facing {
+    var f: Facing = facing_new()
+    f.tick = s.now / MS_PER_TICK
+    // a new entity looks where the spawn packet said: body and head are the head yaw
+    f.body = s.head
+    f.head = s.head
+    f.prev_body = s.head
+    f.prev_head = s.head
+    f.target = s.head
+    f.stable_head = s.head
+    f.x = s.x
+    f.z = s.z
+    return f
+}
+
+fn step(old: &Facing, rule: &Rule, s: &Seen) -> Facing {
+    if !facing_started(old) { return start(s) }
+    var f: Facing = *old
+    if s.head != f.target {
+        f.target = s.head
+        f.steps = HEAD_LERP_TICKS
+    }
+    let tick: u64 = s.now / MS_PER_TICK
+    if tick <= f.tick { return f }
+    var n: u64 = tick - f.tick
+    if n > MAX_CATCH_UP { n = MAX_CATCH_UP }
+    // several ticks in one frame share the distance moved since the last one
+    let dx: f64 = (s.x - f.x) / (n as f64)
+    let dz: f64 = (s.z - f.z) / (n as f64)
+    f.x = s.x
+    f.z = s.z
+    f.tick = tick
+    while n > 0 as u64 {
+        n = n - 1 as u64
+        one_tick(inout f, rule, s, dx, dz)
+    }
+    return f
+}
+
+fn one_tick(f: inout Facing, rule: &Rule, s: &Seen, dx: f64, dz: f64) {
+    f.prev_body = f.body
+    f.prev_head = f.head
+    if f.steps > 0 {
+        f.head = f.head + wrap(f.target - f.head) / (f.steps as f64)
+        f.steps = f.steps - 1
+    }
+    if rule.kind == KIND_LIVING { living_tick(inout f, s, dx, dz) }
+    else if rule.kind == KIND_MOB { mob_tick(inout f, rule, s, dx * dx + dz * dz > MOB_MOVING_SQR) }
+    else if rule.kind == KIND_PHANTOM {
+        f.head = f.body
+        f.body = s.yaw
+    }
+}
+
+fn mob_tick(f: inout Facing, rule: &Rule, s: &Seen, moving: bool) {
+    if moving {
+        f.body = s.yaw
+        f.head = within(f.head, f.body, rule.max_head)
+        f.stable_head = f.head
+        f.stable_ticks = 0
+        return
+    }
+    if s.carries { return }
+    if math.fabs(f.head - f.stable_head) > STABLE_ANGLE {
+        f.stable_ticks = 0
+        f.stable_head = f.head
+        f.body = within(f.body, f.head, rule.max_head)
+        return
+    }
+    f.stable_ticks = f.stable_ticks + 1
+    if f.stable_ticks <= FRONT_DELAY_TICKS { return }
+    var done: f64 = ((f.stable_ticks - FRONT_DELAY_TICKS) as f64) / FRONT_TURN_TICKS
+    if done > 1.0 { done = 1.0 }
+    f.body = within(f.body, f.head, rule.max_head * (1.0 - done))
+}
+
+fn living_tick(f: inout Facing, s: &Seen, dx: f64, dz: f64) {
+    var wanted: f64 = f.body
+    if dx * dx + dz * dz > LIVING_MOVING_SQR {
+        let course: f64 = math.atan2(dz, dx) * DEG_PER_RAD - 90.0
+        let off: f64 = math.fabs(wrap(s.yaw) - course)
+        wanted = course
+        if off > 95.0 && off < 265.0 { wanted = course - 180.0 }
+    }
+    if s.attacking { wanted = s.yaw }
+    f.body = f.body + wrap(wanted - f.body) * LIVING_BODY_SHARE
+    let turned: f64 = wrap(s.yaw - f.body)
+    if turned > LIVING_MAX_HEAD { f.body = f.body + turned - LIVING_MAX_HEAD }
+    else if turned < 0.0 - LIVING_MAX_HEAD { f.body = f.body + turned + LIVING_MAX_HEAD }
+}
+
+// Angle between the previous and the current tick at the time `now`.
+fn between(prev: f64, cur: f64, now: u64) -> f64 {
+    let part: f64 = ((now % MS_PER_TICK) as f64) / (MS_PER_TICK as f64)
+    return prev + wrap(cur - prev) * part
+}
+
+fn body_at(f: &Facing, now: u64) -> f64 { return between(f.prev_body, f.body, now) }
+
+fn head_at(f: &Facing, now: u64) -> f64 { return between(f.prev_head, f.head, now) }
