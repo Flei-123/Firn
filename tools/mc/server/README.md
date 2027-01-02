@@ -8,5 +8,5 @@ Gates that run the same node bot against the real vanilla server and the Firn se
 - CPU gates: `perf_vs_vanilla.sh` (warm vanilla, median of several windows, ~5 min), `perf_multi_bot.sh` (four players, checks for failures),
   shared parts in `perf_env.sh`, the bot `bot_mob_perf.cjs`.
 - `cmd_subset.txt`: the commands the Firn server implements. Every command comparison (tree, tab complete) uses this one
-  list; add a command here when the server gains it (and to `tools/mc/cmd/gen_cmd_data.py`'s arguments).
+  list (`execute` is missing on purpose: only some of its branches exist, see `tools/mc/dedi/console_run.sh`); add a command here when the server gains it (and to `tools/mc/cmd/gen_cmd_data.py`'s arguments).
 - Run long gates through `/root/jarvis/bin/heavy`.

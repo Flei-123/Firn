@@ -3,6 +3,8 @@ const [mode, firnDir, vanDir] = process.argv.slice(2)
 const load = (d, n) => JSON.parse(fs.readFileSync(`${d}/sel_${n}.json`, 'utf8'))
 // Commands the Firn server implements; vanilla offers many more.
 const SUBSET = new Set(fs.readFileSync(`${__dirname}/cmd_subset.txt`, 'utf8').trim().split(','))
+// Commands the server knows only some branches of, so they are not in the tree comparison either.
+const PARTIAL = new Set(['execute'])
 const round = (v) => (typeof v === 'number' ? Math.round(v * 1e4) / 1e4 : v)
 const bots = ['OpBot', 'NoBot']
 
@@ -10,6 +12,7 @@ function tabView(t, vanilla) {
   if (!t) return null
   let matches = t.matches
   if (vanilla && t.start === 1) matches = matches.filter((m) => SUBSET.has(m))
+  if (!vanilla && t.start === 1) matches = matches.filter((m) => !PARTIAL.has(m))
   return { start: t.start, length: t.length, matches }
 }
 
