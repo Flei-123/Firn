@@ -12,6 +12,10 @@
 #   crashes     kill -9 / SIGKILL at every commit event, recovery by SQLite
 #               and by lib/db                                                check_crash.py
 #   locks       SQLite and lib/db processes on one file                      check_lock.py
+#   RETURNING   rows and column names like SQLite's                          check_returning.py
+#   WAL         beside a live SQLite, crashes, damaged -wal/-shm (POSIX)     check_wal.py,
+#                                                                            check_crash.py wal,
+#                                                                            check_wal_damage.py
 #   hostile     damaged files: no crash, panic or hang                       check_hostile.py
 #               (check_hostile_selftest.py: output via files, not pipes -- Wine's wineserver daemon)
 #   Windows     the same programs built for x86_64-windows, run under Wine   (RUNNER=wine)

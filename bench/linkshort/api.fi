@@ -2,10 +2,11 @@
 // bench/linkshort/api.fi -- the link shortener of github.com/raniellimontagna/blood-bench in Firn:
 // http.server and db.sqlite, no C library.
 //
-//   api <port> <db file> [shared] [nosync]
+//   api <port> <db file> [shared]
 //
-// `shared`: several processes on one port, one per core. `nosync`: no fsync per commit
-// (survives kill -9, not a power cut).
+// `shared`: several processes on one port, one per core. The database runs in WAL mode with
+// synchronous NORMAL like the other versions of the benchmark: a commit survives kill -9,
+// the log is synced at checkpoints.
 import std.rt
 import std.io
 import std.json
@@ -17,6 +18,7 @@ import db.dberr
 import db.dbcore as dc
 import db.sqlite as sq
 
+const DURABILITY: str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
 const SCHEMA: str = "CREATE TABLE IF NOT EXISTS links(code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0)"
 const ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 const JSON_TYPE: str = "application/json"
@@ -30,7 +32,6 @@ struct Store {
     db: *mut dc.Db,
     insert: *mut dc.Stmt,
     click: *mut dc.Stmt,
-    target: *mut dc.Stmt,
     find: *mut dc.Stmt,
     json: json.Json,
     out: rt.Buf,
@@ -159,31 +160,26 @@ fn stats(r: *mut http.Req, code: str) {
     }
 }
 
-// lib/db has no RETURNING: count first, then read the target. The URL of a code never changes.
+// Counts the click and reads the target in one statement.
 fn follow(r: *mut http.Req, code: str) {
     unsafe {
         let s: *mut Store = store(r)
-        row_for((*s).click, code) catch {
+        let found: bool = row_for((*s).click, code) catch {
             database_error(r)
             return
         }
-        if sq.db_changes((*s).db) == 0 {
+        if !found {
             unknown_code(r)
             return
         }
-        let found: bool = row_for((*s).target, code) catch false
-        if !found {
-            database_error(r)
-            return
-        }
-        let url: str = sq.stmt_column_text((*s).target, 0)
+        let url: str = sq.stmt_column_text((*s).click, 0)
         let out: *mut rt.Buf = &(*s).out
         rt.buf_clear(out)
         rt.buf_push_bytes(out, "Location: ".p as u64, 10)
         rt.buf_push_bytes(out, url.p as u64, url.n)
         rt.buf_push_bytes(out, "\r\n".p as u64, 2)
         http.reply_ex(r, 302, "", str { p: (*out).ptr as *mut u8, n: (*out).len }, "")
-        sq.stmt_reset((*s).target)
+        sq.stmt_reset((*s).click)
     }
 }
 
@@ -204,23 +200,21 @@ fn route(r: *mut http.Req) {
     }
 }
 
-fn open_store(path: str, sync: bool) -> Store {
+fn open_store(path: str) -> Store {
     let d: *mut dc.Db = sq.db_open(path, sq.OPEN_CREATE) catch | e | (0 as *mut dc.Db)
     if d as u64 == 0 {
         io.eprint_line(sq.last_error_message())
         rt.finish(1)
     }
     sq.db_set_busy_timeout(d, 5000)
-    if !sync { sq.db_set_synchronous(d, 0) }
-    let ready: bool = sq.db_exec(d, SCHEMA) catch false
+    let ready: bool = (sq.db_exec(d, DURABILITY) catch false) && (sq.db_exec(d, SCHEMA) catch false)
     if !ready {
         io.eprint_line(sq.last_error_message())
         rt.finish(1)
     }
     return Store { db: d,
         insert: prepare(d, "INSERT INTO links(code, url) VALUES(?1, ?2)"),
-        click: prepare(d, "UPDATE links SET clicks = clicks + 1 WHERE code = ?1"),
-        target: prepare(d, "SELECT url FROM links WHERE code = ?1"),
+        click: prepare(d, "UPDATE links SET clicks = clicks + 1 WHERE code = ?1 RETURNING url"),
         find: prepare(d, "SELECT code, url, clicks FROM links WHERE code = ?1"),
         json: json.json_new(), out: rt.buf_new() }
 }
@@ -241,10 +235,10 @@ fn has_flag(start: u64, name: str) -> bool {
 
 fn main(start: u64) -> i32 {
     if rt.arg_count(start) < 3 {
-        io.eprint_line("usage: api <port> <db file> [shared] [nosync]")
+        io.eprint_line("usage: api <port> <db file> [shared]")
         return 2
     }
-    var s: Store = open_store(argument(start, 2), !has_flag(start, "nosync"))
+    var s: Store = open_store(argument(start, 2))
     let port: i64 = parse.to_i64(argument(start, 1)) catch 0
     var app: http.App = http.app(port as u16)
     http.set_quiet(&app, true)
