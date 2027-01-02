@@ -7,7 +7,7 @@ import gpu.gl_ext
 import gpu.gl_prog
 import gpu.gl_tex
 
-export { GlQuad, quad_new, quad_open, quad_close, quad_upload, quad_draw }
+export { GlQuad, Fog, quad_new, quad_open, quad_close, quad_upload, quad_draw, quad_draw_layer }
 
 const QUAD_VS: str = __include_str("gl_quad_vs.glsl")
 const QUAD_FS: str = __include_str("gl_quad_fs.glsl")
@@ -24,10 +24,16 @@ struct GlQuad {
     tex: u32,
     scratch: u64,
     cap: usize,
+    layer_vao: u32, // the retained list
+    layer_vbo: u32,
+    layer_version: u64,
 }
 
+struct Fog { on: f64, start: f64, end: f64, r: f64, g: f64, b: f64 }
+
 fn quad_new() -> GlQuad {
-    return GlQuad { ok: false, prog: gl_prog.prog_new(), vao: 0 as u32, vbo: 0 as u32, tex: 0 as u32, scratch: 0 as u64, cap: 0 as usize }
+    return GlQuad { ok: false, prog: gl_prog.prog_new(), vao: 0 as u32, vbo: 0 as u32, tex: 0 as u32, scratch: 0 as u64, cap: 0 as usize,
+        layer_vao: 0 as u32, layer_vbo: 0 as u32, layer_version: 0 as u64 }
 }
 
 fn attrib(x: *mut gl_ext.GlX, g: *mut gl33.Gl, at: u32, size: i32, first: usize) {
@@ -36,20 +42,28 @@ fn attrib(x: *mut gl_ext.GlX, g: *mut gl33.Gl, at: u32, size: i32, first: usize)
     gl_ext.glx_attrib_divisor(x, at, 1 as u32)
 }
 
+// One buffer of instance records with its vertex array.
+fn instance_buffer(x: *mut gl_ext.GlX, g: *mut gl33.Gl, vao: *mut u32, vbo: *mut u32) {
+    unsafe {
+        *vao = gl33.gl_gen_vao(g)
+        *vbo = gl33.gl_gen_buffer(g)
+        gl33.gl_bind_vao(g, *vao)
+        gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, *vbo)
+    }
+    attrib(x, g, 0 as u32, 3, 0)
+    attrib(x, g, 1 as u32, 3, 3)
+    attrib(x, g, 2 as u32, 3, 6)
+    attrib(x, g, 3 as u32, 4, 9)
+    attrib(x, g, 4 as u32, 4, 13)
+    attrib(x, g, 5 as u32, 1, 17)
+    gl33.gl_bind_vao(g, 0 as u32)
+}
+
 fn quad_open(s: *mut GlQuad, x: *mut gl_ext.GlX, g: *mut gl33.Gl) -> bool {
     unsafe {
         if !gl_prog.prog_build(x, &(*s).prog, QUAD_VS.p as u64, QUAD_VS.n, QUAD_FS.p as u64, QUAD_FS.n) { return false }
-        (*s).vao = gl33.gl_gen_vao(g)
-        (*s).vbo = gl33.gl_gen_buffer(g)
-        gl33.gl_bind_vao(g, (*s).vao)
-        gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, (*s).vbo)
-        attrib(x, g, 0 as u32, 3, 0)
-        attrib(x, g, 1 as u32, 3, 3)
-        attrib(x, g, 2 as u32, 3, 6)
-        attrib(x, g, 3 as u32, 4, 9)
-        attrib(x, g, 4 as u32, 4, 13)
-        attrib(x, g, 5 as u32, 1, 17)
-        gl33.gl_bind_vao(g, 0 as u32)
+        instance_buffer(x, g, &(*s).vao, &(*s).vbo)
+        instance_buffer(x, g, &(*s).layer_vao, &(*s).layer_vbo)
         (*s).ok = true
         return true
     }
@@ -105,27 +119,57 @@ fn pack(s: *mut GlQuad, recs: u64, n: usize, cx: f64, cy: f64, cz: f64) {
     }
 }
 
-// The caller has set the pass state (depth test, depth write, blend).
-fn quad_draw(s: *mut GlQuad, x: *mut gl_ext.GlX, g: *mut gl33.Gl, recs: u64, n: usize, rv: u64, cx: f64, cy: f64, cz: f64,
-    fog_on: f64, fog_start: f64, fog_end: f64, fr: f64, fg: f64, fb: f64, blend: bool) -> u64 {
+// Program, uniforms and sheet; `off` is added to every position.
+fn use_program(s: *mut GlQuad, x: *mut gl_ext.GlX, rv: u64, fog: &Fog, blend: bool, offx: f64, offy: f64, offz: f64) {
     unsafe {
-        if !(*s).ok || (*s).tex == 0 as u32 || n == 0 { return 0 as u64 }
-        pack(s, recs, n, cx, cy, cz)
         let p: *mut gl_prog.Prog = &(*s).prog
         gl_prog.prog_use(x, p)
         gl_prog.u_mat4(x, p, "u_rv", rv)
-        gl_prog.u_4f(x, p, "u_fog", fog_on, fog_start, fog_end, 0.0)
-        gl_prog.u_3f(x, p, "u_fogc", fr, fg, fb)
+        gl_prog.u_3f(x, p, "u_off", offx, offy, offz)
+        gl_prog.u_4f(x, p, "u_fog", fog.on, fog.start, fog.end, 0.0)
+        gl_prog.u_3f(x, p, "u_fogc", fog.r, fog.g, fog.b)
         var b: i32 = 0
         if blend { b = 1 }
         gl_prog.u_1i(x, p, "u_blend", b)
         gl_tex.tex_bind(x, gl_tex.GL_TEXTURE_2D, SHEET_UNIT, (*s).tex)
         gl_prog.u_1i(x, p, "u_sheet", SHEET_UNIT as i32)
+    }
+}
+
+fn draw_instances(x: *mut gl_ext.GlX, g: *mut gl33.Gl, n: usize) {
+    gl_ext.glx_draw_arrays_instanced(x, gl33.GL_TRIANGLES, 0, 6, n as i32)
+    gl33.gl_bind_vao(g, 0 as u32)
+}
+
+// The caller has set the pass state (depth test, depth write, blend).
+fn quad_draw(s: *mut GlQuad, x: *mut gl_ext.GlX, g: *mut gl33.Gl, recs: u64, n: usize, rv: u64, cx: f64, cy: f64, cz: f64,
+    fog: &Fog, blend: bool) -> u64 {
+    unsafe {
+        if !(*s).ok || (*s).tex == 0 as u32 || n == 0 { return 0 as u64 }
+        pack(s, recs, n, cx, cy, cz)
+        use_program(s, x, rv, fog, blend, 0.0, 0.0, 0.0)
         gl33.gl_bind_vao(g, (*s).vao)
         gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, (*s).vbo)
         gl33.gl_buffer_data(g, gl33.GL_ARRAY_BUFFER, (*s).scratch, n * INST_BYTES, gl33.GL_STREAM_DRAW)
-        gl_ext.glx_draw_arrays_instanced(x, gl33.GL_TRIANGLES, 0, 6, n as i32)
-        gl33.gl_bind_vao(g, 0 as u32)
+        draw_instances(x, g, n)
+        return n as u64
+    }
+}
+
+// The retained list: `recs` is read and uploaded only when `version` changed; (offx, offy, offz) = its origin - camera.
+fn quad_draw_layer(s: *mut GlQuad, x: *mut gl_ext.GlX, g: *mut gl33.Gl, recs: u64, n: usize, version: u64, rv: u64, offx: f64,
+    offy: f64, offz: f64, fog: &Fog) -> u64 {
+    unsafe {
+        if !(*s).ok || (*s).tex == 0 as u32 || n == 0 { return 0 as u64 }
+        use_program(s, x, rv, fog, true, offx, offy, offz)
+        gl33.gl_bind_vao(g, (*s).layer_vao)
+        if version != (*s).layer_version {
+            pack(s, recs, n, 0.0, 0.0, 0.0)
+            gl33.gl_bind_buffer(g, gl33.GL_ARRAY_BUFFER, (*s).layer_vbo)
+            gl33.gl_buffer_data(g, gl33.GL_ARRAY_BUFFER, (*s).scratch, n * INST_BYTES, gl33.GL_DYNAMIC_DRAW)
+            (*s).layer_version = version
+        }
+        draw_instances(x, g, n)
         return n as u64
     }
 }
