@@ -14,6 +14,9 @@ Vanilla 1.20.1 structures: which chunks start one, how its pieces are assembled,
 4. Blocks: `st_apply` runs per decoration step, `st_stamp` writes a piece, `st_cell`, `st_process`, `st_capped` and
    `st_proc` are the template processors, `st_contents` is what a chunk gets besides blocks, `st_state` and `st_text` hold block states and their rotations.
 
+`st_overrides` holds the `spawn_overrides` of the definitions and `st_areas` the boxes of a chunk where they apply
+(server: `mob/spawn/spawn_structure.fi`).
+
 `st_chunks` is what `mc.gen.wgdf_gen` calls. A server opens it with `gen_open_structures` and reads the chests and
 residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.sv_gen`, `ent/ent_worldgen.fi`).
 
