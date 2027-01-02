@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/hive/bee_goals.fi -- a bee's errands (vanilla 1.20.1 Bee): collecting nectar at a flower and going home to
+// a hive with it, at night or in the rain. `home_y` of the bee is NO_HIVE until it knows a hive.
+
+import std.math
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.sense
+import mc.server.mob.ai.steer
+import mc.server.mob.hive.hive
+import mc.server.mob.mob_rec
+import mc.server.rs.rs_dir
+import mc.server.sv_state
+import mc.server.vitals.world.daylight
+
+export { NO_HIVE, home_goal, pollinate_goal }
+
+const NO_HIVE: i32 = 0 - 100000
+const PUSH: f64 = 0.02
+const HIVE_REACH: i32 = 10
+const FLOWER_REACH: i32 = 5
+const HEIGHT_REACH: i32 = 4
+const AT_HIVE_SQ: f64 = 1.44
+const AT_FLOWER_SQ: f64 = 0.5
+const HOVER: f64 = 0.6
+const POLLINATE_TICKS: i32 = 400
+// The pollination progress sits above the flag bits of `variant`.
+const PROGRESS_SHIFT: i32 = 8
+const SEARCH_ONE_IN: i32 = 40
+const NIGHT_DARKENING: i32 = 4
+const RAINING: f32 = 0.2f
+
+fn block_of(v: f64) -> i32 { return math.floor(v) as i32 }
+
+fn wants_home(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).state != 0 || (*m).target_eid != 0 { return false }
+        if ((*m).variant & hive.NECTAR_BIT) != 0 { return true }
+        return daylight.sky_darkening(srv) >= NIGHT_DARKENING || (*sv_state.srv_root(srv)).rain_level > RAINING
+    }
+}
+
+fn is_hive(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let rs: i32 = bk_query.state_at(&(*srv).rs, x, y, z)
+        return rs > 0 && bk_query.family(&(*srv).rs, rs) == mc_bfamily.FAM_BEEHIVE
+    }
+}
+
+fn is_flower(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let state: i32 = bk_query.state_at(&(*srv).rs, x, y, z)
+        return state > 0 && bk_query.family(&(*srv).rs, state) == mc_bfamily.FAM_FLOWER
+    }
+}
+
+// The nearest block around the bee that `wanted` accepts, by rings.
+fn search(srv: *mut sv_state.Server, e: *mut ent_table.Entity, reach: i32, wanted: fn(*mut sv_state.Server, i32, i32, i32) -> bool,
+    out: *mut [i32; 3]) -> bool {
+    var cx: i32 = 0
+    var cy: i32 = 0
+    var cz: i32 = 0
+    unsafe {
+        cx = block_of((*e).x)
+        cy = block_of((*e).y)
+        cz = block_of((*e).z)
+    }
+    var r: i32 = 0
+    while r <= reach {
+        var dx: i32 = 0 - r
+        while dx <= r {
+            var dz: i32 = 0 - r
+            while dz <= r {
+                var dy: i32 = 0 - HEIGHT_REACH
+                while dy <= HEIGHT_REACH && (dx == r || dx == 0 - r || dz == r || dz == 0 - r) {
+                    if wanted(srv, cx + dx, cy + dy, cz + dz) {
+                        unsafe { *out = [cx + dx, cy + dy, cz + dz] }
+                        return true
+                    }
+                    dy = dy + 1
+                }
+                dz = dz + 1
+            }
+            dx = dx + 1
+        }
+        r = r + 1
+    }
+    return false
+}
+
+fn free_hive(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool { return is_hive(srv, x, y, z) && hive.has_room(srv, x, y, z) }
+
+fn knows_hive(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).home_y != NO_HIVE && free_hive(srv, (*m).home_x, (*m).home_y, (*m).home_z) { return true }
+        (*m).home_y = NO_HIVE
+        if sense.roll(srv, SEARCH_ONE_IN) != 0 { return false }
+        var at: [i32; 3] = [0, 0, 0]
+        if !search(srv, e, HIVE_REACH, free_hive, &at) { return false }
+        (*m).home_x = at[0]
+        (*m).home_y = at[1]
+        (*m).home_z = at[2]
+        return true
+    }
+}
+
+fn can_go_home(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    return wants_home(srv, e) && knows_hive(srv, e)
+}
+
+// To the block in front of the entrance, then in.
+fn go_home(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let face: i32 = bk_query.facing_of(&(*srv).rs, bk_query.state_at(&(*srv).rs, (*m).home_x, (*m).home_y, (*m).home_z))
+        let x: f64 = (*m).home_x as f64 + 0.5 + rs_dir.dir_dx(face) as f64
+        let y: f64 = (*m).home_y as f64 + 0.2
+        let z: f64 = (*m).home_z as f64 + 0.5 + rs_dir.dir_dz(face) as f64
+        let dx: f64 = x - (*e).x
+        let dy: f64 = y - (*e).y
+        let dz: f64 = z - (*e).z
+        if dx * dx + dy * dy + dz * dz > AT_HIVE_SQ { steer.steer(e, x, y, z, PUSH) }
+        else { hive.enter(srv, e, (*m).home_x, (*m).home_y, (*m).home_z) }
+    }
+}
+
+// The flower is kept in the goal's target position while the bee works at it.
+fn can_pollinate(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).state != 0 || (*m).target_eid != 0 || ((*m).variant & hive.NECTAR_BIT) != 0 || wants_home(srv, e) { return false }
+        if sense.roll(srv, SEARCH_ONE_IN) != 0 { return false }
+        var at: [i32; 3] = [0, 0, 0]
+        if !search(srv, e, FLOWER_REACH, is_flower, &at) { return false }
+        (*g).x = at[0] as f64 + 0.5
+        (*g).y = at[1] as f64
+        (*g).z = at[2] as f64 + 0.5
+        return true
+    }
+}
+
+fn still_pollinating(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).state != 0 || (*m).target_eid != 0 || ((*m).variant & hive.NECTAR_BIT) != 0 { return false }
+        return is_flower(srv, block_of((*g).x), block_of((*g).y), block_of((*g).z))
+    }
+}
+
+fn pollinate(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let dx: f64 = (*g).x - (*e).x
+        let dy: f64 = (*g).y + HOVER - (*e).y
+        let dz: f64 = (*g).z - (*e).z
+        if dx * dx + dy * dy + dz * dz > AT_FLOWER_SQ {
+            steer.steer(e, (*g).x, (*g).y + HOVER, (*g).z, PUSH)
+            return
+        }
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*m).variant = (*m).variant + (1 << PROGRESS_SHIFT)
+        if ((*m).variant >> PROGRESS_SHIFT) < POLLINATE_TICKS { return }
+        (*m).variant = ((*m).variant & ((1 << PROGRESS_SHIFT) - 1)) | hive.NECTAR_BIT
+        (*e).meta_dirty = true
+    }
+}
+
+fn home_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_go_home)
+    g.tick = go_home
+    g.every_tick = true
+    return g
+}
+
+fn pollinate_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_pollinate)
+    g.can_continue = still_pollinating
+    g.tick = pollinate
+    g.every_tick = true
+    return g
+}

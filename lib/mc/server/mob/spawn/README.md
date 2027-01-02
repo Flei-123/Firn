@@ -2,6 +2,8 @@
 
 Mobs that appear and vanish on their own, after vanilla 1.20.1 (`NaturalSpawner`, `Mob.checkDespawn`).
 
+- `spawn_lists.fi`: the list at a block, a structure's or the biome's (`mobsAt`). `spawn_structure.fi`: which structure override
+  applies, from `mc/gen/structure/st_areas` (cached per chunk; seed only, so the same after a restart). Gate `mob_struct_run.sh`.
 - `spawn_natural.fi`: every tick, per chunk around the players. Caller: `ent/ent_phase.fi`.
 - `spawn_populate.fi`: the animals a new chunk starts with. Caller: `ent/ent_worldgen.fi`.
 - `despawn.fi`: who disappears and who stands still out of range. Caller: `mob_tick.fi`.
@@ -17,4 +19,4 @@ A list entry whose species is not simulated spawns nothing, so the others keep t
 Gates: `tools/mc/server/mob_spawner_run.sh`, `tools/mc/server/mob_spawn_run.sh` (flat world: night, light, rules, animals, despawn), `mob_populate_run.sh`
 (generated world: first animals), `mob_group_run.sh bot_mobwild.cjs` (bats, glow squids), `tests/6664_mc_spawndata.fi`.
 
-Missing: structure spawn overrides (nether fortress, witch hut, monument, outpost), patrols, phantoms, wandering trader, unloading of mobs with their chunk.
+Missing: structure spawns in worlds loaded from vanilla files (no generator), the swamp hut cat spawner, patrols, phantoms, wandering trader, unloading of mobs with their chunk.
