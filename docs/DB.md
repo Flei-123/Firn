@@ -50,10 +50,10 @@ SQL (the parser says `Unsupported` with the word for anything else):
 - `SELECT` with `DISTINCT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` (`NULLS FIRST/LAST`),
   `LIMIT/OFFSET`, `UNION [ALL]`/`INTERSECT`/`EXCEPT`, sub-selects (scalar, `IN`, `EXISTS`,
   correlated, in `FROM`), joins: comma, `[INNER|CROSS|LEFT] JOIN ... ON/USING` (up to 8 tables).
-- `INSERT` (`VALUES` lists, `SELECT`, `DEFAULT VALUES`, `OR REPLACE/IGNORE/...`, `ON CONFLICT ... DO NOTHING / DO UPDATE`), `REPLACE`, `UPDATE`, `DELETE`.
+- `INSERT` (`VALUES` lists, `SELECT`, `DEFAULT VALUES`, `OR REPLACE/IGNORE/...`, `ON CONFLICT ... DO NOTHING / DO UPDATE`), `REPLACE`, `UPDATE`, `DELETE`, each with an optional `RETURNING` list. As in SQLite all changes happen in the first `stmt_step`, then the rows come out (in autocommit mode after the commit).
 - `CREATE TABLE` (column and table constraints: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `REFERENCES` parsed), `CREATE [UNIQUE] INDEX`, `DROP TABLE/INDEX`, `ALTER TABLE ... ADD COLUMN`, `AUTOINCREMENT`.
 - `BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE]`, `COMMIT`, `ROLLBACK`; a failed statement inside a transaction is undone alone (statement savepoint).
-- `PRAGMA` user_version, application_id, schema_version, page_size, page_count, freelist_count, table_info, index_list, index_info, integrity_check, synchronous, busy_timeout, journal_mode (reads `delete`), foreign_keys (accepted, not enforced), encoding.
+- `PRAGMA` user_version, application_id, schema_version, page_size, page_count, freelist_count, table_info, index_list, index_info, integrity_check, synchronous, busy_timeout, journal_mode (`delete` or `wal`), wal_checkpoint, wal_autocheckpoint, foreign_keys (accepted, not enforced), encoding.
 - Values `INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`, SQLite's type affinity and comparison rules, collations BINARY/NOCASE/RTRIM (in expressions and `ORDER BY`), parameters `?`, `?N`, `:name`, `@name`, `$name`.
 - About 45 functions: `abs, length, substr, instr, replace, trim/ltrim/rtrim, upper, lower, like, glob, coalesce, ifnull, nullif, iif, min, max, typeof, round, printf/format, hex, unhex, quote, char, unicode, zeroblob, randomblob, random, changes, last_insert_rowid, sqlite_version`, `CAST`, aggregates `count, sum, total, avg, min, max, group_concat`, and the **date and time functions** (`date, time, datetime, julianday, strftime, unixepoch`, modifiers, `CURRENT_TIMESTAMP`). `upper/lower` fold ASCII only, like SQLite without ICU.
 
@@ -67,12 +67,46 @@ Unsupported, Full, ReadOnly, TooBig, NoMemory, Misuse, Constraint, Syntax, NoSuc
 NoSuchColumn, Exists, Range, Sql`), and `last_error_message()` has SQLite's wording
 ("UNIQUE constraint failed: t.id", "no such table: t").
 
+## Journal modes
+
+The default is the rollback journal (`journal_mode = DELETE`). `PRAGMA journal_mode = WAL`
+switches a file to SQLite's write-ahead log: `-wal` and `-shm` in SQLite's format and with
+its locking protocol, so readers run beside one writer, also across processes and beside
+SQLite itself. The mode is a property of the file; switching back works in both directions.
+
+- **Durability** means what it means in SQLite. `synchronous = FULL` (default) syncs the log
+  at every commit. `NORMAL` syncs at checkpoints: a commit survives a killed process, the
+  last commits can be lost in a power cut, the file stays intact. `OFF` never syncs.
+- **Checkpoint:** automatic after 1,000 pages in the log (`PRAGMA wal_autocheckpoint = N`,
+  0 switches it off), by hand with `PRAGMA wal_checkpoint[(passive|full|restart|truncate)]`,
+  and by the last connection that closes (which then removes `-wal` and `-shm`).
+- **Recovery:** the first process to open the log reads it up to the last frame with a valid
+  checksum that commits a transaction; everything after that is ignored.
+- Other journal modes (`TRUNCATE`, `PERSIST`, `MEMORY`, `OFF`) are not implemented: the
+  PRAGMA answers the mode in force.
+
+## Group commit
+
+A server that handles many requests per round puts their writes into one transaction:
+
+```firn
+sq.db_batch_begin(d) catch false       // takes no lock yet
+// ... any number of statements; a failing one undoes only itself ...
+let durable: bool = sq.db_batch_commit(d) catch false
+// only now send the replies; false: NONE of the batch's writes happened
+```
+
+The write lock is taken by the first write of the batch, so a round that only reads costs
+nothing extra. `BEGIN`, `COMMIT` and `ROLLBACK` are refused inside a batch;
+`db_batch_rollback` drops it. If a statement fails in a way that may have left half a row
+(disk full, I/O, no memory) the whole batch is rolled back and `db_batch_commit` says so.
+
 ## What is not supported (honest list)
 
-- **No WAL.** A file in WAL mode answers `Unsupported`; the journal is the rollback journal (`journal_mode = DELETE`, the SQLite default). Readers and a writer exclude each other; they do not run side by side.
+- **WAL needs shared memory:** on Windows `journal_mode = WAL` and opening a file in WAL mode answer `Unsupported`.
 - **UTF-8 text only.** A UTF-16 file answers `Unsupported`.
 - **Auto-vacuum files are read-only here**; every write answers `Unsupported`.
-- Not parsed: `WITH`/recursive queries, window functions, `RETURNING`, `RIGHT/FULL/NATURAL JOIN`, parenthesized joins, `UPDATE ... FROM`, `UPDATE/DELETE ... ORDER BY/LIMIT`, generated columns, `WITHOUT ROWID`, `CREATE VIEW/TRIGGER/VIRTUAL TABLE`, partial and expression indexes, `ATTACH`, `VACUUM`, `ALTER TABLE ... RENAME / DROP COLUMN`, `CREATE TABLE ... AS SELECT`, `MATCH/REGEXP`.
+- Not parsed: `WITH`/recursive queries, window functions, `RIGHT/FULL/NATURAL JOIN`, parenthesized joins, `UPDATE ... FROM`, `UPDATE/DELETE ... ORDER BY/LIMIT`, generated columns, `WITHOUT ROWID`, `CREATE VIEW/TRIGGER/VIRTUAL TABLE`, partial and expression indexes, `ATTACH`, `VACUUM`, `ALTER TABLE ... RENAME / DROP COLUMN`, `CREATE TABLE ... AS SELECT`, `MATCH/REGEXP`.
 - A file that already **has views** is fine (tables work; a query on the view says "no such table"). A file that **has triggers** can be read, but every write answers `Unsupported` (a trigger that does not fire would corrupt the meaning).
 - Indexes and `UNIQUE`/`PRIMARY KEY` on a column with `COLLATE NOCASE/RTRIM`: `Unsupported`.
 - Foreign keys are parsed and stored, not enforced.
@@ -84,6 +118,7 @@ NoSuchColumn, Exists, Range, Sql`), and `last_error_message()` has SQLite's word
 ## Safety
 
 - **Crash safety.** The commit order is the journal's: old pages to the journal, sync, the record count in the journal header, sync, `EXCLUSIVE`, the changed pages into the file, sync, delete the journal (this is the moment of the commit), sync the directory. `tools/db/check_crash.py` kills the process (SIGKILL, in the middle of a page write when the event is a write) at **every** commit event, and from outside (`kill -9` at random moments of a long run); after each kill **SQLite and lib/db** open the file, roll the hot journal back, and the invariants hold (money conserved, log counts, `integrity_check` ok).
+- **Crash safety in WAL mode.** `check_crash.py <probe> wal` kills at every commit and checkpoint event and from outside; `check_wal.py` runs lib/db beside a live SQLite in both directions (snapshots, writer exclusion, checkpoints, mode switches); `check_wal_damage.py` damages logs (flipped bytes, cut, appended, frames zeroed or swapped, header fields) and demands that lib/db reads exactly the committed prefix SQLite reads.
 - **Hostile files.** `tools/db/check_hostile.py` damages valid SQLite files (flipped bytes, pages overwritten with random data or with other pages -- cycles, header fields set to extremes, cell pointers pointed anywhere, truncated and extended files, page numbers out of range) and runs reads **and writes** on them: no signal, no arithmetic trap, no hang, no big memory. The answer is an error or an answer, never a crash. Every page read is bounds-checked; cell offsets, overflow chains (cycle detection), freelists and tree depth are limited.
 - **Size limits** as above; memory is bounded by the page cache (`db_set_cache_pages`, default 1,000 pages) plus per-statement arenas.
 - **One writer.** Locks are the byte ranges SQLite's unix VFS uses (`SHARED`, `RESERVED`, `PENDING`, `EXCLUSIVE` at `0x40000000`): lib/db and SQLite exclude each other in both directions (`tools/db/check_lock.py`: SQLite and lib/db processes on one file, writers racing, no lost update, no deadlock). Windows uses `LockFileEx`/`UnlockFileEx` (`lib/db/vfsos.windows.fi`; four imports added to `compiler/src/win.rs`: `LockFileEx`, `UnlockFileEx`, `SetEndOfFile`, `SetFilePointerEx`). `db_set_busy_timeout` retries a busy lock (default 2,000 ms).
@@ -138,6 +173,7 @@ Reading it honestly:
 | `tests/2162_db_expr.fi` | values, affinity, comparison, functions, dates | same |
 | `tests/2164_db_readsqlite.fi` | `tests/data/db/sample.db` (made by SQLite: page size 512, overflow, indexes, `user_version` 42) read by lib/db | same |
 | `tests/2165_db_api.fi` | the programming interface: binding of every type, reset and reuse, errors, read-only, reopen | same |
+| `tests/2166_db_group_commit.fi` | group commit and reused `RETURNING` statements, in both journal modes | run on x86_64 Linux |
 | `examples/db_modrinth_cache.fi`, `examples/db_game_history.fi` | the two applications, 20 and 17 self-checks | same |
 | `tools/db/run.sh` (section 82 of `test.sh`) | held against Python's `sqlite3` (SQLite 3.40.1): `check_parse.py` (parser accepts and refuses like SQLite), `check_expr.py` (constant expressions bit for bit, including dates), `check_bt.py`, `check_idx.py` (trees edited by lib/db are read by SQLite), `check_select.py` (106 queries), `check_dml.py` (statements, 1,525 in the random workload, files read both ways), `check_crash.py`, `check_lock.py`, `check_hostile.py`; then the same programs built for `x86_64-windows` and run under Wine | parser 70 statements, expressions 25,842, SELECT 106: **0 differences**; DML 0 differences; crashes: 14 deterministic points, 22 kills inside a commit larger than the cache, 25 random `kill -9`, every file consistent afterwards; locks: no update lost (360 = 180 + 180); damaged files: 1,500, **0 crashes/panics/hangs** (1,025 answered an error); Wine: SELECT, DML, crash points, 150 damaged files, all clean |
 
@@ -159,12 +195,17 @@ real processes of different users, the effect of `FlushFileBuffers` on a real di
 
 | file | what |
 |---|---|
-| `lib/db/vfsos.fi`, `vfsos.windows.fi` | open/read/write/sync/truncate/locks |
-| `lib/db/pager.fi` | cache, locks, journal, commit, freelist |
+| `lib/db/vfsos.fi`, `vfsos.windows.fi` | open/read/write/sync/truncate/locks, shared memory |
+| `lib/db/pager.fi` | transactions over the cache, in both journal modes |
+| `lib/db/pagecache.fi`, `pagealloc.fi`, `dbheader.fi`, `dblock.fi` | page frames, freelist, file header, file locks |
+| `lib/db/journal.fi`, `stmtjournal.fi` | rollback journal, statement savepoints |
+| `lib/db/wal*.fi`, `journalmode.fi` | write-ahead log, wal-index, recovery, checkpoint, mode PRAGMAs |
+| `lib/db/txn.fi` | BEGIN/COMMIT, group commit, the transaction of a writing statement |
 | `lib/db/btree.fi`, `record.fi` | B-trees (table and index), the record format |
 | `lib/db/sqllex.fi`, `sqlparse.fi`, `sqlast.fi` | text to tree |
 | `lib/db/expr.fi`, `value.fi`, `datetime.fi` | expressions, affinity and comparison, dates |
 | `lib/db/plan.fi`, `select.fi`, `rowset.fi` | access paths, joins, sort and group |
-| `lib/db/dml.fi`, `ddl.fi`, `schema.fi`, `dbcore.fi` | writes, schema, the connection |
+| `lib/db/dml*.fi`, `returning.fi` | INSERT, UPDATE, DELETE, upsert, the RETURNING clause |
+| `lib/db/ddl.fi`, `pragma.fi`, `schema.fi`, `dbcore.fi` | schema, PRAGMAs, the connection |
 | `lib/db/sqlite.fi` | the public interface |
 | `tools/db/` | the checks against SQLite, the benchmark, the profiler script |
