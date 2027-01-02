@@ -22,5 +22,6 @@ run_gate cargo-test bash -c "cd compiler && cargo test --release"
 run_gate fixpoint env FIRNC="$FIRNC" FIXPOINT_STAGES_ONLY=1 bash tools/fixpoint.sh
 run_gate smoke bash tools/release/nightly/smoke.sh "$FIRNC"
 run_gate toolchain env FIRNC="$FIRNC" WIN_FIRNC="${WIN_FIRNC:-}" bash tools/toolchain/run.sh
+run_gate newcomer env FIRNC="$FIRNC" WIN_FIRNC="$WIN_FIRNC" bash tools/release/newcomer.sh ${WIN_FIRNC:+--windows}
 printf '%s\n' "${FAILED[@]:-}" | sed '/^$/d' > "$LOGS/failed.txt"
 [ ${#FAILED[@]} -eq 0 ]
