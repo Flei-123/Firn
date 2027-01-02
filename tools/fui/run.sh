@@ -1153,6 +1153,7 @@ else
 fi
 echo "== 18p5c2. THE WEB BUILDS STAY WITHIN THEIR SIZE BUDGET (tools/wasm/sizegate.sh) =="
 FIRNC="$FIRNC" bash tools/wasm/sizegate.sh || exit 1
+gate_or_skip tools/wasm/cffgate.sh
 echo "== 18p5c3. A LATE OR EMPTY PAGE NEVER PASSES AS A SCREENSHOT (tools/wasm/shotgate.sh) =="
 if command -v chromium >/dev/null 2>&1; then
     FIRNC="$FIRNC" bash tools/wasm/shotgate.sh || exit 1

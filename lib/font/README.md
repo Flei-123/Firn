@@ -14,6 +14,7 @@ font at its default instance, with the same kerning and ligatures.
 | ttfglyf, ttfcontour, ttfoutline | `glyf` octets; one contour into the rasteriser; simple and composite glyphs with variation and synthetic bold (leaves below ttf) |
 | ttfpos, ttfkern | `kern` table and GPOS pair/single with variation deltas; the kerning memo |
 | ttfcff | `OTTO` outlines, including a `FontMatrix` that disagrees with `head` |
+| cffslot, cffenable, cffauto | who links the CFF reader: native programs always, web programs only with `cff_enable` (else `font_init` refuses a CFF font). Gate: `tools/wasm/cffgate.sh` |
 | gsubsets | the GSUB lookups a `Font` answers by itself: ligatures, `ccmp` sequences, `rvrn` of the instance |
 | varfont/ | variable fonts (`fvar`, `avar`, `gvar`, `HVAR`, `MVAR`, GDEF variation store), see its README |
 | sfnt/ | bounds checked readers and cmap formats 4 / 12, shared with Certus |
