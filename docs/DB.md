@@ -125,6 +125,57 @@ nothing extra. `BEGIN`, `COMMIT` and `ROLLBACK` are refused inside a batch;
 
 ## Benchmarks
 
+### Single statements against SQLite in C (r1881, 2027-01-02)
+
+`tools/db/linkbench.py` runs the three statements of the link shortener (`INSERT`,
+`UPDATE ... RETURNING`, `SELECT`) through `linkbench.fi` and `linkbench_sqlite.c` with the same
+journal mode and `synchronous` setting. Batch 1 is one transaction per statement, batch 64 is one
+transaction per 64 statements (group commit). SQLite 3.40.1, host load about 90 on 64 cores, so CPU
+times are noisy; instruction counts (callgrind) do not depend on the load. `C/firn` above 1 means
+lib/db needs less than SQLite.
+
+Without fsync in the measured path (`synchronous` OFF or, in WAL, NORMAL), database in `/dev/shm`:
+
+| op:journal:sync:batch | lib/db µs | SQLite µs | C/firn | lib/db instr. | SQLite instr. |
+|---|---:|---:|---:|---:|---:|
+| insert:wal:normal:1 | 36.6 | 43.9 | 1.20 | 51,482 | 27,245 |
+| insert:wal:normal:64 | 16.0 | 13.8 | 0.86 | 38,863 | 15,513 |
+| redirect:wal:normal:1 | 29.7 | 35.4 | 1.19 | 38,442 | 40,725 |
+| redirect:wal:normal:64 | 21.1 | 49.6 | 2.35 | 40,994 | 39,509 |
+| select:wal:normal:1 | 8.7 | 10.9 | 1.26 | 16,422 | 10,124 |
+| select:wal:normal:64 | 4.9 | 4.7 | 0.96 | 16,159 | 8,263 |
+| insert:delete:off:1 | 118.0 | 174.0 | 1.47 | 49,022 | 18,698 |
+| insert:delete:off:64 | 23.1 | 23.5 | 1.02 | 35,810 | 11,681 |
+| redirect:delete:off:1 | 112.0 | 178.1 | 1.59 | 41,019 | 38,127 |
+| redirect:delete:off:64 | 26.6 | 37.7 | 1.41 | 37,391 | 33,095 |
+| select:delete:off:1 | 18.1 | 28.3 | 1.56 | 17,111 | 9,966 |
+| select:delete:off:64 | 5.7 | 5.0 | 0.87 | 16,168 | 8,252 |
+
+With `synchronous` FULL on a real disk (150 statements, CPU time only):
+
+| op:journal:sync:batch | lib/db µs | SQLite µs | C/firn |
+|---|---:|---:|---:|
+| insert:wal:full:1 | 508 | 647 | 1.27 |
+| insert:wal:full:64 | 27.7 | 38.4 | 1.38 |
+| redirect:wal:full:1 | 538 | 673 | 1.25 |
+| redirect:wal:full:64 | 35.6 | 70.3 | 1.97 |
+| insert:delete:full:1 | 1,771 | 2,024 | 1.14 |
+| insert:delete:full:64 | 70.9 | 75.6 | 1.07 |
+| redirect:delete:full:1 | 1,280 | 1,256 | 0.98 |
+| redirect:delete:full:64 | 83.0 | 244 | 2.94 |
+
+What this does and does not say:
+
+- Writes need the same CPU time as SQLite or less, except batched `INSERT` in WAL mode. The gain
+  comes from fewer and cheaper system calls, not from less work: `INSERT` still runs 1.9 to 3
+  times and `SELECT` 1.6 to 2 times the instructions of SQLite.
+- Reads are **not** 1.5 times as fast as SQLite: 1.26 to 1.56 alone, about 0.9 in a batch. Alone,
+  both pay the same two `fcntl` calls; in a batch only the executor counts.
+- What is left: record comparison and B-tree descent, page splits on insert, WAL checksum and page
+  copies, and no inlining across modules in the compiler.
+
+### Bulk work (older)
+
 Update 29.12. (r1113), ratio lib/db : SQLite, median of 3 alternating runs on a loaded host,
 two such series: 1,000,000 inserts 1.5-1.6 x (before: 7.6 x), 100,000 inserts 1.6-1.8 x,
 `CREATE INDEX` on 1,000,000 rows 2.4-4.2 x (before: 10.4 x), `DELETE` of 33,000 rows
@@ -175,7 +226,7 @@ Reading it honestly:
 | `tests/2165_db_api.fi` | the programming interface: binding of every type, reset and reuse, errors, read-only, reopen | same |
 | `tests/2166_db_group_commit.fi` | group commit and reused `RETURNING` statements, in both journal modes | run on x86_64 Linux |
 | `examples/db_modrinth_cache.fi`, `examples/db_game_history.fi` | the two applications, 20 and 17 self-checks | same |
-| `tools/db/run.sh` (section 82 of `test.sh`) | held against Python's `sqlite3` (SQLite 3.40.1): `check_parse.py` (parser accepts and refuses like SQLite), `check_expr.py` (constant expressions bit for bit, including dates), `check_bt.py`, `check_idx.py` (trees edited by lib/db are read by SQLite), `check_select.py` (106 queries), `check_dml.py` (statements, 1,525 in the random workload, files read both ways), `check_crash.py`, `check_lock.py`, `check_hostile.py`; then the same programs built for `x86_64-windows` and run under Wine | parser 70 statements, expressions 25,842, SELECT 106: **0 differences**; DML 0 differences; crashes: 14 deterministic points, 22 kills inside a commit larger than the cache, 25 random `kill -9`, every file consistent afterwards; locks: no update lost (360 = 180 + 180); damaged files: 1,500, **0 crashes/panics/hangs** (1,025 answered an error); Wine: SELECT, DML, crash points, 150 damaged files, all clean |
+| `tools/db/run.sh` (section 82 of `test.sh`) | held against Python's `sqlite3` (SQLite 3.40.1): `check_parse.py` (parser accepts and refuses like SQLite), `check_expr.py` (constant expressions bit for bit, including dates), `check_bt.py`, `check_idx.py` (trees edited by lib/db are read by SQLite), `check_select.py` (183 queries), `check_dml.py` (statements, 1,525 in the random workload, files read both ways), `check_crash.py` (both journal modes), `check_lock.py`, `check_returning.py` (`INSERT`, upsert and `UPDATE`; `DELETE ... RETURNING` has no test yet), `check_wal.py`, `check_wal_damage.py`, `check_hostile.py`; then the same programs built for `x86_64-windows` and run under Wine | parser 70 statements, expressions 25,842, SELECT 183: **0 differences**; DML 0 differences; crashes, rollback journal: 14 deterministic points, 22 kills inside a commit larger than the cache, 21 random `kill -9`; WAL: 11 points, 14 kills, 19 random; every file consistent afterwards; `RETURNING`: 31 statements, 0 failures; 200 damaged logs, 0 differences; locks: no update lost (360 = 180 + 180); damaged files: 1,500, **0 crashes/panics/hangs** (1,014 answered an error); Wine: SELECT, DML, crash points, 150 damaged files, all clean |
 
 Reproduce: `bash tools/db/run.sh` (`quick` for fewer hostile files and no Windows build); the
 benchmark: `firnc --opt-level=release-fast -o bench tools/db/bench.fi && ./bench <dir>` and
