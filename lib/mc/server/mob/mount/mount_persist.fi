@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/mob/mount/mount_persist.fi -- a mount's inventory as the tail of its record (caller: ent/ent_record.fi). Items are
-// kept as NBT, because tag numbers do not survive a restart.
-// Word 0: 0 = no inventory saved, else 1 | chest << 1 | llama strength << 8. Word 1: byte length. Then per filled slot:
-// u16 length, u8 slot, item NBT.
+// lib/mc/server/mob/mount/mount_persist.fi -- a mount's inventory as the tail of its record (caller: ent/ent_record.fi).
+// Word 0: 0 = no inventory saved, else 1 | chest << 1 | llama strength << 8. Then every slot as an item record (item/item_record.fi).
 
 import std.rt
-import std.bytes
-import std.nbt
-import mc.mc_nbt
 import mc.server.ent.ent_table
-import mc.server.item.disk
+import mc.server.item.item_record
 import mc.server.item.stack
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_species
@@ -18,94 +13,31 @@ import mc.server.sv_state
 
 export { mount_write, mount_restore, MOUNT_WORDS }
 
-const MOUNT_WORDS: usize = 512
-const HEADER_WORDS: usize = 2
-const ROOM: usize = (MOUNT_WORDS - HEADER_WORDS) * 8
-const CHUNK_HEADER: usize = 3
-// An item without its tag needs less than this; kept free for every slot still to come.
-const BARE_ROOM: usize = 80
-// disk.write_item leaves the Slot entry out below this.
-const NO_SLOT: i32 = 0 - 1000
+const SLOTS: usize = mount_inv.MAX_SLOTS as usize
+const MOUNT_WORDS: usize = 1 + SLOTS * item_record.RECORD_WORDS
+const SAVED_BIT: u64 = 1
+const CHEST_BIT: u64 = 2
+const STRENGTH_SHIFT: u64 = 8
+const STRENGTH_MASK: u64 = 255
 
 fn has_inventory(e: *mut ent_table.Entity) -> bool {
     return mob_rec.is_mob(e) && (mount_inv.traits(e) & mob_species.PACK_WINDOW) != 0
 }
 
-// An item too large for the room left loses its tag (enchantments, name) but not itself.
-fn put_item(srv: *mut sv_state.Server, all: *mut bytes.Bytes, k: i32, it: stack.Stack, room: usize) {
-    var b: bytes.Bytes = bytes.bytes_new()
-    disk.write_item(srv, &b, NO_SLOT, it)
-    if bytes.bytes_len(&b) + CHUNK_HEADER > room {
-        var bare: stack.Stack = it
-        bare.tag = 0
-        bytes.bytes_free(&b)
-        b = bytes.bytes_new()
-        disk.write_item(srv, &b, NO_SLOT, bare)
-    }
-    bytes.put_u16(all, bytes.bytes_len(&b) as u16)
-    bytes.put_u8(all, k as u8)
-    bytes.put_raw(all, bytes.bytes_ptr(&b), bytes.bytes_len(&b))
-    bytes.bytes_free(&b)
-}
-
-fn filled_after(inv: *mut mount_inv.MountInv, k: i32) -> usize {
-    var n: usize = 0
-    var i: i32 = k + 1
-    while i < mount_inv.MAX_SLOTS {
-        unsafe { if !stack.is_none((*inv).slots[i as usize]) { n = n + 1 } }
-        i = i + 1
-    }
-    return n
-}
+fn slot_at(at: usize, k: usize) -> usize { return at + 1 + k * item_record.RECORD_WORDS }
 
 // The words from `at` on must be zeroed.
 fn mount_write(srv: *mut sv_state.Server, out: u64, at: usize, e: *mut ent_table.Entity) {
     if !has_inventory(e) { return }
     let inv: *mut mount_inv.MountInv = mount_inv.peek(e)
     if inv as u64 == 0 as u64 { return }
-    var all: bytes.Bytes = bytes.bytes_new()
-    var k: i32 = 0
-    while k < mount_inv.MAX_SLOTS {
-        var it: stack.Stack = stack.none()
-        unsafe { it = (*inv).slots[k as usize] }
-        if !stack.is_none(it) { put_item(srv, &all, k, it, ROOM - bytes.bytes_len(&all) - filled_after(inv, k) * BARE_ROOM) }
-        k = k + 1
-    }
     unsafe {
-        var head: u64 = 1 as u64 | ((*inv).strength as u64 << 8 as u64)
-        if (*inv).chest { head = head | 2 as u64 }
+        var head: u64 = SAVED_BIT | ((*inv).strength as u64 << STRENGTH_SHIFT)
+        if (*inv).chest { head = head | CHEST_BIT }
         rt.st64(out, at, head)
-    }
-    rt.st64(out, at + 1, bytes.bytes_len(&all) as u64)
-    rt.mem_copy(out + ((at + HEADER_WORDS) * 8) as u64, bytes.bytes_ptr(&all), bytes.bytes_len(&all))
-    bytes.bytes_free(&all)
-}
-
-fn read_item(srv: *mut sv_state.Server, p: u64, n: usize) -> stack.Stack {
-    var wire: bytes.Bytes = bytes.bytes_new()
-    bytes.put_u8(&wire, nbt.TAG_COMPOUND)
-    bytes.put_u16(&wire, 0 as u16)
-    bytes.put_raw(&wire, p, n)
-    var d: mc_nbt.Doc = mc_nbt.doc_new()
-    var it: stack.Stack = stack.none()
-    var slot: i32 = 0
-    let ok: bool = mc_nbt.doc_parse(&d, &wire, false, false) catch false
-    if ok { it = disk.read_item(srv, &d, mc_nbt.doc_root(&d), &slot) }
-    mc_nbt.doc_free(&d)
-    bytes.bytes_free(&wire)
-    return it
-}
-
-fn read_items(srv: *mut sv_state.Server, p: u64, total: usize, inv: *mut mount_inv.MountInv) {
-    var pos: usize = 0
-    while pos + CHUNK_HEADER <= total {
-        // Same byte order as bytes.put_u16.
-        let n: usize = ((rt.ld8(p, pos) as usize) << 8) | (rt.ld8(p, pos + 1) as usize)
-        let k: i32 = rt.ld8(p, pos + 2) as i32
-        if pos + CHUNK_HEADER + n > total || k >= mount_inv.MAX_SLOTS { return }
-        let it: stack.Stack = read_item(srv, p + (pos + CHUNK_HEADER) as u64, n)
-        unsafe { (*inv).slots[k as usize] = it }
-        pos = pos + CHUNK_HEADER + n
+        for k in 0..SLOTS {
+            if !stack.is_none((*inv).slots[k]) { item_record.put(srv, out, slot_at(at, k), (*inv).slots[k], 0) }
+        }
     }
 }
 
@@ -125,12 +57,10 @@ fn mount_restore(srv: *mut sv_state.Server, p: u64, at: usize, e: *mut ent_table
     } else {
         let inv: *mut mount_inv.MountInv = mount_inv.of(e)
         unsafe {
-            (*inv).chest = (head & 2 as u64) != 0 as u64
-            (*inv).strength = ((head >> 8 as u64) & 255 as u64) as i32
+            (*inv).chest = (head & CHEST_BIT) != 0 as u64
+            (*inv).strength = ((head >> STRENGTH_SHIFT) & STRENGTH_MASK) as i32
+            for k in 0..SLOTS { (*inv).slots[k] = item_record.get(srv, p, slot_at(at, k)) }
         }
-        var total: usize = rt.ld64(p, at + 1) as usize
-        if total > ROOM { total = ROOM }
-        read_items(srv, p + ((at + HEADER_WORDS) * 8) as u64, total, inv)
     }
     mount_inv.sync(srv, e)
 }
