@@ -1,0 +1,135 @@
+// expect_exit: 0
+// SPDX-License-Identifier: MPL-2.0
+// The short cuts of the entity searches (listed matches, growing rings, eid hints) answer exactly like a walk over the whole table.
+
+import mc.mc_version
+import mc.mc_versions
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.sv_core
+import mc.server.sv_rs_host
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.sv_vers
+import mc.server.sv_world
+
+const MOBS: i32 = 900
+// A handful stays below the listing limit, so both search paths run.
+const RARE_EVERY: i32 = 200
+
+fn no_blocks(ctx: u64, cx: i32, cz: i32, col: *mut sv_world.Column) -> bool { return false }
+
+fn release(ctx: u64) {}
+
+fn server() -> *mut sv_state.Server {
+    var ver: mc_version.Version = mc_version.version_empty()
+    let got_version: bool = mc_versions.version_by_protocol(763, &ver)
+    var ad: sv_ver.ServerVersion = sv_ver.adapter_none()
+    let got_adapter: bool = sv_vers.server_version_by_protocol(763, &ad)
+    var world: sv_world.WorldSource = sv_world.WorldSource { ctx: 0, fill: no_blocks, release: release, min_y: 0 - 64, height: 384, spawn_x: 0,
+        spawn_y: 64, spawn_z: 0, biome: ad.biome_default, uniform: false }
+    return sv_core.server_box(sv_core.server_new(sv_state.config_default(), ver, world, sv_ver.adapter_alloc(ad)))
+}
+
+fn is_pig(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool { unsafe { return (*e).eid % 2 == 0 } }
+
+fn is_rare(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool { unsafe { return (*e).eid % RARE_EVERY == 0 } }
+
+fn is_nothing(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool { return false }
+
+fn populate(srv: *mut sv_state.Server) -> bool {
+    var i: i32 = 0
+    while i < MOBS {
+        // a dense core and a thin rim
+        var spread: i32 = 24
+        if i % 9 == 0 { spread = 120 }
+        let x: f64 = ((i * 7919) % (2 * spread) - spread) as f64 + (i % 10) as f64 / 10.0
+        let z: f64 = ((i * 104729) % (2 * spread) - spread) as f64 + (i % 7) as f64 / 10.0
+        let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, "pig", x, (64 + i % 5) as f64, z, 0.0f)
+        unsafe { if e as u64 == 0 as u64 { return false } }
+        i = i + 1
+    }
+    return true
+}
+
+fn squared(a: *mut ent_table.Entity, b: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        let dx: f64 = (*a).x - (*b).x
+        let dy: f64 = (*a).y - (*b).y
+        let dz: f64 = (*a).z - (*b).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+// Distance of the truly closest match, -1 for none.
+fn brute(srv: *mut sv_state.Server, e: *mut ent_table.Entity, range: f64, want: fn(*mut sv_state.Server, *mut ent_table.Entity) -> bool) -> f64 {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var best: f64 = 0.0 - 1.0
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP {
+            let o: *mut ent_table.Entity = ent_table.table_at(t, i)
+            if o != e && !(*o).dead && want(srv, o) {
+                let sq: f64 = squared(e, o)
+                if sq <= range * range && (best < 0.0 || sq < best) { best = sq }
+            }
+            i = ent_table.table_next(t, i + 1)
+        }
+        return best
+    }
+}
+
+fn agrees(srv: *mut sv_state.Server, e: *mut ent_table.Entity, range: f64, want: fn(*mut sv_state.Server, *mut ent_table.Entity) -> bool) -> bool {
+    unsafe {
+        let got: *mut ent_table.Entity = sense.nearest_entity(srv, e, range, want)
+        let truth: f64 = brute(srv, e, range, want)
+        if got as u64 == 0 as u64 { return truth < 0.0 }
+        return want(srv, got) && squared(e, got) == truth
+    }
+}
+
+fn check(srv: *mut sv_state.Server) -> i32 {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP {
+            let e: *mut ent_table.Entity = ent_table.table_at(t, i)
+            let range: f64 = (3 + (*e).eid % 60) as f64
+            if !agrees(srv, e, range, is_pig) { return 2 }
+            if !agrees(srv, e, range, is_rare) { return 3 }
+            if !agrees(srv, e, range, is_nothing) { return 4 }
+            if ent_table.table_find_eid(t, (*e).eid) != e { return 5 }
+            i = ent_table.table_next(t, i + 1)
+        }
+        return 0
+    }
+}
+
+// A slot taken over by somebody new must not answer to the old eid.
+fn reused_slot(srv: *mut sv_state.Server) -> bool {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let old: *mut ent_table.Entity = ent_table.table_at(t, ent_table.table_next(t, 0))
+        let eid: i32 = (*old).eid
+        let found: *mut ent_table.Entity = ent_table.table_find_eid(t, eid)
+        ent_table.table_release(t, old)
+        let next: *mut ent_table.Entity = mob_spawn.mob_named(srv, "pig", 0.0, 64.0, 0.0, 0.0f)
+        return found == old && next == old && ent_table.table_find_eid(t, eid) as u64 == 0 as u64
+    }
+}
+
+fn main() -> i32 {
+    let srv: *mut sv_state.Server = server()
+    // binds the entity kinds the mob registry adds to
+    sv_rs_host.rs_install(srv)
+    mob_registry.mobs_ensure(srv)
+    if !populate(srv) { return 1 }
+    unsafe { ent_index.index_build(&(*srv).ents) }
+    let wrong: i32 = check(srv)
+    if wrong != 0 { return wrong }
+    if !reused_slot(srv) { return 6 }
+    return 0
+}

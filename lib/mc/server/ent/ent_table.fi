@@ -14,8 +14,10 @@ export {
     wire_ops_none, KIND_NONE, KIND_PLAYER, KIND_ITEM, KIND_CRYSTAL, KIND_FALLING, TABLE_CAP, OWNER_NONE,
 }
 
-const TABLE_CAP: usize = 2048
+const TABLE_CAP: usize = 32768
 const USED_BYTES: usize = TABLE_CAP / 8
+// Eids are handed out in order, so twice the capacity keeps two live entities off the same hint.
+const HINTS: usize = TABLE_CAP * 2
 // Kind ids are private to the server: 1-4 below, 5-15 things (orbs, tnt), 16-20 projectiles, 21-31 vehicles, 32 and up mobs
 // (mob_rec.is_mob depends on that).
 const KIND_NONE: i32 = 0
@@ -101,6 +103,8 @@ struct WireOps {
 }
 
 struct Table {
+    // last slot seen per eid hash; checked on every use, so it never needs invalidating
+    hints: u64,
     base: u64,
     stride: usize,
     n: usize,
@@ -161,7 +165,9 @@ fn table_new(reg: mc_registry.Registry) -> Table {
         }
         let used: u64 = rt.heap_alloc(USED_BYTES)
         rt.mem_set(used, 0 as u8, USED_BYTES)
-        return Table { base: base, stride: stride, n: 0, reg: reg, ops: wire_ops_none(), kinds: 0, rng: 88172645463325252 as u64, loot: loot_book.book_empty(), mobs: 0, mobs_free: nop_free, index: 0, index_drop: nop_free, store: 0, store_drop: nop_free, rides: 0, rides_drop: nop_free, leashes: 0, leashes_drop: nop_free, used_bits: used }
+        let hints: u64 = rt.heap_alloc(HINTS * 2)
+        rt.mem_set(hints, 0 as u8, HINTS * 2)
+        return Table { hints: hints, base: base, stride: stride, n: 0, reg: reg, ops: wire_ops_none(), kinds: 0, rng: 88172645463325252 as u64, loot: loot_book.book_empty(), mobs: 0, mobs_free: nop_free, index: 0, index_drop: nop_free, store: 0, store_drop: nop_free, rides: 0, rides_drop: nop_free, leashes: 0, leashes_drop: nop_free, used_bits: used }
     }
 }
 
@@ -201,6 +207,7 @@ fn table_free(t: *mut Table) {
         loot_book.book_close(&(*t).loot)
         rt.heap_free((*t).base, (*t).stride * TABLE_CAP)
         rt.heap_free((*t).used_bits, USED_BYTES)
+        rt.heap_free((*t).hints, HINTS * 2)
     }
 }
 
@@ -244,13 +251,21 @@ fn table_prev(t: *mut Table, before: usize) -> usize {
 }
 
 fn table_find_eid(t: *mut Table, eid: i32) -> *mut Entity {
-    var i: usize = table_next(t, 0)
-    while i < TABLE_CAP {
-        let e: *mut Entity = table_at(t, i)
-        unsafe { if (*e).eid == eid { return e } }
-        i = table_next(t, i + 1)
+    unsafe {
+        let hint: usize = (eid as u32 as usize) & (HINTS - 1)
+        let seen: *mut Entity = table_at(t, rt.ld16((*t).hints, hint) as usize)
+        if (*seen).used && (*seen).eid == eid { return seen }
+        var i: usize = table_next(t, 0)
+        while i < TABLE_CAP {
+            let e: *mut Entity = table_at(t, i)
+            if (*e).eid == eid {
+                rt.st16((*t).hints, hint, i as u16)
+                return e
+            }
+            i = table_next(t, i + 1)
+        }
+        return 0 as *mut Entity
     }
-    unsafe { return 0 as *mut Entity }
 }
 
 fn table_count(t: *mut Table) -> usize { unsafe { return (*t).n } }

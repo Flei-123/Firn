@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/mc/server/scale/bench_world.fi -- an in-process server with one watching player, for measuring mob ticks without a network.
+
+import mc.mc_codec
+import mc.mc_version
+import mc.mc_versions
+import mc.server.ent.ent_table
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.sv_blocks
+import mc.server.sv_core
+import mc.server.sv_flat
+import mc.server.sv_gen
+import mc.server.sv_rs_host
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.sv_vers
+import mc.server.sv_world
+import std.math
+
+export { bench_server, bench_ready, bench_populate, bench_drain }
+
+const PROTOCOL: i32 = 763
+const SEED: i64 = 5
+const VIEW: i32 = 8
+const SURVIVAL: i32 = 0
+// Inside vanilla's 128 block despawn sphere and the view of the player.
+const SPREAD: i32 = 100
+
+fn source(ver: *mut mc_version.Version, ad: *mut sv_ver.ServerVersion, gen_dir: str) -> sv_world.WorldSource {
+    unsafe {
+        if gen_dir.n == 0 { return sv_flat.flat_source_new(ver, (*ad).biome_default) }
+        return sv_gen.gen_source_new(ver, (*ad).be_table, (*ad).biome_default, gen_dir, "overworld", SEED, true, true, true, false)
+    }
+}
+
+fn join(srv: *mut sv_state.Server) {
+    sv_state.sessions_grow(srv)
+    let s: *mut sv_state.Session = sv_state.session_at(srv, 0)
+    unsafe {
+        (*s).used = true
+        (*s).joined = true
+        (*s).state = mc_version.ST_PLAY
+        (*s).gamemode = SURVIVAL
+        (*s).view = VIEW
+        (*s).eid = 1000000
+        (*s).x = 0.5
+        (*s).z = 0.5
+    }
+}
+
+// Packets are framed and collected like for a real client, then thrown away.
+fn bench_drain(srv: *mut sv_state.Server) {
+    let s: *mut sv_state.Session = sv_state.session_at(srv, 0)
+    unsafe { mc_codec.wire_record_start(&(*s).wire, 0 - 1) }
+}
+
+fn none() -> *mut sv_state.Server { unsafe { return 0 as *mut sv_state.Server } }
+
+fn bench_ready(srv: *mut sv_state.Server) -> bool { unsafe { return srv as u64 != 0 as u64 } }
+
+// Null when the version or the world generator is not available.
+fn bench_server(gen_dir: str) -> *mut sv_state.Server {
+    var ver: mc_version.Version = mc_version.version_empty()
+    if !mc_versions.version_by_protocol(PROTOCOL, &ver) { return none() }
+    var ad: sv_ver.ServerVersion = sv_ver.adapter_none()
+    if !sv_vers.server_version_by_protocol(PROTOCOL, &ad) { return none() }
+    var cfg: sv_state.Config = sv_state.config_default()
+    cfg.spawn_animals = true
+    cfg.spawn_monsters = true
+    let world: sv_world.WorldSource = source(&ver, &ad, gen_dir)
+    if world.ctx == 0 as u64 && gen_dir.n > 0 { return none() }
+    let srv: *mut sv_state.Server = sv_core.server_box(sv_core.server_new(cfg, ver, world, sv_ver.adapter_alloc(ad)))
+    sv_rs_host.rs_install(srv)
+    join(srv)
+    bench_drain(srv)
+    mob_registry.mobs_ensure(srv)
+    return srv
+}
+
+fn load_columns(srv: *mut sv_state.Server) {
+    var cx: i32 = 0 - VIEW
+    while cx <= VIEW {
+        var cz: i32 = 0 - VIEW
+        while cz <= VIEW {
+            let col: u64 = sv_blocks.blocks_loaded(srv, cx, cz)
+            cz = cz + 1
+        }
+        cx = cx + 1
+    }
+}
+
+fn spawned(e: *mut ent_table.Entity) -> bool { unsafe { return e as u64 != 0 as u64 } }
+
+// Pigs and zombies in equal parts on an even grid over the surface around the player.
+fn bench_populate(srv: *mut sv_state.Server, mobs: i32) -> i32 {
+    load_columns(srv)
+    let side: i32 = math.ceil(math.sqrt(mobs as f64)) as i32
+    let gap: f64 = (2 * SPREAD) as f64 / side as f64
+    var made: i32 = 0
+    while made < mobs {
+        let x: f64 = (made % side) as f64 * gap - SPREAD as f64 + 0.5
+        let z: f64 = (made / side) as f64 * gap - SPREAD as f64 + 0.5
+        let y: i32 = sv_blocks.top_block_y(srv, math.floor(x) as i32, math.floor(z) as i32) + 1
+        var name: str = "pig"
+        if made % 2 == 1 { name = "zombie" }
+        if !spawned(mob_spawn.mob_named(srv, name, x, y as f64, z, ((made * 37) % 360) as f32)) { return made }
+        made = made + 1
+    }
+    let s: *mut sv_state.Session = sv_state.session_at(srv, 0)
+    unsafe { (*s).y = (sv_blocks.top_block_y(srv, 0, 0) + 1) as f64 }
+    return made
+}
