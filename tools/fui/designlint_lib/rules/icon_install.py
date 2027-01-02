@@ -10,7 +10,7 @@ _LIB = os.path.join(_ROOT, "lib", "fui")
 _GENERATOR = os.path.join(_ROOT, "tools", "fui", "ds_icons.py")
 _NAME_REF = re.compile(r"ds_icons_names\.([A-Z][A-Z0-9_]*)")
 _STRING_REF = re.compile(r"ds_icons\.(?:draw|find)\([^\"\n)]*\"([a-z][a-z0-9_]*)\"")
-_INSTALL = re.compile(r"ds_icons_(?:full|set)\.install\(")
+_INSTALL = re.compile(r"ds_icons_(?:full|large|set)\.install\(")
 _SET_MODULE = os.path.join(os.path.dirname(_GENERATOR), "ds_icons_set.py")
 _SET_FILE = "ds_icons_set.fi"
 _IGNORED_NAMES = {"COUNT"}
@@ -37,7 +37,7 @@ def installer_modules():
     except OSError:
         return mods
     for name in names:
-        if not name.endswith(".fi") or name in ("ds_icons.fi", "ds_icons_full.fi"):
+        if not name.endswith(".fi") or name in ("ds_icons.fi", "ds_icons_full.fi", "ds_icons_large.fi"):
             continue
         with open(os.path.join(_LIB, name), encoding="utf-8", errors="replace") as fh:
             if _INSTALL.search(fh.read()):

@@ -201,6 +201,28 @@ def emit(out_dir, icons, data):
     open(os.path.join(out_dir, "ds_icons_core.fi"), "w").write(core)
     for size in SIZES:
         open(os.path.join(out_dir, "ds_icons_data%d.fi" % size), "w").write(data_module(head, icons, data, size))
+    open(os.path.join(out_dir, "ds_icons_large.fi"), "w").write(large_module(head, icons, data))
+
+
+# The whole set without the 16 grid, for a program that lists every glyph but must stay small (web).
+# A glyph upstream draws on the 16 grid only is still linked, by name.
+def large_module(head, icons, data):
+    o = head + "\nimport fui.ds_icons\n" + "".join("import fui.ds_icons_data%d\n" % s for s in SIZES)
+    o += "\nexport { install }\n\nfn look(id: i64, grade: i64, filled: bool) -> str {\n"
+    for grade, size in ((1, 20), (2, 24)):
+        o += "    if grade == %d {\n" % grade
+        o += "        if filled { return ds_icons_data%d.filled(id) }\n" % size
+        o += "        return ds_icons_data%d.regular(id)\n    }\n" % size
+    for i, (n, _) in enumerate(icons):
+        for style in STYLES:
+            if in_core(n, 16, style) or not data.get((n, 16, style)):
+                continue
+            if data.get((n, 20, style)) or data.get((n, 24, style)):
+                continue
+            o += "    if id == %d && %s { return ds_icons_data16.%s() }\n" % (
+                i, "filled" if style == "filled" else "!filled", fn_name(style, n))
+    o += '    return ""\n}\n\nfn install() {\n    ds_icons.set_full(look)\n}\n'
+    return o
 
 
 def data_module(head, icons, data, size):
