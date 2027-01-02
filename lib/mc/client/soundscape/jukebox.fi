@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/jukebox.fi -- records of jukeboxes (level events 1010 / 1011): positioned stream, fading out
+// linearly up to 64 blocks, and the "Now Playing" line.
+
+import std.math
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.forms.widgets
+import mc.client.soundscape.play
+import mc.client.soundscape.pool
+import mc.client.soundscape.state
+import mc.mc_audio
+import mc.mc_chat
+import mc.mc_registry
+
+export { record_start, record_stop, records_tick }
+
+// SoundInstance volume 4.0 x attenuation distance 16
+const REACH: f64 = 64.0
+const NOW_PLAYING_TICKS: i32 = 60
+const DISC_PREFIX: str = "music_disc_"
+
+fn find_record(s: *mut state.Soundscape, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < state.RECORDS {
+            let r: state.Record = (*s).records[i]
+            if r.ticket != pool.NO_TICKET && r.x == x && r.y == y && r.z == z { return i as i32 }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+fn record_stop(c: *mut cl_ctx.Ctx, x: i32, y: i32, z: i32) {
+    unsafe {
+        let s: *mut state.Soundscape = &(*c).st.soundscape
+        let at: i32 = find_record(s, x, y, z)
+        if at < 0 { return }
+        pool.pool_stop(&(*s).pool, (*c).eng, (*s).records[at as usize].ticket)
+        (*s).records[at as usize].ticket = pool.NO_TICKET
+        cl_env.say(f"mcplay: jukebox stop at={x},{y},{z}\n")
+    }
+}
+
+// Volume and side of a record as heard from the camera.
+fn place(c: *mut cl_ctx.Ctx, r: state.Record, volume: *mut f32, pan: *mut f32) {
+    unsafe {
+        let dx: f64 = r.x as f64 + 0.5 - (*c).cam.x
+        let dy: f64 = r.y as f64 + 0.5 - (*c).cam.y
+        let dz: f64 = r.z as f64 + 0.5 - (*c).cam.z
+        var gain: f64 = 1.0 - math.sqrt(dx * dx + dy * dy + dz * dz) / REACH
+        if gain < 0.0 { gain = 0.0 }
+        *volume = gain as f32
+        *pan = mc_audio.mca_pan(dx as f32, dy as f32, dz as f32, (*c).cam.fx as f32, (*c).cam.fy as f32, (*c).cam.fz as f32,
+            (*c).cam.ux as f32, (*c).cam.uy as f32, (*c).cam.uz as f32)
+    }
+}
+
+fn append(out: *mut state.Playing, s: str) {
+    unsafe {
+        var i: usize = 0
+        while i < s.n && (*out).text_n < 128 {
+            (*out).text[(*out).text_n] = rt.ld8(s.p as u64, i)
+            (*out).text_n = (*out).text_n + 1
+            i = i + 1
+        }
+    }
+}
+
+// "Now Playing: %s" with the disc's description from the language file.
+fn announce(c: *mut cl_ctx.Ctx, item_name: str) {
+    var key: rt.Buf = rt.buf_new()
+    let head: str = "item.minecraft."
+    let tail: str = ".desc"
+    rt.buf_push_bytes(&key, head.p as u64, head.n)
+    rt.buf_push_bytes(&key, item_name.p as u64, item_name.n)
+    rt.buf_push_bytes(&key, tail.p as u64, tail.n)
+    let disc: str = widgets.tr(c, rt.buf_str(&key), item_name)
+    let pattern: str = widgets.tr(c, "record.nowPlaying", "Now Playing: %s")
+    unsafe {
+        let m: *mut state.Playing = &(*c).st.soundscape.music
+        (*m).text_n = 0
+        var i: usize = 0
+        while i < pattern.n {
+            if i + 1 < pattern.n && rt.ld8(pattern.p as u64, i) == 37 as u8 && rt.ld8(pattern.p as u64, i + 1) == 115 as u8 {
+                append(m, disc)
+                i = i + 2
+            } else {
+                append(m, str { p: (pattern.p as u64 + i as u64) as *mut u8, n: 1 })
+                i = i + 1
+            }
+        }
+        (*m).text_ticks = NOW_PLAYING_TICKS
+    }
+    rt.buf_free(&key)
+}
+
+// The name the server's item id stands for, without namespace; empty unless it is a music disc.
+fn disc_name(c: *mut cl_ctx.Ctx, item: i32) -> str {
+    var n: usize = 0
+    var p: u64 = 0
+    unsafe { p = mc_registry.reg_item_name(&(*c).reg, item, &n) }
+    if p == 0 as u64 { return "" }
+    let ns: str = "minecraft:"
+    if n > ns.n && rt.mem_eq(p, ns.p as u64, ns.n) {
+        p = p + ns.n as u64
+        n = n - ns.n
+    }
+    if n <= DISC_PREFIX.n || !rt.mem_eq(p, DISC_PREFIX.p as u64, DISC_PREFIX.n) { return "" }
+    unsafe { return str { p: p as *mut u8, n: n } }
+}
+
+fn record_start(c: *mut cl_ctx.Ctx, item: i32, x: i32, y: i32, z: i32) {
+    record_stop(c, x, y, z)
+    let disc: str = disc_name(c, item)
+    if disc.n == 0 { return }
+    var event: rt.Buf = rt.buf_new()
+    let head: str = "music_disc."
+    rt.buf_push_bytes(&event, head.p as u64, head.n)
+    unsafe { rt.buf_push_bytes(&event, disc.p as u64 + DISC_PREFIX.n as u64, disc.n - DISC_PREFIX.n) }
+    announce(c, disc)
+    unsafe {
+        let s: *mut state.Soundscape = &(*c).st.soundscape
+        var slot: usize = 0
+        while slot < state.RECORDS && pool.pool_sounding(&(*s).pool, (*c).eng, (*s).records[slot].ticket) { slot = slot + 1 }
+        if slot < state.RECORDS && play.audible(c, mc_audio.CAT_RECORD) {
+            var r: state.Record = state.Record { ticket: pool.NO_TICKET, x: x, y: y, z: z }
+            var volume: f32 = (0.0 as f32)
+            var pan: f32 = (0.0 as f32)
+            place(c, r, &volume, &pan)
+            let started: play.Started = play.play_event(c, rt.buf_str(&event), "mc.record", false, volume, pan)
+            r.ticket = started.ticket
+            (*s).records[slot] = r
+            cl_env.say(f"mcplay: jukebox start disc={disc} at={x},{y},{z} volume_milli={(volume * (1000.0 as f32)) as i32}\n")
+        }
+    }
+    rt.buf_free(&event)
+}
+
+fn channel(v: f32) -> u32 {
+    var x: f32 = v * (255.0 as f32)
+    if x > (255.0 as f32) { x = (255.0 as f32) }
+    if x < (0.0 as f32) { x = (0.0 as f32) }
+    return x as u32
+}
+
+// Vanilla's animated overlay colour: HSB(ticks_left / 50, 0.7, 0.6).
+fn rainbow(ticks: i32) -> u32 {
+    let h: f32 = ((ticks % 50) as f32) / (50.0 as f32) * (6.0 as f32)
+    let sector: i32 = h as i32
+    let f: f32 = h - (sector as f32)
+    let v: f32 = (0.6 as f32)
+    let p: f32 = v * (0.3 as f32)
+    let q: f32 = v * ((1.0 as f32) - (0.7 as f32) * f)
+    let t: f32 = v * ((1.0 as f32) - (0.7 as f32) * ((1.0 as f32) - f))
+    var r: f32 = v
+    var g: f32 = t
+    var b: f32 = p
+    if sector == 1 { r = q; g = v }
+    if sector == 2 { r = p; g = v; b = t }
+    if sector == 3 { r = p; g = q; b = v }
+    if sector == 4 { r = t; g = p; b = v }
+    if sector == 5 { g = p; b = q }
+    return 0xFF000000 as u32 | (channel(r) << 16 as u32) | (channel(g) << 8 as u32) | channel(b)
+}
+
+fn records_tick(c: *mut cl_ctx.Ctx, now_ms: u64) {
+    unsafe {
+        let s: *mut state.Soundscape = &(*c).st.soundscape
+        var i: usize = 0
+        while i < state.RECORDS {
+            let r: state.Record = (*s).records[i]
+            if r.ticket != pool.NO_TICKET {
+                var volume: f32 = (0.0 as f32)
+                var pan: f32 = (0.0 as f32)
+                place(c, r, &volume, &pan)
+                pool.pool_set(&(*s).pool, (*c).eng, r.ticket, volume, pan)
+            }
+            i = i + 1
+        }
+        if (*s).music.text_ticks <= 0 { return }
+        (*s).music.text_ticks = (*s).music.text_ticks - 1
+        mc_chat.chat_set_action(&(*c).chat, (&(*s).music.text[0]) as u64, (*s).music.text_n, rainbow((*s).music.text_ticks), now_ms)
+    }
+}

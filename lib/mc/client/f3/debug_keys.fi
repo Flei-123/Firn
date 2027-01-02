@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/f3/debug_keys.fi -- F3+A (reload chunks), F3+B (hitboxes), F3+G (chunk borders), F3+H (advanced
+// tooltips) and F3+I (copy what is looked at as a command), as 1.20.1 KeyboardHandler does them.
+
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_stream
+import mc.client.f3.actions
+import mc.mc_entity
+import mc.mc_opts
+import mc.mc_pause
+import mc.mc_registry
+import mc.mc_render_world
+import mc.mc_stream_settings
+import mc.mc_wlight
+import mc.options.opt_defs
+import window.window
+
+export { reload_chunks, toggle_hitboxes, toggle_borders, toggle_tooltips, copy_target }
+
+fn reload_chunks(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if (*c).stream_on && (*c).light {
+            mc_stream_settings.stream_set_light(&(*c).stm, true, ((&(*c).wl) as *mut mc_wlight.WorldLight) as u64)
+        } else {
+            mc_render_world.wr_clear_b(&(*c).g.wr, &(*c).be)
+        }
+    }
+    actions.feedback(c, "debug.reload_chunks.message", "Reloading all chunks")
+}
+
+fn toggle_hitboxes(c: *mut cl_ctx.Ctx) {
+    var on: bool = false
+    unsafe {
+        on = !(*c).st.f3.hitboxes
+        (*c).st.f3.hitboxes = on
+        (*c).st.f3.reported = false
+    }
+    if on { actions.feedback(c, "debug.show_hitboxes.on", "Hitboxes: shown") } else { actions.feedback(c, "debug.show_hitboxes.off", "Hitboxes: hidden") }
+}
+
+fn toggle_borders(c: *mut cl_ctx.Ctx) {
+    var on: bool = false
+    unsafe {
+        on = !(*c).st.f3.borders
+        (*c).st.f3.borders = on
+    }
+    if on { actions.feedback(c, "debug.chunk_boundaries.on", "Chunk borders: shown") } else { actions.feedback(c, "debug.chunk_boundaries.off", "Chunk borders: hidden") }
+}
+
+fn toggle_tooltips(c: *mut cl_ctx.Ctx) {
+    var on: i32 = 0
+    unsafe {
+        let slot: *mut i32 = mc_opts.opts_slot(mc_pause.pause_opts(), opt_defs.O_ADVANCED_TOOLTIPS)
+        if *slot == 0 { on = 1 }
+        *slot = on
+    }
+    mc_pause.pause_persist()
+    if on != 0 { actions.feedback(c, "debug.advanced_tooltips.on", "Advanced tooltips: shown") } else { actions.feedback(c, "debug.advanced_tooltips.off", "Advanced tooltips: hidden") }
+}
+
+fn push_s(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+// "minecraft:" in front unless the name already carries a namespace.
+fn push_id(b: *mut rt.Buf, p: u64, n: usize) {
+    var i: usize = 0
+    while i < n && rt.ld8(p, i) != 58 as u8 && rt.ld8(p, i) != 91 as u8 { i = i + 1 }
+    if i >= n || rt.ld8(p, i) != 58 as u8 { push_s(b, "minecraft:") }
+    unsafe { rt.buf_push_bytes(b, p, n) }
+}
+
+fn block_command(c: *mut cl_ctx.Ctx, out: *mut rt.Buf) -> bool {
+    unsafe {
+        if !(*c).hit { return false }
+        var text: rt.Buf = rt.buf_new()
+        if !mc_registry.reg_state_text(&(*c).reg, (*c).pk.id, &text) {
+            rt.buf_free(&text)
+            return false
+        }
+        push_s(out, "/setblock ")
+        rt.buf_push_dec_i64(out, (*c).pk.x as i64)
+        rt.buf_push(out, 32 as u8)
+        rt.buf_push_dec_i64(out, (*c).pk.y as i64)
+        rt.buf_push(out, 32 as u8)
+        rt.buf_push_dec_i64(out, (*c).pk.z as i64)
+        rt.buf_push(out, 32 as u8)
+        push_id(out, rt.buf_ptr(&text), rt.buf_len(&text))
+        rt.buf_free(&text)
+        return true
+    }
+}
+
+fn entity_command(c: *mut cl_ctx.Ctx, out: *mut rt.Buf) -> bool {
+    unsafe {
+        if !(*c).tgt_hit { return false }
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, (*c).tgt.id)
+        if e as u64 == 0 { return false }
+        let ri: i32 = mc_registry.reg_entity_find(&(*c).reg, (*e).type_id)
+        if ri < 0 { return false }
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_entity_name(&(*c).reg, ri, &n)
+        push_s(out, "/summon ")
+        push_id(out, p, n)
+        rt.buf_push(out, 32 as u8)
+        actions.push_fixed2(out, (*e).x)
+        rt.buf_push(out, 32 as u8)
+        actions.push_fixed2(out, (*e).y)
+        rt.buf_push(out, 32 as u8)
+        actions.push_fixed2(out, (*e).z)
+        return true
+    }
+}
+
+// Only what the client knows itself: vanilla asks the server for the NBT as well when the player may.
+fn copy_target(c: *mut cl_ctx.Ctx) {
+    var cmd: rt.Buf = rt.buf_new()
+    let entity: bool = entity_command(c, &cmd)
+    if !entity && !block_command(c, &cmd) {
+        rt.buf_free(&cmd)
+        return
+    }
+    unsafe {
+        let _ = window.clipboard_set((*c).wp, "text/plain", rt.buf_ptr(&cmd), rt.buf_len(&cmd))
+    }
+    cl_env.say(f"mcplay: f3 clipboard {rt.buf_str(&cmd)}\n")
+    rt.buf_free(&cmd)
+    if entity { actions.feedback(c, "debug.inspect.client.entity", "Copied client-side entity data to clipboard") } else {
+        actions.feedback(c, "debug.inspect.client.block", "Copied client-side block data to clipboard")
+    }
+}

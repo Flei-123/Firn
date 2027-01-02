@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/feature.fi -- music, jukeboxes, ambience and cave sounds as one client feature.
+
+import audio.engine
+import std.bytes
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.soundscape.ambience
+import mc.client.soundscape.jukebox
+import mc.client.soundscape.library
+import mc.client.soundscape.music
+import mc.client.soundscape.music_rules
+import mc.client.soundscape.name
+import mc.client.soundscape.pool
+import mc.client.soundscape.state
+import mc.client.soundscape.water
+import mc.mc_audio
+import mc.mc_client
+import mc.mc_pkt_field
+import mc.mc_sem
+import mc.recipebook.rb_tags
+
+export { install }
+
+const EVENT_RECORD_START: i32 = 1010
+const EVENT_RECORD_STOP: i32 = 1011
+const BOSS_ADD: i32 = 0
+const BOSS_REMOVE: i32 = 1
+const BOSS_FLAGS: i32 = 5
+const FLAG_BOSS_MUSIC: i32 = 2
+
+fn on_level_event(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        let cl: *mut mc_client.Client = &(*c).cl
+        var effect: i32 = 0
+        var data: i32 = 0
+        var x: i32 = 0
+        var y: i32 = 0
+        var z: i32 = 0
+        if !mc_pkt_field.pkt_i32(cl, id, "effectId", &effect) { return }
+        if effect != EVENT_RECORD_START && effect != EVENT_RECORD_STOP { return }
+        if !mc_pkt_field.pkt_i32(cl, id, "data", &data) || !mc_pkt_field.pkt_pos(cl, id, "location", &x, &y, &z) { return }
+        if effect == EVENT_RECORD_START { jukebox.record_start(c, data, x, y, z) } else { jukebox.record_stop(c, x, y, z) }
+    }
+}
+
+fn boss_key(c: *mut cl_ctx.Ctx, id: i32) -> u64 {
+    unsafe {
+        var b: bytes.Bytes = bytes.bytes_new()
+        if !mc_pkt_field.pkt_view(&(*c).cl, id, "entityUUID", &b) || bytes.bytes_len(&b) < 16 { return 0 as u64 }
+        let p: u64 = bytes.bytes_ptr(&b)
+        return rt.ld64(p, 0) ^ rt.ld64(p, 1)
+    }
+}
+
+fn boss_slot(b: *mut state.Bars, key: u64) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < state.BOSS_BARS {
+            if (*b).keys[i] == key { return i as i32 }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+fn on_boss_bar(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        var action: i32 = 0
+        if !mc_pkt_field.pkt_varint(&(*c).cl, id, "action", &action) { return }
+        let key: u64 = boss_key(c, id)
+        if key == 0 as u64 { return }
+        let b: *mut state.Bars = &(*c).st.soundscape.bars
+        var at: i32 = boss_slot(b, key)
+        if at < 0 && action == BOSS_ADD { at = boss_slot(b, 0 as u64) }
+        if at < 0 { return }
+        let i: usize = at as usize
+        if action == BOSS_REMOVE {
+            (*b).keys[i] = 0 as u64
+            return
+        }
+        if action != BOSS_ADD && action != BOSS_FLAGS { return }
+        var flags: i32 = 0
+        if !mc_pkt_field.pkt_i8(&(*c).cl, id, "flags", &flags) { return }
+        (*b).keys[i] = key
+        (*b).music[i] = (flags & FLAG_BOSS_MUSIC) != 0
+    }
+}
+
+fn on_tags(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        // the layout read here is the one of 1.20.1
+        if (*c).cl.ver.protocol != 763 { return }
+        let body: *mut bytes.Bytes = mc_client.client_body(&(*c).cl)
+        let at: usize = (*body).pos
+        let n: i32 = rb_tags.tag_ids(body, "minecraft:worldgen/biome", "minecraft:plays_underwater_music", &(*c).st.soundscape.tag.ids)
+        if n >= 0 { (*c).st.soundscape.tag.n = n }
+        bytes.bytes_set_pos(body, at)
+    }
+}
+
+// /stopsound: by category (music, record, ambient) and for records; a named stop ends the music of that name.
+fn on_stop_sound(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let body: *mut bytes.Bytes = mc_client.client_body(&(*c).cl)
+        var p: mc_audio.StopPkt = mc_audio.StopPkt { flags: 0, category: -1, name_p: 0, name_n: 0 }
+        if !mc_audio.mca_decode_stop_sound(bytes.bytes_ptr(body) + (*body).pos as u64, bytes.bytes_len(body) - (*body).pos, &p) { return }
+        let s: *mut state.Soundscape = &(*c).st.soundscape
+        var wanted: name.Name = name.name_from(p.name_p, p.name_n)
+        let all: bool = p.category < 0
+        let music_name: bool = name.name_is_empty(&wanted) || name.name_equals(&wanted, &(*s).manager.event)
+        if (all || p.category == mc_audio.CAT_MUSIC) && music_name && (*s).music.ticket != pool.NO_TICKET {
+            cl_env.say(f"mcplay: music stopped by the server\n")
+            music.music_silence(c)
+        }
+        if (all || p.category == mc_audio.CAT_RECORD) && name.name_is_empty(&wanted) {
+            var i: usize = 0
+            while i < state.RECORDS {
+                pool.pool_stop(&(*s).pool, (*c).eng, (*s).records[i].ticket)
+                (*s).records[i].ticket = pool.NO_TICKET
+                i = i + 1
+            }
+        }
+    }
+}
+
+fn on_packet(c: *mut cl_ctx.Ctx, id: i32) {
+    unsafe {
+        if !(*c).aud { return }
+        let cl: *mut mc_client.Client = &(*c).cl
+        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_WORLD_EVENT) { on_level_event(c, id) }
+        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_BOSS_BAR) { on_boss_bar(c, id) }
+        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_TAGS) { on_tags(c, id) }
+        if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_STOP_SOUND) { on_stop_sound(c) }
+    }
+}
+
+fn on_tick(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).aud || !(*c).have_pos { return }
+        pool.pool_tick(&(*c).st.soundscape.pool, (*c).eng)
+        jukebox.records_tick(c, cl_env.now_ms())
+    }
+    ambience.ambience_tick(c)
+    water.water_tick(c)
+    music.music_tick(c)
+}
+
+fn on_reset(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        if !(*c).aud { return }
+        let s: *mut state.Soundscape = &(*c).st.soundscape
+        pool.pool_stop_all(&(*s).pool, (*c).eng)
+        (*s).music.ticket = pool.NO_TICKET
+        var i: usize = 0
+        while i < state.RECORDS {
+            (*s).records[i].ticket = pool.NO_TICKET
+            i = i + 1
+        }
+    }
+    ambience.ambience_reset(c)
+    water.water_reset(c)
+}
+
+fn on_close(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let s: *mut state.Soundscape = &(*c).st.soundscape
+        // the rings may only go away once nothing reads them; the audio is shut down right after this anyway
+        if (*c).aud && (*c).aud_thread {
+            engine.engine_audio_stop((*c).eng)
+            (*c).aud_thread = false
+        }
+        pool.pool_free(&(*s).pool)
+        library.library_free(&(*s).lib)
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    // negative control of the gate
+    if cl_env.env_flag("MCPLAY_SOUNDSCAPE_OFF", false) { return }
+    let speed: i32 = cl_env.env_int("MCPLAY_AMBIENT_X", 1)
+    unsafe { if speed > 1 { (*c).st.soundscape.mood_speed = speed } }
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.packet = on_packet
+    f.tick = on_tick
+    f.reset = on_reset
+    f.close = on_close
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

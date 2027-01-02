@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/pool.fi -- the long sounds alive at once. A holder keeps a ticket; a slot reused for another
+// sound makes the old ticket invalid.
+
+import audio.engine
+import std.rt
+import mc.client.soundscape.voice
+
+export { Pool, NO_TICKET, pool_new, pool_start, pool_tick, pool_sounding, pool_set, pool_stop, pool_stop_all, pool_free, pool_frames, pool_live }
+
+const NO_TICKET: u32 = 0 as u32
+const SLOTS: usize = 12
+
+struct Pool {
+    voices: [voice.Voice; 12],
+    gens: [u32; 12],
+}
+
+fn pool_new() -> Pool { return Pool { voices: [voice.voice_new(); 12], gens: [0 as u32; 12] } }
+
+fn slot_of(p: *mut Pool, ticket: u32) -> i32 {
+    unsafe {
+        if ticket == NO_TICKET { return -1 }
+        let i: usize = (ticket & 255 as u32) as usize
+        if i >= SLOTS || (*p).gens[i] != ticket >> 8 as u32 { return -1 }
+        return i as i32
+    }
+}
+
+// Takes over `data`. NO_TICKET when no slot is free or the file does not play.
+fn pool_start(p: *mut Pool, e: *mut engine.Engine, data: rt.Buf, bus: str, looping: bool, volume: f32, pan: f32, pitch: f32) -> u32 {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS && voice.voice_busy(&(*p).voices[i]) { i = i + 1 }
+        var owned: rt.Buf = data
+        if i >= SLOTS {
+            rt.buf_free(&owned)
+            return NO_TICKET
+        }
+        if !voice.voice_start(&(*p).voices[i], e, owned, bus, looping, volume, pan, pitch) { return NO_TICKET }
+        (*p).gens[i] = (*p).gens[i] + 1 as u32
+        return (i as u32) | ((*p).gens[i] << 8 as u32)
+    }
+}
+
+// Decodes ahead and releases voices the engine has finished with.
+fn pool_tick(p: *mut Pool, e: *mut engine.Engine) {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            voice.voice_feed(&(*p).voices[i])
+            voice.voice_sounding(&(*p).voices[i], e)
+            i = i + 1
+        }
+    }
+}
+
+fn pool_sounding(p: *mut Pool, e: *mut engine.Engine, ticket: u32) -> bool {
+    let i: i32 = slot_of(p, ticket)
+    if i < 0 { return false }
+    unsafe { return voice.voice_sounding(&(*p).voices[i as usize], e) }
+}
+
+fn pool_set(p: *mut Pool, e: *mut engine.Engine, ticket: u32, volume: f32, pan: f32) {
+    let i: i32 = slot_of(p, ticket)
+    if i < 0 { return }
+    unsafe { voice.voice_set(&(*p).voices[i as usize], e, volume, pan) }
+}
+
+fn pool_stop(p: *mut Pool, e: *mut engine.Engine, ticket: u32) {
+    let i: i32 = slot_of(p, ticket)
+    if i < 0 { return }
+    unsafe { voice.voice_stop(&(*p).voices[i as usize], e) }
+}
+
+fn pool_stop_all(p: *mut Pool, e: *mut engine.Engine) {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            voice.voice_stop(&(*p).voices[i], e)
+            i = i + 1
+        }
+    }
+}
+
+// Only with the audio thread stopped: the rings go away at once.
+fn pool_free(p: *mut Pool) {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            voice.voice_free(&(*p).voices[i])
+            i = i + 1
+        }
+    }
+}
+
+// Decoded frames of the sound behind `ticket`, 0 when it is gone.
+fn pool_frames(p: *mut Pool, ticket: u32) -> u64 {
+    let i: i32 = slot_of(p, ticket)
+    if i < 0 { return 0 as u64 }
+    unsafe { return (*p).voices[i as usize].frames }
+}
+
+fn pool_live(p: *mut Pool) -> usize {
+    unsafe {
+        var i: usize = 0
+        var n: usize = 0
+        while i < SLOTS {
+            if voice.voice_busy(&(*p).voices[i]) { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}

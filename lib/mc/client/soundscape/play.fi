@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/play.fi -- start a long sound of an event by name.
+
+import audio.engine
+import std.rt
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.soundscape.catalog
+import mc.client.soundscape.library
+import mc.client.soundscape.name
+import mc.client.soundscape.pool
+import mc.mc_audio
+
+export { Started, roll, audible, play_event }
+
+struct Started {
+    ticket: u32,
+    volume: f32, // of the sounds.json entry
+}
+
+fn roll(c: *mut cl_ctx.Ctx) -> u64 {
+    unsafe {
+        var x: u64 = (*c).st.soundscape.rng
+        x = x ^ (x << 13 as u64)
+        x = x ^ (x >> 7 as u64)
+        x = x ^ (x << 17 as u64)
+        (*c).st.soundscape.rng = x
+        return x
+    }
+}
+
+// false while master or the category slider is at zero: vanilla does not start such a sound at all.
+fn audible(c: *mut cl_ctx.Ctx, category: i32) -> bool {
+    unsafe {
+        return mc_audio.mca_get_category_volume((*c).ma, mc_audio.CAT_MASTER) > (0.0 as f32) &&
+        mc_audio.mca_get_category_volume((*c).ma, category) > (0.0 as f32)
+    }
+}
+
+fn ready(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        if !(*c).st.soundscape.lib_tried {
+            (*c).st.soundscape.lib_tried = true
+            if !(*c).g.use_res || !library.library_open(&(*c).st.soundscape.lib, &(*c).g.res.stack, (*c).protocol) {
+                cl_env.say(f"mcplay: no vanilla sound lists -- no music\n")
+            }
+        }
+        return (*c).st.soundscape.lib.ready
+    }
+}
+
+fn clamp_unit(v: f32) -> f32 {
+    if v > (1.0 as f32) { return (1.0 as f32) }
+    if v < (0.0 as f32) { return (0.0 as f32) }
+    return v
+}
+
+// `bus` is the engine bus of the category; category and master volume act through it.
+fn play_event(c: *mut cl_ctx.Ctx, event: str, bus: str, looping: bool, volume: f32, pan: f32) -> Started {
+    var none: Started = Started { ticket: pool.NO_TICKET, volume: (0.0 as f32) }
+    if !ready(c) { return none }
+    unsafe {
+        let pick: catalog.Pick = catalog.catalog_pick(&(*c).st.soundscape.lib.cat, event, roll(c))
+        var data: rt.Buf = rt.buf_new()
+        if !pick.found || !library.library_load(&(*c).st.soundscape.lib, &(*c).g.res.stack, pick.file, &data) {
+            rt.buf_free(&data)
+            cl_env.say(f"mcplay: sound file missing event={event}\n")
+            return none
+        }
+        let own: f32 = clamp_unit(pick.volume as f32)
+        let ticket: u32 = pool.pool_start(&(*c).st.soundscape.pool, (*c).eng, data, bus, looping, own * volume, pan, pick.pitch as f32)
+        if ticket != pool.NO_TICKET {
+            let file: str = str { p: pick.file.p, n: pick.file.n }
+            cl_env.say(f"mcplay: stream start event={event} file={file} frames={pool.pool_frames(&(*c).st.soundscape.pool, ticket)}\n")
+        }
+        return Started { ticket: ticket, volume: own }
+    }
+}
