@@ -21,6 +21,14 @@ ok() { PASS=$((PASS + 1)); echo "ok   $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; }
 expect() { local what=$1; shift; if "$@" >"$D/out" 2>&1; then ok "$what"; else bad "$what"; sed 's/^/     /' "$D/out" | head -5; fi; }
 expect_fail() { local what=$1; shift; if "$@" >"$D/out" 2>&1; then bad "$what (succeeded)"; else ok "$what"; fi; }
+# A loaded machine needs longer than a fixed sleep until a server listens: ask, up to 60 s, while it lives.
+wait_listening() {
+    local pid=$1 port=$2 end=$((SECONDS + 60))
+    until (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+        kill -0 "$pid" 2>/dev/null && [ $SECONDS -lt $end ] || { bad "server on port $port listens"; return 1; }
+        sleep 0.1
+    done
+}
 has() { grep -q -- "$2" "$D/out" && ok "$1" || { bad "$1"; sed 's/^/     /' "$D/out" | head -5; }; }
 # The smallest library a published toolchain compiles with; std.env and std.process import lib/plat.
 LIBS="std rt rc plat"
@@ -141,7 +149,7 @@ PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0));
 python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$PUB" >/dev/null 2>&1 &
 SERVER_PID=$!
 cp "$PUB/stable/manifest-0.1.6.json" "$PUB/stable/manifest.json"
-sleep 1
+wait_listening $SERVER_PID "$PORT"
 export FIRN_HOME=$D/home2
 expect "bootstrap over http://127.0.0.1" sh tools/release/install.sh "http://127.0.0.1:$PORT" stable
 expect "http install runs" "$FIRN_HOME/bin/firn" version; has "http version" "firn 0.1.6"
@@ -149,7 +157,7 @@ expect "http install runs" "$FIRN_HOME/bin/firn" version; has "http version" "fi
 CHANNELS_PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 FIRN_CHANNELS_DIR=$PUB FIRN_CHANNELS_HOST=127.0.0.1 FIRN_CHANNELS_PORT=$CHANNELS_PORT python3 -I tools/release/channels/server.py >"$D/channels.log" 2>&1 &
 CHANNELS_PID=$!
-sleep 1
+wait_listening $CHANNELS_PID "$CHANNELS_PORT"
 code_of() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 [ "$(code_of "http://127.0.0.1:$CHANNELS_PORT/stable/manifest.json")" = 200 ] && ok "channel server serves the manifest" || bad "channel server serves the manifest"
 [ "$(code_of "http://127.0.0.1:$CHANNELS_PORT/stable/firn-0.1.6-linux-x86_64.tar.gz")" = 200 ] && ok "channel server serves an archive" || bad "channel server serves an archive"
