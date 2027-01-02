@@ -56,7 +56,7 @@ cat "$D/audit.log"
 grep -q 'OK' "$D/audit.log" || { echo "  FAIL  audit"; FAIL=1; }
 
 echo "== 5. format and English"
-FILES="lib/fui/fontscan.fi lib/fui/fontdlg.fi tools/fui/fontdlg_main.fi tools/dialog/fontdlg_live_main.fi"
+FILES="lib/fui/fontscan.fi lib/fui/fontdlg.fi lib/fui/fontdlg_faces.fi tools/fui/fontdlg_main.fi tools/dialog/fontdlg_live_main.fi"
 "$FIRNC" -o "$D/firnfmt" tools/fmt/firnfmt.fi >/dev/null 2>&1 && {
     if "$D/firnfmt" -c $FILES >/dev/null 2>&1; then echo "  firnfmt: ok"; else echo "  FAIL  firnfmt -c"; FAIL=1; fi; }
 python3 tools/english/check.py 2>&1 | tail -1 | sed 's/^/  english: /'

@@ -60,6 +60,7 @@ build() { # build <opt> <out>
 if [ "$WHAT" = logic ] || [ "$WHAT" = all ]; then
   echo "== logic (unoptimised)"
   make_tree "$D/tree"
+  "$FIRNC" --opt-level=dev -o "$D/filepath" "$ROOT/tools/fui/filepath_main.fi" && "$D/filepath" || rc=1
   build dev "$D/filedlg_main" || { echo "build failed"; exit 1; }
   chmod 755 "$D" "$D/tree"
   "$D/filedlg_main" "$D/tree" ${PNGDIR:+"$PNGDIR"} | grep -v '^FRAME_MS\|^NAV_MS' || rc=1
@@ -90,5 +91,8 @@ if [ "$WHAT" = live ] || [ "$WHAT" = all ]; then
   echo "== live (Xvfb, xdotool)"
   "$FIRNC" --opt-level=release-fast -o "$D/filedlg_live_main" "$ROOT/tools/dialog/filedlg_live_main.fi" || { echo "build failed"; exit 1; }
   python3 "$ROOT/tools/dialog/filedlg_live.py" "$D/filedlg_live_main" ${PNGDIR:+"$PNGDIR"} || rc=1
+  echo "== no DISPLAY, and the Windows build under wine"
+  FIRNC="$FIRNC" sh "$ROOT/tools/dialog/nodisplay_run.sh" || rc=1
+  FIRNC="$FIRNC" sh "$ROOT/tools/dialog/filedlg_wine.sh" || [ $? = 77 ] || rc=1
 fi
 exit $rc

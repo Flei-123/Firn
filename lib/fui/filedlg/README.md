@@ -4,6 +4,9 @@ Implementation of the fUi file dialog. The public door is `lib/fui/filedlg.fi`
 (docs, export block, type aliases, one-line forwarders); callers keep
 `import fui.filedlg`. Nothing here is meant to be imported directly by apps.
 
+Paths are `fui.filepath` paths ("/..." or "X:/..."); home folder and drive
+letters come from `plat.places`. Keys arrive through `app.set_keys`.
+
 Sub-modules have no export block (fully public); cross references are qualified
 `module.name` and some imports are cyclic on purpose.
 
@@ -21,5 +24,6 @@ Sub-modules have no export block (fully public); cross references are qualified
 | `filedlg_focus`, `filedlg_keyboard`, `filedlg_events` | tab order, keys, pointer and button callbacks |
 | `filedlg_build`, `filedlg_create` | node tree; create, run, free |
 
-Tests: `tools/dialog/filedlg_run.sh` (logic, timing, live on Xvfb),
+Tests: `tools/dialog/filedlg_run.sh` (logic, timing, live on Xvfb; `filedlg_wine.sh`
+for drive letters and long paths),
 `tools/fui/hostmetrics_main.fi`, `tools/dialogd/dialogd_main.fi`.
