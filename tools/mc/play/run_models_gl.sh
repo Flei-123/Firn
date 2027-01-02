@@ -165,7 +165,7 @@ for n in L0 V0 L V; do case " $RUNS " in *" $n "*) grep -qi "warn\|ignored" "$W/
 if [ $ERR -eq 0 ]; then
     python3 -I - "$W" "$RUNS" "${MODELS_GL_MIN_DB:-34}" <<'PY' || ERR=1
 import sys, math
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageChops
 W, runs, mindb = sys.argv[1], sys.argv[2].split(), float(sys.argv[3])
 box = (0, 60, 640, 330)
 def img(n): return Image.open(f"{W}/{n}.png").convert("RGB").crop(box)
@@ -182,17 +182,7 @@ def fixture(im):
         elif b * 100 >= m * 88 and lo(r) and lo(g): cnt[2] += 1
         elif r * 100 >= m * 80 and g * 100 >= m * 80 and lo(b): cnt[3] += 1
     return cnt
-def dark(im):
-    return im.convert("L").point(lambda v: 255 if v < 25 else 0)
 def psnr(a, b):
-    # the selection box of the slab (1 px line on the CPU, ~1 px thick box on GL / Vulkan since r253, mp_sel_thickness) is checked on its own (box_top, dark
-    # pixel count ratio): its dark pixels, dilated by 5 px (r248: 13), inside the slab rectangle are left out here; line rasterisation never matches pixel for pixel
-    m = ImageChops.lighter(dark(a), dark(b)).filter(ImageFilter.MaxFilter(5))
-    rect = Image.new("L", a.size, 0); rect.paste(255, (250, 95, 390, 195))
-    m = ImageChops.multiply(m, rect)
-    black = Image.new("RGB", a.size, (0, 0, 0))
-    a = Image.composite(black, a, m)
-    b = Image.composite(black, b, m)
     ha = ImageChops.difference(a, b).histogram()
     se = 0
     for ch in range(3):
@@ -202,14 +192,14 @@ def psnr(a, b):
 def ndiff(a, b, t=0):
     return sum(ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > t else 0).histogram()[255:])
 def box_top(im):
-    # top-most row (in the 3D crop) with near-black pixels in the column band x 250..290 (selection box edges) + their count
+    # The outline darkens what is behind it by 40 percent: a row counts when most of a band across the slab is darker than both
+    # three pixels above and below. Top-most such row (in the 3D crop) and the pixels of all of them.
     px = im.load(); top = None; cnt = 0
-    for y in range(im.height):
-        for x in range(250, 291):
-            r, g, b = px[x, y]
-            if max(r, g, b) < 25:
-                cnt += 1
-                if top is None: top = y
+    for y in range(3, im.height - 3):
+        line = [x for x in range(287, 316) if max(px[x, y]) < 0.85 * min(max(px[x, y - 3]), max(px[x, y + 3]))]
+        if len(line) < 18: continue
+        cnt += len(line)
+        if top is None: top = y
     return top, cnt
 ims = {n: img(n) for n in runs}
 tot = ims["C"].width * ims["C"].height
@@ -226,13 +216,13 @@ for n in runs:
     print(f"  PSNR {n} {tag}: {p:.2f} dB  (px differing > 2 levels: {ndiff(ims[n], ims['C'], 2)} of {tot})")
     if n not in ("L0", "V0") and p < mindb: print(f"  FAIL  PSNR {n} {p:.2f} dB < {mindb}"); bad = 1
 ct, cc = box_top(ims["C"])
-print(f"  selection box top row C: {ct} ({cc} dark px)")
+print(f"  selection box top row C: {ct} ({cc} outline px)")
 if ct is None or cc < 20: print("  FAIL  C: no selection box found under the crosshair"); bad = 1
 for n in runs:
     if n in ("C", "L0", "V0"): continue
     t, c2 = box_top(ims[n])
-    print(f"  selection box top row {n}: {t} ({c2} dark px)")
-    if ct is not None and not (ct * 0.5 <= c2 <= ct * 3): print(f"  FAIL  {n}: selection box has {c2} dark px, CPU {ct} (visibility / thickness off)"); bad = 1
+    print(f"  selection box top row {n}: {t} ({c2} outline px)")
+    if ct is not None and not (cc * 0.5 <= c2 <= cc * 3): print(f"  FAIL  {n}: selection box has {c2} outline px, CPU {cc} (visibility / thickness off)"); bad = 1
     if t is None or ct is None or abs(t - ct) > 6 or c2 < 20: print(f"  FAIL  {n}: selection box differs from the CPU model box (full block instead of the model bounds?)"); bad = 1
 for a, b in (("L", "L0"), ("V", "V0")):
     if a in ims and b in ims:
