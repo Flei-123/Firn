@@ -294,6 +294,30 @@ fn load_int(p: u64, len: usize) -> i64 {
     return x as i64
 }
 
+// The value of serial type `st` whose `sl` data octets are at `at` (a stored NaN is NULL).
+fn serial_value(at: u64, st: u64, sl: usize) -> Val {
+    if st == 0 {
+        return val_null()
+    }
+    if st == 8 || st == 9 {
+        return val_int((st - 8) as i64)
+    }
+    if st < 7 {
+        return val_int(load_int(at, sl))
+    }
+    if st == 7 {
+        let f: f64 = f64_of_bits(r64(at, 0))
+        if f != f {
+            return val_null()
+        }
+        return val_real(f)
+    }
+    if st % 2 == 0 {
+        return val_blob(at, sl)
+    }
+    return val_text(at, sl)
+}
+
 // Decodes up to `maxn` columns into `out`; TEXT/BLOB point INTO the record.
 // The answer is the number of columns decoded (the record may have more).
 fn rec_decode(p: u64, len: usize, out: *mut Val, maxn: usize) -> DbError!usize {
@@ -317,27 +341,7 @@ fn rec_decode(p: u64, len: usize, out: *mut Val, maxn: usize) -> DbError!usize {
             if st == 10 || st == 11 || doff + sl > len {
                 return dberr.fail(DbError::Corrupt, "record data runs past the end of the payload")
             }
-            let v: *mut Val = out + n
-            if st == 0 {
-                *v = val_null()
-            } else if st == 8 {
-                *v = val_int(0)
-            } else if st == 9 {
-                *v = val_int(1)
-            } else if st < 7 {
-                *v = val_int(load_int(p + (doff as u64), sl))
-            } else if st == 7 {
-                let f: f64 = f64_of_bits(r64(p, doff))
-                if f != f {
-                    *v = val_null()
-                } else {
-                    *v = val_real(f)
-                }
-            } else if st % 2 == 0 {
-                *v = val_blob(p + (doff as u64), sl)
-            } else {
-                *v = val_text(p + (doff as u64), sl)
-            }
+            *(out + n) = serial_value(p + (doff as u64), st, sl)
             doff = doff + sl
             n = n + 1
         }
@@ -368,29 +372,7 @@ fn rec_column(p: u64, len: usize, col: usize) -> DbError!Val {
             if st == 10 || st == 11 || doff + sl > len {
                 return dberr.fail(DbError::Corrupt, "record data runs past the end of the payload")
             }
-            if st == 0 {
-                return val_null()
-            }
-            if st == 8 {
-                return val_int(0)
-            }
-            if st == 9 {
-                return val_int(1)
-            }
-            if st < 7 {
-                return val_int(load_int(p + (doff as u64), sl))
-            }
-            if st == 7 {
-                let f: f64 = f64_of_bits(r64(p, doff))
-                if f != f {
-                    return val_null()
-                }
-                return val_real(f)
-            }
-            if st % 2 == 0 {
-                return val_blob(p + (doff as u64), sl)
-            }
-            return val_text(p + (doff as u64), sl)
+            return serial_value(p + (doff as u64), st, sl)
         }
         doff = doff + sl
         n = n + 1
@@ -479,13 +461,28 @@ fn val_compare(a: *mut Val, b: *mut Val) -> i64 {
     }
 }
 
+// A varint of a record header: one byte almost always (index lookups live on this).
+#[inline]
+fn header_varint(p: u64, n: usize, out: *mut u64) -> usize {
+    unsafe {
+        if n > 0 {
+            let b: u8 = rt.ld8(p, 0)
+            if b < 128 as u8 {
+                *out = b as u64
+                return 1
+            }
+        }
+        return util.varint_get(p, n, out)
+    }
+}
+
 // Compares the record at (p, len) with the key over the key's first n
 // columns, honouring the DESC bits: negative if the record sorts BEFORE
 // the key, 0 if its first n columns equal the key, positive if after.
 fn rec_compare_key(p: u64, len: usize, key: *mut UKey) -> DbError!i64 {
     unsafe {
         var hs: u64 = 0
-        let c: usize = util.varint_get(p, len, &hs)
+        let c: usize = header_varint(p, len, &hs)
         if c == 0 || hs > (len as u64) || (hs as usize) < c {
             return dberr.fail(DbError::Corrupt, "malformed record header")
         }
@@ -494,19 +491,34 @@ fn rec_compare_key(p: u64, len: usize, key: *mut UKey) -> DbError!i64 {
         var i: usize = 0
         let kn: usize = (*key).n
         while i < kn {
-            var cur: Val = val_null()
-            if hoff < (hs as usize) {
-                var st: u64 = 0
-                let k: usize = util.varint_get(p + (hoff as u64), (hs as usize) - hoff, &st)
+            let has_column: bool = hoff < (hs as usize)
+            var st: u64 = 0 // a missing column reads as NULL
+            var sl: usize = 0
+            var cur_at: u64 = p
+            if has_column {
+                let k: usize = header_varint(p + (hoff as u64), (hs as usize) - hoff, &st)
                 if k == 0 {
                     return dberr.fail(DbError::Corrupt, "malformed record header")
                 }
                 hoff = hoff + k
-                let sl: usize = serial_len(st)
+                sl = serial_len(st)
                 if st == 10 || st == 11 || doff + sl > len {
                     return dberr.fail(DbError::Corrupt, "record data runs past the end of the payload")
                 }
                 let kvi: *mut Val = ((*key).vals as *mut Val) + i
+                // text against text without building a Val: the usual index key
+                if (*kvi).t == 3 && st >= 13 && st % 2 == 1 {
+                    var rt3: i64 = util.bytes_compare(p + (doff as u64), sl, (*kvi).p, (*kvi).n)
+                    doff = doff + sl
+                    if rt3 != 0 {
+                        if ((*key).desc >> (i as u64)) & 1 == 1 {
+                            rt3 = 0 - rt3
+                        }
+                        return rt3
+                    }
+                    i = i + 1
+                    continue
+                }
                 if (*kvi).t == 1 && st >= 1 && st <= 6 {
                     let li: i64 = load_int(p + (doff as u64), sl)
                     doff = doff + sl
@@ -523,28 +535,10 @@ fn rec_compare_key(p: u64, len: usize, key: *mut UKey) -> DbError!i64 {
                     i = i + 1
                     continue
                 }
-                if st == 0 {
-                    cur = val_null()
-                } else if st == 8 {
-                    cur = val_int(0)
-                } else if st == 9 {
-                    cur = val_int(1)
-                } else if st < 7 {
-                    cur = val_int(load_int(p + (doff as u64), sl))
-                } else if st == 7 {
-                    let f: f64 = f64_of_bits(r64(p, doff))
-                    if f != f {
-                        cur = val_null()
-                    } else {
-                        cur = val_real(f)
-                    }
-                } else if st % 2 == 0 {
-                    cur = val_blob(p + (doff as u64), sl)
-                } else {
-                    cur = val_text(p + (doff as u64), sl)
-                }
+                cur_at = p + (doff as u64)
                 doff = doff + sl
             }
+            var cur: Val = serial_value(cur_at, st, sl)
             let kv: *mut Val = ((*key).vals as *mut Val) + i
             var r: i64 = val_compare(&cur, kv)
             if r != 0 {
