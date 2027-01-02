@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/txn.fi -- transactions: BEGIN / COMMIT / ROLLBACK, the group commit (batch)
+// and the transaction around one writing statement.
+//
+// GROUP COMMIT. batch_begin .. batch_commit puts every write of one round of a server
+// into ONE transaction: one commit (and one sync) instead of one per statement. The
+// transaction starts with the first write, so a round that only reads takes no write
+// lock. A failed statement undoes only itself (statement savepoint). NOTHING of a
+// batch is durable before batch_commit has answered true: replies go out after it.
+
+import db.dberr
+import db.arena as ar
+import db.dbcore as dc
+import db.pager as pgr
+import db.pagealloc as pa
+import db.sqlast as ax
+import db.schema as sch
+import db.dml as dm
+import db.ddl as dd
+import db.pragma as pm
+
+export { txn_begin, txn_commit, txn_rollback, batch_begin, batch_commit, batch_rollback, run_write }
+
+fn refuse_in_batch(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        if (*d).batch {
+            return dberr.fail(DbError::Misuse, "BEGIN, COMMIT and ROLLBACK are not allowed inside a batch")
+        }
+        return true
+    }
+}
+
+fn txn_begin(d: *mut dc.Db, mode: u32) -> DbError!bool {
+    unsafe {
+        try refuse_in_batch(d)
+        if (*d).in_txn {
+            return dberr.fail(DbError::Misuse, "cannot start a transaction within a transaction")
+        }
+        try open_txn(d, mode >= 1)
+        return true
+    }
+}
+
+// `write`: take the write lock now (BEGIN IMMEDIATE)
+fn open_txn(d: *mut dc.Db, write: bool) -> DbError!bool {
+    unsafe {
+        (*d).in_txn = true
+        (*d).txn_write = false
+        if write {
+            let r: DbError!bool = pgr.pager_begin_write(&(*d).pg)
+            if dberr.failed_bool(r) {
+                (*d).in_txn = false
+                return r
+            }
+            (*d).txn_write = true
+        }
+        return true
+    }
+}
+
+// A failed commit (busy) leaves the transaction open for a retry or a rollback.
+fn commit_open(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        (*d).pg.hold_read = (*d).readers
+        try pgr.pager_commit(&(*d).pg)
+        (*d).in_txn = false
+        (*d).txn_write = false
+        return true
+    }
+}
+
+fn rollback_open(d: *mut dc.Db) {
+    unsafe {
+        (*d).pg.hold_read = (*d).readers
+        pgr.pager_rollback(&(*d).pg) catch false
+        (*d).in_txn = false
+        (*d).txn_write = false
+        (*d).schema.loaded = false
+    }
+}
+
+fn txn_commit(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        try refuse_in_batch(d)
+        if !(*d).in_txn {
+            return dberr.fail(DbError::Misuse, "cannot commit - no transaction is active")
+        }
+        try commit_open(d)
+        return true
+    }
+}
+
+fn txn_rollback(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        try refuse_in_batch(d)
+        if !(*d).in_txn {
+            return dberr.fail(DbError::Misuse, "cannot rollback - no transaction is active")
+        }
+        rollback_open(d)
+        return true
+    }
+}
+
+// ------------------------------------------------------------------ batch
+fn batch_begin(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        if (*d).batch || (*d).in_txn {
+            return dberr.fail(DbError::Misuse, "cannot start a batch within a transaction or a batch")
+        }
+        (*d).batch = true
+        (*d).batch_lost = false
+        return true
+    }
+}
+
+// True: every write of the batch is committed. An error: none of them is.
+fn batch_commit(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        if !(*d).batch {
+            return dberr.fail(DbError::Misuse, "cannot commit - no batch is open")
+        }
+        (*d).batch = false
+        if (*d).batch_lost {
+            if (*d).in_txn {
+                rollback_open(d)
+            }
+            return dberr.fail(DbError::Sql, "the batch was rolled back by a failed statement")
+        }
+        if !(*d).in_txn {
+            return true
+        }
+        let r: DbError!bool = commit_open(d)
+        if dberr.failed_bool(r) {
+            rollback_open(d)
+        }
+        return r
+    }
+}
+
+fn batch_rollback(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        if !(*d).batch {
+            return dberr.fail(DbError::Misuse, "cannot rollback - no batch is open")
+        }
+        (*d).batch = false
+        if (*d).in_txn {
+            rollback_open(d)
+        }
+        return true
+    }
+}
+
+// ------------------------------------------------------- a writing statement
+fn exec_write_kind(st: *mut dc.Stmt) -> DbError!bool {
+    unsafe {
+        let k: u32 = (*st).kind
+        if k == ax.N_INSERT {
+            try dm.exec_insert(st)
+            return true
+        }
+        if k == ax.N_UPDATE {
+            try dm.exec_update(st)
+            return true
+        }
+        if k == ax.N_DELETE {
+            try dm.exec_delete(st)
+            return true
+        }
+        if k == ax.N_PRAGMA {
+            try pm.exec_pragma_set(st)
+            return true
+        }
+        try dd.exec_ddl(st)
+        return true
+    }
+}
+
+// the write lock, page 1 of a new file, the schema
+fn prepare_write(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        (*d).pg.hold_read = (*d).readers
+        let br: DbError!bool = pgr.pager_begin_write(&(*d).pg)
+        if dberr.failed_bool(br) {
+            if !(*d).in_txn && (*d).pg.state == 1 && (*d).readers == 0 {
+                pgr.pager_end_read(&(*d).pg)
+            }
+            return br
+        }
+        var r: DbError!bool = true
+        if pgr.pager_page_count(&(*d).pg) == 0 {
+            // a new file: page 1 and the empty sqlite_master
+            r = pa.pager_init_new(&(*d).pg)
+        }
+        if !dberr.failed_bool(r) {
+            r = sch.ensure_schema(d)
+        }
+        if dberr.failed_bool(r) && !(*d).in_txn {
+            pgr.pager_rollback(&(*d).pg) catch false
+        }
+        return r
+    }
+}
+
+// One VALUES row without ON CONFLICT and RETURNING cannot fail after it wrote (its
+// checks come first), so inside a transaction it needs no savepoint.
+fn fails_before_writing(st: *mut dc.Stmt) -> bool {
+    unsafe {
+        if (*st).kind != ax.N_INSERT {
+            return false
+        }
+        let ins: *mut ax.Node = ax.ast_n(&(*st).ast, (*st).root)
+        if (*ins).b < 0 || (*ins).c >= 0 || (*ins).d >= 0 || (*ins).e >= 0 {
+            return false
+        }
+        return (*ax.ast_n(&(*st).ast, (*ins).b)).next < 0
+    }
+}
+
+fn error_code(r: DbError!bool) -> i64 {
+    var code: i64 = 0
+    let ok: bool = r catch |e| (note_code(&code, e))
+    return code
+}
+
+fn note_code(out: *mut i64, e: DbError) -> bool {
+    unsafe {
+        *out = dberr.to_code(e)
+        return false
+    }
+}
+
+// Without a savepoint a failure past the checks (disk full, I/O, memory) may have left
+// half a row behind: like SQLite the whole transaction goes.
+fn give_up_after(d: *mut dc.Db, r: DbError!bool) {
+    unsafe {
+        let code: i64 = error_code(r)
+        if code == dberr.to_code(DbError::Constraint) || code == dberr.to_code(DbError::Sql) {
+            return
+        }
+        rollback_open(d)
+        (*d).batch_lost = (*d).batch
+    }
+}
+
+// A statement that changes the database: its own transaction unless BEGIN was given or
+// a batch is open; a failed statement is undone (savepoint, or the whole transaction
+// in autocommit mode).
+fn run_write(st: *mut dc.Stmt) -> DbError!bool {
+    unsafe {
+        let d: *mut dc.Db = (*st).db
+        if (*d).readonly {
+            return dberr.fail(DbError::ReadOnly, "attempt to write a readonly database")
+        }
+        if (*d).batch_lost {
+            return dberr.fail(DbError::Sql, "the batch was rolled back by a failed statement")
+        }
+        if (*d).batch && !(*d).in_txn {
+            try open_txn(d, true)
+        }
+        let autocommit: bool = !(*d).in_txn
+        try prepare_write(d)
+        if !autocommit {
+            (*d).txn_write = true
+        }
+        let savepoint: bool = !autocommit && !fails_before_writing(st)
+        if savepoint {
+            pgr.pager_stmt_begin(&(*d).pg)
+        }
+        ar.arena_reset(&(*d).temp)
+        let r: DbError!bool = exec_write_kind(st)
+        if dberr.failed_bool(r) {
+            if savepoint {
+                pgr.pager_stmt_rollback(&(*d).pg) catch false
+                (*d).schema.loaded = false
+            } else if autocommit {
+                rollback_open(d)
+            } else {
+                give_up_after(d, r)
+                (*d).schema.loaded = false
+            }
+            return r
+        }
+        pgr.pager_stmt_end(&(*d).pg)
+        if autocommit {
+            let cr: DbError!bool = commit_open(d)
+            if dberr.failed_bool(cr) {
+                rollback_open(d)
+                return cr
+            }
+        }
+        return true
+    }
+}

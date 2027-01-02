@@ -38,9 +38,9 @@ import db.expr as ex
 import db.select as sl
 import db.schema as sch
 import db.dml as dm
-import db.ddl as dd
 import db.pragma as pm
 import db.journalmode as jm
+import db.txn as txn
 
 export {
     db_open, db_close, db_exec, db_prepare, stmt_step, stmt_reset, stmt_finalize,
@@ -48,6 +48,7 @@ export {
     stmt_param_count, stmt_column_count, stmt_column_name, stmt_column_type, stmt_column_int,
     stmt_column_real, stmt_column_text, stmt_column_blob, stmt_column_is_null,
     db_last_insert_rowid, db_changes, db_total_changes, db_begin, db_commit, db_rollback,
+    db_batch_begin, db_batch_commit, db_batch_rollback,
     db_set_busy_timeout, db_set_synchronous, db_in_transaction, db_set_cache_pages,
     last_error_message, db_set_crash_point, db_stat_reads, db_stat_writes, db_stat_syncs,
     db_query_int, db_query_text, db_query_all, stmt_sorts_result,
@@ -374,76 +375,31 @@ fn stmt_clear_bindings(st: *mut dc.Stmt) {
 }
 
 // ------------------------------------------------------------- transactions
-fn txn_begin(d: *mut dc.Db, mode: u32) -> DbError!bool {
-    unsafe {
-        if (*d).in_txn {
-            return dberr.fail(DbError::Misuse, "cannot start a transaction within a transaction")
-        }
-        (*d).in_txn = true
-        (*d).txn_write = false
-        if mode >= 1 {
-            let r: DbError!bool = txn_upgrade(d)
-            let ok: bool = r catch false
-            if !ok {
-                (*d).in_txn = false
-                return r
-            }
-        }
-        return true
-    }
-}
-
-// the transaction needs to write: take the write lock now
-fn txn_upgrade(d: *mut dc.Db) -> DbError!bool {
-    unsafe {
-        try pgr.pager_begin_write(&(*d).pg)
-        (*d).txn_write = true
-        return true
-    }
-}
-
-fn txn_commit(d: *mut dc.Db) -> DbError!bool {
-    unsafe {
-        if !(*d).in_txn {
-            return dberr.fail(DbError::Misuse, "cannot commit - no transaction is active")
-        }
-        (*d).pg.hold_read = (*d).readers
-        let r: DbError!bool = pgr.pager_commit(&(*d).pg)
-        let ok: bool = r catch false
-        if !ok {
-            // a failed commit (busy) leaves the transaction open for a retry or a rollback
-            return r
-        }
-        (*d).in_txn = false
-        (*d).txn_write = false
-        return true
-    }
-}
-
-fn txn_rollback(d: *mut dc.Db) -> DbError!bool {
-    unsafe {
-        if !(*d).in_txn {
-            return dberr.fail(DbError::Misuse, "cannot rollback - no transaction is active")
-        }
-        (*d).pg.hold_read = (*d).readers
-        pgr.pager_rollback(&(*d).pg) catch false
-        (*d).in_txn = false
-        (*d).txn_write = false
-        (*d).schema.loaded = false
-        return true
-    }
-}
-
 fn db_begin(d: *mut dc.Db) -> DbError!bool {
-    return try txn_begin(d, 0)
+    return try txn.txn_begin(d, 0)
 }
 
 fn db_commit(d: *mut dc.Db) -> DbError!bool {
-    return try txn_commit(d)
+    return try txn.txn_commit(d)
 }
 
 fn db_rollback(d: *mut dc.Db) -> DbError!bool {
-    return try txn_rollback(d)
+    return try txn.txn_rollback(d)
+}
+
+// GROUP COMMIT (see txn.fi): every write between db_batch_begin and db_batch_commit
+// shares one transaction. Replies may go out only after db_batch_commit answered true;
+// an error from it means that none of the batch's writes happened.
+fn db_batch_begin(d: *mut dc.Db) -> DbError!bool {
+    return try txn.batch_begin(d)
+}
+
+fn db_batch_commit(d: *mut dc.Db) -> DbError!bool {
+    return try txn.batch_commit(d)
+}
+
+fn db_batch_rollback(d: *mut dc.Db) -> DbError!bool {
+    return try txn.batch_rollback(d)
 }
 
 // ---------------------------------------------------------------- stepping
@@ -570,15 +526,15 @@ fn stmt_step(st: *mut dc.Stmt) -> DbError!bool {
         }
         (*st).state = dc.ST_DONE
         if k == ax.N_BEGIN {
-            try txn_begin(d, (*ax.ast_n(&(*st).ast, (*st).root)).op)
+            try txn.txn_begin(d, (*ax.ast_n(&(*st).ast, (*st).root)).op)
             return false
         }
         if k == ax.N_COMMIT {
-            try txn_commit(d)
+            try txn.txn_commit(d)
             return false
         }
         if k == ax.N_ROLLBACK {
-            try txn_rollback(d)
+            try txn.txn_rollback(d)
             return false
         }
         let has_rows: bool = try run_other(st)
@@ -608,7 +564,7 @@ fn run_other(st: *mut dc.Stmt) -> DbError!bool {
                 return false
             }
             if pm.pragma_is_write(st) {
-                try run_write(st)
+                try txn.run_write(st)
                 return false
             }
             try begin_read_for(st)
@@ -632,7 +588,7 @@ fn run_other(st: *mut dc.Stmt) -> DbError!bool {
         if k == ax.N_ANALYZE {
             return false
         }
-        try run_write(st)
+        try txn.run_write(st)
         return (*st).it != 0
     }
 }
@@ -651,106 +607,6 @@ fn replace_result(st: *mut dc.Stmt, it: u64) {
 fn pr_wrap(r: DbError!u64) -> DbError!bool {
     let v: u64 = try r
     return true
-}
-
-// A statement that changes the database: its own transaction unless BEGIN was given;
-// a failed statement is undone (savepoint), and in autocommit mode so is the transaction.
-fn run_write(st: *mut dc.Stmt) -> DbError!bool {
-    unsafe {
-        let d: *mut dc.Db = (*st).db
-        if (*d).readonly {
-            return dberr.fail(DbError::ReadOnly, "attempt to write a readonly database")
-        }
-        let autocommit: bool = !(*d).in_txn
-        (*d).pg.hold_read = (*d).readers
-        let br: DbError!bool = pgr.pager_begin_write(&(*d).pg)
-        if dberr.failed_bool(br) {
-            if autocommit && (*d).pg.state == 1 && (*d).readers == 0 {
-                pgr.pager_end_read(&(*d).pg)
-            }
-            try br
-        }
-        // a new file: page 1 and the empty sqlite_master
-        var prep: DbError!bool = true
-        if pgr.pager_page_count(&(*d).pg) == 0 {
-            prep = pa.pager_init_new(&(*d).pg)
-        }
-        let pr2: DbError!bool = prep
-        if !dberr.failed_bool(pr2) {
-            prep = sch.ensure_schema(d)
-        }
-        if dberr.failed_bool(prep) {
-            if autocommit {
-                pgr.pager_rollback(&(*d).pg) catch false
-            }
-            try prep
-        }
-        if (*d).in_txn {
-            (*d).txn_write = true
-        }
-        // one VALUES row without ON CONFLICT cannot fail half way (its checks come first)
-        var savepoint: bool = true
-        if (*st).kind == ax.N_INSERT {
-            let ins: *mut ax.Node = ax.ast_n(&(*st).ast, (*st).root)
-            // (a RETURNING expression can still fail after the row is in)
-            if (*ins).b >= 0 && (*ax.ast_n(&(*st).ast, (*ins).b)).next < 0 && (*ins).d < 0 && (*ins).c < 0 && (*ins).e < 0 {
-                savepoint = false
-            }
-        }
-        if savepoint {
-            pgr.pager_stmt_begin(&(*d).pg)
-        }
-        ar.arena_reset(&(*d).temp)
-        let r: DbError!bool = exec_write_kind(st)
-        if dberr.failed_bool(r) {
-            if savepoint {
-                pgr.pager_stmt_rollback(&(*d).pg) catch false
-            } else if !autocommit {
-                // a single row failed before it wrote anything: nothing to undo
-            }
-            if autocommit {
-                (*d).pg.hold_read = (*d).readers
-                pgr.pager_rollback(&(*d).pg) catch false
-            }
-            (*d).schema.loaded = false
-            try r
-        }
-        pgr.pager_stmt_end(&(*d).pg)
-        if autocommit {
-            (*d).pg.hold_read = (*d).readers
-            let cr: DbError!bool = pgr.pager_commit(&(*d).pg)
-            if dberr.failed_bool(cr) {
-                pgr.pager_rollback(&(*d).pg) catch false
-                (*d).schema.loaded = false
-                try cr
-            }
-        }
-        return true
-    }
-}
-
-fn exec_write_kind(st: *mut dc.Stmt) -> DbError!bool {
-    unsafe {
-        let k: u32 = (*st).kind
-        if k == ax.N_INSERT {
-            try dm.exec_insert(st)
-            return true
-        }
-        if k == ax.N_UPDATE {
-            try dm.exec_update(st)
-            return true
-        }
-        if k == ax.N_DELETE {
-            try dm.exec_delete(st)
-            return true
-        }
-        if k == ax.N_PRAGMA {
-            try pm.exec_pragma_set(st)
-            return true
-        }
-        try dd.exec_ddl(st)
-        return true
-    }
 }
 
 // ------------------------------------------------------------------ columns

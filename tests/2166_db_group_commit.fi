@@ -1,0 +1,123 @@
+// expect_exit: 0
+// tests/2166_db_group_commit.fi -- the group commit of lib/db (db_batch_begin / _commit /
+// _rollback) and prepared statements with RETURNING that are run again and again, in the
+// rollback journal mode and in WAL mode.
+import std.rt
+import std.io
+import std.fs
+import db.dberr
+import db.dbcore as dc
+import db.sqlite as sq
+
+static mut fails: i64 = 0
+
+fn check(what: str, ok: bool) {
+    if !ok {
+        unsafe { fails = fails + 1 }
+        io.print("FAIL ")
+        io.print_line(what)
+    }
+}
+
+fn scratch_path() -> str {
+    var b: rt.Buf = rt.buf_new()
+    let head: str = "/tmp/firn_db_2166_"
+    unsafe { rt.buf_push_bytes(&b, head.p as u64, head.length()) }
+    rt.buf_push_dec_i64(&b, syscall(39, 0, 0, 0, 0, 0, 0))
+    let s: str = __str_copy(str { p: rt.buf_data(&b), n: rt.buf_len(&b) })
+    rt.buf_free(&b)
+    return s
+}
+
+fn is_misuse(e: DbError) -> bool {
+    return e == DbError::Misuse
+}
+
+fn is_constraint(e: DbError) -> bool {
+    return e == DbError::Constraint
+}
+
+fn count(d: *mut dc.Db) -> i64 {
+    return sq.db_query_int(d, "SELECT count(*) FROM hits", -1) catch -2
+}
+
+// one run of a statement that answers one integer row; -1: no row
+fn one_int(st: *mut dc.Stmt) -> i64 {
+    var v: i64 = -1
+    if sq.stmt_step(st) catch false {
+        v = sq.stmt_column_int(st, 0)
+        check("one row only", !(sq.stmt_step(st) catch true))
+    }
+    sq.stmt_reset(st)
+    return v
+}
+
+fn add(st: *mut dc.Stmt, code: i64) -> i64 {
+    sq.stmt_bind_int(st, 1, code) catch false
+    return one_int(st)
+}
+
+fn check_batches(d: *mut dc.Db) {
+    unsafe {
+        let ins: *mut dc.Stmt = sq.db_prepare(d, "INSERT INTO hits(code) VALUES (?1) RETURNING id") catch |e| (0 as *mut dc.Stmt)
+        let bump: *mut dc.Stmt = sq.db_prepare(d, "UPDATE hits SET n = n + 1 WHERE code = ?1 RETURNING n") catch |e| (0 as *mut dc.Stmt)
+        check("commit without a batch is Misuse", sq.db_batch_commit(d) catch |e| (is_misuse(e)))
+        check("begin", sq.db_batch_begin(d) catch false)
+        check("a batch inside a batch is Misuse", sq.db_batch_begin(d) catch |e| (is_misuse(e)))
+        check("no write yet: no transaction", !sq.db_in_transaction(d))
+        check("reading in a batch", count(d) == 0)
+        check("first write", add(ins, 10) == 1)
+        check("the write opened the transaction", sq.db_in_transaction(d))
+        check("second write", add(ins, 20) == 2)
+        check("BEGIN inside a batch is Misuse", sq.db_exec(d, "BEGIN") catch |e| (is_misuse(e)))
+        check("COMMIT inside a batch is Misuse", sq.db_exec(d, "COMMIT") catch |e| (is_misuse(e)))
+        // a failing statement undoes itself and nothing else
+        check("duplicate fails", sq.db_exec(d, "INSERT INTO hits(code) VALUES (30), (10)") catch |e| (is_constraint(e)))
+        check("its first row is gone, the others stay", count(d) == 2)
+        check("update returning", add(bump, 10) == 1)
+        check("the same statement again", add(bump, 10) == 2)
+        check("no row matches", add(bump, 99) == -1)
+        check("commit", sq.db_batch_commit(d) catch false)
+        check("no transaction after the commit", !sq.db_in_transaction(d))
+        check("committed rows", count(d) == 2)
+        check("an empty batch commits", (sq.db_batch_begin(d) catch false) && (sq.db_batch_commit(d) catch false))
+        check("begin to roll back", sq.db_batch_begin(d) catch false)
+        check("write", add(ins, 40) == 3)
+        check("rollback", sq.db_batch_rollback(d) catch false)
+        check("rolled back", count(d) == 2)
+        check("statements work after a batch (autocommit)", add(bump, 20) == 1)
+        sq.stmt_finalize(ins)
+        sq.stmt_finalize(bump)
+    }
+}
+
+fn run_mode(path: str, mode: str) {
+    unsafe {
+        fs.remove(path) catch false
+        var d: *mut dc.Db = sq.db_open(path, sq.OPEN_CREATE) catch |e| (0 as *mut dc.Db)
+        check("open", (d as u64) != 0)
+        check("journal mode", (sq.db_query_text(d, mode) catch "?").length() > 1)
+        check("schema", sq.db_exec(d, "CREATE TABLE hits(id INTEGER PRIMARY KEY, code INTEGER UNIQUE, n INTEGER DEFAULT 0)") catch false)
+        check_batches(d)
+        sq.db_close(d)
+        d = sq.db_open(path, sq.OPEN_CREATE) catch |e| (0 as *mut dc.Db)
+        check("reopen", (d as u64) != 0 && count(d) == 2)
+        check("the committed values", (sq.db_query_int(d, "SELECT sum(n) FROM hits", -1) catch -2) == 3)
+        check("integrity", (sq.db_query_all(d, "PRAGMA integrity_check") catch "?").equal("ok"))
+        sq.db_close(d)
+        fs.remove(path) catch false
+    }
+}
+
+fn main() -> i32 {
+    let path: str = scratch_path()
+    run_mode(path, "PRAGMA journal_mode = delete")
+    run_mode(path, "PRAGMA journal_mode = wal")
+    unsafe {
+        if fails != 0 {
+            return 1
+        }
+    }
+    io.print_line("group commit ok")
+    return 0
+}
