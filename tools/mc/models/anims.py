@@ -49,6 +49,8 @@ FAMILIES = {
     "sniffer": ("sniffer",),
     "pillager": ("pillager",),
     "enderman": ("enderman",),
+    "panda": ("panda",),
+    "axolotl": ("axolotl",),
 }
 
 NAMES = list(FAMILIES)
