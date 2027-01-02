@@ -6,6 +6,7 @@ World folders of mcplay: list, create, rename, delete, back up, and run one on t
 |---|---|
 | `wld_paths` | where `saves/` and `backups/` are |
 | `wld_spec` | what a new world is asked to be (mode, type, seed, game rules) |
+| `wld_create` | writes the folder of a new world (also used by firnmc-server, `lib/mc/dedi/dd_world`) |
 | `wld_leveldat` | writes the vanilla `level.dat` and the server's rules file |
 | `wld_info` | reads a world for the list; rename, last played |
 | `wld_store` | list, create, delete, backup |
