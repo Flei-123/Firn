@@ -33,7 +33,15 @@ hex() { printf '%b' "$1" | od -An -tx1 | tr -d ' \n'; }
 
 check() {
     TOTAL=$((TOTAL + 1))
-    if until_state "$2"; then echo "$1: ok"; else echo "$1: FAIL"; FAILED=$((FAILED + 1)); fi
+    if until_state "$2"; then echo "$1: ok"; else echo "$1: FAIL"; show_fields; FAILED=$((FAILED + 1)); fi
+}
+
+# what both apps hold when a case fails: tells a lost tap or key from a wrong clipboard
+show_fields() {
+    local pkg k
+    for pkg in $A $B; do
+        for k in 0 1 2; do echo "    ${pkg##*.} field $k: $(held $pkg $k)"; done
+    done
 }
 
 switch_to() {
@@ -47,6 +55,7 @@ status_bar() {
 
 tap_field() {
     local x y
+    wait_shown "$1" || true
     read -r x y <<<"$(report "$1" | sed -n "s/.*CLIP *: BOX $2 //p" | tail -n 1)"
     $ADB shell input tap "$x" $((y + $(status_bar)))
     sleep 1
@@ -54,38 +63,52 @@ tap_field() {
 
 ctrl() { $ADB shell input keycombination KEYCODE_CTRL_LEFT "KEYCODE_$1"; sleep 1; }
 
+# A loaded emulator drops touches and keys (a system dialog takes the window). An input is sent again only while the
+# field is still empty, the proof that nothing arrived: a wrong text stays a failure.
+ATTEMPTS=4
+# fill <package> <field> <command that types or pastes into it>
+fill() {
+    local try
+    for try in $(seq $ATTEMPTS); do
+        tap_field "$1" "$2"
+        eval "$3"
+        STATE_TIMEOUT=5 until_state "[ -n \"\$(held $1 $2)\" ]" && return 0
+        echo "  (nothing arrived in ${1##*.} field $2, attempt $try)"
+    done
+}
+
+type_two_lines() {
+    $ADB shell input text one
+    $ADB shell input keyevent KEYCODE_ENTER
+    $ADB shell input text two
+}
+
 switch_to $A
-tap_field $A 0
-$ADB shell input text fromA
+fill $A 0 '$ADB shell input text fromA'
 check "A holds what was typed" '[ "$(held $A 0)" = "$(hex fromA)" ]'
 ctrl A
 ctrl C
 switch_to $B
-tap_field $B 0
-ctrl V
+fill $B 0 'ctrl V'
 check "Ctrl+C in app A, Ctrl+V in app B" '[ "$(held $B 0)" = "$(hex fromA)" ]'
 
-tap_field $B 1
-$ADB shell input text one
-$ADB shell input keyevent KEYCODE_ENTER
-$ADB shell input text two
+fill $B 1 type_two_lines
+check "B holds two typed lines" '[ "$(held $B 1)" = "$(hex "one\ntwo")" ]'
 ctrl A
 ctrl X
 check "Ctrl+X in B empties the multi-line field" '[ -z "$(held $B 1)" ]'
 switch_to $A
-tap_field $A 1
-ctrl V
+fill $A 1 'ctrl V'
 check "two lines arrive in app A" '[ "$(held $A 1)" = "$(hex "one\ntwo")" ]'
 
-tap_field $A 2
-$ADB shell input text secret
+fill $A 2 '$ADB shell input text secret'
 ctrl A
 ctrl C
 ctrl X
 check "a password field keeps its text on Ctrl+X" '[ "$(held $A 2)" = "$(hex secret)" ]'
 switch_to $B
-tap_field $B 2
-ctrl V
+# the paste must bring the two lines cut before (on one line here): not the password, and not nothing
+fill $B 2 'ctrl V'
 check "the password did not reach the clipboard" '[ "$(held $B 2)" = "$(hex "one\ntwo" | sed s/0a/20/)" ]'
 
 echo "CLIPSHARE ANDROID: $((TOTAL - FAILED))/$TOTAL cases hold"

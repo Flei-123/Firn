@@ -693,6 +693,8 @@ gpu_rc=0
 "$W/gpuwindows" || gpu_rc=$?
 [ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
 gate_or_skip tools/fui/repaintarea_live.sh
+# the timing tool for a real GPU (tools/fui/repaintarea_bench.fi) is not run here, but has to keep building
+"$FIRNC" --opt-level=dev -o "$W/repaintarea_bench.bin" tools/fui/repaintarea_bench.fi
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="
