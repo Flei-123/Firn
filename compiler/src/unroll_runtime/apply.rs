@@ -109,6 +109,7 @@ fn build_wide(f: &mut Func, l: &Loop, new: &New, phis: &[Phi], short: Val) -> Ve
     }
     let body: Vec<Inst> = f.blocks[l.body].insts.iter().filter(|i| !matches!(i.op, Op::Phi { .. })).cloned().collect();
     let mut copies = vec![first];
+    let body_reads_step = is_read(&body, l.next);
     for j in 0..FACTOR {
         if j > 0 {
             let prev = &copies[j - 1];
@@ -116,6 +117,12 @@ fn build_wide(f: &mut Func, l: &Loop, new: &New, phis: &[Phi], short: Val) -> Ve
             copies.push(next);
         }
         copy_body(f, l, new.wide, &body, &mut copies[j]);
+        // A last step that the body also reads (`a[m] = a[m + 1]`) stays on the
+        // chain: counted from the first, it would keep that counter alive past
+        // the step and cost a move back into it.
+        if j > 0 && !(j == FACTOR - 1 && body_reads_step) {
+            step_from_first(f, l, new.wide, &copies, j);
+        }
     }
     let last = &copies[FACTOR - 1];
     let next = resolve(last, l.next);
@@ -150,6 +157,28 @@ fn copy_body(f: &mut Func, l: &Loop, to: usize, body: &[Inst], map: &mut HashMap
         }
         f.blocks[to].insts.push(c);
     }
+}
+
+/// A bottom-tested loop compares the step in its own body; that read does not
+/// count.
+fn is_read(body: &[Inst], v: Val) -> bool {
+    let mut uses = Vec::new();
+    body.iter().filter(|i| !matches!(i.op, Op::Cmp { .. })).for_each(|i| i.op.uses(&mut uses));
+    uses.contains(&v)
+}
+
+/// Counts copy `j` from the counter of the whole pass instead of from the copy
+/// before it. A chain `i+1`, `+1`, `+1` keeps every step alive for the next one;
+/// `i+k` is read by its own accesses only, so the code generator can put `k`
+/// into their address displacement.
+fn step_from_first(f: &mut Func, l: &Loop, to: usize, copies: &[HashMap<Val, Val>], j: usize) {
+    let next = resolve(&copies[j], l.next);
+    let at = f.blocks[to].insts.iter().position(|i| i.dst == Some(next)).expect("the step was copied");
+    let loc = f.blocks[to].insts[at].loc;
+    let steps = f.new_val_pub(l.ty);
+    let op = Op::Const(j as i128 + 1);
+    f.blocks[to].insts.insert(at, Inst { dst: Some(steps), ty: l.ty, op, loc });
+    f.blocks[to].insts[at + 1].op = Op::Bin(BinOp::Add, resolve(&copies[0], l.iv), steps);
 }
 
 fn fresh(f: &mut Func, like: Val, ty: FTy) -> Val {
