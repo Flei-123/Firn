@@ -677,8 +677,8 @@ build rasterhole
 
 echo
 echo "== 18j1. A FRAME PAINTS ONLY WHAT CHANGED: AREA PER CASE, SAME PICTURE AS A FULL REPAINT (r214) =="
-"$FIRNC" --opt-level=dev -o "$W/repaintarea" tools/fui/repaintarea_gate_main.fi
-"$W/repaintarea"
+"$FIRNC" --opt-level=dev -o "$W/repaintarea_gate" tools/fui/repaintarea_gate_main.fi
+"$W/repaintarea_gate"
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="

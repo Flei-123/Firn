@@ -9,7 +9,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SCANNED = ("lib", "examples", "templates", "tools", "tests")
 SECOND_SET = re.compile(r"^import\s+fui\.lucide\b|\blucide\.[A-Za-z_]")
 # Calls that look an icon up by name at run time; a typo there only shows as an empty button.
-NAMED_USE = re.compile(r"(?:ds_icons\.(?:find|draw)\([^\"\n)]*|jicons\.put\([^\"\n]*)\"([a-z][a-z0-9_-]*)\"")
+# One pattern per call shape; every group is an icon name ("" means none).
+ARG = r"[^,\"]+, "
+NAME = r'"([a-z][a-z0-9_-]*)?"'
+NAMED_USES = tuple(re.compile(p) for p in (
+    r'(?:ds_icons\.(?:find|draw)\([^"\n)]*|jicons\.put\([^"\n]*)' + NAME,
+    r"(?:app\.list_item|mobile\.(?:list_tile|nav_item|empty_state))\(" + ARG + NAME,
+    r"(?<![\w.])(?:icon_in|bar_button)\(" + ARG + ARG + NAME,
+    r'mobile\.app_bar(?:_center)?\([^,"]+, [^,]+, ' + NAME + ", " + NAME,
+))
 UNKNOWN_ON_PURPOSE = {"no_such_icon", "no-such-icon-x"}
 
 
@@ -34,8 +42,8 @@ def check(path, known):
             where = "%s:%d" % (os.path.relpath(path, ROOT), number)
             if SECOND_SET.search(code):
                 problems.append("%s: second icon set (use fui.ds_icons)" % where)
-            for name in NAMED_USE.findall(code):
-                if name not in known and name not in UNKNOWN_ON_PURPOSE:
+            for name in (n for use in NAMED_USES for m in use.finditer(code) for n in m.groups()):
+                if name and name not in known and name not in UNKNOWN_ON_PURPOSE:
                     problems.append("%s: unknown icon name '%s'" % (where, name))
     return problems
 
