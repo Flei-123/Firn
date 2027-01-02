@@ -11,4 +11,4 @@ Gates that run the same node bot against the real vanilla server and the Firn se
   list (`execute` is missing on purpose: only some of its branches exist, see `tools/mc/dedi/console_run.sh`); add a command here when the server gains it (and to `tools/mc/cmd/gen_cmd_data.py`'s arguments).
 - Run long gates through `/root/jarvis/bin/heavy`.
 
-- `restart_pair.sh` + `record_kit.cjs`: vanilla and firnmc-server across a restart (`itemrec_run.sh`, `droprec_run.sh`; `record_ages.py` reads the ages from the entity file).
+- `restart_pair.sh` + `record_kit.cjs`: vanilla and firnmc-server across a restart (`itemrec_run.sh`, `droprec_run.sh`, `firework_run.sh`; `record_ages.py` reads the ages from the entity file).

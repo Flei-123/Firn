@@ -1,5 +1,5 @@
 # tools/mc/server/restart_pair.sh -- sourced by restart gates: vanilla 1.20.1 and firnmc-server live twice each (write, stop,
-# read) with the same bot. The caller sets BOT (script in this folder) and BOT_NAME, then calls restart_pair.
+# read) with the same bot (PHASES names other lives, e.g. a single "run"). The caller sets BOT (script in this folder) and BOT_NAME, then calls restart_pair.
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 REPO=$(pwd)
 . tools/testkit/firnc.sh
@@ -48,7 +48,7 @@ restart_pair() {
     mkfifo "$W/in"; exec 3<>"$W/in"
     local server phase
     for server in vanilla firn; do
-        for phase in write read; do
+        for phase in ${PHASES:-write read}; do
             life $server $phase
             ! declare -F after_life >/dev/null || after_life $server $phase
         done

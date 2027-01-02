@@ -10,6 +10,8 @@ Flying things: arrows, tridents, snowballs and eggs, after vanilla 1.20.1. Each 
 - Gates: `tools/mc/server/mob_arms_run.sh` (bow), `ranged_run.sh` (crossbow, trident, drowned), both against vanilla.
 
 - `proj_fireball.fi`: ghast and blaze fireballs (`mob_group_run.sh bot_mobnether.cjs`).
+- `proj_firework.fi`: firework rockets (on a block, crossbow, dispenser, elytra push), `firework_item.fi` reads their tag; not saved with the
+  world. Gate: `tools/mc/server/firework_run.sh`.
 - `proj_persist.fi`: arrows and tridents as records (`ent/ent_record.fi`); snowballs and eggs are not saved.
 
 Potions in flight live in `../potion`. Not simulated: no critical particles beyond the metadata flag, victims are searched in the
