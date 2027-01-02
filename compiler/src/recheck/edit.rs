@@ -13,6 +13,8 @@ use std::rc::Rc;
 /// Why only a full check can answer.
 pub(super) type Full = &'static str;
 
+const MOVED_ATTRIBUTE: Full = "an attribute went to another declaration";
+
 /// Attributes that only the function itself and its callers care about. All others (a link name,
 /// a machine, an interrupt, ...) are rules over the whole program.
 const LOCAL_ATTRIBUTES: [&str; 10] = [
@@ -49,9 +51,15 @@ pub(super) fn compare(state: &State, file: u32, toks: Rc<Vec<Token>>, items: Vec
             None => Change::New,
         };
         follow(item, change, &toks)?;
+        if item.pinned != before.is_some_and(|b| stored[b as usize].pinned) {
+            return Err(MOVED_ATTRIBUTE);
+        }
         changes.push(change);
     }
     for (item, _) in stored.iter().zip(&now).filter(|(_, now)| now.is_none()) {
+        if item.pinned {
+            return Err(MOVED_ATTRIBUTE);
+        }
         if item.kind != Kind::Function || item.evaluated {
             return Err("a declaration other than a function is gone");
         }
