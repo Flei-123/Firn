@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_fangs.fi -- evoker fangs (vanilla 1.20.1 EvokerFangs): come up after a delay, bite once, vanish.
+
+import std.rt
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_index
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.mob.ai.foes
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_fx
+import mc.server.mob.mob_rec
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import std.math
+
+export { fangs_spawn, fangs_kind }
+
+const WIDTH: f64 = 0.5
+const HEIGHT: f64 = 0.8
+const LIFE_TICKS: i32 = 22
+// Ticks after surfacing at which the jaws close.
+const BITE_AT: i32 = 0 - 8
+const BITE_REACH: f64 = 0.2
+const DAMAGE: f32 = 6.0f
+const STATUS_SURFACE: i32 = 4
+
+struct Fang {
+    owner_eid: i32,
+    warmup: i32,
+    life: i32,
+    surfaced: bool,
+}
+
+fn fang_of(e: *mut ent_table.Entity) -> *mut Fang { unsafe { return (*e).data as *mut Fang } }
+
+fn fangs_spawn(srv: *mut sv_state.Server, owner: *mut ent_table.Entity, at: [f64; 3], yaw: f32, delay: i32) {
+    let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, proj_rec.KIND_FANGS, at[0], at[1], at[2], yaw)
+    if e as u64 == 0 as u64 { return }
+    let p: u64 = rt.heap_alloc(size_of[Fang]())
+    unsafe {
+        *(p as *mut Fang) = Fang { owner_eid: (*owner).eid, warmup: delay, life: LIFE_TICKS, surfaced: false }
+        (*e).data = p
+    }
+}
+
+fn bite_one(srv: *mut sv_state.Server, e: *mut ent_table.Entity, o: *mut ent_table.Entity, owner: *mut ent_table.Entity) {
+    unsafe {
+        if o == owner || (*o).dead || !(mob_rec.is_mob(o) || (*o).kind == ent_table.KIND_PLAYER) { return }
+        let reach: f64 = (WIDTH + (*o).width) * 0.5 + BITE_REACH
+        if math.fabs((*o).x - (*e).x) >= reach || math.fabs((*o).z - (*e).z) >= reach { return }
+        if (*o).y >= (*e).y + HEIGHT || (*o).y + (*o).height <= (*e).y { return }
+        var kind: i32 = damage_kind.MAGIC
+        if owner as u64 != 0 as u64 {
+            if foes.same_band(owner, o) { return }
+            kind = damage_kind.INDIRECT_MAGIC
+        }
+        ent_hurt.hurt_entity(srv, o, kind, DAMAGE, owner)
+    }
+}
+
+fn bite(srv: *mut sv_state.Server, e: *mut ent_table.Entity, owner: *mut ent_table.Entity) {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*e).x - 2.0, (*e).z - 2.0, (*e).x + 2.0, (*e).z + 2.0)
+        while true {
+            let o: *mut ent_table.Entity = ent_index.query_next(&q)
+            if o as u64 == 0 as u64 { break }
+            if o != e { bite_one(srv, e, o, owner) }
+        }
+    }
+}
+
+fn fang_tick(ctx: u64, e: *mut ent_table.Entity) {
+    unsafe {
+        let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+        let f: *mut Fang = fang_of(e)
+        if f as u64 == 0 as u64 { return }
+        (*f).warmup = (*f).warmup - 1
+        if (*f).warmup >= 0 { return }
+        if (*f).warmup == BITE_AT { bite(srv, e, sense.entity_by_eid(srv, (*f).owner_eid)) }
+        if !(*f).surfaced {
+            mob_fx.status(srv, e, STATUS_SURFACE)
+            (*f).surfaced = true
+        }
+        (*f).life = (*f).life - 1
+        if (*f).life < 0 { (*e).dead = true }
+    }
+}
+
+fn release(e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).data == 0 as u64 { return }
+        rt.heap_free((*e).data, size_of[Fang]())
+        (*e).data = 0
+    }
+}
+
+fn fangs_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, WIDTH, HEIGHT)
+    k.range_chunks = 6
+    k.interval = 2
+    k.persist = false
+    k.tick = fang_tick
+    k.released = release
+    return k
+}

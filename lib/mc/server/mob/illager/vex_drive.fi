@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/illager/vex_drive.fi -- how a vex moves (vanilla 1.20.1 VexMoveControl and its two move goals) and who summoned it.
+// Mob.state is 1 while it charges, Mob.timer the ticks of a limited life (0: unlimited), home_* the point it hovers around.
+
+import std.math
+import std.rt
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_attack
+import mc.server.mob.mob_math
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.vitals.damage_kind
+
+export { bind_to, steer, release, charge_goal, roam_goal, owner_goal }
+
+const ACCEL: f64 = 0.05
+const ARRIVE_BRAKE: f64 = 0.5
+const CHARGE_SPEED: f64 = 1.0
+const ROAM_SPEED: f64 = 0.25
+const CHARGE_BEYOND_SQ: f64 = 4.0
+const HOME_IN_SQ: f64 = 9.0
+const THINK_ONE_IN: i32 = 7
+const LIFE_MIN_SECONDS: i32 = 30
+const LIFE_SPREAD_SECONDS: i32 = 90
+const DECAY_EVERY: i32 = 20
+
+struct Drive {
+    x: f64,
+    y: f64,
+    z: f64,
+    speed: f64,
+    active: bool,
+    owner_eid: i32,
+}
+
+fn drive_of(e: *mut ent_table.Entity) -> *mut Drive {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).ext == 0 as u64 {
+            (*m).ext = rt.heap_alloc(size_of[Drive]())
+            rt.mem_set((*m).ext, 0 as u8, size_of[Drive]())
+        }
+        return (*m).ext as *mut Drive
+    }
+}
+
+fn release(e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).ext != 0 as u64 { rt.heap_free((*m).ext, size_of[Drive]()) }
+        (*m).ext = 0
+    }
+}
+
+// A summoned vex follows its caller's fights, hovers where it appeared and does not live long.
+fn bind_to(srv: *mut sv_state.Server, e: *mut ent_table.Entity, owner_eid: i32) {
+    unsafe {
+        (*drive_of(e)).owner_eid = owner_eid
+        (*mob_rec.mob_of(e)).timer = 20 * (LIFE_MIN_SECONDS + sense.roll(srv, LIFE_SPREAD_SECONDS))
+    }
+}
+
+fn head_for(e: *mut ent_table.Entity, x: f64, y: f64, z: f64, speed: f64) {
+    let d: *mut Drive = drive_of(e)
+    unsafe {
+        (*d).x = x
+        (*d).y = y
+        (*d).z = z
+        (*d).speed = speed
+        (*d).active = true
+    }
+}
+
+fn push_on(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut Drive) {
+    unsafe {
+        let dx: f64 = (*d).x - (*e).x
+        let dy: f64 = (*d).y - (*e).y
+        let dz: f64 = (*d).z - (*e).z
+        let len: f64 = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if len < ((*e).width + (*e).height + (*e).width) / 3.0 {
+            (*d).active = false
+            (*e).vx = (*e).vx * ARRIVE_BRAKE
+            (*e).vy = (*e).vy * ARRIVE_BRAKE
+            (*e).vz = (*e).vz * ARRIVE_BRAKE
+            return
+        }
+        let k: f64 = (*d).speed * ACCEL / len
+        (*e).vx = (*e).vx + dx * k
+        (*e).vy = (*e).vy + dy * k
+        (*e).vz = (*e).vz + dz * k
+        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid)
+        if t as u64 == 0 as u64 { (*e).yaw = mob_math.yaw_to((*e).vx, (*e).vz) } else { (*e).yaw = mob_math.yaw_to((*t).x - (*e).x, (*t).z - (*e).z) }
+        (*mob_rec.mob_of(e)).body_yaw = (*e).yaw
+    }
+}
+
+// Once its time is up a summoned vex wastes away.
+fn wither_away(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).timer <= 0 { return }
+        (*m).timer = (*m).timer - 1
+        if (*m).timer > 0 { return }
+        (*m).timer = DECAY_EVERY
+        ent_hurt.hurt_entity(srv, e, damage_kind.STARVE, 1.0f, 0 as *mut ent_table.Entity)
+    }
+}
+
+fn steer(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let d: *mut Drive = drive_of(e)
+    unsafe { if (*d).active { push_on(srv, e, d) } }
+    wither_away(srv, e)
+}
+
+fn victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) }
+}
+
+fn distance_sq(a: *mut ent_table.Entity, b: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        return ((*a).x - (*b).x) * ((*a).x - (*b).x) + ((*a).y - (*b).y) * ((*a).y - (*b).y) + ((*a).z - (*b).z) * ((*a).z - (*b).z)
+    }
+}
+
+fn set_charging(e: *mut ent_table.Entity, on: bool) {
+    unsafe {
+        var v: i32 = 0
+        if on { v = 1 }
+        (*mob_rec.mob_of(e)).state = v
+        (*e).meta_dirty = true
+    }
+}
+
+fn can_charge(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let t: *mut ent_table.Entity = victim(srv, e)
+        if t as u64 == 0 as u64 || (*drive_of(e)).active || !sense.chance(srv, THINK_ONE_IN) { return false }
+        return distance_sq(e, t) > CHARGE_BEYOND_SQ
+    }
+}
+
+fn still_charging(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        return (*drive_of(e)).active && (*mob_rec.mob_of(e)).state == 1 && victim(srv, e) as u64 != 0 as u64
+    }
+}
+
+fn lunge(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let t: *mut ent_table.Entity = victim(srv, e)
+    if t as u64 == 0 as u64 { return }
+    unsafe { head_for(e, (*t).x, sense.eye_of(srv, t), (*t).z, CHARGE_SPEED) }
+    set_charging(e, true)
+}
+
+fn calm(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { set_charging(e, false) }
+
+fn boxes_meet(a: *mut ent_table.Entity, b: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let reach: f64 = ((*a).width + (*b).width) * 0.5
+        return math.fabs((*a).x - (*b).x) < reach && math.fabs((*a).z - (*b).z) < reach
+        && (*a).y < (*b).y + (*b).height && (*b).y < (*a).y + (*a).height
+    }
+}
+
+fn press(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let t: *mut ent_table.Entity = victim(srv, e)
+    if t as u64 == 0 as u64 { return }
+    if boxes_meet(e, t) {
+        mob_attack.strike(srv, e, t)
+        set_charging(e, false)
+    } else if distance_sq(e, t) < HOME_IN_SQ {
+        unsafe { head_for(e, (*t).x, sense.eye_of(srv, t), (*t).z, CHARGE_SPEED) }
+    }
+}
+
+fn charge_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_charge)
+    g.can_continue = still_charging
+    g.start = lunge
+    g.stop = calm
+    g.tick = press
+    g.every_tick = true
+    return g
+}
+
+fn can_roam(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return !(*drive_of(e)).active && sense.chance(srv, THINK_ONE_IN) }
+}
+
+fn once(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return false }
+
+fn pick_spot(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    var i: i32 = 0
+    while i < 3 {
+        unsafe {
+            let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+            let x: i32 = (*m).home_x + sense.roll(srv, 15) - 7
+            let y: i32 = (*m).home_y + sense.roll(srv, 11) - 5
+            let z: i32 = (*m).home_z + sense.roll(srv, 15) - 7
+            if sv_blocks.block_get(srv, x, y, z) == 0 {
+                head_for(e, x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5, ROAM_SPEED)
+                return
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn roam_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_roam)
+    g.can_continue = once
+    g.start = pick_spot
+    return g
+}
+
+fn owners_target(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> i32 {
+    unsafe {
+        let o: *mut ent_table.Entity = sense.entity_by_eid(srv, (*drive_of(e)).owner_eid)
+        if o as u64 == 0 as u64 || !mob_rec.is_mob(o) { return 0 }
+        return (*mob_rec.mob_of(o)).target_eid
+    }
+}
+
+fn can_copy(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    return sense.entity_by_eid(srv, owners_target(srv, e)) as u64 != 0 as u64
+}
+
+fn copy(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { (*mob_rec.mob_of(e)).target_eid = owners_target(srv, e) }
+}
+
+fn owner_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_TARGET, can_copy)
+    g.start = copy
+    return g
+}

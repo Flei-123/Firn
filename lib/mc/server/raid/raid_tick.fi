@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/raid/raid_tick.fi -- the course of a raid (vanilla 1.20.1 Raid.tick): waves, the pause between them, victory or defeat.
+
+import mc.server.boss.boss_bar
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.spawn.spawn_players
+import mc.server.raid.raid_bar
+import mc.server.raid.raid_state
+import mc.server.raid.spawn
+import mc.server.raid.village
+import mc.server.sv_state
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effects
+
+export { raid_step }
+
+const PAUSE: i32 = 300
+const TOO_LONG: i32 = 48000
+const AFTER_WAVES: i32 = 40
+const CELEBRATION: i32 = 600
+const HERO_TICKS: i32 = 48000
+const ICON_ONLY: i32 = 4
+const STRAY_SQ: f64 = 12544.0
+
+fn health_of(srv: *mut sv_state.Server, r: *mut raid_state.Raid, eid: i32) -> f32 {
+    unsafe {
+        let e: *mut ent_table.Entity = sense.entity_by_eid(srv, eid)
+        if e as u64 == 0 as u64 || !mob_rec.is_mob(e) { return 0.0f }
+        let dx: f64 = (*e).x - (*r).x as f64
+        let dz: f64 = (*e).z - (*r).z as f64
+        if dx * dx + dz * dz >= STRAY_SQ { return 0.0f }
+        return (*mob_rec.mob_of(e)).health
+    }
+}
+
+// Drops the dead and the strayed, and shows what is left of the wave on the bar.
+fn count_raiders(srv: *mut sv_state.Server, r: *mut raid_state.Raid) -> i32 {
+    unsafe {
+        var kept: i32 = 0
+        var health: f32 = 0.0f
+        var i: i32 = 0
+        while i < (*r).nmembers {
+            let left: f32 = health_of(srv, r, (*r).members[i as usize])
+            if left > 0.0f {
+                (*r).members[kept as usize] = (*r).members[i as usize]
+                kept = kept + 1
+                health = health + left
+            }
+            i = i + 1
+        }
+        (*r).nmembers = kept
+        if (*r).spawned > 0 && (*r).cooldown == 0 && (*r).total_health > 0.0f { boss_bar.bar_progress(srv, &(*r).bar, health / (*r).total_health) }
+        return kept
+    }
+}
+
+fn more_waves(r: *mut raid_state.Raid) -> bool {
+    unsafe {
+        if (*r).omen > 1 { return (*r).spawned <= (*r).waves }
+        return (*r).spawned < (*r).waves
+    }
+}
+
+// True while the pause before the next wave runs.
+fn waiting(srv: *mut sv_state.Server, r: *mut raid_state.Raid) -> bool {
+    unsafe {
+        if (*r).cooldown <= 0 {
+            if (*r).spawned == 0 { return false }
+            (*r).cooldown = PAUSE
+            raid_bar.title_running(srv, r)
+            return true
+        }
+        if (*r).cooldown == PAUSE || (*r).cooldown % 20 == 0 { raid_bar.update_viewers(srv, r) }
+        (*r).cooldown = (*r).cooldown - 1
+        boss_bar.bar_progress(srv, &(*r).bar, (PAUSE - (*r).cooldown) as f32 / PAUSE as f32)
+        return (*r).cooldown > 0
+    }
+}
+
+fn reward(srv: *mut sv_state.Server, r: *mut raid_state.Raid) {
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = spawn_players.player_at(srv, i)
+        unsafe {
+            if s as u64 != 0 as u64 && (*r).heroes[i] { effects.apply(srv, s, effect_state.HERO_OF_THE_VILLAGE, HERO_TICKS, (*r).omen - 1, ICON_ONLY) }
+        }
+        i = i + 1
+    }
+}
+
+fn end(srv: *mut sv_state.Server, r: *mut raid_state.Raid, status: i32) {
+    unsafe { (*r).status = status }
+    if status == raid_state.VICTORY {
+        boss_bar.bar_progress(srv, &(*r).bar, 0.0f)
+        raid_bar.title_victory(srv, r)
+        reward(srv, r)
+    } else {
+        raid_bar.title_defeat(srv, r)
+    }
+}
+
+// False when the raid is to be forgotten.
+fn fight(srv: *mut sv_state.Server, r: *mut raid_state.Raid, difficulty: i32) -> bool {
+    unsafe {
+        if !village.is_village(srv, (*r).x as f64, (*r).z as f64) {
+            if (*r).spawned == 0 { return false }
+            end(srv, r, raid_state.LOSS)
+            return true
+        }
+        (*r).ticks = (*r).ticks + 1
+        if (*r).ticks >= TOO_LONG { return false }
+        let alive: i32 = count_raiders(srv, r)
+        if (*r).ticks % 20 == 0 {
+            raid_bar.update_viewers(srv, r)
+            if (*r).spawned > 0 && (*r).cooldown == 0 { raid_bar.title_remaining(srv, r, alive) }
+        }
+        if alive > 0 { return true }
+        if more_waves(r) {
+            if waiting(srv, r) { return true }
+            return spawn.spawn_wave(srv, r, difficulty)
+        }
+        (*r).after = (*r).after + 1
+        if (*r).after > AFTER_WAVES { end(srv, r, raid_state.VICTORY) }
+        return true
+    }
+}
+
+fn raid_step(srv: *mut sv_state.Server, r: *mut raid_state.Raid, difficulty: i32) -> bool {
+    unsafe {
+        if difficulty <= 0 { return false }
+        if (*r).status == raid_state.ONGOING { return fight(srv, r, difficulty) }
+        (*r).celebrating = (*r).celebrating + 1
+        if (*r).celebrating % 20 == 0 { raid_bar.update_viewers(srv, r) }
+        return (*r).celebrating < CELEBRATION
+    }
+}
