@@ -19,6 +19,10 @@ bot.c.on('entity_equipment', (d) => { for (const q of d.equipments) equipment.se
 bot.c.on('window_items', (d) => { if (d.windowId === 0) inventory = d.items })
 bot.c.on('set_slot', (d) => { if (d.windowId === 0) inventory[d.slot] = d.item })
 
+let age = 0n
+bot.c.on('update_time', (d) => { age = BigInt.asIntN(64, (BigInt(d.age[0]) << 32n) | BigInt(d.age[1] >>> 0)) })
+const serverTicks = async (n) => { const end = age + BigInt(n); await k.until(() => age >= end, 60000) }
+
 const command = async (text, wait = 250) => { bot.c.chat(text); await k.sleep(wait) }
 const short = (value) => ({ type: 'short', value })
 const text = (value) => ({ type: 'string', value })
@@ -48,15 +52,21 @@ async function hold (itemName, tag) {
   await k.sleep(300)
 }
 
-const beside = async (x) => {
-  await command(`/tp Boater ${x} ${Y} -1.5`, 800)
+// Waits for the teleport itself: on a loaded server a command answers seconds later, and before the op it does nothing.
+const beside = async (x, z = -1.5) => {
+  const there = () => Math.abs(bot.pos.x - x) < 0.1 && Math.abs(bot.pos.z - z) < 0.1 && Math.abs(bot.pos.y - Y) < 1.5
+  for (let i = 0; i < 6 && !there(); i++) {
+    await command(`/tp Boater ${x} ${Y} ${z}`, 100)
+    await k.until(there, 10000)
+  }
+  await k.sleep(500)
   k.look(bot, 0, 30)
 }
 
 async function find (type) {
   await beside(AT[type])
   const near = () => k.of(bot, type).find((e) => Math.abs(e.x - AT[type]) < 2)
-  await k.until(() => near(), 8000)
+  await k.until(() => near(), 30000)
   return near()
 }
 
@@ -65,7 +75,7 @@ async function openChest (e, boat) {
   if (boat) k.sneak(bot, true)
   await k.sleep(200)
   k.interact(bot, e.eid, boat)
-  await k.until(() => bot.window && bot.window.items.length, 4000)
+  await k.until(() => bot.window && bot.window.items.length, 20000)
   if (boat) k.sneak(bot, false)
 }
 
@@ -80,9 +90,13 @@ async function stow (type, item, tag) {
   await hold(item, tag)
   await openChest(e, type === 'chest_boat')
   bot.c.write('window_click', { windowId: bot.window.id, stateId: bot.window.state, slot: CHEST_HOTBAR, mouseButton: 0, mode: 1, changedSlots: [], cursorItem: { present: false } })
-  await k.sleep(500)
+  await k.until(() => bot.window.items[0] && bot.window.items[0].present, 20000)
   await closeChest()
 }
+
+const EQUIPMENT_SLOT = { armor_stand: 4, allay: 0 }
+const held = (type, e) => type === 'item_frame' ? e.meta[8] : equipment.get(e.eid + ':' + EQUIPMENT_SLOT[type])
+const handed = (type, e) => { const item = held(type, e); return Boolean(item && item.present) }
 
 async function hand (type, summon, item, tag, at) {
   await command(summon, 600)
@@ -90,7 +104,8 @@ async function hand (type, summon, item, tag, at) {
   await hold(item, tag)
   bot.c.write('use_entity', at ? { target: e.eid, mouse: 2, x: 0, y: at, z: 0, hand: 0, sneaking: false } : { target: e.eid, mouse: 0, hand: 0, sneaking: false })
   if (at) k.interact(bot, e.eid, false)
-  await k.sleep(600)
+  await k.until(() => handed(type, e), 20000)
+  if (!handed(type, e)) console.log('not handed over: ' + type)
 }
 
 async function throwTrident () {
@@ -100,11 +115,12 @@ async function throwTrident () {
   k.look(bot, 0, 90)
   await k.sleep(300)
   k.useItem(bot)
-  await k.sleep(1200)
+  // A trident needs ten server ticks of drawing; a loaded server takes long for them.
+  await serverTicks(30)
   bot.c.write('block_dig', { status: 5, location: { x: 0, y: 0, z: 0 }, face: 0, sequence: 0 })
-  await k.sleep(200)
+  await k.until(() => k.of(bot, 'trident').length > 0, 20000)
   // Away before the stuck trident can be picked up again.
-  await command(`/tp Boater 0.5 ${Y} -2.5`, 600)
+  await beside(0.5, -2.5)
 }
 
 async function write () {
@@ -141,7 +157,8 @@ async function read () {
   await k.sleep(500)
   say('allay', allay ? describe(equipment.get(allay.eid + ':0')) : 'gone')
   await command('/gamemode survival Boater')
-  await command(`/tp Boater ${AT.trident} ${Y} -1.5`, 2500)
+  await beside(AT.trident)
+  await k.until(() => inventory.some((i) => i && i.present && k.data.items[i.itemId].name === 'trident'), 20000)
   say('trident', describe(inventory.find((i) => i && i.present && k.data.items[i.itemId].name === 'trident')))
 }
 
@@ -151,7 +168,7 @@ async function main () {
   await k.sleep(4000)
   await command('/gamemode creative Boater')
   await beside(AT.chest_minecart)
-  await k.sleep(3000)
+  await serverTicks(40)
   await (phase === 'write' ? write() : read())
   bot.leaving = true
   process.exit(0)
