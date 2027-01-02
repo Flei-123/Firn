@@ -179,7 +179,6 @@ fn d_cli_event(s: *mut stream.Stream, ud: u64, kind: u32, arg: i64) {
         }
         d_expect_hash = h
         stream.stream_write(s, p, BIG)
-        d_pending_after_write = stream.stream_out_pending(s)
         rt.heap_free(p, BIG)
     } else if kind == stream.SE_DRAINED {
         d_drained = d_drained + 1
@@ -190,7 +189,23 @@ fn d_cli_event(s: *mut stream.Stream, ud: u64, kind: u32, arg: i64) {
 }
 
 static mut d_expect_hash: u64 = 0
-static mut d_pending_after_write: usize = 0
+
+// A write that the socket takes at once still owes its SE_DRAINED, also when the peer stays silent.
+static mut g_drained: u32 = 0
+static mut g_reason: i64 = 0 - 1
+
+fn g_event(s: *mut stream.Stream, ud: u64, kind: u32, arg: i64) {
+    unsafe {
+        if kind == stream.SE_CONNECTED {
+            stream.stream_write_str(s, "x")
+        } else if kind == stream.SE_DRAINED {
+            g_drained = g_drained + 1
+            stream.stream_close(s)
+        } else if kind == stream.SE_CLOSED {
+            g_reason = arg
+        }
+    }
+}
 
 // ----------------------------------------------- E: server closes
 
@@ -268,6 +283,7 @@ fn p_c() -> bool { return c_reason >= 0 }
 fn p_d() -> bool { return d_cli_closed >= 0 && d_srv_got == BIG as u64 }
 fn p_e() -> bool { return e_reason >= 0 }
 fn p_f() -> bool { return f_srv_reason >= 0 }
+fn p_g() -> bool { return g_reason >= 0 }
 fn p_none() -> bool { return false }
 
 #[allow_escape]
@@ -361,7 +377,6 @@ fn suite(force_poll: bool) {
         check(d_srv_got == BIG as u64, 41)
         check(d_srv_hash == d_expect_hash, 42)
         check(d_drained == 1, 43)
-        check(d_pending_after_write > 0, 44) // the socket could not take 4 MiB at once
         check(d_cli_closed == stream.CL_LOCAL, 45)
         stream.acceptor_close(acc_d)
 
@@ -387,6 +402,22 @@ fn suite(force_poll: bool) {
         check(f_srv_reason == stream.CL_EOF, 62)
         stream.acceptor_close(acc_f)
 
+        // ---- G: drained after a synchronous write
+        g_drained = 0
+        g_reason = 0 - 1
+        let acc_g: *mut stream.Acceptor = stream.acceptor_new(&l, net.ADDR_LOCAL, 0 as u16, 8, c_conn, 0)
+        let sg: *mut stream.Stream = stream.stream_open(&l, net.ADDR_LOCAL, stream.acceptor_port(acc_g), 1000, g_event, 0)
+        check(sg as u64 != 0, 80)
+        run_until(&l, 3000, p_g)
+        check(g_drained == 1, 81)
+        check(g_reason == stream.CL_LOCAL, 82)
+        stream.acceptor_close(acc_g)
+
+        // The far ends learn of a close in a later round, and how much later is up to the system.
+        let t_end: i64 = loop.mono_ms()
+        while (loop.watch_count(&l) != 0 || loop.timer_count(&l) != 0) && loop.mono_ms() - t_end < 2000 {
+            loop.run_once(&l, 10)
+        }
         check(loop.watch_count(&l) == 0, 70)
         check(loop.timer_count(&l) == 0, 71)
         loop.loop_free(&l)

@@ -40,7 +40,7 @@ Open a file, write, press F5, see errors live, get completion. Extension: `edito
 
 ## Limits
 
-- Windows: `firn run` needs the bundled MinGW `as`/`ld` (in the zip). Only x86-64 Windows, console and window programs; `firn` is the same driver on Linux and Windows. `firn doc`, `firn repl`, `firn build --target` and registry/git dependencies exist only in the source-tree script `tools/firn/firn` for now.
+- Windows: `firn run` needs no GNU tools (firnc writes the program itself). Only x86-64 Windows, console and window programs; `firn` is the same driver on Linux and Windows. `firn doc`, `firn repl`, `firn build --target` and registry/git dependencies exist only in the source-tree script `tools/firn/firn` for now.
 - Go to Definition follows `import` of std and relative modules, not package dependencies.
 - Debugging needs `gdb` and `python3` and works on Linux only; see docs/DEBUGGER.md.
 

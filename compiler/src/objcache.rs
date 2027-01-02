@@ -26,6 +26,10 @@ fn tool_id() -> Option<String> {
 }
 
 fn id() -> Option<String> {
+    // A cached object is linked with `ld`, which a Windows image written by `pe_image.rs` does not need.
+    if asm_intern::pe_direct() {
+        return None;
+    }
     Some(buildcache::object_id(&tool_id()?))
 }
 

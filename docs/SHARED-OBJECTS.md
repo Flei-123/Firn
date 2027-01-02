@@ -49,7 +49,7 @@ Rules:
 ## Windows DLL and aarch64 .so (G5)
 
 ```
-firnc --shared --target=x86_64-windows [--header=f.h] -o foo.dll foo.fi     # PE DLL, x86_64-w64-mingw32-ld --dll
+firnc --shared --target=x86_64-windows [--header=f.h] -o foo.dll foo.fi     # PE DLL, written by the compiler (pe_image.rs), no binutils
 firnc --shared --target=aarch64-linux  [--header=f.h] -o libfoo.so foo.fi   # aarch64-linux-gnu-ld -shared
 ```
 

@@ -27,6 +27,8 @@ wine_run() {
     [ "$rc_wine" = 0 ] || echo "wine exit $rc_wine: $*" >&2
     return "$rc_wine"
 }
+# The Windows DLL comes from the compiler alone: an empty PATH goes red if `as` or `ld` come back.
+PATH=/nonexistent "$FIRNC" --shared --target=x86_64-windows -o "$D/nobin.dll" tools/stack_e/lib_win.fi && echo "ok  Windows DLL without binutils" || { echo "FAIL Windows DLL needs an external tool"; rc=1; }
 if command -v wine >/dev/null && command -v x86_64-w64-mingw32-gcc >/dev/null; then
     x86_64-w64-mingw32-gcc -O1 -o "$D/host_win.exe" tools/stack_e/host_win.c || { echo "FAIL mingw host_win"; rc=1; }
     for lvl in dev-fast release-fast; do
