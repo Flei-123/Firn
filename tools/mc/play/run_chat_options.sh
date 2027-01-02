@@ -8,8 +8,8 @@ GATE=mc-chat-options
 . "$(dirname "${BASH_SOURCE[0]}")/screen_env.sh"
 export MCPLAY_CHAT_LOG=1 MCPLAY_CONFIG="$W/m.cfg"
 printf 'name=%s\nprotocol=763\n' "$NAME" > "$MCPLAY_CONFIG"
-TALKER=""; TALKER_XV=""
-trap 'kill $TALKER $TALKER_XV 2>/dev/null; cleanup' EXIT
+TALKER=""; TALKER_XV=""; STAMPER=""
+trap 'kill $STAMPER $TALKER $TALKER_XV 2>/dev/null; cleanup' EXIT
 # the browser of this gate only writes down what it was asked to open
 mkdir -p "$W/bin"
 printf '#!/bin/sh\necho "$1" >> "%s/opened.txt"\n' "$W" > "$W/bin/xdg-open"
@@ -20,8 +20,14 @@ URL=https://example.org/page
 said() { if wait_log "$W/client.out" "$2" 30; then ok "$1"; else bad "$1"; fi; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
 
+# stamp: the client's output with the time each line appeared, so that polling and screenshots do not blur the delays
+stamp() {
+    : > "$W/stamps"
+    tail -n +1 -F "$W/client.out" > >(while read -r line; do echo "$(now_ms) $line"; done >> "$W/stamps") 2>/dev/null & STAMPER=$!
+}
+
 # seen_at TEXT: milliseconds at which the chat showed the line
-seen_at() { wait_log "$W/client.out" "chat line=.*$1" 30 || { echo 0; return; }; now_ms; }
+seen_at() { wait_log "$W/stamps" "chat line=.*$1" 30 || { echo 0; return; }; grep -m1 "chat line=.*$1" "$W/stamps" | cut -d' ' -f1; }
 
 # gap LABEL FIRST SECOND LOW HIGH
 gap() {
@@ -60,17 +66,19 @@ click_link() {
 delayed_says() {
     local label=$1 first second third
     sleep 5
+    stamp
     cmd "say ${label}one"; cmd "say ${label}two"; cmd "say ${label}three"
     first=$(seen_at "${label}one")
     sleep 0.5; shot "$label-queue"
     second=$(seen_at "${label}two")
     third=$(seen_at "${label}three")
     sleep 0.5; shot "$label-queue-gone"
+    kill "$STAMPER"
     if [ "$label" = normal ]; then
         gap "no delay: the three lines arrive together" "$first" "$third" 0 2500
     else
-        gap "chat delay 4 s: the second line waits" "$first" "$second" 3300 6000
-        gap "chat delay 4 s: the third line waits again" "$second" "$third" 3300 6000
+        gap "chat delay 4 s: the second line waits" "$first" "$second" 3700 6000
+        gap "chat delay 4 s: the third line waits again" "$second" "$third" 3700 6000
     fi
 }
 
