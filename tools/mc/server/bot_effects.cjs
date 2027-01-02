@@ -113,6 +113,30 @@ function thrown(item, potion) {
   }
 }
 
+// Health boost raises the player's maximum (attribute and healing) and cuts health back when it ends.
+async function healthBoost(bot) {
+  let health = 0
+  let max = []
+  const onHealth = (d) => { health = d.health }
+  const onAttributes = (d) => {
+    for (const p of d.properties) {
+      if (p.name === 'minecraft:generic.max_health') max.push(p.value + p.modifiers.reduce((a, m) => a + m.amount, 0))
+    }
+  }
+  bot.client.on('update_health', onHealth)
+  bot.client.on('entity_update_attributes', onAttributes)
+  await bot.cmd('gamemode survival MobBot')
+  await bot.cmd('effect give MobBot minecraft:health_boost 60 1')
+  await bot.cmd('effect give MobBot minecraft:instant_health 1 2')
+  await bot.ticks(20)
+  const got = { boosted: health, max: max[max.length - 1] }
+  await bot.cmd('effect clear MobBot')
+  await bot.ticks(20)
+  bot.client.removeListener('update_health', onHealth)
+  bot.client.removeListener('entity_update_attributes', onAttributes)
+  return { ...got, after: health, maxAfter: max[max.length - 1] }
+}
+
 async function witchHeals(bot) {
   const e = await summonAt(bot, 'witch', 5.5, 0.5)
   await give(bot, 'witch', 'instant_damage', 1, 1)
@@ -144,6 +168,7 @@ const SCENARIOS = {
   splash: thrown('splash_potion', 'slowness'),
   lingering: thrown('lingering_potion', 'swiftness'),
   witchHeals,
+  healthBoost,
 }
 
 run(async (bot, facts) => {

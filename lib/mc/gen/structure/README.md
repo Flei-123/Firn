@@ -24,10 +24,11 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
   ocean monument (`code/monument/`), woodland mansion (`tmpl/mansion/`), nether fossil, end city with its ship (`tmpl/`), bastion remnant (jigsaw). The other structure types do not start and end
   the weighted draw.
 - All structure types of vanilla 1.20.1 are ported. The ancient city places sculk through the `sculk_patch`
-  feature (`../wgft_sculk*.fi`); gate `tools/mc/wgen/ancient_city_gate.sh`. The `sculk_vein` biome feature
-  (`multiface_growth`) is not ported.
-- Vanilla rechecks fence connections once a chunk is complete (`markPosForPostprocessing`); we keep the states as
-  placed, which is what the block gates compare.
+  feature (`../wgft_sculk*.fi`); gate `tools/mc/wgen/ancient_city_gate.sh`. The `sculk_vein` and `glow_lichen` biome
+  features are `../wgft_multiface.fi`; gate `tools/mc/wgen/multiface_gate.sh`.
+- Vanilla rechecks marked blocks once a chunk is complete (`markPosForPostprocessing`). The generator keeps the states
+  as placed, which is what the block gates compare; it reports the marks (`st_marks.fi`) and the server applies them
+  (`mc/server/world/postprocess.fi`).
 - Archaeology loot is recorded, but the server has no brushing yet.
 - Stair, fence and wall connection rules exist twice: here (`tmpl/tp_connect`, `tp_wall`) and in the server (`block/bk_stairs`,
   `block/bk_connect`), which works on its own state table.
