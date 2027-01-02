@@ -8,7 +8,9 @@ Proofs for `docs/SAFETY.md`. `test.sh` section 149 runs `run.sh`, `pe.sh`, `move
   message or exit code. `FIRNC1=<binary>` checks firnc1 with the same cases.
 - `unsafe/run.sh`: `--unsafe` diagnostics; with `FIRNC1` also the firnc0/firnc1 twin check.
 - `unsafe_ratchet.sh`: no `lib/` directory may gain sites outside `unsafe` (`unsafe_baseline.txt`, `--update` rewrites
-  it). It counts what an x86_64-linux build type-checks: the `lib/@<platform>/` variants without a symlink,
+  it). `--changed` is the merge check (`unsafe_sites` in `tools/gate/checks.list`): it compiles only the directories
+  with changes (`changed_dirs.sh`) and reports those of `unsafe_open.txt` without failing; a site that appears in an
+  unchanged directory is left to the full run. It counts what an x86_64-linux build type-checks: the `lib/@<platform>/` variants without a symlink,
   `//#include` fragments and never-instantiated generics are not measured.
 - `unsafe_mark.py`: adds `unsafe` to a module; `unsafe_narrow.py` is its one-statement form. Name a symlinked module
   by the path it loads under (`lib/std/map.fi`, not `lib/rt/map.fi`); the link stays a link.

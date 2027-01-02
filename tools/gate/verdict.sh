@@ -33,6 +33,8 @@ report() {   # $1 = file, $2 = headline
     echo "$2"
     sed 's/^/  /' "$1"
 }
+# Known gaps a check wants seen on green runs too.
+grep -h '^OPEN ' "$logs"/*.log 2>/dev/null | sort -u
 report "$T/new" "NEW RED (logs: $logs):"
 report "$T/fixed" "GREEN AGAIN, remove these lines from $KNOWN:"
 report "$T/grown" "ADDED to $KNOWN compared with origin/main (the list may only shrink):"
