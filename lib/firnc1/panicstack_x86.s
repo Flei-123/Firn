@@ -44,19 +44,31 @@
 .Lstk_chain:
     test rax, rax
     jz .Lstk_physical
-    shl rax, 4
-    lea rsi, [rip + .Lstk_ctx]
-    lea rax, [rsi+rax-16]
     mov qword ptr [rbp-128], rax
-    mov eax, dword ptr [rax+4]
+    lea rsi, [rip + .Lstk_ctx]
+    lea rsi, [rsi+rax-1]
+    # all four fields first: the emit below still needs this frame's line and file
+    call .Lstk_uleb
+    mov qword ptr [rbp-136], rax
+    call .Lstk_uleb
+    mov qword ptr [rbp-144], rax
+    call .Lstk_uleb
+    mov qword ptr [rbp-152], rax
+    call .Lstk_uleb
+    test rax, rax
+    jz .Lstk_parent
+    neg rax
+    add rax, qword ptr [rbp-128]
+.Lstk_parent:
+    mov qword ptr [rbp-128], rax
+    mov rax, qword ptr [rbp-144]
     call .Lstk_string
     call .Lstk_emit
-    mov rsi, qword ptr [rbp-128]
-    mov eax, dword ptr [rsi]
+    mov rax, qword ptr [rbp-136]
     mov qword ptr [rbp-112], rax
-    mov eax, dword ptr [rsi+8]
+    mov rax, qword ptr [rbp-152]
     mov qword ptr [rbp-120], rax
-    mov eax, dword ptr [rsi+12]
+    mov rax, qword ptr [rbp-128]
     jmp .Lstk_chain
 .Lstk_physical:
     mov rdi, qword ptr [rbp-72]
@@ -94,6 +106,7 @@
     lea rsi, [rip + .Lstk_table]
     lea r8, [rip + .Lstk_anchor]
     xor r9d, r9d
+    xor r11d, r11d
 .Lstk_record:
     call .Lstk_uleb
     test rax, rax
@@ -113,18 +126,27 @@
     add rsi, rax
     xor r9d, r9d
 .Lstk_no_header:
-    test edi, 4
+    test edi, 8
     jz .Lstk_same_file
     call .Lstk_uleb
     mov qword ptr [rbp-88], rax
 .Lstk_same_file:
-    mov qword ptr [rbp-104], 0
-    test edi, 2
-    jz .Lstk_no_context
+    # r11: the context the last inlined record named
+    test edi, 4
+    jz .Lstk_no_reference
     call .Lstk_uleb
+    mov rdx, rax
+    shr rax, 1
+    and rdx, 1
+    neg rdx
+    xor rax, rdx
+    add r11, rax
+.Lstk_no_reference:
+    xor eax, eax
+    test edi, 6
+    cmovnz rax, r11
     mov qword ptr [rbp-104], rax
-.Lstk_no_context:
-    shr rdi, 3
+    shr rdi, 4
     mov rax, rdi
     shr rax, 1
     and rdi, 1

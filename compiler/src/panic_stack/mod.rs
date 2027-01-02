@@ -5,6 +5,7 @@
 //! and writes the table the unwinder in `panic_stack/README.md` reads. The hot path does
 //! not change by one octet.
 
+mod contexts;
 mod sites;
 mod table;
 
