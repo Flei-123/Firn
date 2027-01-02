@@ -8,9 +8,10 @@
 import std.vec
 import mc.mc_drawlist
 import mc.draw.draw_faces
+import mc.draw.draw_section
 
 export {
-    CmdList, Cmd, Run, SortRef, Span, MeshRef, Source, CMD_BYTES, FACE_BUCKETS, RUN_VOXEL, RUN_MODEL, RUN_SINGLE,
+    CmdList, Run, SortRef, Span, MeshRef, Source, CMD_BYTES, FACE_BUCKETS, RUN_VOXEL, RUN_MODEL, RUN_SINGLE,
     cmds_new, cmds_free, cmds_current, cmds_compile, cmds_hidden, NO_SINGLE,
 }
 
@@ -20,9 +21,6 @@ const RUN_SINGLE: u32 = 2 // a mesh the back end draws on its own (not in a pool
 const FACE_BUCKETS: usize = 7
 const CMD_BYTES: usize = 20
 const NO_SINGLE: u32 = 4294967295
-
-// Layout of glMultiDrawElementsIndirect and of VkDrawIndexedIndirectCommand (they are identical).
-struct Cmd { count: u32, instances: u32, first: u32, base_vertex: u32, base_instance: u32 }
 
 struct Run { kind: u32, page: u32, fade: u32, first: u32, count: u32 } // RUN_SINGLE: first = index in `singles`
 
@@ -65,7 +63,7 @@ struct Group { key: u64, next: u32 }
 
 struct CmdList {
     runs: vec.Vec[Run],
-    cmds: vec.Vec[Cmd],
+    cmds: vec.Vec[draw_section.Cmd],
     singles: vec.Vec[SortRef],
     sorted: vec.Vec[SortRef],
     found: vec.Vec[Found], // scratch of emit_grouped, kept to avoid allocations per compile
@@ -81,32 +79,37 @@ struct CmdList {
     faces: draw_faces.FaceKey,
     draws: u64,
     tris: u64,
-    submitted: u64 // triangles after the face buckets
+    submitted: u64, // triangles after the face buckets
+    gpu: bool, // the commands are placeholders a compute shader fills from `sections`
+    sections: vec.Vec[draw_section.SecRec]
 }
 
 fn cmds_new() -> CmdList {
-    return CmdList { runs: vec.vec_new[Run](), cmds: vec.vec_new[Cmd](), singles: vec.vec_new[SortRef](),
+    return CmdList { runs: vec.vec_new[Run](), cmds: vec.vec_new[draw_section.Cmd](), singles: vec.vec_new[SortRef](),
         sorted: vec.vec_new[SortRef](), found: vec.vec_new[Found](),
         groups: vec.vec_new[Group](), order: vec.vec_new[u32](), spans: vec.vec_new[Span](), vis_rev: 0 as u64, built: false, ver: 0 as u64, list_rev: 0 as u64, layout_rev: 0 as u64,
-        anchor_rev: 0 as u64, faces: draw_faces.faces_none(), draws: 0 as u64, tris: 0 as u64, submitted: 0 as u64 }
+        anchor_rev: 0 as u64, faces: draw_faces.faces_none(), draws: 0 as u64, tris: 0 as u64, submitted: 0 as u64,
+        gpu: false, sections: vec.vec_new[draw_section.SecRec]() }
 }
 
 fn cmds_free(c: *mut CmdList) {
     unsafe {
         vec.vec_free[Run](&(*c).runs)
-        vec.vec_free[Cmd](&(*c).cmds)
+        vec.vec_free[draw_section.Cmd](&(*c).cmds)
         vec.vec_free[SortRef](&(*c).singles)
         vec.vec_free[SortRef](&(*c).sorted)
         vec.vec_free[Found](&(*c).found)
         vec.vec_free[Group](&(*c).groups)
         vec.vec_free[u32](&(*c).order)
         vec.vec_free[Span](&(*c).spans)
+        vec.vec_free[draw_section.SecRec](&(*c).sections)
     }
 }
 
-fn faces_of(src: *mut Source) -> draw_faces.FaceKey {
+// A list the card culls keeps every face direction: its commands do not depend on where the camera is.
+fn faces_of(src: *mut Source, l: *mut mc_drawlist.DrawList) -> draw_faces.FaceKey {
     unsafe {
-        if !(*src).facecull { return draw_faces.faces_none() }
+        if !(*src).facecull || (*l).gpu { return draw_faces.faces_none() }
         return draw_faces.face_key((*src).cx, (*src).cy, (*src).cz)
     }
 }
@@ -114,16 +117,17 @@ fn faces_of(src: *mut Source) -> draw_faces.FaceKey {
 fn cmds_current(c: *mut CmdList, l: *mut mc_drawlist.DrawList, src: *mut Source, layout_rev: u64, anchor_rev: u64) -> bool {
     unsafe {
         return (*c).built && (*c).list_rev == (*l).rev && (*c).layout_rev == layout_rev &&
-        (*c).anchor_rev == anchor_rev && draw_faces.same_faces((*c).faces, faces_of(src))
+        (*c).anchor_rev == anchor_rev && draw_faces.same_faces((*c).faces, faces_of(src, l))
     }
 }
 
 fn reset(c: *mut CmdList) {
     unsafe {
         vec.vec_clear[Run](&(*c).runs)
-        vec.vec_clear[Cmd](&(*c).cmds)
+        vec.vec_clear[draw_section.Cmd](&(*c).cmds)
         vec.vec_clear[SortRef](&(*c).singles)
         vec.vec_clear[SortRef](&(*c).sorted)
+        vec.vec_clear[draw_section.SecRec](&(*c).sections)
         (*c).draws = 0 as u64
         (*c).tris = 0 as u64
         (*c).submitted = 0 as u64
@@ -151,13 +155,14 @@ fn cmds_compile(c: *mut CmdList, l: *mut mc_drawlist.DrawList, src: *mut Source,
     unsafe {
         reset_spans(c, mc_drawlist.dl_len(l))
         (*c).vis_rev = (*l).vis_rev
+        (*c).gpu = (*l).gpu
         if (*l).ordered { emit_ordered(c, l, src) } else { emit_grouped(c, l, src) }
         (*c).built = true
         (*c).ver = (*c).ver + 1 as u64
         (*c).list_rev = (*l).rev
         (*c).layout_rev = layout_rev
         (*c).anchor_rev = anchor_rev
-        (*c).faces = faces_of(src)
+        (*c).faces = faces_of(src, l)
     }
 }
 
@@ -305,48 +310,6 @@ fn run_add(c: *mut CmdList, key: u64, first: usize, n: usize) {
     }
 }
 
-fn push_cmd(c: *mut CmdList, count: u32, first: u32, base: u32) {
-    unsafe {
-        vec.vec_push[Cmd](&(*c).cmds, Cmd { count: count, instances: 1 as u32, first: first, base_vertex: base, base_instance: 0 as u32 })
-    }
-}
-
-// One command per stretch of visible face buckets (up to four), or one for the whole mesh.
-fn emit_voxel(c: *mut CmdList, src: *mut Source, it: *mut mc_drawlist.DrawItem, m: *mut MeshRef) {
-    unsafe {
-        if !(*m).bucketed || !(*src).facecull {
-            push_cmd(c, (*m).count, (*m).first, (*m).base)
-            return
-        }
-        let rx: f64 = (*it).x - (*src).cx
-        let ry: f64 = (*it).y - (*src).cy
-        let rz: f64 = (*it).z - (*src).cz
-        var start: usize = 0 // the open range [start, end) of visible buckets
-        var end: usize = 0
-        var prev: usize = 0
-        var k: usize = 0
-        while k <= FACE_BUCKETS {
-            var be: usize = prev
-            var vis: bool = false
-            if k < FACE_BUCKETS {
-                be = (*m).ends[k] as usize
-                vis = be > prev && draw_faces.face_visible(k, rx, ry, rz)
-            }
-            if vis && end == prev && end > start {
-                end = be
-            } else if vis || k == FACE_BUCKETS {
-                if end > start { push_cmd(c, (end - start) as u32, (*m).first + start as u32, (*m).base) }
-                if vis {
-                    start = prev
-                    end = be
-                }
-            }
-            prev = be
-            k = k + 1
-        }
-    }
-}
-
 fn emit(c: *mut CmdList, src: *mut Source, key: u64, item: u32, it: *mut mc_drawlist.DrawItem, m: *mut MeshRef) {
     unsafe {
         let ref: SortRef = SortRef { slot: (*it).handle - 1 as u32, item: item, x: (*it).x, y: (*it).y, z: (*it).z }
@@ -367,12 +330,25 @@ fn emit(c: *mut CmdList, src: *mut Source, key: u64, item: u32, it: *mut mc_draw
         }
         let origin: fn(u64, u32, f64, f64, f64) = (*src).origin
         origin((*src).obj, ref.slot, (*it).x, (*it).y, (*it).z)
-        let first: usize = vec.vec_len[Cmd](&(*c).cmds)
-        if (*m).kind == RUN_MODEL { push_cmd(c, (*m).count, (*m).first, (*m).base) } else { emit_voxel(c, src, it, m) }
-        let added: usize = vec.vec_len[Cmd](&(*c).cmds) - first
+        let first: usize = vec.vec_len[draw_section.Cmd](&(*c).cmds)
+        let bucketed: bool = (*m).kind == RUN_VOXEL && (*m).bucketed && (*src).facecull
+        if (*c).gpu {
+            var rec: draw_section.SecRec = draw_section.sec_record(ref.slot, first as u32, (*m).first, (*m).base, (*m).count)
+            if bucketed {
+                rec.bucketed = 1 as u32
+                rec.ends = (*m).ends
+            }
+            draw_section.push_section(&(*c).cmds, &(*c).sections, rec)
+        } else if bucketed {
+            draw_section.push_buckets(&(*c).cmds, (*m).first, (*m).base, &(*m).ends, (*it).x - (*src).cx,
+                (*it).y - (*src).cy, (*it).z - (*src).cz)
+        } else {
+            draw_section.push_cmd(&(*c).cmds, (*m).count, (*m).first, (*m).base)
+        }
+        let added: usize = vec.vec_len[draw_section.Cmd](&(*c).cmds) - first
         (*span).first = first as u32
         (*span).n = added as u32
-        finish_span(c, span)
+        if (*c).gpu { (*c).submitted = (*c).submitted + tris as u64 } else { finish_span(c, span) }
         if added > 0 { run_add(c, key, first, added) }
     }
 }
@@ -383,7 +359,7 @@ fn finish_span(c: *mut CmdList, span: *mut Span) {
         var k: usize = (*span).first as usize
         let end: usize = k + (*span).n as usize
         while k < end {
-            let cmd: *mut Cmd = vec.vec_elem_ptr[Cmd](&(*c).cmds, k)
+            let cmd: *mut draw_section.Cmd = vec.vec_elem_ptr[draw_section.Cmd](&(*c).cmds, k)
             (*span).sent = (*span).sent + (*cmd).count / 3 as u32
             if (*span).off != 0 as u32 { (*cmd).instances = 0 as u32 }
             k = k + 1
