@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/dragon/dg_air.fi -- the phases in the air: circling, strafing, approaching the podium, taking off, charging.
+
+import std.math
+import mc.server.boss.dragon.dg_breath
+import mc.server.boss.dragon.dg_common as common
+import mc.server.boss.dragon.dg_graph
+import mc.server.boss.dragon.dg_state as ds
+import mc.server.boss.fight.fight_state
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.sv_state
+
+export { holding, strafe, strafe_at, approach, takeoff, charging }
+
+const RETARGET_NEAR: f64 = 100.0
+const RETARGET_FAR: f64 = 22500.0
+const FIRE_RANGE_SQ: f64 = 4096.0
+const FIRE_AFTER: i32 = 5
+const AIM_DEGREES: f64 = 10.0
+const CHARGE_RECOVERY: i32 = 10
+const DEG: f64 = 57.29577951308232
+const RAD: f64 = 0.017453292519943295
+const ANY_HEIGHT: f64 = 100000.0
+
+fn stale(e: *mut ent_table.Entity, d: *mut ds.Dragon) -> bool {
+    unsafe {
+        if !(*d).has_target { return true }
+        let away: f64 = common.distance_sq(e, (*d).tx, (*d).ty, (*d).tz)
+        return away < RETARGET_NEAR || away > RETARGET_FAR
+    }
+}
+
+// One step further round the ring, sometimes turning back the other way.
+fn circle(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    let crystals: i32 = fight_state.crystals_alive(srv)
+    unsafe {
+        let from: usize = dg_graph.nearest_node(srv, (*e).x, (*e).y, (*e).z, crystals)
+        var to: i32 = from as i32
+        if sense.chance(srv, 8) {
+            (*d).clockwise = !(*d).clockwise
+            to = to + 6
+        }
+        if (*d).clockwise { to = to + 1 } else { to = to - 1 }
+        if crystals > 0 {
+            to = ((to % 12) + 12) % 12
+        } else {
+            to = ((to - 12) & 7) + 12
+        }
+        if !dg_graph.plan_path(srv, d, from, to as usize, crystals) { return }
+        (*d).path_at = 1
+    }
+    common.next_node(srv, d)
+}
+
+// Aims the strafing run at a player: a path to the node near him, ending above him.
+fn strafe_at(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon, s: *mut sv_state.Session) {
+    common.enter(srv, e, d, ds.PH_STRAFE)
+    let crystals: i32 = fight_state.crystals_alive(srv)
+    unsafe {
+        (*d).victim_eid = (*s).eid
+        let from: usize = dg_graph.nearest_node(srv, (*e).x, (*e).y, (*e).z, crystals)
+        let to: usize = dg_graph.nearest_node(srv, (*s).x, (*s).y, (*s).z, crystals)
+        if !dg_graph.plan_path(srv, d, from, to, crystals) { return }
+        let dx: f64 = (*s).x - (*e).x
+        let dz: f64 = (*s).z - (*e).z
+        let lift: f64 = math.fmin(0.4 + math.sqrt(dx * dx + dz * dz) / 80.0 - 1.0, 10.0)
+        let n: usize = (*d).path_n
+        (*d).path_x[n] = (*s).x
+        (*d).path_y[n] = math.floor((*s).y + lift)
+        (*d).path_z[n] = (*s).z
+        (*d).path_n = n + 1
+        (*d).path_at = 1
+    }
+    common.next_node(srv, d)
+}
+
+fn holding(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    if !stale(e, d) { return }
+    unsafe {
+        if (*d).path_n > 0 && common.path_done(d) {
+            let crystals: i32 = fight_state.crystals_alive(srv)
+            if sense.chance(srv, crystals + 3) {
+                common.enter(srv, e, d, ds.PH_APPROACH)
+                return
+            }
+            let top: f64 = fight_state.podium_top(srv) as f64
+            let s: *mut sv_state.Session = common.nearest_player(srv, 0.5, top, 0.5, 150.0, ANY_HEIGHT)
+            if s as u64 != 0 as u64 {
+                let dx: f64 = (*s).x - 0.5
+                let dy: f64 = (*s).y - top - 0.5
+                let dz: f64 = (*s).z - 0.5
+                let far: f64 = (dx * dx + dy * dy + dz * dz) / 512.0
+                if sense.chance(srv, (far + 2.0) as i32) || sense.chance(srv, crystals + 2) {
+                    strafe_at(srv, e, d, s)
+                    return
+                }
+            }
+        }
+    }
+    unsafe { if (*d).path_n == 0 || common.path_done(d) { circle(srv, e, d) } else { common.next_node(srv, d) } }
+}
+
+// Degrees between the dragon's heading and the way to the point.
+fn off_aim(e: *mut ent_table.Entity, x: f64, z: f64) -> f64 {
+    unsafe {
+        let dx: f64 = x - (*e).x
+        let dz: f64 = z - (*e).z
+        let len: f64 = math.sqrt(dx * dx + dz * dz)
+        if len <= 0.0 { return 0.0 }
+        let yaw: f64 = (*e).yaw as f64 * RAD
+        var dot: f64 = (math.sin(yaw) * dx - math.cos(yaw) * dz) / len
+        dot = math.fmax(0.0 - 1.0, math.fmin(1.0, dot))
+        return math.atan2(math.sqrt(1.0 - dot * dot), dot) * DEG
+    }
+}
+
+fn spit(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity) {
+    unsafe {
+        let yaw: f64 = (*e).yaw as f64 * RAD
+        // the head is 6.5 ahead, the ball starts one block behind it
+        let from: [f64; 3] = [(*e).x + math.sin(yaw) * 5.5, (*e).y + 1.0, (*e).z - math.cos(yaw) * 5.5]
+        dg_breath.shoot_fireball(srv, e, from, [(*t).x - from[0], (*t).y + (*t).height * 0.5 - from[1], (*t).z - from[2]])
+    }
+}
+
+fn strafe(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*d).victim_eid)
+        if t as u64 == 0 as u64 {
+            common.enter(srv, e, d, ds.PH_HOLDING)
+            return
+        }
+        if stale(e, d) && !common.path_done(d) { common.next_node(srv, d) }
+        if common.distance_sq(e, (*t).x, (*t).y, (*t).z) >= FIRE_RANGE_SQ || !sense.sees(srv, e, t) {
+            if (*d).charge > 0 { (*d).charge = (*d).charge - 1 }
+            return
+        }
+        (*d).charge = (*d).charge + 1
+        if (*d).charge >= FIRE_AFTER && off_aim(e, (*t).x, (*t).z) < AIM_DEGREES {
+            spit(srv, e, t)
+            common.enter(srv, e, d, ds.PH_HOLDING)
+        }
+    }
+}
+
+fn approach(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    if !stale(e, d) { return }
+    unsafe {
+        if (*d).path_n > 0 && !common.path_done(d) {
+            common.next_node(srv, d)
+        } else {
+            let crystals: i32 = fight_state.crystals_alive(srv)
+            let top: i32 = fight_state.podium_top(srv)
+            let from: usize = dg_graph.nearest_node(srv, (*e).x, (*e).y, (*e).z, crystals)
+            let s: *mut sv_state.Session = common.nearest_player(srv, 0.5, top as f64, 0.5, 150.0, ANY_HEIGHT)
+            var x: f64 = 40.0
+            var y: f64 = top as f64
+            var z: f64 = 0.0
+            if s as u64 != 0 as u64 {
+                let len: f64 = math.fmax(math.sqrt((*s).x * (*s).x + (*s).z * (*s).z), 0.0001)
+                x = 0.0 - (*s).x / len * 40.0
+                y = 105.0
+                z = 0.0 - (*s).z / len * 40.0
+            }
+            if !dg_graph.plan_path(srv, d, from, dg_graph.nearest_node(srv, x, y, z, crystals), crystals) { return }
+            let n: usize = (*d).path_n
+            (*d).path_x[n] = 0.0
+            (*d).path_y[n] = top as f64
+            (*d).path_z[n] = 0.0
+            (*d).path_n = n + 1
+            (*d).path_at = 1
+            common.next_node(srv, d)
+        }
+        if common.path_done(d) { common.enter(srv, e, d, ds.PH_LANDING) }
+    }
+}
+
+fn takeoff(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        if (*d).path_n > 0 {
+            let top: f64 = fight_state.podium_top(srv) as f64
+            if common.distance_sq(e, 0.5, top + 0.5, 0.5) > 100.0 { common.enter(srv, e, d, ds.PH_HOLDING) }
+            return
+        }
+        let crystals: i32 = fight_state.crystals_alive(srv)
+        let from: usize = dg_graph.nearest_node(srv, (*e).x, (*e).y, (*e).z, crystals)
+        let yaw: f64 = (*e).yaw as f64 * RAD
+        // behind the head: against the direction it looks
+        var to: i32 = dg_graph.nearest_node(srv, 0.0 - math.sin(yaw) * 40.0, 105.0, math.cos(yaw) * 40.0, crystals) as i32
+        if crystals > 0 { to = to % 12 } else { to = ((to - 12) & 7) + 12 }
+        if !dg_graph.plan_path(srv, d, from, to as usize, crystals) { return }
+        (*d).path_at = 1
+        common.next_node(srv, d)
+    }
+}
+
+fn charging(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        if !(*d).has_target {
+            common.enter(srv, e, d, ds.PH_HOLDING)
+            return
+        }
+        if (*d).charged_for > 0 {
+            (*d).charged_for = (*d).charged_for + 1
+            if (*d).charged_for > CHARGE_RECOVERY { common.enter(srv, e, d, ds.PH_HOLDING) }
+            return
+        }
+        if stale(e, d) { (*d).charged_for = 1 }
+    }
+}

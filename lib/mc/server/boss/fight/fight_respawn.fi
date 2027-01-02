@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/fight/fight_respawn.fi -- four crystals on the podium bring the dragon back (vanilla tryRespawn and
+// DragonRespawnAnimation). A restart during the show starts it again.
+
+import std.math
+import mc.gen.wgft_spike
+import mc.server.boss.fight.fight_blocks
+import mc.server.boss.fight.fight_state
+import mc.server.ent.ent_crystal
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.explosion.explode
+
+export { try_respawn, respawn_tick, respawn_aborted }
+
+const BEAM_Y: i32 = 128
+const GROWL_EVENT: i32 = 3001
+const PREPARE_TICKS: i32 = 100
+const PILLAR_TICKS: i32 = 40
+const PILLARS: i32 = 10
+const SUMMON_TICKS: i32 = 100
+const PILLAR_BLAST: f32 = 5.0f
+const CRYSTAL_BLAST: f32 = 6.0f
+// Spike centres lie within this many chunks of the middle.
+const SPIKE_CHUNKS: i32 = 3
+
+// The crystal standing next to the podium pillar on one side, 0 for none.
+fn crystal_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP {
+            let e: *mut ent_table.Entity = ent_table.table_at(t, i)
+            // vanilla asks which crystal boxes (two blocks wide) reach into this cell
+            if (*e).kind == ent_table.KIND_CRYSTAL && !(*e).dead && math.fabs((*e).x - (x as f64 + 0.5)) < 1.5
+            && math.fabs((*e).z - (z as f64 + 0.5)) < 1.5 && (*e).y < (y + 1) as f64 && (*e).y + 2.0 > y as f64 { return (*e).eid }
+            i = ent_table.table_next(t, i + 1)
+        }
+        return 0
+    }
+}
+
+// Called when a crystal was set down.
+fn try_respawn(srv: *mut sv_state.Server) {
+    unsafe {
+        let f: *mut fight_state.Fight = fight_state.fight_of(srv)
+        if !(*f).dragon_killed || (*f).respawn_stage != fight_state.RS_NONE || (*f).portal_y < 0 - 9999 { return }
+        let y: i32 = (*f).portal_y + 1
+        var found: [i32; 4] = [crystal_at(srv, 2, y, 0), crystal_at(srv, 0 - 2, y, 0), crystal_at(srv, 0, y, 2), crystal_at(srv, 0, y, 0 - 2)]
+        if found[0] == 0 || found[1] == 0 || found[2] == 0 || found[3] == 0 { return }
+        (*f).respawn_crystals = found
+        (*f).respawn_stage = fight_state.RS_START
+        (*f).respawn_time = 0
+        fight_blocks.podium(srv, false)
+    }
+    fight_state.fight_save(srv)
+}
+
+fn beam_all(srv: *mut sv_state.Server, f: *mut fight_state.Fight, x: i32, y: i32, z: i32) {
+    unsafe {
+        var i: usize = 0
+        while i < 4 {
+            let c: *mut ent_table.Entity = sense.entity_by_eid(srv, (*f).respawn_crystals[i])
+            if c as u64 != 0 as u64 { ent_crystal.crystal_set_beam(c, x, y, z) }
+            i = i + 1
+        }
+    }
+}
+
+fn stage(f: *mut fight_state.Fight, next: i32) {
+    unsafe {
+        (*f).respawn_stage = next
+        (*f).respawn_time = 0
+    }
+}
+
+fn growl(srv: *mut sv_state.Server) { sv_effects.effect_event(srv, GROWL_EVENT, 0, BEAM_Y, 0, 0) }
+
+// The n-th pillar in generation order, found by walking the chunks around the middle.
+fn nth_spike(srv: *mut sv_state.Server, n: i32, out: *mut wgft_spike.SpikeInfo) -> bool {
+    unsafe {
+        var seen: i32 = 0
+        var cx: i32 = 0 - SPIKE_CHUNKS
+        while cx <= SPIKE_CHUNKS {
+            var cz: i32 = 0 - SPIKE_CHUNKS
+            while cz <= SPIKE_CHUNKS {
+                if wgft_spike.spike_in_chunk((*srv).cfg.seed, cx, cz, out) {
+                    if seen == n { return true }
+                    seen = seen + 1
+                }
+                cz = cz + 1
+            }
+            cx = cx + 1
+        }
+        return false
+    }
+}
+
+fn blast(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, radius: f32, keep: bool) {
+    explode.explode(srv, explode.Blast { x: x, y: y, z: z, radius: radius, kind: damage_kind.EXPLOSION, by: 0 as *mut ent_table.Entity,
+            decay: true, fire: false, keep_blocks: keep })
+}
+
+fn rebuild(srv: *mut sv_state.Server, s: wgft_spike.SpikeInfo) {
+    fight_blocks.clear_around(srv, s.cx, s.height, s.cz)
+    blast(srv, s.cx as f64 + 0.5, s.height as f64, s.cz as f64 + 0.5, PILLAR_BLAST, false)
+    fight_blocks.pillar(srv, s)
+    let c: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, ent_table.KIND_CRYSTAL, s.cx as f64 + 0.5, (s.height + 1) as f64, s.cz as f64 + 0.5, 0.0f)
+    // safe from harm until the dragon is there
+    if c as u64 != 0 as u64 { unsafe { (*c).invulnerable = true } }
+}
+
+fn pillars(srv: *mut sv_state.Server, f: *mut fight_state.Fight, t: i32) {
+    let first: bool = t % PILLAR_TICKS == 0
+    let last: bool = t % PILLAR_TICKS == PILLAR_TICKS - 1
+    if !first && !last { return }
+    var s: wgft_spike.SpikeInfo = wgft_spike.SpikeInfo { cx: 0, cz: 0, height: 0, radius: 0, guarded: false }
+    if t / PILLAR_TICKS < PILLARS && nth_spike(srv, t / PILLAR_TICKS, &s) {
+        if first { beam_all(srv, f, s.cx, s.height + 1, s.cz) } else { rebuild(srv, s) }
+    } else if first {
+        stage(f, fight_state.RS_DRAGON)
+    }
+}
+
+// Pillar crystals can be hurt again once the show is over.
+fn release_pillar_crystals(srv: *mut sv_state.Server) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP {
+            let e: *mut ent_table.Entity = ent_table.table_at(t, i)
+            if (*e).kind == ent_table.KIND_CRYSTAL {
+                (*e).invulnerable = false
+                ent_crystal.crystal_clear_beam(e)
+            }
+            i = ent_table.table_next(t, i + 1)
+        }
+    }
+}
+
+fn spend_crystals(srv: *mut sv_state.Server, f: *mut fight_state.Fight) {
+    unsafe {
+        var i: usize = 0
+        while i < 4 {
+            let c: *mut ent_table.Entity = sense.entity_by_eid(srv, (*f).respawn_crystals[i])
+            if c as u64 != 0 as u64 {
+                (*c).dead = true
+                blast(srv, (*c).x, (*c).y, (*c).z, CRYSTAL_BLAST, true)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The end of the show: true once, when the dragon has to appear.
+fn respawn_tick(srv: *mut sv_state.Server, f: *mut fight_state.Fight) -> bool {
+    unsafe {
+        let now: i32 = (*f).respawn_stage
+        if now == fight_state.RS_NONE { return false }
+        let t: i32 = (*f).respawn_time
+        (*f).respawn_time = t + 1
+        if now == fight_state.RS_START {
+            beam_all(srv, f, 0, BEAM_Y, 0)
+            stage(f, fight_state.RS_PREPARE)
+        } else if now == fight_state.RS_PREPARE {
+            if t >= PREPARE_TICKS { stage(f, fight_state.RS_PILLARS) } else if t == 0 || (t >= 50 && t <= 52) || t >= 95 { growl(srv) }
+        } else if now == fight_state.RS_PILLARS {
+            pillars(srv, f, t)
+        } else if t >= SUMMON_TICKS {
+            stage(f, fight_state.RS_NONE)
+            (*f).dragon_killed = false
+            release_pillar_crystals(srv)
+            spend_crystals(srv, f)
+            return true
+        } else {
+            if t == 0 { beam_all(srv, f, 0, BEAM_Y, 0) }
+            if t < 5 || t >= 80 { growl(srv) }
+        }
+        return false
+    }
+}
+
+// One of the four was broken: the show stops and the portal opens again.
+fn respawn_aborted(srv: *mut sv_state.Server, crystal_eid: i32) -> bool {
+    unsafe {
+        let f: *mut fight_state.Fight = fight_state.fight_of(srv)
+        if (*f).respawn_stage == fight_state.RS_NONE { return false }
+        var i: usize = 0
+        while i < 4 {
+            if (*f).respawn_crystals[i] == crystal_eid {
+                stage(f, fight_state.RS_NONE)
+                release_pillar_crystals(srv)
+                fight_blocks.podium(srv, true)
+                fight_state.fight_save(srv)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}

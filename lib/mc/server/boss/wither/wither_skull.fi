@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/wither/wither_skull.fi -- the skulls the wither shoots (vanilla WitherSkull): the blue, dangerous kind is
+// slower and breaks more.
+
+import std.math
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.effects.effect_fx
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.living_effects
+import mc.server.vitals.explosion.explode
+import mc.server.vitals.gamerules
+
+export { skull_kinds_bind, shoot_skull, KIND_WITHER_SKULL }
+
+const KIND_WITHER_SKULL: i32 = 35
+const THRUST: f64 = 0.1
+const DRAG: f64 = 0.95
+const DANGEROUS_DRAG: f64 = 0.73
+const HIT_DAMAGE: f32 = 8.0f
+const ORPHAN_DAMAGE: f32 = 5.0f
+const KILL_HEAL: f32 = 5.0f
+const BLAST: f32 = 1.0f
+const META_DANGEROUS: i32 = 8
+const NORMAL: i32 = 2
+const HARD: i32 = 3
+const WITHER_NORMAL_TICKS: i32 = 200
+const WITHER_HARD_TICKS: i32 = 800
+
+// `counter` of a skull entity: 1 for a dangerous one.
+fn skull_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    unsafe { if (*e).counter == 1 { ent_meta.meta_bool(m, META_DANGEROUS, true) } }
+}
+
+fn thrust(e: *mut ent_table.Entity) {
+    unsafe {
+        let speed: f64 = math.sqrt((*e).vx * (*e).vx + (*e).vy * (*e).vy + (*e).vz * (*e).vz)
+        (*e).x = (*e).x + (*e).vx
+        (*e).y = (*e).y + (*e).vy
+        (*e).z = (*e).z + (*e).vz
+        if speed <= 0.0 { return }
+        var drag: f64 = DRAG
+        if (*e).counter == 1 { drag = DANGEROUS_DRAG }
+        let grow: f64 = (speed + THRUST) * drag / speed
+        (*e).vx = (*e).vx * grow
+        (*e).vy = (*e).vy * grow
+        (*e).vz = (*e).vz * grow
+        proj_launch.face_motion(e)
+    }
+}
+
+fn wither_victim(srv: *mut sv_state.Server, victim: *mut ent_table.Entity) {
+    unsafe {
+        let level: i32 = (*sv_state.srv_root(srv)).cfg.difficulty
+        var ticks: i32 = 0
+        if level == NORMAL { ticks = WITHER_NORMAL_TICKS }
+        if level == HARD { ticks = WITHER_HARD_TICKS }
+        if ticks > 0 { living_effects.apply(srv, victim, effect_state.WITHER, ticks, 1, effect_fx.FLAGS_SHOWN) }
+    }
+}
+
+fn strike(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+    let owner: *mut ent_table.Entity = sense.entity_by_eid(srv, unsafe_owner(e))
+    var amount: f32 = HIT_DAMAGE
+    var kind: i32 = damage_kind.WITHER_SKULL
+    if owner as u64 == 0 as u64 {
+        amount = ORPHAN_DAMAGE
+        kind = damage_kind.MAGIC
+    }
+    if !ent_hurt.hurt_entity(srv, victim, kind, amount, owner) { return }
+    wither_victim(srv, victim)
+}
+
+fn unsafe_owner(e: *mut ent_table.Entity) -> i32 { unsafe { return (*proj_rec.shot_of(e)).owner_eid } }
+
+fn skull_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe { (*e).age = (*e).age + 1 }
+    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    if hit.kind == proj_flight.HIT_NONE || (hit.kind == proj_flight.HIT_ENTITY && unsafe_eid(hit.victim) == unsafe_owner(e)) {
+        thrust(e)
+        unsafe { if proj_flight.strayed(srv, e) { (*e).dead = true } }
+        return
+    }
+    unsafe {
+        (*e).x = (*e).x + (*e).vx * hit.t
+        (*e).y = (*e).y + (*e).vy * hit.t
+        (*e).z = (*e).z + (*e).vz * hit.t
+        (*e).dead = true
+        if hit.kind == proj_flight.HIT_ENTITY { strike(srv, e, hit.victim) }
+        let griefing: bool = gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING)
+        explode.explode(srv, explode.Blast { x: (*e).x, y: (*e).y, z: (*e).z, radius: BLAST, kind: damage_kind.EXPLOSION,
+                by: sense.entity_by_eid(srv, unsafe_owner(e)), decay: true, fire: false, keep_blocks: !griefing })
+    }
+}
+
+fn unsafe_eid(e: *mut ent_table.Entity) -> i32 { unsafe { return (*e).eid } }
+
+fn shoot_skull(srv: *mut sv_state.Server, owner: *mut ent_table.Entity, from: [f64; 3], dir: [f64; 3], dangerous: bool) {
+    unsafe {
+        let shot: *mut ent_table.Entity = proj_launch.launch(srv, KIND_WITHER_SKULL, from, dir, THRUST, 0.0, proj_rec.shot_new((*owner).eid, 0.0))
+        if shot as u64 == 0 as u64 || !dangerous { return }
+        (*shot).counter = 1
+        (*shot).meta_dirty = true
+    }
+}
+
+fn skull_kinds_bind(t: *mut ent_table.Table) {
+    var k: ent_kind.EntKind = ent_kind.kind_default(ent_kind.kind_type_id(t, "wither_skull"), 0.3125, 0.3125)
+    k.range_chunks = 4
+    k.interval = 10
+    k.tick = skull_tick
+    k.meta = skull_meta
+    k.released = proj_rec.shot_released
+    k.persist = false
+    k.blocks_building = false
+    ent_kind.kind_register(t, KIND_WITHER_SKULL, k)
+}

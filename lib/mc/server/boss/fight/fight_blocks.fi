@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/fight/fight_blocks.fi -- what the fight builds: the exit podium (vanilla EndPodiumFeature), the gateways
+// (EndGatewayFeature) and, for a respawn, the obsidian pillars (SpikeFeature).
+
+import std.math
+import mc.mc_registry
+import mc.gen.wgft_spike
+import mc.server.boss.fight.fight_state
+import mc.server.sv_blocks
+import mc.server.sv_block_sync
+import mc.server.sv_effects
+import mc.server.sv_state
+
+export { podium, gateway, gateway_place, clear_around, pillar, set_named }
+
+const RIM_SQ: f64 = 12.25
+const INNER_SQ: f64 = 6.25
+const GATEWAY_RING: f64 = 96.0
+const GATEWAY_Y: i32 = 75
+const GATEWAY_EVENT: i32 = 3000
+const PI: f64 = 3.141592653589793
+const PILLAR_CLEAR: i32 = 10
+const AIR_ABOVE: i32 = 65
+
+fn state_text(srv: *mut sv_state.Server, text: str) -> i32 {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        return mc_registry.reg_state_by_text(&reg, text.p as u64, text.n)
+    }
+}
+
+fn set(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
+    if state >= 0 { sv_block_sync.sync_apply(srv, x, y, z, state) }
+}
+
+fn set_named(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, name: str) { set(srv, x, y, z, fight_state.block_state(srv, name)) }
+
+// One cell of the podium; `d` is its squared distance from the middle of the floor.
+fn podium_cell(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, floor: i32, d: f64, active: bool) {
+    let inner: bool = d < INNER_SQ
+    if y < floor {
+        if inner { set_named(srv, x, y, z, "bedrock") } else { set_named(srv, x, y, z, "end_stone") }
+    } else if y > floor {
+        set(srv, x, y, z, 0)
+    } else if !inner {
+        set_named(srv, x, y, z, "bedrock")
+    } else if active {
+        set_named(srv, x, y, z, "end_portal")
+    } else {
+        set(srv, x, y, z, 0)
+    }
+}
+
+// The podium with its floor at the saved height, which is chosen the first time.
+fn podium(srv: *mut sv_state.Server, active: bool) {
+    unsafe {
+        let f: *mut fight_state.Fight = fight_state.fight_of(srv)
+        if (*f).portal_y < 0 - 9999 { (*f).portal_y = sv_blocks.top_block_y(srv, 0, 0) }
+        let floor: i32 = (*f).portal_y
+        var y: i32 = floor - 1
+        while y <= floor + 32 {
+            var x: i32 = 0 - 4
+            while x <= 4 {
+                var z: i32 = 0 - 4
+                while z <= 4 {
+                    let d: f64 = (x * x + (y - floor) * (y - floor) + z * z) as f64
+                    if d < RIM_SQ { podium_cell(srv, x, y, z, floor, d, active) }
+                    z = z + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        var i: i32 = 0
+        while i < 4 {
+            set_named(srv, 0, floor + i, 0, "bedrock")
+            i = i + 1
+        }
+        set(srv, 0, floor + 2, 0 - 1, state_text(srv, "minecraft:wall_torch[facing=north]"))
+        set(srv, 0, floor + 2, 1, state_text(srv, "minecraft:wall_torch[facing=south]"))
+        set(srv, 0 - 1, floor + 2, 0, state_text(srv, "minecraft:wall_torch[facing=west]"))
+        set(srv, 1, floor + 2, 0, state_text(srv, "minecraft:wall_torch[facing=east]"))
+    }
+}
+
+// The bedrock frame around one gateway block.
+fn gateway_place(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    var dx: i32 = 0 - 1
+    while dx <= 1 {
+        var dy: i32 = 0 - 2
+        while dy <= 2 {
+            var dz: i32 = 0 - 1
+            while dz <= 1 {
+                let mid_x: bool = dx == 0
+                let mid_z: bool = dz == 0
+                let end: bool = dy == 2 || dy == 0 - 2
+                if mid_x && mid_z && dy == 0 {
+                    set_named(srv, x, y, z, "end_gateway")
+                } else if dy != 0 && ((end && mid_x && mid_z) || ((mid_x || mid_z) && !end)) {
+                    set_named(srv, x + dx, y + dy, z + dz, "bedrock")
+                } else {
+                    set(srv, x + dx, y + dy, z + dz, 0)
+                }
+                dz = dz + 1
+            }
+            dy = dy + 1
+        }
+        dx = dx + 1
+    }
+}
+
+// Opens gateway number `index` of the twenty on the ring around the island.
+fn gateway(srv: *mut sv_state.Server, index: i32) {
+    let angle: f64 = 2.0 * (PI / 20.0 * (index as f64) - PI)
+    let x: i32 = math.floor(GATEWAY_RING * math.cos(angle)) as i32
+    let z: i32 = math.floor(GATEWAY_RING * math.sin(angle)) as i32
+    sv_effects.effect_event(srv, GATEWAY_EVENT, x, GATEWAY_Y, z, 0)
+    gateway_place(srv, x, GATEWAY_Y, z)
+}
+
+// Removes what stands around the top of a pillar before it is rebuilt.
+fn clear_around(srv: *mut sv_state.Server, cx: i32, height: i32, cz: i32) {
+    var x: i32 = cx - PILLAR_CLEAR
+    while x <= cx + PILLAR_CLEAR {
+        var y: i32 = height - PILLAR_CLEAR
+        while y <= height + PILLAR_CLEAR {
+            var z: i32 = cz - PILLAR_CLEAR
+            while z <= cz + PILLAR_CLEAR {
+                if sv_blocks.block_get(srv, x, y, z) > 0 { set(srv, x, y, z, 0) }
+                z = z + 1
+            }
+            y = y + 1
+        }
+        x = x + 1
+    }
+}
+
+fn cage_cell(srv: *mut sv_state.Server, cx: i32, y: i32, cz: i32, dx: i32, dz: i32, top: bool) {
+    let edge_x: bool = dx == 2 || dx == 0 - 2
+    let edge_z: bool = dz == 2 || dz == 0 - 2
+    if !edge_x && !edge_z && !top { return }
+    var text: str = "minecraft:iron_bars[east=false,north=false,south=false,waterlogged=false,west=false]"
+    let ns: bool = edge_x || top
+    let ew: bool = edge_z || top
+    if ns && !ew { text = "minecraft:iron_bars[east=false,north=true,south=true,waterlogged=false,west=false]" }
+    if ew && !ns { text = "minecraft:iron_bars[east=true,north=false,south=false,waterlogged=false,west=true]" }
+    if ns && ew { text = "minecraft:iron_bars[east=true,north=true,south=true,waterlogged=false,west=true]" }
+    set(srv, cx + dx, y, cz + dz, state_text(srv, text))
+}
+
+// One pillar as generation makes it: obsidian up to its height, bedrock and fire on top, bars around guarded ones.
+fn pillar(srv: *mut sv_state.Server, s: wgft_spike.SpikeInfo) {
+    var x: i32 = s.cx - s.radius
+    while x <= s.cx + s.radius {
+        var z: i32 = s.cz - s.radius
+        while z <= s.cz + s.radius {
+            let inside: bool = (x - s.cx) * (x - s.cx) + (z - s.cz) * (z - s.cz) <= s.radius * s.radius + 1
+            var y: i32 = 0
+            while y <= s.height + 10 {
+                if inside && y < s.height {
+                    set_named(srv, x, y, z, "obsidian")
+                } else if y > AIR_ABOVE && sv_blocks.block_get(srv, x, y, z) > 0 {
+                    set(srv, x, y, z, 0)
+                }
+                y = y + 1
+            }
+            z = z + 1
+        }
+        x = x + 1
+    }
+    if s.guarded {
+        var dx: i32 = 0 - 2
+        while dx <= 2 {
+            var dz: i32 = 0 - 2
+            while dz <= 2 {
+                var l: i32 = 0
+                while l <= 3 {
+                    cage_cell(srv, s.cx, s.height + l, s.cz, dx, dz, l == 3)
+                    l = l + 1
+                }
+                dz = dz + 1
+            }
+            dx = dx + 1
+        }
+    }
+    set_named(srv, s.cx, s.height, s.cz, "bedrock")
+    set_named(srv, s.cx, s.height + 1, s.cz, "fire")
+}

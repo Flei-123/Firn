@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/dragon/dg_graph.fi -- the 24 waypoints of the dragon (two rings and an inner cross, vanilla
+// EnderDragon.findClosestNode / findPath) and the A* over them.
+
+import std.math
+import mc.server.boss.dragon.dg_state as ds
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { nearest_node, plan_path }
+
+const OUTER_RADIUS: f64 = 60.0
+const MIDDLE_RADIUS: f64 = 40.0
+const INNER_RADIUS: f64 = 20.0
+const MIN_NODE_Y: i32 = 73
+const NODE_LIFT: i32 = 5
+const MIDDLE_EXTRA_LIFT: i32 = 10
+const PI: f64 = 3.141592653589793
+struct Point { x: i32, y: i32, z: i32 }
+
+struct Search {
+    g: [f64; 24],
+    f: [f64; 24],
+    from: [i32; 24],
+    open: [bool; 24],
+    done: [bool; 24],
+}
+
+fn ring(i: usize) -> Point {
+    var radius: f64 = OUTER_RADIUS
+    var step: f64 = PI / 12.0
+    var k: usize = i
+    if i >= 20 {
+        radius = INNER_RADIUS
+        step = PI / 4.0
+        k = i - 20
+    } else if i >= 12 {
+        radius = MIDDLE_RADIUS
+        step = PI / 8.0
+        k = i - 12
+    }
+    let angle: f64 = 2.0 * (step * (k as f64) - PI)
+    return Point { x: math.floor(radius * math.cos(angle)) as i32, y: 0, z: math.floor(radius * math.sin(angle)) as i32 }
+}
+
+fn node(srv: *mut sv_state.Server, i: usize) -> Point {
+    var p: Point = ring(i)
+    var lift: i32 = NODE_LIFT
+    if i >= 12 && i < 20 { lift = NODE_LIFT + MIDDLE_EXTRA_LIFT }
+    p.y = sv_blocks.top_block_y(srv, p.x, p.z) + 1 + lift
+    if p.y < MIN_NODE_Y { p.y = MIN_NODE_Y }
+    return p
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    let dx: f64 = (a.x - b.x) as f64
+    let dy: f64 = (a.y - b.y) as f64
+    let dz: f64 = (a.z - b.z) as f64
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+// Without crystals left the outer ring is no longer used.
+fn first_node(crystals: i32) -> usize {
+    if crystals == 0 { return 12 }
+    return 0
+}
+
+fn nearest_node(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, crystals: i32) -> usize {
+    let here: Point = Point { x: math.floor(x) as i32, y: math.floor(y) as i32, z: math.floor(z) as i32 }
+    var best: f64 = 100000.0
+    var found: usize = 0
+    var i: usize = first_node(crystals)
+    while i < ds.NODES {
+        let d: f64 = distance(node(srv, i), here)
+        if d < best {
+            best = d
+            found = i
+        }
+        i = i + 1
+    }
+    return found
+}
+
+fn cheapest_open(s: *mut Search) -> i32 {
+    var found: i32 = 0 - 1
+    var i: usize = 0
+    while i < ds.NODES {
+        unsafe { if (*s).open[i] && (found < 0 || (*s).f[i] < (*s).f[found as usize]) { found = i as i32 } }
+        i = i + 1
+    }
+    return found
+}
+
+// Neighbours of each node as bit sets (vanilla nodeAdjacency).
+fn links(at: usize) -> u32 {
+    var t: [u32; 24] = [6146, 8197, 8202, 16404, 32808, 32848, 65696, 131392, 131712, 263424, 526848, 525313, 1581057, 3166214,
+        2138120, 6373424, 4358208, 12910976, 9044480, 9706496, 15216640, 13688832, 11763712, 8257536]
+    return t[at]
+}
+
+fn expand(s: *mut Search, nodes: *[Point; 24], at: usize, to: usize, first: usize) {
+    unsafe {
+        var j: usize = first
+        while j < ds.NODES {
+            if (links(at) & ((1 as u32) << (j as u32))) != 0 as u32 && !(*s).done[j] {
+                let g: f64 = (*s).g[at] + distance((*nodes)[at], (*nodes)[j])
+                if !(*s).open[j] || g < (*s).g[j] {
+                    (*s).from[j] = at as i32
+                    (*s).g[j] = g
+                    (*s).f[j] = g + distance((*nodes)[j], (*nodes)[to])
+                    (*s).open[j] = true
+                }
+            }
+            j = j + 1
+        }
+    }
+}
+
+// Writes the route ending at `end` into the dragon's path.
+fn keep_path(d: *mut ds.Dragon, s: *mut Search, nodes: *[Point; 24], end: usize) {
+    unsafe {
+        var count: usize = 1
+        var at: i32 = end as i32
+        while (*s).from[at as usize] >= 0 {
+            at = (*s).from[at as usize]
+            count = count + 1
+        }
+        (*d).path_n = count
+        (*d).path_at = 0
+        at = end as i32
+        var i: usize = count
+        while i > 0 {
+            i = i - 1
+            let p: Point = (*nodes)[at as usize]
+            (*d).path_x[i] = p.x as f64
+            (*d).path_y[i] = p.y as f64
+            (*d).path_z[i] = p.z as f64
+            at = (*s).from[at as usize]
+        }
+    }
+}
+
+// The way from node `start` to node `to`, or to the node that came closest; false when there is none.
+fn plan_path(srv: *mut sv_state.Server, d: *mut ds.Dragon, start: usize, to: usize, crystals: i32) -> bool {
+    var nodes: [Point; 24] = [Point { x: 0, y: 0, z: 0 }; 24]
+    var i: usize = 0
+    while i < ds.NODES {
+        nodes[i] = node(srv, i)
+        i = i + 1
+    }
+    var s: Search = Search { g: [0.0; 24], f: [0.0; 24], from: [0 - 1; 24], open: [false; 24], done: [false; 24] }
+    s.open[start] = true
+    s.f[start] = distance(nodes[start], nodes[to])
+    var closest: usize = start
+    while true {
+        let next: i32 = cheapest_open(&s)
+        if next < 0 { break }
+        let at: usize = next as usize
+        if at == to {
+            closest = to
+            break
+        }
+        if distance(nodes[at], nodes[to]) < distance(nodes[closest], nodes[to]) { closest = at }
+        s.open[at] = false
+        s.done[at] = true
+        expand(&s, &nodes, at, to, first_node(crystals))
+    }
+    if closest == start && start != to { return false }
+    keep_path(d, &s, &nodes, closest)
+    return true
+}
