@@ -9,7 +9,6 @@ const phase = process.argv[4]
 const Y = 150
 const PEN_RADIUS = 2
 const PENS = { donkey: 0, llama: 10 }
-const KEY_SWAG = 20
 
 async function pen(bot, x) {
   const [lo, hi] = [x - PEN_RADIUS, x + PEN_RADIUS]
@@ -64,12 +63,13 @@ async function read(bot, got, win, facts) {
     // The llama's chest size is rolled, so only its first slots are the same on both servers.
     const held = windows.own(bot, win)
     facts[species] = { open, held: species === 'llama' ? held.split(',').slice(0, 3).join(',') : held }
-    if (species === 'llama') facts[species].swag = got.meta.get(`${mob.id}:${KEY_SWAG}`)
     await windows.close(bot, win)
   }
 }
 
 run(async (bot, facts) => {
+  // The shared riding helpers stand on the ground level; the pens are a platform.
+  bot.state.ground = Y
   const got = ride.listen(bot)
   const win = windows.watchWindows(bot)
   await (phase === 'write' ? build : read)(bot, got, win, facts)
