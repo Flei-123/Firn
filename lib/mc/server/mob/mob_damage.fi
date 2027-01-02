@@ -16,6 +16,8 @@ import mc.server.vitals.armor
 import mc.server.vitals.damage_kind
 import mc.server.vitals.damage_math
 import mc.server.vitals.gamerules
+import mc.server.vitals.effects.effect_list
+import mc.server.vitals.effects.effect_state
 import mc.server.vitals.viewers
 import mc.server.use.use_hand
 import mc.server.enchant.levels
@@ -57,8 +59,21 @@ fn knockback(e: *mut ent_table.Entity, strength: f64, from_x: f64, from_z: f64) 
 // `worn` is what the equipment adds to the attributes of the type.
 fn reduced(m: *mut mob_rec.Mob, worn: armor.Armor, kind: i32, amount: f32) -> f32 {
     unsafe {
-        if damage_kind.bypasses_armor(kind) { return amount }
-        return damage_math.after_armor(amount, (*m).attrs.armor + worn.points, (*m).attrs.toughness + worn.toughness)
+        var left: f32 = amount
+        if !damage_kind.bypasses_armor(kind) {
+            left = damage_math.after_armor(left, (*m).attrs.armor + worn.points, (*m).attrs.toughness + worn.toughness)
+        }
+        return damage_math.after_resistance(left, effect_list.level(&(*m).effects, effect_state.RESISTANCE))
+    }
+}
+
+// Absorption hearts go first.
+fn lose(m: *mut mob_rec.Mob, amount: f32) {
+    unsafe {
+        var soaked: f32 = amount
+        if (*m).absorption < soaked { soaked = (*m).absorption }
+        (*m).absorption = (*m).absorption - soaked
+        (*m).health = (*m).health - (amount - soaked)
     }
 }
 
@@ -69,10 +84,10 @@ fn take(m: *mut mob_rec.Mob, worn: armor.Armor, kind: i32, amount: f32, fresh: *
         if *fresh {
             (*m).invulnerable = INVULNERABLE_TICKS
             (*m).hurt_time = HURT_TICKS
-            (*m).health = (*m).health - reduced(m, worn, kind, amount)
+            lose(m, reduced(m, worn, kind, amount))
         } else {
             if amount <= (*m).last_hurt { return false }
-            (*m).health = (*m).health - reduced(m, worn, kind, amount - (*m).last_hurt)
+            lose(m, reduced(m, worn, kind, amount - (*m).last_hurt))
         }
         (*m).last_hurt = amount
         if (*m).health < 0.0f { (*m).health = 0.0f }
@@ -116,8 +131,11 @@ fn drop_experience(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
         let hostile: bool = ((*sp).flags & mob_species.SP_HOSTILE) != 0 as u32
         if baby && !hostile { return }
         let own: fn(*mut ent_table.Entity) -> i32 = (*sp).xp_of
-        var points: i32 = own(e)
-        if points < 0 { points = (*sp).xp_base + (ent_table.rng_next(&(*srv).ents) % ((*sp).xp_spread as u64)) as i32 }
+        let fixed: i32 = own(e)
+        var points: i32 = fixed
+        if points < 0 { points = (*sp).xp_base }
+        // a fixed reward (wither) has nothing to roll
+        if fixed < 0 && (*sp).xp_spread > 0 { points = points + (ent_table.rng_next(&(*srv).ents) % ((*sp).xp_spread as u64)) as i32 }
         if baby { points = points * 5 / 2 }
         points = points + gear_death.xp_bonus(srv, e)
         orb.award(srv, (*e).x, (*e).y, (*e).z, points)
@@ -146,13 +164,15 @@ fn hurt_mob(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, amou
         let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
         if m as u64 == 0 as u64 || (*e).dead || (*m).health <= 0.0f || amount <= 0.0f { return false }
         if (*e).invulnerable && !damage_kind.bypasses_invulnerability(kind) { return false }
-        if damage_kind.is_fire(kind) && fire_immune(m) { return false }
+        if damage_kind.is_fire(kind) && (fire_immune(m) || effect_list.level(&(*m).effects, effect_state.FIRE_RESISTANCE) > 0) { return false }
         let sp: *mut mob_species.Species = mob_world.species_of(e)
         let dodges: fn(*mut sv_state.Server, *mut ent_table.Entity, i32) -> bool = (*sp).dodges
         if dodges(srv, e, kind) { return false }
         let share: fn(i32) -> f32 = (*sp).damage_share
+        let absorbs: fn(*mut sv_state.Server, *mut ent_table.Entity, i32, f32, *mut ent_table.Entity) -> f32 = (*sp).absorbs
+        let passes: f32 = absorbs(srv, e, kind, amount, attacker)
         var fresh: bool = false
-        if !take(m, gear_stats.worn(srv, e), kind, amount * share(kind), &fresh) { return false }
+        if passes <= 0.0f || !take(m, gear_stats.worn(srv, e), kind, passes * share(kind), &fresh) { return false }
         remember(srv, m, attacker)
         (*e).meta_dirty = true
         if fresh {

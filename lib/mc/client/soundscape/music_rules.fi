@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/music_rules.fi -- which music fits the situation and when it starts, as in 1.20.1
+// (Minecraft.getSituationalMusic, MusicManager, Musics). Pure: no sound, no client state.
+
+import mc.client.soundscape.name
+
+export {
+    Rule, Situation, Manager, situation_new, rule_of, situational, manager_new, manager_tick, manager_stopped,
+    ACT_NONE, ACT_STOP, ACT_START, START_DELAY,
+}
+
+const ACT_NONE: i32 = 0
+const ACT_STOP: i32 = 1
+const ACT_START: i32 = 2
+
+const START_DELAY: i32 = 100
+const NEVER: i32 = 2147483647
+const GAME_MIN: i32 = 12000
+const GAME_MAX: i32 = 24000
+
+struct Rule {
+    event: name.Name,
+    min_delay: i32,
+    max_delay: i32,
+    replace: bool, // stops whatever else plays
+}
+
+struct Situation {
+    in_menu: bool,
+    credits: bool,
+    end_dimension: bool,
+    boss_music: bool,
+    nether: bool,
+    creative_flight: bool, // instabuild and allowed to fly
+    under_water: bool,
+    underwater_biome: bool, // biome in #minecraft:plays_underwater_music
+    biome: Rule, // event empty = the biome declares no music
+}
+
+struct Manager {
+    playing: bool,
+    event: name.Name,
+    next_delay: i32,
+    rng: u64,
+}
+
+fn rule_of(event: str, min_delay: i32, max_delay: i32, replace: bool) -> Rule {
+    return Rule { event: name.name_of(event), min_delay: min_delay, max_delay: max_delay, replace: replace }
+}
+
+fn situation_new() -> Situation {
+    return Situation { in_menu: false, credits: false, end_dimension: false, boss_music: false, nether: false, creative_flight: false,
+        under_water: false, underwater_biome: false, biome: rule_of("", 0, 0, false) }
+}
+
+fn manager_new(seed: u64) -> Manager {
+    return Manager { playing: false, event: name.name_empty(), next_delay: START_DELAY, rng: seed | 1 as u64 }
+}
+
+// `underwater_playing`: once the under water music runs it stays the choice until it ends.
+fn situational(s: &Situation, underwater_playing: bool) -> Rule {
+    if s.credits { return rule_of("music.credits", 0, 0, true) }
+    if s.in_menu { return rule_of("music.menu", 20, 600, true) }
+    if s.end_dimension {
+        if s.boss_music { return rule_of("music.dragon", 0, 0, true) }
+        return rule_of("music.end", 6000, GAME_MAX, true)
+    }
+    if underwater_playing || (s.under_water && s.underwater_biome) { return rule_of("music.under_water", GAME_MIN, GAME_MAX, false) }
+    if !s.nether && s.creative_flight { return rule_of("music.creative", GAME_MIN, GAME_MAX, false) }
+    if !name.name_is_empty(&s.biome.event) { return s.biome }
+    return rule_of("music.game", GAME_MIN, GAME_MAX, false)
+}
+
+// Mth.nextInt: the lower bound when the range is empty.
+fn random_between(m: inout Manager, lo: i32, hi: i32) -> i32 {
+    if lo >= hi { return lo }
+    m.rng = m.rng ^ (m.rng << 13 as u64)
+    m.rng = m.rng ^ (m.rng >> 7 as u64)
+    m.rng = m.rng ^ (m.rng << 17 as u64)
+    return lo + ((m.rng % ((hi - lo + 1) as u64)) as i32)
+}
+
+fn smaller(a: i32, b: i32) -> i32 {
+    if a < b { return a }
+    return b
+}
+
+// One game tick. `active`: the track started last still sounds. Returns what the caller has to do.
+fn manager_tick(m: inout Manager, rule: &Rule, active: bool) -> i32 {
+    var action: i32 = ACT_NONE
+    if m.playing {
+        var sounding: bool = active
+        if !name.name_equals(&m.event, &rule.event) && rule.replace {
+            action = ACT_STOP
+            sounding = false
+            m.next_delay = random_between(inout m, 0, rule.min_delay / 2)
+        }
+        if !sounding {
+            m.playing = false
+            m.next_delay = smaller(m.next_delay, random_between(inout m, rule.min_delay, rule.max_delay))
+        }
+    }
+    m.next_delay = smaller(m.next_delay, rule.max_delay)
+    if m.playing { return action }
+    let due: bool = m.next_delay <= 0
+    m.next_delay = m.next_delay - 1
+    if !due { return action }
+    m.playing = true
+    m.event = rule.event
+    m.next_delay = NEVER
+    // a stop and a start in the same tick: starting replaces the old voice
+    return ACT_START
+}
+
+// The track was silenced from outside (session change, /stopsound).
+fn manager_stopped(m: inout Manager) {
+    m.playing = false
+    m.next_delay = m.next_delay + START_DELAY
+}

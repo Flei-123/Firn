@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/font/load.fi -- reads the provider lists of the user's pack (font/default.json and what it references) into the
+// glyph store. The unifont list and its .hex file live in Mojang's asset objects, not in the client jar.
+
+import std.rt
+import std.json
+import std.str
+import zip.zip
+import mc.mc_gui_tex
+import mc.font.store
+import mc.font.bitmap
+import mc.font.unihex
+import mc.font.utf8
+
+export { Source, font_load, font_unload }
+
+// Where pack files come from: `jar` reads a jar entry ("assets/minecraft/..."), `asset` an asset object ("minecraft/...").
+struct Source {
+    jar: fn(u64, str, *mut rt.Buf) -> bool,
+    asset: fn(u64, str, *mut rt.Buf) -> bool,
+    ctx: u64,
+}
+
+const DEFAULT_FONT: str = "minecraft:default"
+const MAX_DEPTH: i32 = 4
+
+fn add_text(b: *mut rt.Buf, s: str) { rt.buf_push_bytes(b, s.p as u64, s.n) }
+
+// "minecraft:font/ascii.png" -> <prefix><middle>font/ascii.png<suffix>
+fn resource_path(id: str, prefix: str, middle: str, suffix: str, out: *mut rt.Buf) {
+    var colon: usize = 0
+    var at: usize = 0
+    while at < id.n && rt.ld8(id.p as u64, at) != 58 as u8 { at = at + 1 }
+    rt.buf_clear(out)
+    add_text(out, prefix)
+    if at < id.n {
+        rt.buf_push_bytes(out, id.p as u64, at)
+        colon = at + 1
+    } else {
+        add_text(out, "minecraft")
+    }
+    rt.buf_push(out, 47 as u8)
+    add_text(out, middle)
+    rt.buf_push_bytes(out, id.p as u64 + colon as u64, id.n - colon)
+    add_text(out, suffix)
+}
+
+fn member(d: *mut json.Json, obj: u32, name: str) -> u32 { return json.json_get(d, obj, name.p as u64, name.n) }
+
+fn text_of(d: *mut json.Json, obj: u32, name: str) -> str {
+    let at: u32 = member(d, obj, name)
+    if at == json.JSON_NONE { return "" }
+    let s: str.Span = json.json_string(d, at)
+    return str { p: s.p, n: s.n }
+}
+
+fn int_of(d: *mut json.Json, obj: u32, name: str, fallback: i32) -> i32 {
+    let at: u32 = member(d, obj, name)
+    if at == json.JSON_NONE { return fallback }
+    return json.json_int(d, at) as i32
+}
+
+fn code_points(s: str, out: *mut rt.Buf) {
+    rt.buf_clear(out)
+    utf8.append(s.p as u64, s.n, out)
+}
+
+fn space_provider(d: *mut json.Json, provider: u32) {
+    let advances: u32 = member(d, provider, "advances")
+    if advances == json.JSON_NONE { return }
+    var i: u32 = json.json_child(d, advances)
+    while i != json.JSON_NONE {
+        let key: str.Span = json.json_key(d, i)
+        var cp: u32 = 0
+        if key.n > 0 { let _ = utf8.decode(key.p as u64, key.n, 0, &cp) }
+        let advance: i32 = json.json_int(d, i) as i32
+        if cp != 0 && advance >= 0 {
+            store.put(cp, store.Glyph { bits: 0, w: 0, h: 0, adv2: advance * 2, bold2: 2, shadow2: 2, top2: 0, num: 1, den: 1 }, 0, 0)
+        }
+        i = json.json_next(d, i)
+    }
+}
+
+// Cells per row of the grid: the code points of its first row.
+fn grid_columns(d: *mut json.Json, chars: u32) -> i32 {
+    let first: u32 = json.json_child(d, chars)
+    if first == json.JSON_NONE { return 0 }
+    let s: str.Span = json.json_string(d, first)
+    var cps: rt.Buf = rt.buf_new()
+    code_points(str { p: s.p, n: s.n }, &cps)
+    let n: i32 = utf8.cp_count(&cps) as i32
+    rt.buf_free(&cps)
+    return n
+}
+
+fn bitmap_rows(d: *mut json.Json, provider: u32, t: *mut mc_gui_tex.GuiTex) {
+    let chars: u32 = member(d, provider, "chars")
+    if chars == json.JSON_NONE { return }
+    let columns: i32 = grid_columns(d, chars)
+    let lines: i32 = json.json_count(d, chars) as i32
+    let height: i32 = int_of(d, provider, "height", 8)
+    let ascent: i32 = int_of(d, provider, "ascent", 7)
+    var i: u32 = json.json_child(d, chars)
+    var line: i32 = 0
+    while i != json.JSON_NONE {
+        let s: str.Span = json.json_string(d, i)
+        bitmap.add_sheet(t, str { p: s.p, n: s.n }, line, columns, lines, height, ascent)
+        line = line + 1
+        i = json.json_next(d, i)
+    }
+}
+
+fn bitmap_provider(src: &Source, d: *mut json.Json, provider: u32) {
+    var path: rt.Buf = rt.buf_new()
+    var png: rt.Buf = rt.buf_new()
+    resource_path(text_of(d, provider, "file"), "assets/", "textures/", "", &path)
+    var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+    let read: fn(u64, str, *mut rt.Buf) -> bool = src.jar
+    if read(src.ctx, rt.buf_str(&path), &png) && mc_gui_tex.gtex_from_png(rt.buf_ptr(&png), rt.buf_len(&png), &t) { bitmap_rows(d, provider, &t) }
+    mc_gui_tex.gtex_free(&t)
+    rt.buf_free(&png)
+    rt.buf_free(&path)
+}
+
+fn push_word(out: *mut rt.Buf, v: u32) { utf8.push_cp(out, v) }
+
+fn first_cp(s: str) -> u32 {
+    var cp: u32 = 0
+    if s.n > 0 { let _ = utf8.decode(s.p as u64, s.n, 0, &cp) }
+    return cp
+}
+
+fn read_overrides(d: *mut json.Json, provider: u32, out: *mut rt.Buf) {
+    let list: u32 = member(d, provider, "size_overrides")
+    if list == json.JSON_NONE { return }
+    var i: u32 = json.json_child(d, list)
+    while i != json.JSON_NONE {
+        push_word(out, first_cp(text_of(d, i, "from")))
+        push_word(out, first_cp(text_of(d, i, "to")))
+        push_word(out, int_of(d, i, "left", 0) as u32)
+        push_word(out, int_of(d, i, "right", 0) as u32)
+        i = json.json_next(d, i)
+    }
+}
+
+// Every .hex file inside the zip of the provider.
+fn hex_zip(bytes: *mut rt.Buf, overrides: *mut rt.Buf) {
+    var z: zip.ZipReader = zip.zip_reader_open(rt.buf_ptr(bytes), rt.buf_len(bytes)) catch |e| (zip.zip_reader_empty())
+    var hex: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < zip.zip_entry_count(&z) {
+        let name: str = zip.zip_entry_name(&z, i)
+        if name.n > 4 && rt.mem_eq(name.p as u64 + (name.n - 4) as u64, ".hex".p as u64, 4) {
+            rt.buf_clear(&hex)
+            let got: usize = zip.zip_extract(&z, i, &hex) catch |e| (0)
+            if got > 0 { unihex.add_hex(rt.buf_ptr(&hex), got, rt.buf_ptr(overrides), rt.buf_len(overrides) / 16) }
+        }
+        i = i + 1
+    }
+    rt.buf_free(&hex)
+    zip.zip_reader_free(&z)
+}
+
+fn unihex_provider(src: &Source, d: *mut json.Json, provider: u32) {
+    var path: rt.Buf = rt.buf_new()
+    var bytes: rt.Buf = rt.buf_new()
+    var overrides: rt.Buf = rt.buf_new()
+    resource_path(text_of(d, provider, "hex_file"), "", "", "", &path)
+    read_overrides(d, provider, &overrides)
+    let read: fn(u64, str, *mut rt.Buf) -> bool = src.asset
+    if read(src.ctx, rt.buf_str(&path), &bytes) { hex_zip(&bytes, &overrides) }
+    rt.buf_free(&overrides)
+    rt.buf_free(&bytes)
+    rt.buf_free(&path)
+}
+
+fn same(a: str, b: str) -> bool { return a.n == b.n && rt.mem_eq(a.p as u64, b.p as u64, a.n) }
+
+fn add_provider(src: &Source, d: *mut json.Json, provider: u32, depth: i32) {
+    let kind: str = text_of(d, provider, "type")
+    if same(kind, "reference") {
+        load_font(src, text_of(d, provider, "id"), depth + 1)
+    } else if same(kind, "space") {
+        space_provider(d, provider)
+    } else if same(kind, "bitmap") {
+        bitmap_provider(src, d, provider)
+    } else if same(kind, "unihex") {
+        unihex_provider(src, d, provider)
+    }
+}
+
+fn add_definition(src: &Source, json_bytes: *mut rt.Buf, depth: i32) {
+    var d: json.Json = json.json_new()
+    let ok: bool = json.json_parse(&d, rt.buf_ptr(json_bytes), rt.buf_len(json_bytes)) catch false
+    if ok {
+        let list: u32 = member(&d, json.json_root(&d), "providers")
+        if list != json.JSON_NONE {
+            var i: u32 = json.json_child(&d, list)
+            while i != json.JSON_NONE {
+                add_provider(src, &d, i, depth)
+                i = json.json_next(&d, i)
+            }
+        }
+    }
+    json.json_free(&d)
+}
+
+// A font definition may exist in the jar and as an asset object (include/unifont is empty in the jar); both count.
+fn load_font(src: &Source, id: str, depth: i32) {
+    if depth > MAX_DEPTH || id.n == 0 { return }
+    var path: rt.Buf = rt.buf_new()
+    var raw: rt.Buf = rt.buf_new()
+    let jar: fn(u64, str, *mut rt.Buf) -> bool = src.jar
+    let asset: fn(u64, str, *mut rt.Buf) -> bool = src.asset
+    resource_path(id, "assets/", "font/", ".json", &path)
+    if jar(src.ctx, rt.buf_str(&path), &raw) { add_definition(src, &raw, depth) }
+    rt.buf_clear(&raw)
+    resource_path(id, "", "font/", ".json", &path)
+    if asset(src.ctx, rt.buf_str(&path), &raw) { add_definition(src, &raw, depth) }
+    rt.buf_free(&raw)
+    rt.buf_free(&path)
+}
+
+// Loads the default font; false when the pack gives no glyph for "A".
+fn font_load(src: &Source) -> bool {
+    store.reset()
+    load_font(src, DEFAULT_FONT, 0)
+    if !store.claimed(65) { return false }
+    store.set_ready()
+    return true
+}
+
+fn font_unload() { store.reset() }

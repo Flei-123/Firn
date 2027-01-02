@@ -6,7 +6,7 @@ onto the ground and runs vanilla's processors.
 - `tp_starts` / `tp_kit`: dispatch by `st_kinds` value; `tp_kit` also loads everything at start-up.
 - `tp_place`: `StructureTemplate.placeInWorld` (rotation around a pivot, waterlogging, container seeds, entities).
 - `tp_shapes` (with `tp_connect`, `tp_wall`, `tp_variants`, `tp_edges`): the neighbour updates after placing: water running in, stair
-  corners, fences, walls, snowy ground, plants losing their ground. `tp_variants` registers every possible shape up front because placement runs on
+  corners, fences, walls (the rules in `mc/blockrules`, shared with the server), snowy ground, plants losing their ground. `tp_variants` registers every possible shape up front because placement runs on
   several threads and may not register states.
 - One module per structure: `tp_igloo`, `tp_shipwreck`, `tp_ruin_start` + `tp_ruin_build` (ocean ruins).
 - Ruined portals: `tp_portal_start`, `tp_portal_build`, the processors in `tp_portal_rules`, the netherrack and vine

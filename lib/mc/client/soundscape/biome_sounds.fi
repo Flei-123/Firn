@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/biome_sounds.fi -- music and ambience of one biome, as the server's registry codec declares
+// them (worldgen/biome: element.effects.{music, ambient_sound, mood_sound, additions_sound}).
+
+import std.bytes
+import std.nbt
+import std.rt
+import mc.mc_dimension
+import mc.client.soundscape.name
+import mc.client.soundscape.music_rules
+
+export { BiomeSounds, Mood, biome_sounds_none, biome_sounds_load }
+
+struct Mood {
+    event: name.Name,
+    tick_delay: i32,
+    search_extent: i32,
+    offset: f64,
+}
+
+struct BiomeSounds {
+    music: music_rules.Rule,
+    loop_event: name.Name,
+    mood: Mood,
+    additions: name.Name,
+    additions_chance: f64,
+}
+
+// Which compound is being read: decides what "sound" means.
+const IN_ENTRY: i32 = 0
+const IN_EFFECTS: i32 = 1
+const IN_MUSIC: i32 = 2
+const IN_MOOD: i32 = 3
+const IN_ADDITIONS: i32 = 4
+const IN_LOOP: i32 = 5
+
+struct Read {
+    id: i32,
+    out: BiomeSounds,
+}
+
+fn biome_sounds_none() -> BiomeSounds {
+    return BiomeSounds {
+        music: music_rules.rule_of("", 0, 0, false), loop_event: name.name_empty(),
+        mood: Mood { event: name.name_empty(), tick_delay: 6000, search_extent: 8, offset: 2.0 },
+        additions: name.name_empty(), additions_chance: 0.0,
+    }
+}
+
+fn is_text(p: u64, n: usize, want: str) -> bool { return n == want.n && rt.mem_eq(p, want.p as u64, n) }
+
+fn child_of(at: i32, p: u64, n: usize) -> i32 {
+    if at == IN_ENTRY && is_text(p, n, "element") { return IN_ENTRY }
+    if at == IN_ENTRY && is_text(p, n, "effects") { return IN_EFFECTS }
+    if at == IN_EFFECTS && is_text(p, n, "music") { return IN_MUSIC }
+    if at == IN_EFFECTS && is_text(p, n, "mood_sound") { return IN_MOOD }
+    if at == IN_EFFECTS && is_text(p, n, "additions_sound") { return IN_ADDITIONS }
+    if at == IN_EFFECTS && is_text(p, n, "ambient_sound") { return IN_LOOP }
+    // a sound event may be written inline as {sound_id: ...}
+    if is_text(p, n, "sound") { return at }
+    return -1
+}
+
+fn take_name(r: *mut Read, at: i32, key: u64, kn: usize, v: name.Name) {
+    unsafe {
+        let sound: bool = is_text(key, kn, "sound") || is_text(key, kn, "sound_id")
+        if at == IN_EFFECTS && is_text(key, kn, "ambient_sound") { (*r).out.loop_event = v }
+        if at == IN_LOOP && sound { (*r).out.loop_event = v }
+        if at == IN_MUSIC && sound { (*r).out.music.event = v }
+        if at == IN_MOOD && sound { (*r).out.mood.event = v }
+        if at == IN_ADDITIONS && sound { (*r).out.additions = v }
+    }
+}
+
+fn take_int(r: *mut Read, at: i32, key: u64, kn: usize, v: i32) {
+    unsafe {
+        if at == IN_ENTRY && is_text(key, kn, "id") { (*r).id = v }
+        if at == IN_MUSIC && is_text(key, kn, "min_delay") { (*r).out.music.min_delay = v }
+        if at == IN_MUSIC && is_text(key, kn, "max_delay") { (*r).out.music.max_delay = v }
+        if at == IN_MOOD && is_text(key, kn, "tick_delay") { (*r).out.mood.tick_delay = v }
+        if at == IN_MOOD && is_text(key, kn, "block_search_extent") { (*r).out.mood.search_extent = v }
+    }
+}
+
+fn take_double(r: *mut Read, at: i32, key: u64, kn: usize, v: f64) {
+    unsafe {
+        if at == IN_MOOD && is_text(key, kn, "offset") { (*r).out.mood.offset = v }
+        if at == IN_ADDITIONS && is_text(key, kn, "tick_chance") { (*r).out.additions_chance = v }
+    }
+}
+
+fn read_value(b: *mut bytes.Bytes, r: *mut Read, at: i32, t: u8, key: u64, kn: usize) -> bool {
+    if t == nbt.TAG_STRING {
+        var n: usize = 0
+        let p: u64 = nbt.nbt_read_string(b, &n) catch (0 as u64)
+        take_name(r, at, key, kn, name.name_from(p, n))
+        return true
+    }
+    if t == nbt.TAG_INT {
+        take_int(r, at, key, kn, nbt.nbt_read_i32(b) catch 0)
+        return true
+    }
+    if t == nbt.TAG_BYTE {
+        let v: i8 = nbt.nbt_read_i8(b) catch (0 as i8)
+        if at == IN_MUSIC && is_text(key, kn, "replace_current_music") { unsafe { (*r).out.music.replace = v != 0 as i8 } }
+        return true
+    }
+    if t == nbt.TAG_DOUBLE {
+        take_double(r, at, key, kn, nbt.nbt_read_f64(b) catch 0.0)
+        return true
+    }
+    if t == nbt.TAG_FLOAT {
+        take_double(r, at, key, kn, (nbt.nbt_read_f32(b) catch (0.0 as f32)) as f64)
+        return true
+    }
+    return nbt.nbt_skip_payload(b, t) catch false
+}
+
+fn read_compound(b: *mut bytes.Bytes, r: *mut Read, at: i32) -> bool {
+    while true {
+        let t: u8 = nbt.nbt_read_type(b) catch 255 as u8
+        if t == 255 as u8 { return false }
+        if t == nbt.TAG_END { return true }
+        var kn: usize = 0
+        let key: u64 = nbt.nbt_read_name(b, &kn) catch (0 as u64)
+        if t == nbt.TAG_COMPOUND {
+            let next: i32 = child_of(at, key, kn)
+            if next >= 0 {
+                if !read_compound(b, r, next) { return false }
+            } else if !(nbt.nbt_skip_payload(b, t) catch false) {
+                return false
+            }
+        } else if !read_value(b, r, at, t, key, kn) {
+            return false
+        }
+    }
+    return false
+}
+
+// `codec` is a fresh view of the dimension codec. The biome with registry id `id`; nothing declared when absent.
+fn biome_sounds_load(codec: *mut bytes.Bytes, id: i32) -> BiomeSounds {
+    let cnt: i32 = mc_dimension.codec_seek_list(codec, "minecraft:worldgen/biome")
+    var i: i32 = 0
+    while i < cnt {
+        var r: Read = Read { id: -1, out: biome_sounds_none() }
+        if !read_compound(codec, &r, IN_ENTRY) { break }
+        if r.id == id { return r.out }
+        i = i + 1
+    }
+    return biome_sounds_none()
+}

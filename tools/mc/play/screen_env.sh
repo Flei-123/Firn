@@ -1,6 +1,6 @@
 # tools/mc/play/screen_env.sh -- shared by the run_screen_*.sh gates (source it): official 1.20.1 flat server with a command pipe,
 # Xvfb, one mcplay window driven by xdotool, screenshots and server side checks. Env: FIRNC, JAVA, MCPLAY_BIN (skip the build),
-# MCPLAY_KEEP_DIR, SCREEN_NEG=1 (negative control: the script leaves out the deciding input, the gate has to FAIL).
+# MCPLAY_KEEP_DIR, SCREEN_SEED (same biome edges in every run), SCREEN_NEG=1 (negative control: the script leaves out the deciding input, the gate has to FAIL).
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 . tools/testkit/firnc.sh
 export FIRNLIB="$(pwd)/lib"
@@ -35,7 +35,7 @@ start_server() {
     PORT=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
     printf '%s\n' server-ip=127.0.0.1 server-port=$PORT online-mode=false gamemode=survival force-gamemode=true level-type=minecraft:flat generate-structures=false \
         view-distance=3 simulation-distance=3 spawn-protection=0 difficulty=peaceful spawn-monsters=false spawn-animals=false \
-        spawn-npcs=false sync-chunk-writes=false enable-command-block=true > "$W/srv/server.properties"
+        spawn-npcs=false sync-chunk-writes=false enable-command-block=true ${SCREEN_SEED:+level-seed=$SCREEN_SEED} > "$W/srv/server.properties"
     mkfifo "$W/in"; exec 3<>"$W/in"
     ( cd "$W/srv" && exec "$JAVA" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) &
     SRV_PID=$!

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/font/paint.fi -- text on the HUD raster: the one 2D glyph painter. Colours are ABGR, positions screen pixels,
+// `s` the GUI scale.
+
+import std.rt
+import mc.mc_raster
+import mc.mc_hud
+import mc.mc_text
+import mc.mc_gui_tex
+import mc.font.store
+import mc.font.measure
+import mc.font.utf8
+
+export { shadow_of, fade, line, utf8_line, utf8_text, utf8_centered, utf8_mask }
+
+const ITALIC_SPLIT: i32 = 4 // rows above this pixel line lean one pixel right
+
+// Where a run is painted: one of the raster or an off screen picture.
+struct Target {
+    r: *mut mc_raster.Raster,
+    mask: u64, // *mc_gui_tex.GuiTex, used instead of `r` when not 0
+    s: i32,
+}
+
+fn shadow_of(c: u32) -> u32 {
+    return (c & 0xFF000000) | ((c & 0x00FCFCFC) >> 2)
+}
+
+fn fade(c: u32, alpha: i32) -> u32 {
+    let a: i32 = ((c >> 24) as i32 * alpha) / 255
+    return (c & 0x00FFFFFF) | ((a as u32) << 24)
+}
+
+fn rect(t: &Target, x: i32, y: i32, w: i32, h: i32, c: u32) {
+    if t.mask == 0 {
+        mc_hud.hud_rect(t.r, x, y, w, h, c)
+        return
+    }
+    let tex: *mut mc_gui_tex.GuiTex = t.mask as *mut mc_gui_tex.GuiTex
+    var yy: i32 = y
+    while yy < y + h {
+        var xx: i32 = x
+        while xx < x + w {
+            mc_gui_tex.gtex_set(tex, xx, yy, c)
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+fn floor_div(a: i32, b: i32) -> i32 {
+    if a >= 0 { return a / b }
+    return 0 - ((b - 1 - a) / b)
+}
+
+// The texel under the centre of screen pixel `i`, for `n` texels drawn from `at2` half pixels. Vanilla (BakedGlyph) pulls
+// the texture coordinates in by 0.01 texel on each side; at odd scales that decides which unihex texels show.
+fn texel(t: &Target, g: &store.Glyph, n: i32, at2: i32, i: i32) -> i32 {
+    let size: i64 = (n * g.num * t.s) as i64
+    let d2: i64 = (2 * i + 1 - at2) as i64
+    // -1: a centre exactly on a texel border (the middle of a glyph) takes the lower texel, as vanilla's floats do
+    var v: i32 = ((size + d2 * (50 * n - 1) as i64 * g.den as i64 - 1) / (100 as i64 * size)) as i32
+    if v >= n { v = n - 1 }
+    return v
+}
+
+// Pixels [first, end) whose centres lie on a picture of `n` texels that starts at `at2` half pixels. A centre exactly on an
+// edge belongs to the left side in x (`down` 0) and to the bottom side in y (`down` 1), as the GPU's fill rule has it.
+fn span(t: &Target, g: &store.Glyph, n: i32, at2: i32, down: i32, first: *mut i32, end: *mut i32) {
+    unsafe {
+        *first = floor_div(at2 + down, 2)
+        *end = floor_div(at2 + (2 * n * g.num * t.s) / g.den + down, 2)
+    }
+}
+
+// One screen row as runs of pixels whose texel in `row` is set.
+fn row_runs(t: &Target, g: &store.Glyph, x2: i32, y: i32, row: i32, c: u32) {
+    var x: i32 = 0
+    var stop: i32 = 0
+    span(t, g, g.w, x2, 0, &x, &stop)
+    var from: i32 = x
+    while x < stop {
+        if !store.bit(g, texel(t, g, g.w, x2, x), row) {
+            if x > from { rect(t, from, y, x - from, 1, c) }
+            from = x + 1
+        }
+        x = x + 1
+    }
+    if stop > from { rect(t, from, y, stop - from, 1, c) }
+}
+
+// The picture of `g` with the line's top left pen position at (x2, y2), in half screen pixels.
+fn picture(t: &Target, g: &store.Glyph, x2: i32, y2: i32, c: u32, italic: bool) {
+    if g.w <= 0 || g.h <= 0 { return }
+    let top2: i32 = y2 + g.top2 * t.s
+    var y: i32 = 0
+    var stop: i32 = 0
+    span(t, g, g.h, top2, 1, &y, &stop)
+    while y < stop {
+        var lean2: i32 = 0
+        if italic && y * 2 < y2 + ITALIC_SPLIT * 2 * t.s { lean2 = 2 * t.s }
+        row_runs(t, g, x2 + lean2, y, texel(t, g, g.h, top2, y), c)
+        y = y + 1
+    }
+}
+
+fn built_in(t: &Target, x: i32, y: i32, c: u32, flags: u32, cp: u32) {
+    if t.mask != 0 || cp == 32 { return }
+    mc_hud.hud_glyph(t.r, x, y, t.s, c, cp)
+    if (flags & mc_text.F_BOLD) != 0 { mc_hud.hud_glyph(t.r, x + t.s, y, t.s, c, cp) }
+}
+
+// One styled glyph at the pen (x2, y2) in half screen pixels; returns its advance in half text pixels.
+fn glyph(t: &Target, x2: i32, y2: i32, c: u32, flags: u32, cp_in: u32, seed: u32) -> i32 {
+    var cp: u32 = cp_in
+    if (flags & mc_text.F_OBFUSCATED) != 0 { cp = measure.obfuscated(cp_in, seed) }
+    let adv2: i32 = measure.advance2(cp, flags)
+    let x: i32 = x2 / 2
+    let y: i32 = y2 / 2
+    if !store.ready() {
+        built_in(t, x, y, c, flags, cp)
+    } else {
+        let g: store.Glyph = store.find(cp)
+        let italic: bool = (flags & mc_text.F_ITALIC) != 0
+        picture(t, &g, x2, y2, c, italic)
+        if (flags & mc_text.F_BOLD) != 0 { picture(t, &g, x2 + g.bold2 * t.s, y2, c, italic) }
+    }
+    let a: i32 = (adv2 * t.s) / 2
+    if (flags & mc_text.F_UNDERLINED) != 0 { rect(t, x - t.s, y + 8 * t.s, a + t.s, t.s, c) }
+    if (flags & mc_text.F_STRIKETHROUGH) != 0 { rect(t, x, y + 4 * t.s, a, t.s, c) }
+    return adv2
+}
+
+// Shadow offset of a glyph in half screen pixels: one text pixel for bitmap fonts, half for unihex.
+fn shadow_step2(cp: u32, s: i32) -> i32 {
+    if !store.ready() { return 2 * s }
+    return store.find(cp).shadow2 * s
+}
+
+// A run of code points; `cols` one colour per glyph (0 = all `c`), `fl` one style octet per glyph (0 = plain).
+struct Run {
+    p: u64,
+    cols: u64,
+    fl: u64,
+    c: u32,
+    alpha: i32,
+    seed: u32,
+}
+
+fn pass(t: &Target, run: &Run, x: i32, y: i32, from: usize, to: usize, shadow: bool) -> i32 {
+    var pen2: i32 = 0
+    var i: usize = from
+    while i < to {
+        let cp: u32 = utf8.cp_at(run.p, i)
+        var c: u32 = run.c
+        if run.cols != 0 { c = rt.ld32(run.cols, i) }
+        var off2: i32 = 0
+        if shadow {
+            c = shadow_of(c)
+            off2 = shadow_step2(cp, t.s)
+        }
+        pen2 = pen2 + glyph(t, x * 2 + pen2 * t.s + off2, y * 2 + off2, fade(c, run.alpha), measure.style_at(run.fl, i), cp, run.seed +% i as u32)
+        i = i + 1
+    }
+    return (pen2 + 1) / 2
+}
+
+// The glyphs [from, to) of a styled run at (x, y); returns the width in unscaled pixels. Without `cols` all are white.
+fn line(r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, alpha: i32, p: u64, cols: u64, fl: u64, from: usize, to: usize, shadow: bool, seed: u32) -> i32 {
+    if alpha <= 0 { return 0 }
+    let t: Target = Target { r: r, mask: 0, s: s }
+    let run: Run = Run { p: p, cols: cols, fl: fl, c: 0xFFFFFFFF, alpha: alpha, seed: seed }
+    if shadow { let _ = pass(&t, &run, x, y, from, to, true) }
+    return pass(&t, &run, x, y, from, to, false)
+}
+
+fn utf8_run(t: &Target, x: i32, y: i32, c: u32, shadow: u32, cps: *mut rt.Buf) {
+    let n: usize = utf8.cp_count(cps)
+    var run: Run = Run { p: rt.buf_ptr(cps), cols: 0, fl: 0, c: shadow, alpha: 255, seed: 0 }
+    // `shadow` is the finished shadow colour, so that pass does not darken it again
+    if (shadow >> 24) != 0 {
+        var pen2: i32 = 0
+        var i: usize = 0
+        while i < n {
+            let cp: u32 = utf8.cp_at(run.p, i)
+            let off2: i32 = shadow_step2(cp, t.s)
+            pen2 = pen2 + glyph(t, x * 2 + pen2 * t.s + off2, y * 2 + off2, shadow, 0, cp, 0)
+            i = i + 1
+        }
+    }
+    run.c = c
+    let _ = pass(t, &run, x, y, 0, n, false)
+}
+
+// Plain UTF-8 text in colour `c` with the shadow colour `shadow` (alpha 0 = none).
+fn utf8_line(r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, c: u32, shadow: u32, p: u64, n: usize) {
+    var cps: rt.Buf = rt.buf_new()
+    utf8.append(p, n, &cps)
+    let t: Target = Target { r: r, mask: 0, s: s }
+    utf8_run(&t, x, y, c, shadow, &cps)
+    rt.buf_free(&cps)
+}
+
+fn utf8_text(r: *mut mc_raster.Raster, x: i32, y: i32, s: i32, c: u32, shadow: u32, text: str) {
+    utf8_line(r, x, y, s, c, shadow, text.p as u64, text.n)
+}
+
+fn utf8_centered(r: *mut mc_raster.Raster, cx: i32, y: i32, s: i32, c: u32, shadow: u32, text: str) {
+    utf8_line(r, cx - (measure.utf8_width(text.p as u64, text.n) / 2) * s, y, s, c, shadow, text.p as u64, text.n)
+}
+
+// The text with its shadow as a picture of its own (for drawing it scaled or turned).
+fn utf8_mask(c: u32, p: u64, n: usize, out: *mut mc_gui_tex.GuiTex) -> bool {
+    if !store.ready() || !mc_gui_tex.gtex_blank(out, measure.utf8_width(p, n) + 1, 9) { return false }
+    var cps: rt.Buf = rt.buf_new()
+    utf8.append(p, n, &cps)
+    let t: Target = Target { r: 0 as *mut mc_raster.Raster, mask: out as u64, s: 1 }
+    utf8_run(&t, 0, 0, c, shadow_of(c), &cps)
+    rt.buf_free(&cps)
+    return true
+}

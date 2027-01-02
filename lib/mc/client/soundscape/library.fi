@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/soundscape/library.fi -- where the long sounds come from: the resource packs first, then the asset
+// objects of the user's installation (music and records are too large for the sound cache zip).
+
+import std.fs
+import std.json
+import std.rt
+import std.str
+import zip.zip
+import mc.mc_assets
+import mc.mc_assetindex
+import mc.mc_vanilla_snd
+import mc.client.soundscape.catalog
+
+export { Library, library_new, library_open, library_free, library_load }
+
+struct Library {
+    ready: bool,
+    cat: catalog.Catalog,
+    assets: rt.Buf, // asset root of the installation, empty without one
+    index: mc_assetindex.AssetIndex,
+}
+
+fn library_new() -> Library {
+    return Library { ready: false, cat: catalog.catalog_new(), assets: rt.buf_new(), index: mc_assetindex.aidx_new() }
+}
+
+fn push(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn add_catalogs(l: *mut Library, stack: *mut mc_assets.PackStack) {
+    unsafe {
+        var i: usize = 0
+        while i < (*stack).n {
+            let at: i64 = mc_assets.pack_find(&(*stack).packs[i], "assets/minecraft/sounds.json")
+            if at >= 0 {
+                var raw: rt.Buf = rt.buf_new()
+                let got: usize = zip.zip_extract(&(*stack).packs[i].z, at as usize, &raw) catch |e| (0)
+                if got > 0 { catalog.catalog_add(&(*l).cat, rt.buf_ptr(&raw), rt.buf_len(&raw)) }
+                rt.buf_free(&raw)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn open_index(l: *mut Library, protocol: i32) {
+    unsafe {
+        var id: rt.Buf = rt.buf_new()
+        if mc_vanilla_snd.vsnd_assets(protocol, &(*l).assets, &id) {
+            var path: rt.Buf = rt.buf_new()
+            mc_vanilla_snd.vsnd_index_path(rt.buf_str(&(*l).assets), rt.buf_str(&id), &path)
+            var raw: rt.Buf = rt.buf_new()
+            let got: usize = fs.read_file(rt.buf_str(&path), &raw) catch |e| (0)
+            if got == 0 || !mc_assetindex.aidx_parse(&(*l).index, rt.buf_ptr(&raw), rt.buf_len(&raw)) { rt.buf_clear(&(*l).assets) }
+            rt.buf_free(&raw)
+            rt.buf_free(&path)
+        }
+        rt.buf_free(&id)
+    }
+}
+
+// false when no pack has a sounds.json: there is nothing to play then.
+fn library_open(l: *mut Library, stack: *mut mc_assets.PackStack, protocol: i32) -> bool {
+    add_catalogs(l, stack)
+    open_index(l, protocol)
+    unsafe {
+        (*l).ready = (*l).cat.n > 0
+        return (*l).ready
+    }
+}
+
+fn library_free(l: *mut Library) {
+    unsafe {
+        catalog.catalog_free(&(*l).cat)
+        mc_assetindex.aidx_free(&(*l).index)
+        rt.buf_free(&(*l).assets)
+        (*l).ready = false
+    }
+}
+
+fn from_packs(stack: *mut mc_assets.PackStack, name: str, out: *mut rt.Buf) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*stack).n {
+            let at: i64 = mc_assets.pack_find(&(*stack).packs[i], name)
+            if at >= 0 {
+                let got: usize = zip.zip_extract(&(*stack).packs[i].z, at as usize, out) catch |e| (0)
+                return got > 0
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn from_index(l: *mut Library, key: str, out: *mut rt.Buf) -> bool {
+    unsafe {
+        if rt.buf_len(&(*l).assets) == 0 { return false }
+        let e: u32 = mc_assetindex.aidx_lookup(&(*l).index, key.p as u64, key.n)
+        if e == json.JSON_NONE { return false }
+        var path: rt.Buf = rt.buf_new()
+        var got: usize = 0
+        if mc_assetindex.aidx_object_path(rt.buf_str(&(*l).assets), mc_assetindex.aidx_hash(&(*l).index, e), &path) {
+            got = fs.read_file(rt.buf_str(&path), out) catch |e2| (0)
+        }
+        rt.buf_free(&path)
+        return got > 0
+    }
+}
+
+// The OGG bytes of sounds/<file>.ogg into the empty `out`.
+fn library_load(l: *mut Library, stack: *mut mc_assets.PackStack, file: str.Span, out: *mut rt.Buf) -> bool {
+    var name: rt.Buf = rt.buf_new()
+    push(&name, "assets/minecraft/sounds/")
+    unsafe { rt.buf_push_bytes(&name, file.p as u64, file.n) }
+    push(&name, ".ogg")
+    var ok: bool = from_packs(stack, rt.buf_str(&name), out)
+    if !ok {
+        // the asset index names the same file without the leading "assets/"
+        let full: str = rt.buf_str(&name)
+        unsafe { ok = from_index(l, str { p: (full.p as u64 + 7 as u64) as *mut u8, n: full.n - 7 }, out) }
+    }
+    rt.buf_free(&name)
+    return ok
+}

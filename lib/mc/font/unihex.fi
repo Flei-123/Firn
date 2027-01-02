@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/font/unihex.fi -- the "unihex" font provider: GNU Unifont lines "CODE:HEX", 8/16/24/32 texels wide and 16 high,
+// drawn at half scale. Each glyph is cropped to its columns [left, right].
+
+import std.rt
+import mc.font.store
+
+export { add_hex }
+
+const HEIGHT: i32 = 16
+
+fn hex_value(c: u8) -> i32 {
+    if c >= 48 as u8 && c <= 57 as u8 { return c as i32 - 48 }
+    if c >= 65 as u8 && c <= 70 as u8 { return c as i32 - 55 }
+    if c >= 97 as u8 && c <= 102 as u8 { return c as i32 - 87 }
+    return 0 - 1
+}
+
+// `digits` hex characters as one left aligned 32 bit row.
+fn row_bits(p: u64, at: usize, digits: usize) -> u32 {
+    var v: u32 = 0
+    var i: usize = 0
+    while i < digits {
+        let d: i32 = hex_value(rt.ld8(p, at + i))
+        if d < 0 { return 0 }
+        v = (v << 4) | (d as u32)
+        i = i + 1
+    }
+    return v << ((32 - digits * 4) as u32)
+}
+
+// Vanilla calculateWidth: the columns that hold any texel, the whole cell for an empty glyph.
+fn columns_of(mask: u32, bit_width: i32, left: *mut i32, right: *mut i32) {
+    var first: i32 = 0
+    var last: i32 = bit_width
+    if mask != 0 {
+        while (mask & (0x80000000 >> (first as u32))) == 0 { first = first + 1 }
+        last = 31
+        while (mask & (0x80000000 >> (last as u32))) == 0 { last = last - 1 }
+    }
+    unsafe {
+        *left = first
+        *right = last
+    }
+}
+
+fn override_of(list: u64, count: usize, cp: u32, left: *mut i32, right: *mut i32) {
+    var i: usize = 0
+    while i < count {
+        let at: usize = i * 4
+        if cp >= rt.ld32(list, at) && cp <= rt.ld32(list, at + 1) {
+            unsafe {
+                *left = rt.ld32(list, at + 2) as i32
+                *right = rt.ld32(list, at + 3) as i32
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn add_glyph(cp: u32, rows: &[u32; 16], left: i32, right: i32) {
+    let w: i32 = right - left + 1
+    if w <= 0 || w > 33 { return }
+    var bits: [u8; 80] = [0 as u8; 80]
+    let stride: i32 = (w + 7) / 8
+    var y: i32 = 0
+    while y < HEIGHT {
+        var x: i32 = 0
+        while x < w {
+            let col: i32 = left + x
+            // columns outside the 32 bit row are blank (vanilla unpackBitsToBytes)
+            if col >= 0 && col < 32 && (rows[y as usize] & (0x80000000 >> (col as u32))) != 0 {
+                let at: usize = (y * stride + x / 8) as usize
+                bits[at] = bits[at] | (0x80 as u8 >> ((x & 7) as u8))
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let advance: i32 = w / 2 + 1
+    store.put(cp, store.Glyph { bits: 0, w: w, h: HEIGHT, adv2: advance * 2, bold2: 1, shadow2: 1, top2: 0, num: 1, den: 2 }, (&bits[0]) as u64, (stride * HEIGHT) as usize)
+}
+
+// One line p[at..end]; malformed lines are skipped.
+fn add_line(p: u64, at: usize, end: usize, overrides: u64, count: usize) {
+    var cp: u32 = 0
+    var i: usize = at
+    while i < end && rt.ld8(p, i) != 58 as u8 {
+        let d: i32 = hex_value(rt.ld8(p, i))
+        if d < 0 { return }
+        cp = (cp << 4) | (d as u32)
+        i = i + 1
+    }
+    if i >= end || i - at > 6 || store.claimed(cp) { return }
+    let data: usize = i + 1
+    let digits: usize = (end - data) / 16
+    if (end - data) % 16 != 0 || (digits != 2 && digits != 4 && digits != 6 && digits != 8) { return }
+    var rows: [u32; 16] = [0; 16]
+    var mask: u32 = 0
+    var y: usize = 0
+    while y < 16 {
+        rows[y] = row_bits(p, data + y * digits, digits)
+        mask = mask | rows[y]
+        y = y + 1
+    }
+    var left: i32 = 0
+    var right: i32 = 0
+    columns_of(mask, digits as i32 * 4, &left, &right)
+    override_of(overrides, count, cp, &left, &right)
+    add_glyph(cp, &rows, left, right)
+}
+
+// Every glyph of the .hex text p[0..n]. `overrides` holds `count` times the u32 words from, to, left, right ("size_overrides").
+fn add_hex(p: u64, n: usize, overrides: u64, count: usize) {
+    var at: usize = 0
+    while at < n {
+        var end: usize = at
+        while end < n && rt.ld8(p, end) != 10 as u8 { end = end + 1 }
+        var stop: usize = end
+        if stop > at && rt.ld8(p, stop - 1) == 13 as u8 { stop = stop - 1 }
+        add_line(p, at, stop, overrides, count)
+        at = end + 1
+    }
+}

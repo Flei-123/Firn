@@ -7,6 +7,7 @@ usage: gen_spawns.py <biome json dir> <protocol> <out.fi>
 The blob is text, one record per line, numbers are integers (the probability * 10000):
   B biome creature_spawn_probability
   S category type weight min_group max_group   (belongs to the B line above)
+  C type charge energy_budget                  (spawn costs of the B line above, times 1000000)
 """
 import json
 import os
@@ -33,6 +34,15 @@ def spawn_entries(biome):
             yield category, entry["type"], entry["weight"], low, high
 
 
+def spawn_costs(biome):
+    """(type, charge, energy budget) of a biome, in either layout."""
+    costs = dict(biome.get("spawn_costs", {}))
+    argument = biome.get("attributes", {}).get("minecraft:gameplay/natural_mob_spawns", {}).get("argument", {})
+    costs.update(argument.get("spawn_costs", {}))
+    for kind, cost in sorted(costs.items()):
+        yield kind, cost["charge"], cost["energy_budget"]
+
+
 def build(biome_dir):
     out = []
     for file in sorted(os.listdir(biome_dir)):
@@ -42,6 +52,8 @@ def build(biome_dir):
         out.append("B %s %d" % (file[:-5], round(biome.get("creature_spawn_probability", 0.1) * 10000)))
         for category, kind, weight, low, high in spawn_entries(biome):
             out.append("S %s %s %d %d %d" % (category, local(kind), weight, low, high))
+        for kind, charge, budget in spawn_costs(biome):
+            out.append("C %s %d %d" % (local(kind), round(charge * 1000000), round(budget * 1000000)))
     if not any(line.startswith("S ") for line in out):
         sys.exit("no spawner lists in " + biome_dir)
     return ("\n".join(out) + "\n").encode()

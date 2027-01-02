@@ -4,13 +4,18 @@
 
 import std.rt
 import mc.server.ent.ent_table
+import mc.server.ent.ride.ride_logout
 import mc.server.ent.ride.ride_table
 import mc.server.sv_send
 import mc.server.sv_state
 
-export { links_save, links_load }
+export { links_save, links_load, path_of }
 
 const LINK_WORDS: usize = 4
+const PARKED_HEADER: usize = 2
+const PARKED_MAGIC: u64 = 5064643064562438731
+// Owner uuid and a 70 word record.
+const OLD_ENTRY_WORDS: usize = 72
 
 // `path` of the entity file, without its terminating zero.
 fn path_of(entities: *mut rt.Buf, suffix: str, out: *mut rt.Buf) {
@@ -22,6 +27,44 @@ fn path_of(entities: *mut rt.Buf, suffix: str, out: *mut rt.Buf) {
     }
     sv_send.push_str(out, suffix)
     rt.buf_push(out, 0 as u8)
+}
+
+// The parked file starts with a magic and the words per entry, so that a longer record can still read an older file.
+fn parked_save(path: *mut rt.Buf, parked: *mut rt.Buf) {
+    var out: rt.Buf = rt.buf_new()
+    rt.buf_reserve_or_die(&out, PARKED_HEADER * 8)
+    rt.buf_set_len(&out, PARKED_HEADER * 8)
+    rt.st64(rt.buf_ptr(&out), 0, PARKED_MAGIC)
+    rt.st64(rt.buf_ptr(&out), 1, ride_logout.ENTRY_WORDS as u64)
+    rt.buf_push_bytes(&out, rt.buf_ptr(parked), rt.buf_len(parked))
+    rt.write_file(rt.buf_ptr(path), rt.buf_ptr(&out), rt.buf_len(&out))
+    rt.buf_free(&out)
+}
+
+// Files of earlier builds have no header.
+fn parked_load(path: *mut rt.Buf, parked: *mut rt.Buf) {
+    var raw: rt.Buf = rt.buf_new()
+    if !rt.read_file(rt.buf_ptr(path), &raw) {
+        rt.buf_free(&raw)
+        return
+    }
+    var at: usize = 0
+    var stride: usize = OLD_ENTRY_WORDS
+    if rt.buf_len(&raw) >= PARKED_HEADER * 8 && rt.ld64(rt.buf_ptr(&raw), 0) == PARKED_MAGIC {
+        stride = rt.ld64(rt.buf_ptr(&raw), 1) as usize
+        at = PARKED_HEADER * 8
+    }
+    let wide: usize = ride_logout.ENTRY_WORDS * 8
+    rt.buf_clear(parked)
+    while stride > 0 && stride <= ride_logout.ENTRY_WORDS && at + stride * 8 <= rt.buf_len(&raw) {
+        let to: usize = rt.buf_len(parked)
+        rt.buf_reserve_or_die(parked, to + wide)
+        rt.buf_set_len(parked, to + wide)
+        rt.mem_set(rt.buf_ptr(parked) + to as u64, 0 as u8, wide)
+        rt.mem_copy(rt.buf_ptr(parked) + to as u64, rt.buf_ptr(&raw) + at as u64, stride * 8)
+        at = at + stride * 8
+    }
+    rt.buf_free(&raw)
 }
 
 fn put(out: *mut rt.Buf, p: ride_table.PendingLink) {
@@ -65,7 +108,7 @@ fn links_save(srv: *mut sv_state.Server, entities: *mut rt.Buf) {
         rt.buf_clear(&path)
         path_of(entities, ".parked", &path)
         let parked: *mut rt.Buf = ride_table.parked_of(t)
-        rt.write_file(rt.buf_ptr(&path), rt.buf_ptr(parked), rt.buf_len(parked))
+        parked_save(&path, parked)
         rt.buf_free(&path)
         rt.buf_free(&out)
     }
@@ -76,7 +119,7 @@ fn links_load(srv: *mut sv_state.Server, entities: *mut rt.Buf) {
         var path: rt.Buf = rt.buf_new()
         var raw: rt.Buf = rt.buf_new()
         path_of(entities, ".parked", &path)
-        rt.read_file(rt.buf_ptr(&path), ride_table.parked_of(&(*srv).ents))
+        parked_load(&path, ride_table.parked_of(&(*srv).ents))
         rt.buf_clear(&path)
         path_of(entities, ".rides", &path)
         if rt.read_file(rt.buf_ptr(&path), &raw) {

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/font/store.fi -- the glyphs of the loaded font: code point -> metrics and a 1 bit per texel picture. The first
+// provider that claims a code point keeps it (vanilla's provider order).
+
+import std.rt
+
+export { Glyph, reset, ready, claimed, put, find, bits_at, bit, same_width, set_ready, MAX_CP, MISSING_W, MISSING_H }
+
+const MAX_CP: u32 = 0x110000
+const PAGE_SHIFT: u32 = 8
+const PAGE_SIZE: usize = 256
+const PAGE_COUNT: usize = 0x1100
+const RECORD_WORDS: usize = 5
+const WIDTH_BUCKETS: usize = 33 // advances 0..32 px; wider glyphs are never swapped by obfuscation
+
+// Vanilla's "no such glyph" box (SpecialGlyphs.MISSING).
+const MISSING_W: i32 = 5
+const MISSING_H: i32 = 8
+
+struct Glyph {
+    bits: u32, // offset into the bit store, rows of (w + 7) / 8 octets, high bit left
+    w: i32, // texels
+    h: i32,
+    adv2: i32, // advance in half pixels (unihex glyphs are drawn at half scale)
+    bold2: i32, // extra advance and offset of bold, half pixels
+    shadow2: i32, // shadow offset, half pixels
+    top2: i32, // top of the picture below the line's top, half pixels
+    num: i32, // pixels per texel: numerator, then denominator
+    den: i32,
+}
+
+static mut PAGES: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 } // u32 per page: slot page index + 1
+static mut SLOTS: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 } // u32 per code point of a used page: record index + 1
+static mut RECORDS: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 }
+static mut BITS: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 }
+static mut BY_WIDTH: [rt.Buf; 33] = [rt.Buf { ptr: 0, len: 0, cap: 0 }; 33]
+static mut LOADED: bool = false
+
+fn push32(b: *mut rt.Buf, v: u32) {
+    unsafe {
+        let n: usize = rt.buf_len(b)
+        var i: usize = 0
+        while i < 4 {
+            rt.buf_push(b, 0 as u8)
+            i = i + 1
+        }
+        rt.st32(rt.buf_ptr(b), n / 4, v)
+    }
+}
+
+fn reset() {
+    unsafe {
+        rt.buf_free(&PAGES)
+        rt.buf_free(&SLOTS)
+        rt.buf_free(&RECORDS)
+        rt.buf_free(&BITS)
+        var i: usize = 0
+        while i < WIDTH_BUCKETS {
+            rt.buf_free(&BY_WIDTH[i])
+            i = i + 1
+        }
+        LOADED = false
+        var p: usize = 0
+        while p < PAGE_COUNT {
+            push32(&PAGES, 0)
+            p = p + 1
+        }
+    }
+    // record 0: the missing glyph, a hollow box
+    let box: [u8; 8] = [0xF8 as u8, 0x88 as u8, 0x88 as u8, 0x88 as u8, 0x88 as u8, 0x88 as u8, 0x88 as u8, 0xF8 as u8]
+    add_record(Glyph { bits: 0, w: MISSING_W, h: MISSING_H, adv2: 12, bold2: 2, shadow2: 2, top2: 0, num: 1, den: 1 }, (&box[0]) as u64, 8)
+}
+
+fn ready() -> bool { unsafe { return LOADED } }
+fn set_ready() { unsafe { LOADED = true } }
+
+fn add_record(g: Glyph, src: u64, n: usize) -> u32 {
+    unsafe {
+        let at: u32 = (rt.buf_len(&RECORDS) / (RECORD_WORDS * 4)) as u32
+        push32(&RECORDS, rt.buf_len(&BITS) as u32)
+        push32(&RECORDS, (g.w as u32) | ((g.h as u32) << 16))
+        push32(&RECORDS, (g.adv2 as u32) | ((g.bold2 as u32) << 16) | ((g.shadow2 as u32) << 24))
+        push32(&RECORDS, ((g.top2 + 0x10000) as u32) & 0xFFFF) // signed 16 bit
+        push32(&RECORDS, (g.num as u32) | ((g.den as u32) << 16))
+        if n > 0 { rt.buf_push_bytes(&BITS, src, n) }
+        return at
+    }
+}
+
+fn slot_of(cp: u32) -> u32 {
+    unsafe {
+        if cp >= MAX_CP || rt.buf_len(&PAGES) == 0 { return 0 }
+        let page: u32 = rt.ld32(rt.buf_ptr(&PAGES), (cp >> PAGE_SHIFT) as usize)
+        if page == 0 { return 0 }
+        return rt.ld32(rt.buf_ptr(&SLOTS), (page - 1) as usize * PAGE_SIZE + (cp & 255) as usize)
+    }
+}
+
+fn claimed(cp: u32) -> bool { return slot_of(cp) != 0 }
+
+fn new_page(cp: u32) -> u32 {
+    unsafe {
+        let page: u32 = (rt.buf_len(&SLOTS) / (PAGE_SIZE * 4)) as u32 + 1
+        var i: usize = 0
+        while i < PAGE_SIZE {
+            push32(&SLOTS, 0)
+            i = i + 1
+        }
+        rt.st32(rt.buf_ptr(&PAGES), (cp >> PAGE_SHIFT) as usize, page)
+        return page
+    }
+}
+
+// Stores `g` with its picture src[0..n] under `cp`; ignored when an earlier provider already has it.
+fn put(cp: u32, g: Glyph, src: u64, n: usize) {
+    if cp >= MAX_CP || claimed(cp) { return }
+    let record: u32 = add_record(g, src, n)
+    unsafe {
+        var page: u32 = rt.ld32(rt.buf_ptr(&PAGES), (cp >> PAGE_SHIFT) as usize)
+        if page == 0 { page = new_page(cp) }
+        rt.st32(rt.buf_ptr(&SLOTS), (page - 1) as usize * PAGE_SIZE + (cp & 255) as usize, record + 1)
+        let width: usize = ((g.adv2 + 1) / 2) as usize
+        if width < WIDTH_BUCKETS && cp != 32 { push32(&BY_WIDTH[width], cp) }
+    }
+}
+
+// The glyph of `cp`, the missing box when no provider has it.
+fn find(cp: u32) -> Glyph {
+    unsafe {
+        var record: u32 = slot_of(cp)
+        if record > 0 { record = record - 1 }
+        if rt.buf_len(&RECORDS) == 0 { return Glyph { bits: 0, w: 0, h: 0, adv2: 12, bold2: 2, shadow2: 2, top2: 0, num: 1, den: 1 } }
+        let p: u64 = rt.buf_ptr(&RECORDS)
+        let at: usize = record as usize * RECORD_WORDS
+        let size: u32 = rt.ld32(p, at + 1)
+        let adv: u32 = rt.ld32(p, at + 2)
+        var top: i32 = rt.ld32(p, at + 3) as i32
+        if top >= 0x8000 { top = top - 0x10000 }
+        let scale: u32 = rt.ld32(p, at + 4)
+        return Glyph {
+            bits: rt.ld32(p, at), w: (size & 0xFFFF) as i32, h: (size >> 16) as i32, adv2: (adv & 0xFFFF) as i32, bold2: ((adv >> 16) & 255) as i32,
+            shadow2: (adv >> 24) as i32, top2: top, num: (scale & 0xFFFF) as i32, den: (scale >> 16) as i32,
+        }
+    }
+}
+
+fn bits_at(g: &Glyph) -> u64 { unsafe { return rt.buf_ptr(&BITS) + g.bits as u64 } }
+
+fn bit(g: &Glyph, col: i32, row: i32) -> bool {
+    let stride: i32 = (g.w + 7) / 8
+    let octet: u8 = rt.ld8(bits_at(g), (row * stride + col / 8) as usize)
+    return (octet & (0x80 as u8 >> ((col & 7) as u8))) != 0 as u8
+}
+
+// Another code point with the advance of `cp`, picked by `seed` (obfuscated text); `cp` when there is none.
+fn same_width(cp: u32, seed: u32) -> u32 {
+    let g: Glyph = find(cp)
+    let width: usize = ((g.adv2 + 1) / 2) as usize
+    if width >= WIDTH_BUCKETS { return cp }
+    unsafe {
+        let count: usize = rt.buf_len(&BY_WIDTH[width]) / 4
+        if count == 0 { return cp }
+        let pick: u32 = (seed *% 2654435761) >> 8 // a hash: wrapping is intended
+        return rt.ld32(rt.buf_ptr(&BY_WIDTH[width]), pick as usize % count)
+    }
+}

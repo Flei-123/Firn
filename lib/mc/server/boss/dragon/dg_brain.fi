@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/dragon/dg_brain.fi -- one tick of the dragon (vanilla EnderDragon.aiStep): the current phase picks a
+// target, the body flies towards it, the parts trail behind.
+
+import std.math
+import mc.server.boss.dragon.dg_air
+import mc.server.boss.dragon.dg_common as common
+import mc.server.boss.dragon.dg_death
+import mc.server.boss.dragon.dg_ground
+import mc.server.boss.dragon.dg_parts
+import mc.server.boss.dragon.dg_state as ds
+import mc.server.boss.fight.fight_state
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_effects
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+
+export { dragon_tick, dragon_absorbs, crystal_broken }
+
+const DEG: f64 = 57.29577951308232
+const RAD: f64 = 0.017453292519943295
+const CRYSTAL_SEARCH: f64 = 32.0
+const HEAL_EVERY: i32 = 10
+const CRYSTAL_DAMAGE: f32 = 10.0f
+// A dragon sitting on the podium leaves after taking a quarter of its health.
+const SITTING_LIMIT: f32 = 0.25f
+
+fn think(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        let p: i32 = (*d).phase
+        if p == ds.PH_HOLDING { dg_air.holding(srv, e, d) }
+        else if p == ds.PH_STRAFE { dg_air.strafe(srv, e, d) }
+        else if p == ds.PH_APPROACH { dg_air.approach(srv, e, d) }
+        else if p == ds.PH_TAKEOFF { dg_air.takeoff(srv, e, d) }
+        else if p == ds.PH_CHARGING { dg_air.charging(srv, e, d) }
+        else if p == ds.PH_LANDING { dg_ground.landing(srv, e, d) }
+        else if p == ds.PH_SCANNING { dg_ground.scanning(srv, e, d) }
+        else if p == ds.PH_ATTACKING { dg_ground.attacking(srv, e, d) }
+        else if p == ds.PH_FLAMING { dg_ground.flaming(srv, e, d) }
+        else if p == ds.PH_DYING { dg_death.approach(srv, e, d) }
+        else if !(*d).has_target { common.fly_to(d, (*e).x, (*e).y, (*e).z) }
+    }
+}
+
+fn fly_speed(phase: i32) -> f64 {
+    if phase == ds.PH_CHARGING || phase == ds.PH_DYING { return 3.0 }
+    if phase == ds.PH_LANDING { return 1.5 }
+    if phase == ds.PH_HOVER { return 1.0 }
+    return 0.6
+}
+
+fn turn_rate(e: *mut ent_table.Entity, phase: i32) -> f64 {
+    unsafe {
+        let f: f64 = math.sqrt((*e).vx * (*e).vx + (*e).vz * (*e).vz) + 1.0
+        let capped: f64 = math.fmin(f, 40.0)
+        if phase == ds.PH_LANDING { return capped / f }
+        return 0.7 / capped / f
+    }
+}
+
+fn wrap(a: f64) -> f64 {
+    var v: f64 = a
+    while v >= 180.0 { v = v - 360.0 }
+    while v < 0.0 - 180.0 { v = v + 360.0 }
+    return v
+}
+
+// How well heading and wanted direction agree, 0..1.
+fn alignment(e: *mut ent_table.Entity, dx: f64, dy: f64, dz: f64) -> f64 {
+    unsafe {
+        let len: f64 = math.fmax(math.sqrt(dx * dx + dy * dy + dz * dz), 0.0001)
+        let hx: f64 = math.sin((*e).yaw as f64 * RAD)
+        let hz: f64 = 0.0 - math.cos((*e).yaw as f64 * RAD)
+        let h: f64 = math.fmax(math.sqrt(hx * hx + (*e).vy * (*e).vy + hz * hz), 0.0001)
+        return math.fmax(((hx * dx + (*e).vy * dy + hz * dz) / (h * len) + 0.5) / 1.5, 0.0)
+    }
+}
+
+fn steer(e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        let dx: f64 = (*d).tx - (*e).x
+        var dy: f64 = (*d).ty - (*e).y
+        let dz: f64 = (*d).tz - (*e).z
+        let far: f64 = dx * dx + dy * dy + dz * dz
+        let flat: f64 = math.sqrt(dx * dx + dz * dz)
+        let speed: f64 = fly_speed((*d).phase)
+        if flat > 0.0 { dy = math.fmax(0.0 - speed, math.fmin(speed, dy / flat)) }
+        (*e).vy = (*e).vy + dy * 0.01
+        var yaw: f64 = wrap((*e).yaw as f64)
+        let want: f64 = alignment(e, dx, (*d).ty - (*e).y, dz)
+        if math.fabs(dx) > 0.00001 || math.fabs(dz) > 0.00001 {
+            let turn: f64 = math.fmax(0.0 - 50.0, math.fmin(50.0, wrap(180.0 - math.atan2(dx, dz) * DEG - yaw)))
+            (*d).turn_speed = (*d).turn_speed * 0.8 + turn * turn_rate(e, (*d).phase)
+            yaw = yaw + (*d).turn_speed * 0.1
+        }
+        (*e).yaw = yaw as f32
+        let near: f64 = 2.0 / (far + 1.0)
+        let thrust: f64 = 0.06 * (want * near + (1.0 - near))
+        (*e).vx = (*e).vx + math.sin(yaw * RAD) * thrust
+        (*e).vz = (*e).vz - math.cos(yaw * RAD) * thrust
+    }
+}
+
+fn move_body(e: *mut ent_table.Entity, slowed: bool) {
+    unsafe {
+        var share: f64 = 1.0
+        if slowed { share = 0.8 }
+        (*e).x = (*e).x + (*e).vx * share
+        (*e).y = (*e).y + (*e).vy * share
+        (*e).z = (*e).z + (*e).vz * share
+        let len: f64 = math.fmax(math.sqrt((*e).vx * (*e).vx + (*e).vy * (*e).vy + (*e).vz * (*e).vz), 0.0001)
+        let hx: f64 = math.sin((*e).yaw as f64 * RAD)
+        let hz: f64 = 0.0 - math.cos((*e).yaw as f64 * RAD)
+        let drag: f64 = 0.8 + 0.15 * (((*e).vx * hx + (*e).vy * (*e).vy + (*e).vz * hz) / len + 1.0) / 2.0
+        (*e).vx = (*e).vx * drag
+        (*e).vy = (*e).vy * 0.91
+        (*e).vz = (*e).vz * drag
+    }
+}
+
+fn is_crystal(srv: *mut sv_state.Server, o: *mut ent_table.Entity) -> bool { unsafe { return (*o).kind == ent_table.KIND_CRYSTAL } }
+
+// The nearest crystal heals it; vanilla looks for a new one now and then.
+fn heal(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        if (*d).crystal_eid != 0 {
+            if sense.entity_by_eid(srv, (*d).crystal_eid) as u64 == 0 as u64 {
+                (*d).crystal_eid = 0
+            } else if (*e).age % HEAL_EVERY == 0 {
+                mob_effects.heal(e, 1.0f)
+            }
+        }
+        if !sense.chance(srv, 10) { return }
+        let found: *mut ent_table.Entity = sense.nearest_entity(srv, e, CRYSTAL_SEARCH, is_crystal)
+        (*d).crystal_eid = 0
+        if found as u64 != 0 as u64 { (*d).crystal_eid = (*found).eid }
+    }
+}
+
+fn dragon_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let d: *mut ds.Dragon = ds.dragon_of(e)
+        if (*d).death_time > 0 {
+            dg_death.tick(srv, e, d)
+            return
+        }
+        if (*d).phase != ds.PH_DYING { heal(srv, e, d) }
+        (*d).phase_time = (*d).phase_time + 1
+        dg_parts.record_past(e, d)
+        let before: i32 = (*d).phase
+        think(srv, e, d)
+        if (*d).phase != before { think(srv, e, d) }
+        var slowed: bool = false
+        var parts: dg_parts.Parts = dg_parts.parts_of(e, d)
+        if (*d).phase != ds.PH_DYING {
+            dg_parts.touch_players(srv, e, d, &parts)
+            slowed = dg_parts.break_blocks(srv, &parts)
+        }
+        if (*d).has_target {
+            steer(e, d)
+            move_body(e, slowed)
+        }
+        (*e).head_yaw = (*e).yaw
+        (*mob_rec.mob_of(e)).body_yaw = (*e).yaw
+    }
+}
+
+// The damage contract (vanilla EnderDragon.hurt): how much of a hit gets through; lethal hits start the death flight instead.
+fn dragon_absorbs(srv: *mut sv_state.Server, e: *mut ent_table.Entity, amount: f32, arrow: bool, allowed: bool) -> f32 {
+    unsafe {
+        let d: *mut ds.Dragon = ds.dragon_of(e)
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*d).phase == ds.PH_DYING || (*d).death_time > 0 || !allowed { return 0.0f }
+        var left: f32 = amount
+        if arrow && ds.is_sitting((*d).phase) { return 0.0f }
+        if (*d).hit_part != 1 {
+            var capped: f32 = left
+            if capped > 1.0f { capped = 1.0f }
+            left = left / 4.0f + capped
+        }
+        if left < 0.01f { return 0.0f }
+        if left >= (*m).health {
+            dg_death.begin(srv, e, d)
+            left = (*m).health - 1.0f
+            if left < 0.0f { left = 0.0f }
+            return left
+        }
+        if ds.is_sitting((*d).phase) {
+            (*d).sitting_damage = (*d).sitting_damage + left
+            if (*d).sitting_damage > SITTING_LIMIT * (*m).attrs.max_health as f32 {
+                (*d).sitting_damage = 0.0f
+                common.enter(srv, e, d, ds.PH_TAKEOFF)
+            }
+        }
+        return left
+    }
+}
+
+// A crystal broke; `by` is the player who did it, or null.
+fn crystal_broken(srv: *mut sv_state.Server, e: *mut ent_table.Entity, crystal_eid: i32, by: *mut sv_state.Session) {
+    unsafe {
+        let d: *mut ds.Dragon = ds.dragon_of(e)
+        var s: *mut sv_state.Session = by
+        if s as u64 == 0 as u64 { s = common.nearest_player(srv, (*e).x, (*e).y, (*e).z, 64.0, 100000.0) }
+        if (*d).crystal_eid == crystal_eid {
+            (*d).crystal_eid = 0
+            let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+            if (*m).health > CRYSTAL_DAMAGE { (*m).health = (*m).health - CRYSTAL_DAMAGE } else { dg_death.begin(srv, e, d) }
+            (*e).meta_dirty = true
+        }
+        if (*d).phase == ds.PH_HOLDING && s as u64 != 0 as u64 { dg_air.strafe_at(srv, e, d, s) }
+    }
+}

@@ -5,6 +5,7 @@ Mobs that appear and vanish on their own, after vanilla 1.20.1 (`NaturalSpawner`
 - `spawn_natural.fi`: every tick, per chunk around the players. Caller: `ent/ent_phase.fi`.
 - `spawn_populate.fi`: the animals a new chunk starts with. Caller: `ent/ent_worldgen.fi`.
 - `despawn.fi`: who disappears and who stands still out of range. Caller: `mob_tick.fi`.
+- `spawn_charge.fi`: spawn costs of the soul sand valley and the warped forest. Gate: `tests/8560_mc_spawn_costs.fi`.
 - `spawn_state.fi` (mob caps), `spawn_place.fi` (biome list, room, creation), `spawn_players.fi`.
 - `spawn_rules.fi`: placement and light rules; a species names one in `Species.spawn_rule`.
 - `spawner.fi`: one spawner block per tick (`BaseSpawner`). Caller: `be/be_tick.fi`.
@@ -14,7 +15,6 @@ Mobs that appear and vanish on their own, after vanilla 1.20.1 (`NaturalSpawner`
 A list entry whose species is not simulated spawns nothing, so the others keep their vanilla share.
 
 Gates: `tools/mc/server/mob_spawner_run.sh`, `tools/mc/server/mob_spawn_run.sh` (flat world: night, light, rules, animals, despawn), `mob_populate_run.sh`
-(generated world: first animals), `tests/6664_mc_spawndata.fi`.
+(generated world: first animals), `mob_group_run.sh bot_mobwild.cjs` (bats, glow squids), `tests/6664_mc_spawndata.fi`.
 
-Missing: structure spawn overrides (nether fortress, witch hut, monument, outpost), spawn charges
-(soul sand valley, warped forest), patrols, phantoms, wandering trader, unloading of mobs with their chunk.
+Missing: structure spawn overrides (nether fortress, witch hut, monument, outpost), patrols, phantoms, wandering trader, unloading of mobs with their chunk.

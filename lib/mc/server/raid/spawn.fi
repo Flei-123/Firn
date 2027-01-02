@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/raid/spawn.fi -- bringing one wave of a raid into the world.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.ent.ride.ride
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_spawn
+import mc.server.mob.spawn.spawn_rules
+import mc.server.raid.banner
+import mc.server.raid.raid_state
+import mc.server.raid.village
+import mc.server.raid.waves
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { spawn_wave }
+
+const RING: f64 = 32.0
+const TRIES: i32 = 20
+const PHASES: i32 = 3
+const LAST_NORMAL_WAVE: i32 = 5
+const LAST_HARD_WAVE: i32 = 7
+
+// A spot on a ring around the village: the outer ring first, then closer ones (vanilla findRandomSpawnPos).
+fn find_spot(srv: *mut sv_state.Server, r: *mut raid_state.Raid, out: *mut [i32; 3]) -> bool {
+    var phase: i32 = 0
+    while phase < PHASES {
+        var i: i32 = 0
+        while i < TRIES {
+            let angle: f64 = sense.unit(srv) * math.PI() * 2.0
+            let reach: f64 = RING * (2 - phase) as f64
+            unsafe {
+                let x: i32 = (*r).x + math.floor(math.cos(angle) * reach) as i32 + sense.roll(srv, 5)
+                let z: i32 = (*r).z + math.floor(math.sin(angle) * reach) as i32 + sense.roll(srv, 5)
+                let y: i32 = sv_blocks.top_block_y(srv, x, z) + 1
+                if (phase == PHASES - 1 || !village.is_village(srv, x as f64, z as f64)) && spawn_rules.on_ground_ok(srv, x, y, z) {
+                    *out = [x, y, z]
+                    return true
+                }
+            }
+            i = i + 1
+        }
+        phase = phase + 1
+    }
+    return false
+}
+
+fn join(srv: *mut sv_state.Server, r: *mut raid_state.Raid, kind: i32, at: [i32; 3]) -> *mut ent_table.Entity {
+    unsafe {
+        if (*r).nmembers as usize >= raid_state.MEMBER_CAP { return 0 as *mut ent_table.Entity }
+        let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, waves.kind_name(kind), at[0] as f64 + 0.5, at[1] as f64, at[2] as f64 + 0.5, 0.0f)
+        if e as u64 == 0 as u64 { return e }
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*m).raid = (*r).id
+        (*m).persistent = true
+        (*m).marching = true
+        (*m).march_x = (*r).x
+        (*m).march_z = (*r).z
+        (*r).members[(*r).nmembers as usize] = (*e).eid
+        (*r).nmembers = (*r).nmembers + 1
+        (*r).total_health = (*r).total_health + (*m).health
+        return e
+    }
+}
+
+// From the fifth wave on ravagers bring a rider.
+fn rider_kind(wave: i32, nth: i32) -> i32 {
+    if wave == LAST_NORMAL_WAVE { return 2 }
+    if wave < LAST_HARD_WAVE { return 0 - 1 }
+    if nth == 0 { return 1 }
+    return 0
+}
+
+fn spawn_kind(srv: *mut sv_state.Server, r: *mut raid_state.Raid, kind: i32, count: i32, at: [i32; 3], led: *mut bool) {
+    var i: i32 = 0
+    while i < count {
+        let e: *mut ent_table.Entity = join(srv, r, kind, at)
+        if e as u64 != 0 as u64 {
+            unsafe {
+                if !*led && waves.can_lead(kind) {
+                    banner.wear_banner(srv, e)
+                    *led = true
+                }
+                if kind == waves.RAVAGER && rider_kind((*r).spawned + 1, i) >= 0 {
+                    let rider: *mut ent_table.Entity = join(srv, r, rider_kind((*r).spawned + 1, i), at)
+                    if rider as u64 != 0 as u64 { ride.mount(srv, rider, e) }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// False when there is no room for the wave anywhere around the village.
+fn spawn_wave(srv: *mut sv_state.Server, r: *mut raid_state.Raid, difficulty: i32) -> bool {
+    var at: [i32; 3] = [0, 0, 0]
+    if !find_spot(srv, r, &at) { return false }
+    var led: bool = false
+    unsafe {
+        let wave: i32 = (*r).spawned + 1
+        let bonus: bool = wave > (*r).waves
+        (*r).total_health = 0.0f
+        var kind: i32 = 0
+        while kind < waves.KINDS {
+            spawn_kind(srv, r, kind, waves.wave_count(srv, kind, wave, difficulty, bonus), at, &led)
+            kind = kind + 1
+        }
+        (*r).spawned = wave
+    }
+    return true
+}

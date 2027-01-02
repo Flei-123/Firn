@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/dragon/dg_parts.fi -- the eight hit boxes trailing the dragon (vanilla EnderDragonPart): where they are,
+// what they shove and hurt, and the blocks the front ones break.
+
+import std.math
+import mc.mc_registry
+import mc.server.boss.dragon.dg_state as ds
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.sv_blocks
+import mc.server.sv_block_sync
+import mc.server.sv_state
+import mc.server.vitals.damage
+import mc.server.vitals.damage_kind
+import mc.server.vitals.gamerules
+
+export { Parts, parts_of, record_past, touch_players, break_blocks, PARTS, HEAD }
+
+const PARTS: usize = 8
+// Index as the client numbers them: entity id + index + 1.
+const HEAD: usize = 0
+const NECK: usize = 1
+const BODY: usize = 2
+const WING_LEFT: usize = 6
+const WING_RIGHT: usize = 7
+const RAD: f64 = 0.017453292519943295
+const HEAD_DAMAGE: f32 = 10.0f
+const WING_DAMAGE: f32 = 5.0f
+
+struct Parts {
+    x: [f64; 8],
+    y: [f64; 8],
+    z: [f64; 8],
+    width: [f64; 8],
+    height: [f64; 8],
+}
+
+fn past_y(d: *mut ds.Dragon, back: usize) -> f64 {
+    unsafe { return (*d).past_y[((*d).past_at + ds.HISTORY - back) % ds.HISTORY] }
+}
+
+fn past_yaw(d: *mut ds.Dragon, back: usize) -> f64 {
+    unsafe { return (*d).past_yaw[((*d).past_at + ds.HISTORY - back) % ds.HISTORY] as f64 }
+}
+
+fn record_past(e: *mut ent_table.Entity, d: *mut ds.Dragon) {
+    unsafe {
+        if !(*d).primed {
+            var i: usize = 0
+            while i < ds.HISTORY {
+                (*d).past_yaw[i] = (*e).yaw
+                (*d).past_y[i] = (*e).y
+                i = i + 1
+            }
+            (*d).primed = true
+        }
+        (*d).past_at = ((*d).past_at + 1) % ds.HISTORY
+        (*d).past_yaw[(*d).past_at] = (*e).yaw
+        (*d).past_y[(*d).past_at] = (*e).y
+    }
+}
+
+fn set(p: *mut Parts, i: usize, x: f64, y: f64, z: f64, width: f64, height: f64) {
+    unsafe {
+        (*p).x[i] = x
+        (*p).y[i] = y
+        (*p).z[i] = z
+        (*p).width[i] = width
+        (*p).height[i] = height
+    }
+}
+
+fn wrap(a: f64) -> f64 {
+    var v: f64 = a
+    while v >= 180.0 { v = v - 360.0 }
+    while v < 0.0 - 180.0 { v = v + 360.0 }
+    return v
+}
+
+fn tail(e: *mut ent_table.Entity, d: *mut ds.Dragon, p: *mut Parts, tilt_cos: f64, tilt_sin: f64) {
+    unsafe {
+        let yaw: f64 = (*e).yaw as f64 * RAD
+        var i: usize = 0
+        while i < 3 {
+            let bend: f64 = yaw + wrap(past_yaw(d, 12 + i * 2) - past_yaw(d, 5)) * RAD
+            let reach: f64 = ((i + 1) as f64) * 2.0
+            set(p, 3 + i, (*e).x - (math.sin(yaw) * 1.5 + math.sin(bend) * reach) * tilt_cos,
+                (*e).y + past_y(d, 12 + i * 2) - past_y(d, 5) - (reach + 1.5) * tilt_sin + 1.5,
+                (*e).z + (math.cos(yaw) * 1.5 + math.cos(bend) * reach) * tilt_cos, 2.0, 2.0)
+            i = i + 1
+        }
+    }
+}
+
+fn parts_of(e: *mut ent_table.Entity, d: *mut ds.Dragon) -> Parts {
+    var p: Parts = Parts { x: [0.0; 8], y: [0.0; 8], z: [0.0; 8], width: [0.0; 8], height: [0.0; 8] }
+    unsafe {
+        let tilt: f64 = (past_y(d, 5) - past_y(d, 10)) * 10.0 * RAD
+        let tc: f64 = math.cos(tilt)
+        let ts: f64 = math.sin(tilt)
+        let yaw: f64 = (*e).yaw as f64 * RAD
+        let s: f64 = math.sin(yaw)
+        let c: f64 = math.cos(yaw)
+        var head_y: f64 = past_y(d, 5) - past_y(d, 0)
+        if ds.is_sitting((*d).phase) { head_y = 0.0 - 1.0 }
+        let turned: f64 = yaw - (*d).turn_speed * 0.01
+        let hs: f64 = math.sin(turned)
+        let hc: f64 = math.cos(turned)
+        set(&p, HEAD, (*e).x + hs * 6.5 * tc, (*e).y + head_y + ts * 6.5, (*e).z - hc * 6.5 * tc, 1.0, 1.0)
+        set(&p, NECK, (*e).x + hs * 5.5 * tc, (*e).y + head_y + ts * 5.5, (*e).z - hc * 5.5 * tc, 3.0, 3.0)
+        set(&p, BODY, (*e).x + s * 0.5, (*e).y, (*e).z - c * 0.5, 5.0, 3.0)
+        set(&p, WING_LEFT, (*e).x + c * 4.5, (*e).y + 2.0, (*e).z + s * 4.5, 4.0, 2.0)
+        set(&p, WING_RIGHT, (*e).x - c * 4.5, (*e).y + 2.0, (*e).z - s * 4.5, 4.0, 2.0)
+        tail(e, d, &p, tc, ts)
+    }
+    return p
+}
+
+// A player inside part `i` grown by the margins (feet position against a box standing on the part's position).
+fn inside(p: *mut Parts, i: usize, s: *mut sv_state.Session, grow: f64, grow_y: f64, drop: f64) -> bool {
+    unsafe {
+        let half: f64 = (*p).width[i] * 0.5 + grow + 0.3
+        let low: f64 = (*p).y[i] - grow_y - drop
+        return math.fabs((*s).x - (*p).x[i]) < half && math.fabs((*s).z - (*p).z[i]) < half
+        && (*s).y < low + (*p).height[i] + grow_y * 2.0 && (*s).y + 1.8 > low
+    }
+}
+
+fn touch(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon, p: *mut Parts, s: *mut sv_state.Session) {
+    let wing: bool = inside(p, WING_LEFT, s, 4.0, 2.0, 2.0) || inside(p, WING_RIGHT, s, 4.0, 2.0, 2.0)
+    unsafe {
+        if wing {
+            damage.knock_back(srv, s, e)
+            if !ds.is_sitting((*d).phase) { damage.hurt_player(srv, s, damage_kind.MOB_ATTACK, WING_DAMAGE, e) }
+        }
+    }
+    if inside(p, HEAD, s, 1.0, 1.0, 0.0) || inside(p, NECK, s, 1.0, 1.0, 0.0) {
+        damage.hurt_player(srv, s, damage_kind.MOB_ATTACK, HEAD_DAMAGE, e)
+    }
+}
+
+// Not while it is flinching from a hit.
+fn touch_players(srv: *mut sv_state.Server, e: *mut ent_table.Entity, d: *mut ds.Dragon, p: *mut Parts) {
+    unsafe { if (*mob_rec.mob_of(e)).hurt_time > 0 { return } }
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        i = i + 1
+        unsafe { if !sv_state.session_in(srv, s) || (*s).gamemode == 3 || (*s).gamemode == 1 { continue } }
+        touch(srv, e, d, p, s)
+    }
+}
+
+fn named(reg: *mut mc_registry.Registry, block: i32, name: str) -> bool {
+    return mc_registry.reg_block_by_name(reg, name.p as u64, name.n) == block
+}
+
+// Vanilla tags dragon_transparent (passes) and dragon_immune (stays and stops).
+fn transparent(reg: *mut mc_registry.Registry, b: i32) -> bool {
+    return named(reg, b, "air") || named(reg, b, "cave_air") || named(reg, b, "void_air") || named(reg, b, "fire")
+    || named(reg, b, "soul_fire") || named(reg, b, "light")
+}
+
+fn immune(reg: *mut mc_registry.Registry, b: i32) -> bool {
+    return named(reg, b, "bedrock") || named(reg, b, "obsidian") || named(reg, b, "end_stone") || named(reg, b, "iron_bars")
+    || named(reg, b, "end_portal") || named(reg, b, "end_portal_frame") || named(reg, b, "end_gateway")
+    || named(reg, b, "crying_obsidian") || named(reg, b, "respawn_anchor") || named(reg, b, "reinforced_deepslate")
+    || named(reg, b, "barrier") || named(reg, b, "command_block") || named(reg, b, "structure_block") || named(reg, b, "jigsaw")
+}
+
+fn break_box(srv: *mut sv_state.Server, reg: *mut mc_registry.Registry, p: *mut Parts, i: usize, griefing: bool) -> bool {
+    var stopped: bool = false
+    unsafe {
+        let half: f64 = (*p).width[i] * 0.5
+        var x: i32 = math.floor((*p).x[i] - half) as i32
+        while x <= math.floor((*p).x[i] + half) as i32 {
+            var y: i32 = math.floor((*p).y[i]) as i32
+            while y <= math.floor((*p).y[i] + (*p).height[i]) as i32 {
+                var z: i32 = math.floor((*p).z[i] - half) as i32
+                while z <= math.floor((*p).z[i] + half) as i32 {
+                    let state: i32 = sv_blocks.block_get(srv, x, y, z)
+                    if state > 0 {
+                        let b: i32 = mc_registry.reg_block_of_state(reg, state)
+                        if !transparent(reg, b) {
+                            if griefing && !immune(reg, b) { sv_block_sync.sync_apply(srv, x, y, z, 0) } else { stopped = true }
+                        }
+                    }
+                    z = z + 1
+                }
+                y = y + 1
+            }
+            x = x + 1
+        }
+    }
+    return stopped
+}
+
+// True when something unbreakable is in the way of head, neck or body.
+fn break_blocks(srv: *mut sv_state.Server, p: *mut Parts) -> bool {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        let griefing: bool = gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING)
+        let head: bool = break_box(srv, &reg, p, HEAD, griefing)
+        let neck: bool = break_box(srv, &reg, p, NECK, griefing)
+        let body: bool = break_box(srv, &reg, p, BODY, griefing)
+        return head || neck || body
+    }
+}

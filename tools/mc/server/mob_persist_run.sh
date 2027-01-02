@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# tools/mc/server/mob_persist_run.sh -- mobs survive a restart, vanilla 1.20.1 and Firn (generated world) side by side: penned, hurt,
+# tools/mc/server/mob_persist_run.sh [bot.cjs] -- mobs (default) or status effects (bot_effects_persist.cjs) survive a restart, vanilla 1.20.1 and Firn (generated world) side by side: penned, hurt,
 #   shorn and baby mobs are the same afterwards and a killed one stays dead. MOB_KEEP=<dir> keeps the recordings.
 set -uo pipefail
+BOT=${1:-bot_mob_persist.cjs}
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
 . tools/testkit/firnc.sh
@@ -35,7 +36,7 @@ life() { # server phase
     for i in $(seq 1 180); do grep -aq 'Done (' "$log" 2>/dev/null && break; sleep 1; done
     grep -aq 'Done (' "$log" || { tail -n 5 "$log"; fail "$server does not start"; }
     grep -aq 'non-persistent' "$log" && fail "$server did not open a generated world"
-    node "$TOOLS/bot_mob_persist.cjs" 127.0.0.1 "$port" "$phase" > "$W/$server-$phase.json" 2>"$W/$server-$phase.err" &
+    node "$TOOLS/$BOT" 127.0.0.1 "$port" "$phase" > "$W/$server-$phase.json" 2>"$W/$server-$phase.err" &
     local bot=$!
     for i in $(seq 1 300); do grep -aq 'MobBot joined' "$log" && break; sleep 0.2; done
     echo "op MobBot" >&3
@@ -48,10 +49,16 @@ life() { # server phase
 for server in vanilla firn; do life $server write; life $server read; done
 [ -n "${MOB_KEEP:-}" ] && mkdir -p "$MOB_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/*.log "$MOB_KEEP"/ 2>/dev/null
 ERR=0
-set -- "$W/vanilla-write.json" "$W/vanilla-read.json" "$W/firn-write.json" "$W/firn-read.json"
-node "$TOOLS/check_mob_persist.cjs" "$@" || ERR=1
-echo "negative control (falsified health must fail):"
-FALSIFIED=$(node "$TOOLS/check_mob_persist.cjs" "$@" --falsify)
-if grep -q "FAIL  firn: pig" <<< "$FALSIFIED"; then echo "  ok    falsified value detected"
+if [ "$BOT" = bot_mob_persist.cjs ]; then
+    JUDGE=check_mob_persist.cjs; FAILS="FAIL  firn: pig"
+    set -- "$W/vanilla-write.json" "$W/vanilla-read.json" "$W/firn-write.json" "$W/firn-read.json"
+else
+    JUDGE=mob_judge.cjs; FAILS="FAIL .*falsified"
+    set -- "$W/vanilla-read.json" "$W/firn-read.json"
+fi
+node "$TOOLS/$JUDGE" "$@" || ERR=1
+echo "negative control (a falsified fact must fail):"
+FALSIFIED=$(node "$TOOLS/$JUDGE" "$@" --falsify)
+if grep -q "$FAILS" <<< "$FALSIFIED"; then echo "  ok    falsified value detected"
 else echo "  FAIL  falsified value not detected"; ERR=1; fi
 exit $ERR

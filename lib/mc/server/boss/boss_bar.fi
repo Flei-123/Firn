@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/boss_bar.fi -- one boss bar and who sees it (vanilla ServerBossEvent): only changes are sent.
+
+import std.rt
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.session.slot_set
+import mc.server.sv_send
+import mc.server.sv_state
+
+export { BossBar, bar_new, bar_show, bar_hide_all, bar_progress, bar_rename, COLOR_PINK, COLOR_PURPLE, FLAG_DARKEN_SKY, FLAG_MUSIC, FLAG_FOG }
+
+const ACTION_ADD: i64 = 0
+const ACTION_REMOVE: i64 = 1
+const ACTION_HEALTH: i64 = 2
+const ACTION_TITLE: i64 = 3
+
+const COLOR_PINK: i32 = 0
+const COLOR_PURPLE: i32 = 5
+const FLAG_DARKEN_SKY: i32 = 1
+const FLAG_MUSIC: i32 = 2
+const FLAG_FOG: i32 = 4
+
+struct BossBar {
+    uuid_hi: u64,
+    uuid_lo: u64,
+    // Text component as JSON.
+    title: str,
+    color: i32,
+    flags: i32,
+    // Notches on the bar (0 none, 2 ten of them).
+    dividers: i32,
+    progress: f32,
+    viewers: slot_set.SlotSet,
+}
+
+fn bar_new(uuid_hi: u64, uuid_lo: u64, title: str, color: i32, flags: i32) -> BossBar {
+    return BossBar { uuid_hi: uuid_hi, uuid_lo: uuid_lo, title: title, color: color, flags: flags, dividers: 0, progress: 1.0f, viewers: slot_set.set_empty() }
+}
+
+fn send_action(srv: *mut sv_state.Server, s: *mut sv_state.Session, bar: *mut BossBar, action: i64) {
+    unsafe {
+        var v: rt.Buf = rt.buf_new()
+        mc_encode.vals_uuid(&v, "entityUUID", (*bar).uuid_hi, (*bar).uuid_lo)
+        mc_encode.vals_i64(&v, "action", action)
+        if action == ACTION_ADD {
+            sv_send.vals_component(srv, &v, "title", (*bar).title.p as u64, (*bar).title.n)
+            mc_encode.vals_f32(&v, "health", (*bar).progress)
+            mc_encode.vals_i64(&v, "color", (*bar).color as i64)
+            mc_encode.vals_i64(&v, "dividers", (*bar).dividers as i64)
+            mc_encode.vals_i64(&v, "flags", (*bar).flags as i64)
+        }
+        if action == ACTION_TITLE { sv_send.vals_component(srv, &v, "title", (*bar).title.p as u64, (*bar).title.n) }
+        if action == ACTION_HEALTH { mc_encode.vals_f32(&v, "health", (*bar).progress) }
+        sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_BOSS_BAR, &v)
+        rt.buf_free(&v)
+    }
+}
+
+// Makes `slot` see the bar or not.
+fn bar_show(srv: *mut sv_state.Server, bar: *mut BossBar, s: *mut sv_state.Session, slot: usize, visible: bool) {
+    unsafe {
+        let had: bool = slot_set.set_has(&(*bar).viewers, slot)
+        if had == visible { return }
+        if visible {
+            slot_set.set_add(&(*bar).viewers, slot)
+            send_action(srv, s, bar, ACTION_ADD)
+        } else {
+            slot_set.set_remove(&(*bar).viewers, slot)
+            // a session that left the dimension still needs the removal, a closed one does not
+            if (*s).used && !(*s).closing { send_action(srv, s, bar, ACTION_REMOVE) }
+        }
+    }
+}
+
+fn bar_hide_all(srv: *mut sv_state.Server, bar: *mut BossBar) {
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        bar_show(srv, bar, sv_state.session_at(srv, i), i, false)
+        i = i + 1
+    }
+}
+
+fn bar_progress(srv: *mut sv_state.Server, bar: *mut BossBar, progress: f32) {
+    unsafe {
+        if (*bar).progress == progress { return }
+        (*bar).progress = progress
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            if slot_set.set_has(&(*bar).viewers, i) { send_action(srv, sv_state.session_at(srv, i), bar, ACTION_HEALTH) }
+            i = i + 1
+        }
+    }
+}
+
+fn bar_rename(srv: *mut sv_state.Server, bar: *mut BossBar, title: str) {
+    unsafe {
+        if (*bar).title == title { return }
+        (*bar).title = title
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            if slot_set.set_has(&(*bar).viewers, i) { send_action(srv, sv_state.session_at(srv, i), bar, ACTION_TITLE) }
+            i = i + 1
+        }
+    }
+}

@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/client/outline/select.fi -- draws the selection outline: lines on the CPU raster, thin boxes for GL and Vulkan.
+// lib/mc/client/outline/select.fi -- draws the selection outline as translucent screen-wide quads, the same records on every back end.
 
 import std.math
-import mc.mc_hud_play
 import mc.mc_camera
-import mc.mc_input
-import mc.mc_raster
+import mc.mc_hud_play
+import mc.quad.quad_list
+import mc.quad.sheet
+import mc.quad.stage
 import mc.client.cl_ctx
+import mc.client.cl_feature
 import mc.client.outline.shape
 import mc.client.outline.edges
+import mc.mc_backend
 
-export { picked_edges, draw_cpu, edge_box }
+export { install, line_px, edge_quad }
 
 const GROW: f64 = 0.002
-const THICK_PX: f64 = 1.0 // wanted width on screen on GL / Vulkan
-const MAX_THICK: f64 = 0.05
-const MIN_THICK: f64 = 0.004
+// vanilla: black at 40 %, 2.5 px wide up to a 1920 px window and growing with it beyond
+const ALPHA: i32 = 102
+const MIN_LINE_PX: f64 = 2.5
+const LINE_PX_WIDTH: f64 = 1920.0
+// A quad has one width, so an edge is cut into pieces that each get the width of their own distance.
+const PIECES: usize = 4
+// Pulled towards the eye (same place on screen) so that the half of the line lying inside the block still passes the depth test.
+const PULL: f64 = 0.996
+
+struct V3 { x: f64, y: f64, z: f64 }
 
 // The outline edges of the block under the crosshair.
 fn picked_edges(c: *mut cl_ctx.Ctx, out: *mut edges.Segs) {
@@ -39,55 +49,86 @@ fn picked_edges(c: *mut cl_ctx.Ctx, out: *mut edges.Segs) {
     edges.edges_of(&boxes, out)
 }
 
-fn draw_cpu(c: *mut cl_ctx.Ctx, r: *mut mc_raster.Raster, rgba: u32) {
-    var segs: edges.Segs = edges.segs_new()
-    picked_edges(c, &segs)
-    var i: usize = 0
-    while i < segs.n {
-        let s: edges.Seg = segs.list[i]
-        mc_input.input_draw_segment(r, s.ax, s.ay, s.az, s.bx, s.by, s.bz, rgba)
-        i = i + 1
+fn line_px(width: i32) -> f64 { return math.fmax(MIN_LINE_PX, (width as f64) / LINE_PX_WIDTH * MIN_LINE_PX) }
+
+fn pulled(cam: *mut mc_camera.Camera, x: f64, y: f64, z: f64) -> V3 {
+    unsafe {
+        return V3 { x: (*cam).x + (x - (*cam).x) * PULL, y: (*cam).y + (y - (*cam).y) * PULL, z: (*cam).z + (z - (*cam).z) * PULL }
     }
 }
 
-fn clamp01(t: f64) -> f64 { return math.fmax(0.0, math.fmin(1.0, t)) }
-
-// Distance of the camera to the nearest point of the segment.
-fn distance(s: edges.Seg, cam: *mut mc_camera.Camera) -> f64 {
-    let vx: f64 = s.bx - s.ax
-    let vy: f64 = s.by - s.ay
-    let vz: f64 = s.bz - s.az
-    var wx: f64 = 0.0
-    var wy: f64 = 0.0
-    var wz: f64 = 0.0
+// The vector across the line a-b: at right angles to it and to the view, `px` pixels long at the line's middle.
+fn across(cam: *mut mc_camera.Camera, a: V3, b: V3, px: f64) -> V3 {
     unsafe {
-        wx = (*cam).x - s.ax
-        wy = (*cam).y - s.ay
-        wz = (*cam).z - s.az
+        let dx: f64 = b.x - a.x
+        let dy: f64 = b.y - a.y
+        let dz: f64 = b.z - a.z
+        let mx: f64 = (a.x + b.x) * 0.5 - (*cam).x
+        let my: f64 = (a.y + b.y) * 0.5 - (*cam).y
+        let mz: f64 = (a.z + b.z) * 0.5 - (*cam).z
+        let nx: f64 = dy * mz - dz * my
+        let ny: f64 = dz * mx - dx * mz
+        let nz: f64 = dx * my - dy * mx
+        let len: f64 = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if len <= 0.0 { return V3 { x: 0.0, y: 0.0, z: 0.0 } }
+        let depth: f64 = math.fmax(mx * (*cam).fx + my * (*cam).fy + mz * (*cam).fz, (*cam).near)
+        let w: f64 = px * depth * (*cam).tan_y / (((*cam).height as f64) * 0.5) / len
+        return V3 { x: nx * w, y: ny * w, z: nz * w }
     }
-    let vv: f64 = vx * vx + vy * vy + vz * vz
-    var t: f64 = 0.0
-    if vv > 0.0 { t = clamp01((wx * vx + wy * vy + wz * vz) / vv) }
-    let dx: f64 = wx - vx * t
-    let dy: f64 = wy - vy * t
-    let dz: f64 = wz - vz * t
-    return math.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
-// Segment `s` as centre and size of a thin box about one pixel wide where it is nearest.
-fn edge_box(s: edges.Seg, cam: *mut mc_camera.Camera, out: *mut [f64; 6]) {
-    var e: f64 = 0.0
+// Piece `k` of `pieces` of the segment as a quad facing the camera.
+fn edge_quad(s: edges.Seg, k: usize, pieces: usize, cam: *mut mc_camera.Camera, white: sheet.Sprite) -> quad_list.Quad {
+    let t0: f64 = (k as f64) / (pieces as f64)
+    let t1: f64 = ((k + 1) as f64) / (pieces as f64)
+    let a: V3 = pulled(cam, s.ax + (s.bx - s.ax) * t0, s.ay + (s.by - s.ay) * t0, s.az + (s.bz - s.az) * t0)
+    let b: V3 = pulled(cam, s.ax + (s.bx - s.ax) * t1, s.ay + (s.by - s.ay) * t1, s.az + (s.bz - s.az) * t1)
+    var px: f64 = MIN_LINE_PX
+    unsafe { px = line_px((*cam).width) }
+    let v: V3 = across(cam, a, b, px)
+    var q: quad_list.Quad = quad_list.quad_new()
+    q.ox = a.x - v.x * 0.5
+    q.oy = a.y - v.y * 0.5
+    q.oz = a.z - v.z * 0.5
+    q.ux = b.x - a.x
+    q.uy = b.y - a.y
+    q.uz = b.z - a.z
+    q.vx = v.x
+    q.vy = v.y
+    q.vz = v.z
+    q.u0 = white.x as f64
+    q.v0 = white.y as f64
+    q.u1 = q.u0 + 1.0
+    q.v1 = q.v0 + 1.0
+    q.r = 0
+    q.g = 0
+    q.b = 0
+    q.a = ALPHA
+    return q
+}
+
+// Into the blended list: drawn after everything solid, depth tested, so entities in front hide it.
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
     unsafe {
-        let tan_y: f64 = math.fmax((*cam).tan_y, 0.01)
-        e = THICK_PX * distance(s, cam) / (((*cam).height as f64) * 0.5 / tan_y)
+        if !(*c).hit { return }
+        var segs: edges.Segs = edges.segs_new()
+        picked_edges(c, &segs)
+        let white: sheet.Sprite = sheet.sheet_get(&(*c).st.quads.sheet, 0)
+        var i: usize = 0
+        while i < segs.n {
+            var k: usize = 0
+            while k < PIECES {
+                var q: quad_list.Quad = edge_quad(segs.list[i], k, PIECES, &(*c).cam, white)
+                quad_list.list_add(&(*c).st.quads.blend, &q)
+                k = k + 1
+            }
+            i = i + 1
+        }
     }
-    e = math.fmax(math.fmin(e, MAX_THICK), MIN_THICK)
-    unsafe {
-        (*out)[0] = (s.ax + s.bx) * 0.5
-        (*out)[1] = (s.ay + s.by) * 0.5
-        (*out)[2] = (s.az + s.bz) * 0.5
-        (*out)[3] = math.fabs(s.bx - s.ax) + e
-        (*out)[4] = math.fabs(s.by - s.ay) + e
-        (*out)[5] = math.fabs(s.bz - s.az) + e
-    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.world = on_world
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
 }

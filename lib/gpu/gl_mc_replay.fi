@@ -10,6 +10,7 @@ import gpu.gl_mc
 import gpu.gl_mc_draw
 import gpu.gl_mc_list
 import gpu.gl_mc_model
+import gpu.gl_mc_occ
 import gpu.gl_mc_origin
 import gpu.gl_mc_pool
 
@@ -35,14 +36,15 @@ fn sort_pass(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList) {
     }
 }
 
-fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize) {
+// `ind` != 0: the commands come from this buffer (occlusion culling wrote them), whatever the draw mode.
+fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize, ind: u32) {
     unsafe {
         let g: *mut gl33.Gl = &(*gb).g
         let p: usize = (*r).page as usize
         gl_mc_draw.bind_vao(gb, gl_mc_pool.pw(gb, p, gl_mc.P_VAO) as u32)
         gl33.gl_bind_tex_target(g, 1 as u32, gl33.GL_TEXTURE_BUFFER, gl_mc_pool.pw(gb, p, gl_mc.P_GTEX) as u32)
-        if (*gb).mode == gl_mc.MODE_INDIRECT {
-            gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*c).ind_buf)
+        if ind != 0 as u32 || (*gb).mode == gl_mc.MODE_INDIRECT {
+            gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, if ind != 0 as u32 { ind } else { (*c).ind_buf })
             gl33.gl_multi_draw_indirect(g, gl33.GL_TRIANGLES, gl33.GL_UNSIGNED_INT, (*r).first as usize * draw_cmds.CMD_BYTES, (*r).count as i32, 0)
         } else {
             let packed: *mut gl_mc_list.Packed = vec.vec_elem_ptr[gl_mc_list.Packed](&(*c).packed, run)
@@ -57,29 +59,29 @@ fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut dr
     }
 }
 
-fn draw_run(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize) {
+fn draw_run(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize, ind: u32,
+    singles: bool) {
     unsafe {
         if (*r).kind == draw_cmds.RUN_VOXEL {
             gl_mc_model.model_run_end(gb)
-            multi_draw(gb, c, r, run)
+            multi_draw(gb, c, r, run, ind)
             return
         }
         gl_mc_model.model_run_begin(gb)
         if (*r).kind == draw_cmds.RUN_MODEL {
             gl_mc_model.model_pool_on(gb)
-            multi_draw(gb, c, r, run)
+            multi_draw(gb, c, r, run, ind)
             return
         }
+        if !singles { return }
         let s: *mut draw_cmds.SortRef = vec.vec_elem_ptr[draw_cmds.SortRef](&(*c).core.singles, (*r).first as usize)
         if !draw_cmds.cmds_hidden(&(*c).core, (*s).item) { gl_mc_model.model_draw_single(gb, (*s).slot as usize, (*s).x, (*s).y, (*s).z) }
     }
 }
 
-fn replay(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList) {
+// All runs in order. Meshes drawn on their own (RUN_SINGLE) have no command to cull: only the `singles` pass.
+fn draw_runs(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, ind: u32, singles: bool) {
     unsafe {
-        sort_pass(gb, c)
-        (*gb).frame_list_bytes = (*gb).frame_list_bytes + gl_mc_origin.org_flush(&(*gb).org, &(*gb).g)
-        gl33.gl_bind_tex_target(&(*gb).g, 2 as u32, gl33.GL_TEXTURE_BUFFER, (*gb).org.tex)
         let keep_a: i32 = (*gb).fade_a
         let keep_inv: i32 = (*gb).fade_inv
         let n: usize = vec.vec_len[draw_cmds.Run](&(*c).core.runs)
@@ -93,11 +95,35 @@ fn replay(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList) {
                 inv = mc_drawlist.fade_inv((*r).fade)
             }
             gl_mc_draw.switch_fade(gb, a, inv)
-            draw_run(gb, c, r, i)
+            draw_run(gb, c, r, i, ind, singles)
             i = i + 1
         }
         gl_mc_model.model_run_end(gb)
         gl_mc_draw.switch_fade(gb, keep_a, keep_inv)
+    }
+}
+
+// `occluders` is the list of `c` when its sections may hide each other (the opaque one), else null.
+fn draw_culled(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, occluders: *mut mc_drawlist.DrawList) {
+    unsafe {
+        if occluders as u64 != 0 as u64 && gl_mc_occ.occ_active(gb, &(*c).core) {
+            let first: u32 = gl_mc_occ.occ_first(gb, &(*c).core, occluders)
+            if first != 0 as u32 {
+                draw_runs(gb, c, first, true)
+                draw_runs(gb, c, gl_mc_occ.occ_second(gb), false)
+                return
+            }
+        }
+        draw_runs(gb, c, 0 as u32, true)
+    }
+}
+
+fn replay(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, occluders: *mut mc_drawlist.DrawList) {
+    unsafe {
+        sort_pass(gb, c)
+        (*gb).frame_list_bytes = (*gb).frame_list_bytes + gl_mc_origin.org_flush(&(*gb).org, &(*gb).g)
+        gl33.gl_bind_tex_target(&(*gb).g, 2 as u32, gl33.GL_TEXTURE_BUFFER, (*gb).org.tex)
+        draw_culled(gb, c, occluders)
         (*gb).tris_sub = (*gb).tris_sub + (*c).core.submitted
     }
 }

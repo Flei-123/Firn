@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/effects/effect_list.fi -- the status effects one living entity carries, players and mobs alike (vanilla
+// MobEffectInstance with its hidden effects). Pure data: what an effect does to its carrier lives with the carrier.
+
+export { Instance, EffectList, list_new, level, ticks_of, head, add, append, remove, count_down, pack, unpack, TICK_LIVE, TICK_ENDED, TICK_PROMOTED,
+    INFINITE, FLAG_AMBIENT, FLAG_PARTICLES, FLAG_ICON, CAP, NONE }
+
+const INFINITE: i32 = 0 - 1
+// The bits of the entity_effect packet.
+const FLAG_AMBIENT: i32 = 1
+const FLAG_PARTICLES: i32 = 2
+const FLAG_ICON: i32 = 4
+
+const TICK_LIVE: i32 = 0
+const TICK_ENDED: i32 = 1
+// A weaker, longer effect that was hidden behind the ended one took over.
+const TICK_PROMOTED: i32 = 2
+
+// All 33 effects plus some hidden ones; a hidden effect that does not fit is dropped.
+const CAP: usize = 40
+const NONE: usize = 40
+
+struct Instance {
+    effect: i32,
+    // 0 for level I.
+    amplifier: i32,
+    ticks: i32,
+    flags: i32,
+}
+
+// Entries of one effect are adjacent: the first acts, the following ones are its hidden chain.
+struct EffectList {
+    items: [Instance; 40],
+    count: usize,
+}
+
+fn list_new() -> EffectList {
+    return EffectList { items: [Instance { effect: 0, amplifier: 0, ticks: 0, flags: 0 }; 40], count: 0 }
+}
+
+// Index of the acting instance, NONE without the effect.
+fn head(list: &EffectList, effect: i32) -> usize {
+    var i: usize = 0
+    while i < list.count {
+        if list.items[i].effect == effect { return i }
+        i = i + 1
+    }
+    return NONE
+}
+
+// 0 without the effect, 1 for level I.
+fn level(list: &EffectList, effect: i32) -> i32 {
+    let at: usize = head(list, effect)
+    if at == NONE { return 0 }
+    return list.items[at].amplifier + 1
+}
+
+fn ticks_of(list: &EffectList, effect: i32) -> i32 {
+    let at: usize = head(list, effect)
+    if at == NONE { return 0 }
+    return list.items[at].ticks
+}
+
+fn shorter(a: Instance, b: Instance) -> bool {
+    return a.ticks != INFINITE && (a.ticks < b.ticks || b.ticks == INFINITE)
+}
+
+fn insert(list: inout EffectList, at: usize, it: Instance) {
+    if list.count >= CAP { return }
+    var i: usize = list.count
+    while i > at {
+        list.items[i] = list.items[i - 1]
+        i = i - 1
+    }
+    list.items[at] = it
+    list.count = list.count + 1
+}
+
+fn take(list: inout EffectList, at: usize) {
+    var i: usize = at
+    while i + 1 < list.count {
+        list.items[i] = list.items[i + 1]
+        i = i + 1
+    }
+    list.count = list.count - 1
+}
+
+fn has_hidden(list: &EffectList, at: usize) -> bool {
+    return at + 1 < list.count && list.items[at + 1].effect == list.items[at].effect
+}
+
+// Vanilla MobEffectInstance.update on the instance at `at`; true when that instance changed.
+fn update(list: inout EffectList, at: usize, want: Instance) -> bool {
+    let have: Instance = list.items[at]
+    var next: Instance = have
+    var changed: bool = false
+    if want.amplifier > have.amplifier {
+        if shorter(want, have) { insert(inout * list, at + 1, have) }
+        next.amplifier = want.amplifier
+        next.ticks = want.ticks
+        changed = true
+    } else if shorter(have, want) {
+        if want.amplifier == have.amplifier {
+            next.ticks = want.ticks
+            changed = true
+        } else if has_hidden(&*list, at) {
+            update(inout * list, at + 1, want)
+        } else {
+            insert(inout * list, at + 1, want)
+        }
+    }
+    let loses_ambient: bool = (want.flags & FLAG_AMBIENT) == 0 && (have.flags & FLAG_AMBIENT) != 0
+    if loses_ambient || changed {
+        next.flags = (next.flags & ~FLAG_AMBIENT) | (want.flags & FLAG_AMBIENT)
+        changed = true
+    }
+    let shown: i32 = FLAG_PARTICLES | FLAG_ICON
+    if (want.flags & shown) != (have.flags & shown) {
+        next.flags = (next.flags & ~shown) | (want.flags & shown)
+        changed = true
+    }
+    list.items[at] = next
+    return changed
+}
+
+// False when the carrier already has something at least as good.
+fn add(list: inout EffectList, want: Instance) -> bool {
+    let at: usize = head(&list, want.effect)
+    if at != NONE { return update(inout * list, at, want) }
+    if list.count >= CAP { return false }
+    let end: usize = list.count
+    insert(inout * list, end, want)
+    return true
+}
+
+// Takes the effect away together with its hidden chain.
+fn remove(list: inout EffectList, effect: i32) -> bool {
+    let at: usize = head(&list, effect)
+    if at == NONE { return false }
+    while at < list.count && list.items[at].effect == effect { take(inout * list, at) }
+    return true
+}
+
+// One tick off the effect and its hidden chain.
+fn count_down(list: inout EffectList, effect: i32) -> i32 {
+    let at: usize = head(&list, effect)
+    if at == NONE { return TICK_ENDED }
+    var i: usize = at
+    while i < list.count && list.items[i].effect == effect {
+        if list.items[i].ticks > 0 { list.items[i].ticks = list.items[i].ticks - 1 }
+        i = i + 1
+    }
+    if list.items[at].ticks != 0 { return TICK_LIVE }
+    if !has_hidden(&*list, at) {
+        take(inout * list, at)
+        return TICK_ENDED
+    }
+    take(inout * list, at)
+    return TICK_PROMOTED
+}
+
+// Appends behind everything else, for stored lists whose order already says what is hidden behind what.
+fn append(list: inout EffectList, it: Instance) {
+    if list.count >= CAP { return }
+    list.items[list.count] = it
+    list.count = list.count + 1
+}
+
+// The duration field of a record word cannot hold -1, so infinite is all ones there.
+const STORED_INFINITE: u64 = 4294967295
+
+fn stored_ticks(ticks: i32) -> u64 {
+    if ticks < 0 { return STORED_INFINITE }
+    return ticks as u64
+}
+
+fn loaded_ticks(stored: u64) -> i32 {
+    if stored >= STORED_INFINITE { return INFINITE }
+    return stored as i32
+}
+
+// One instance as a record word: effect, amplifier, show bits, duration.
+fn pack(it: Instance) -> u64 {
+    return (it.effect & 255) as u64 | ((it.amplifier & 255) as u64) << 8 as u64 | ((it.flags & 7) as u64) << 16 as u64
+    | stored_ticks(it.ticks) << 32 as u64
+}
+
+fn unpack(word: u64) -> Instance {
+    return Instance { effect: (word & 255 as u64) as i32, amplifier: ((word >> 8 as u64) & 255 as u64) as i32,
+        flags: ((word >> 16 as u64) & 7 as u64) as i32, ticks: loaded_ticks(word >> 32 as u64) }
+}

@@ -1,0 +1,117 @@
+// expect_exit: 0
+// The one glyph path with a synthetic font: space, bitmap and unihex providers loaded from JSON like a pack's, their
+// advances by vanilla's rules, and the pixels of UTF-8 text on the raster.
+
+import std.rt
+import mc.mc_raster
+import mc.mc_text
+import mc.mc_gui_tex
+import mc.font.load
+import mc.font.store
+import mc.font.bitmap
+import mc.font.unihex
+import mc.font.measure
+import mc.font.paint
+import mc.font.utf8
+
+const WHITE: u32 = 0xFFFFFFFF
+
+const FONT: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}},{\"type\":\"reference\",\"id\":\"minecraft:include/unifont\"}]}"
+const UNIFONT: str = "{\"providers\":[{\"type\":\"unihex\",\"hex_file\":\"minecraft:font/none.zip\",\"size_overrides\":[]}]}"
+
+fn check(c: bool, code: i32) {
+    if !c { rt.finish(code as i64) }
+}
+
+fn give(out: *mut rt.Buf, s: str) -> bool {
+    unsafe { rt.buf_push_bytes(out, s.p as u64, s.n) }
+    return true
+}
+
+fn same(a: str, b: str) -> bool { unsafe { return a.n == b.n && rt.mem_eq(a.p as u64, b.p as u64, a.n) } }
+
+fn read_jar(ctx: u64, name: str, out: *mut rt.Buf) -> bool {
+    if same(name, "assets/minecraft/font/default.json") { return give(out, FONT) }
+    return false
+}
+
+fn read_asset(ctx: u64, name: str, out: *mut rt.Buf) -> bool {
+    if same(name, "minecraft/font/include/unifont.json") { return give(out, UNIFONT) }
+    return false
+}
+
+// A 2 x 1 sheet of 8 x 12 cells: "A" three texels wide, U+00C9 five.
+fn add_bitmap() {
+    var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+    check(mc_gui_tex.gtex_blank(&t, 16, 12), 1)
+    var i: i32 = 0
+    while i < 16 * 12 {
+        mc_gui_tex.gtex_set(&t, i % 16, i / 16, 0)
+        i = i + 1
+    }
+    var x: i32 = 0
+    while x < 5 {
+        if x < 3 { mc_gui_tex.gtex_set(&t, x, 0, WHITE) }
+        mc_gui_tex.gtex_set(&t, 8 + x, 0, WHITE)
+        x = x + 1
+    }
+    bitmap.add_sheet(&t, "A\u{c9}", 0, 2, 1, 12, 10)
+    mc_gui_tex.gtex_free(&t)
+}
+
+// U+4E2D full width (overridden to columns 0..15), U+0131 a narrow 8 wide glyph with columns 3..4.
+fn add_unihex() {
+    let hex: str = "4E2D:0100010001003FF8210821082108210821083FF8210801000100010001000100\n0131:00000000001818181818181818180000\n"
+    var overrides: [u32; 4] = [0x3200, 0x9FFF, 0, 15]
+    unsafe { unihex.add_hex(hex.p as u64, hex.n, (&overrides[0]) as u64, 1) }
+}
+
+fn width_of(s: str) -> i32 { unsafe { return measure.utf8_width(s.p as u64, s.n) } }
+
+fn metrics() {
+    // bitmap: used columns * height / cell height, rounded, plus one
+    check(width_of("A") == 4, 10)
+    check(width_of("\u{c9}") == 6, 11)
+    check(width_of(" ") == 4, 12)
+    // unihex: width / 2 + 1
+    check(width_of("\u{4e2d}") == 9, 13)
+    check(width_of("\u{131}") == 2, 14)
+    // unknown code points are vanilla's 5 wide box
+    check(width_of("\u{2603}") == 6, 15)
+    // bold adds 1 px for bitmap glyphs and half a pixel for unihex ones
+    check(measure.advance2(65, mc_text.F_BOLD) == 10, 16)
+    check(measure.advance2(0x131, mc_text.F_BOLD) == 5, 17)
+    // same advance only: the obfuscated glyph of a 4 px letter is one of the 4 px ones
+    check(measure.advance2(measure.obfuscated(65, 7), 0) == 8, 18)
+}
+
+fn pixels() {
+    var r: mc_raster.Raster = mc_raster.raster_new(64, 32)
+    mc_raster.raster_clear(&r, 0xFF000000)
+    // ascent 10 puts the accented glyph three pixels above the line
+    paint.utf8_text(&r, 2, 8, 1, WHITE, 0, "\u{c9}")
+    check(mc_raster.raster_pixel(&r, 2, 5) == WHITE && mc_raster.raster_pixel(&r, 6, 5) == WHITE, 20)
+    check(mc_raster.raster_pixel(&r, 7, 5) == 0xFF000000, 21)
+    // unihex at half scale: the 16 wide glyph covers 8 px at scale 1 and 16 at scale 2
+    mc_raster.raster_clear(&r, 0xFF000000)
+    paint.utf8_text(&r, 0, 0, 2, WHITE, 0, "\u{4e2d}")
+    check(mc_raster.raster_pixel(&r, 7, 0) == WHITE, 22)
+    check(mc_raster.raster_pixel(&r, 2, 3) == WHITE && mc_raster.raster_pixel(&r, 13, 3) != WHITE, 23)
+}
+
+fn main() -> i32 {
+    let src: load.Source = load.Source { jar: read_jar, asset: read_asset, ctx: 0 }
+    // no glyph for "A" yet: the load reports no usable font
+    check(!load.font_load(&src), 2)
+    add_bitmap()
+    add_unihex()
+    store.set_ready()
+    metrics()
+    pixels()
+    var cps: rt.Buf = rt.buf_new()
+    let text: str = "AA AA"
+    unsafe { utf8.append(text.p as u64, text.n, &cps) }
+    check(measure.wrap(rt.buf_ptr(&cps), 0, 0, 5, 14) == 3, 30)
+    rt.buf_free(&cps)
+    return 0
+}

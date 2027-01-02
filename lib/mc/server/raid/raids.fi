@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/raid/raids.fi -- the raids of a dimension: omen starts one, each tick moves them on.
+
+import std.math
+import mc.server.mob.mob_world
+import mc.server.mob.spawn.spawn_players
+import mc.server.raid.patrol
+import mc.server.raid.raid_bar
+import mc.server.raid.raid_state
+import mc.server.raid.raid_tick
+import mc.server.raid.village
+import mc.server.raid.waves
+import mc.server.sv_dim
+import mc.server.sv_state
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effects
+import mc.server.vitals.gamerules
+
+export { raid_phase, raid_of }
+
+const FIRST_PAUSE: i32 = 300
+const OMEN_MAX: i32 = 5
+const JOIN_SQ: i64 = 9216
+
+fn all_of(srv: *mut sv_state.Server) -> *mut raid_state.Raids {
+    unsafe {
+        let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+        if (*w).raids == 0 as u64 { (*w).raids = raid_state.raids_new() as u64 }
+        return (*w).raids as *mut raid_state.Raids
+    }
+}
+
+fn near(r: *mut raid_state.Raid, x: i32, z: i32) -> bool {
+    unsafe {
+        let dx: i64 = (x - (*r).x) as i64
+        let dz: i64 = (z - (*r).z) as i64
+        return dx * dx + dz * dz < JOIN_SQ
+    }
+}
+
+// The running raid with this id, null once it is gone.
+fn raid_of(srv: *mut sv_state.Server, id: i32) -> *mut raid_state.Raid {
+    let all: *mut raid_state.Raids = all_of(srv)
+    var i: usize = 0
+    while i < raid_state.RAID_CAP {
+        unsafe {
+            let r: *mut raid_state.Raid = (*all).at[i] as *mut raid_state.Raid
+            if r as u64 != 0 as u64 && (*r).id == id { return r }
+        }
+        i = i + 1
+    }
+    return 0 as *mut raid_state.Raid
+}
+
+fn found(all: *mut raid_state.Raids, at: [i32; 3], difficulty: i32) -> *mut raid_state.Raid {
+    var i: usize = 0
+    while i < raid_state.RAID_CAP {
+        unsafe {
+            if (*all).at[i] == 0 as u64 {
+                let r: *mut raid_state.Raid = raid_state.raid_alloc()
+                (*all).next_id = (*all).next_id + 1
+                (*r).id = (*all).next_id
+                (*r).x = at[0]
+                (*r).y = at[1]
+                (*r).z = at[2]
+                (*r).waves = waves.group_count(difficulty)
+                (*r).cooldown = FIRST_PAUSE
+                (*r).bar = raid_bar.bar_new((*r).id)
+                (*all).at[i] = r as u64
+                return r
+            }
+        }
+        i = i + 1
+    }
+    return 0 as *mut raid_state.Raid
+}
+
+fn existing(all: *mut raid_state.Raids, x: i32, z: i32) -> *mut raid_state.Raid {
+    var i: usize = 0
+    while i < raid_state.RAID_CAP {
+        unsafe {
+            let r: *mut raid_state.Raid = (*all).at[i] as *mut raid_state.Raid
+            if r as u64 != 0 as u64 && near(r, x, z) { return r }
+        }
+        i = i + 1
+    }
+    return 0 as *mut raid_state.Raid
+}
+
+// A player carrying the bad omen into a village starts a raid there, or makes the running one worse.
+fn take_omen(srv: *mut sv_state.Server, s: *mut sv_state.Session, difficulty: i32) {
+    unsafe {
+        let level: i32 = effect_state.level(&(*s).vit, effect_state.BAD_OMEN)
+        if level <= 0 || !village.is_village(srv, (*s).x, (*s).z) { return }
+        var at: [i32; 3] = [0, 0, 0]
+        if !village.centre_near(srv, (*s).x, (*s).z, &at) { return }
+        let all: *mut raid_state.Raids = all_of(srv)
+        var r: *mut raid_state.Raid = existing(all, at[0], at[2])
+        if r as u64 == 0 as u64 { r = found(all, at, difficulty) }
+        if r as u64 == 0 as u64 { return }
+        (*r).omen = math.min(((*r).omen + level) as i64, OMEN_MAX as i64) as i32
+        effects.remove(srv, s, effect_state.BAD_OMEN)
+        raid_bar.update_viewers(srv, r)
+    }
+}
+
+fn watch_players(srv: *mut sv_state.Server, difficulty: i32) {
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = spawn_players.player_at(srv, i)
+        if s as u64 != 0 as u64 { take_omen(srv, s, difficulty) }
+        i = i + 1
+    }
+}
+
+fn raid_phase(srv: *mut sv_state.Server) {
+    unsafe {
+        if (*srv).dim_kind != sv_dim.DIM_OVERWORLD || mob_world.world_of(srv) as u64 == 0 as u64 { return }
+        let root: *mut sv_state.Server = sv_state.srv_root(srv)
+        let difficulty: i32 = (*root).cfg.difficulty
+        let all: *mut raid_state.Raids = all_of(srv)
+        patrol.patrol_tick(srv, &(*all).patrol_countdown)
+        if !gamerules.on(&(*root).rules, gamerules.DISABLE_RAIDS) && difficulty > 0 { watch_players(srv, difficulty) }
+        var i: usize = 0
+        while i < raid_state.RAID_CAP {
+            let r: *mut raid_state.Raid = (*all).at[i] as *mut raid_state.Raid
+            if r as u64 != 0 as u64 && !raid_tick.raid_step(srv, r, difficulty) { raid_state.free_raid(srv, all, i) }
+            i = i + 1
+        }
+    }
+}

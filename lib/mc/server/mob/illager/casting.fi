@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/illager/casting.fi -- spell casting (vanilla 1.20.1 SpellcasterIllager). Mob.state counts down the running cast, Mob.variant
+// is the spell shown to clients.
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+
+export { Spell, spell_goal, casting_goal, cast_tick }
+
+struct Spell {
+    id: i32,
+    // Ticks until it takes effect, until the caster is free again, and until it may be cast again.
+    warmup: i32,
+    casting: i32,
+    interval: i32,
+    allowed: fn(*mut sv_state.Server, *mut ent_table.Entity) -> bool,
+    perform: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut ent_table.Entity),
+}
+
+fn target_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) }
+}
+
+// The goal record keeps the numbers of its spell in the fields a spell has no other use for: `eid` id, `x` the mob age from
+// which it may be cast again, `y` warmup, `z` casting time, `range` interval, `timer` ticks until the effect.
+fn can_cast(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        if (*mob_rec.mob_of(e)).state > 0 || ((*e).age as f64) < (*g).x { return false }
+        let allowed: fn(*mut sv_state.Server, *mut ent_table.Entity) -> bool = (*g).foe
+        return allowed(srv, e)
+    }
+}
+
+fn warming(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return (*g).timer > 0 }
+}
+
+fn begin(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*g).timer = (*g).y as i32
+        (*g).x = (*e).age as f64 + (*g).range
+        (*m).state = (*g).z as i32
+        (*m).variant = (*g).eid
+        (*e).meta_dirty = true
+    }
+}
+
+fn warm_up(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = (*g).timer - 1
+        if (*g).timer != 0 { return }
+        let perform: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut ent_table.Entity) = (*g).fire
+        perform(srv, e, target_of(srv, e))
+    }
+}
+
+fn spell_goal(s: Spell) -> st.Goal {
+    var g: st.Goal = st.goal_new(0 as u32, can_cast)
+    g.can_continue = warming
+    g.start = begin
+    g.tick = warm_up
+    g.eid = s.id
+    g.y = s.warmup as f64
+    g.z = s.casting as f64
+    g.range = s.interval as f64
+    g.foe = s.allowed
+    g.fire = s.perform
+    g.every_tick = true
+    return g
+}
+
+fn is_casting(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { return (*mob_rec.mob_of(e)).state > 0 }
+}
+
+fn halt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { nav.nav_stop(st.ai_of(e)) }
+
+fn face(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let t: *mut ent_table.Entity = target_of(srv, e)
+    if t as u64 == 0 as u64 { return }
+    unsafe { controls.look_at(st.ai_of(e), (*t).x, sense.eye_of(srv, t), (*t).z) }
+}
+
+// Stands still and watches its victim while a cast runs.
+fn casting_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, is_casting)
+    g.start = halt
+    g.tick = face
+    return g
+}
+
+fn cast_tick(e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).state <= 0 { return }
+        (*m).state = (*m).state - 1
+        if (*m).state == 0 {
+            (*m).variant = 0
+            (*e).meta_dirty = true
+        }
+    }
+}

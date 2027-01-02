@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/hanging/hanging_rec.fi -- the record of a thing hanging on a block (vanilla HangingEntity): which block it
+// fills, which way it faces, and from that its position and box. What a frame holds is Entity.stack, so any item fits.
+
+import std.rt
+import mc.server.ent.ent_move
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.rs.rs_dir
+import mc.server.sv_state
+
+export { Hanging, KIND_FRAME, KIND_GLOW_FRAME, KIND_PAINTING, hanging_of, is_hanging, is_frame, hang, hanging_place_at,
+    hanging_box, hanging_spawn_packet, hanging_released, hanging_moved }
+
+// Ids of the server's entity kinds (ent_table.fi: 5-15 are things).
+const KIND_FRAME: i32 = 8
+const KIND_GLOW_FRAME: i32 = 9
+const KIND_PAINTING: i32 = 10
+
+const FRAME_SIZE: i32 = 12
+// Distance of the entity's centre from the middle of its block, towards the wall (15/32).
+const TOWARDS_WALL: f64 = 0.46875
+const HALF_PIXELS: f64 = 32.0
+
+struct Hanging {
+    px: i32,
+    py: i32,
+    pz: i32,
+    // 3D data value of the direction the front faces.
+    dir: i32,
+    // Size in pixels across and up.
+    width: i32,
+    height: i32,
+    rotation: i32,
+    variant: i32,
+    fixed: bool,
+    invisible: bool,
+    drop_chance: f32,
+}
+
+fn is_frame(kind: i32) -> bool { return kind == KIND_FRAME || kind == KIND_GLOW_FRAME }
+
+fn is_hanging(kind: i32) -> bool { return is_frame(kind) || kind == KIND_PAINTING }
+
+fn hanging_of(e: *mut ent_table.Entity) -> *mut Hanging { unsafe { return (*e).data as *mut Hanging } }
+
+// An even number of blocks is centred on the edge between two of them.
+fn offs(pixels: i32) -> f64 {
+    if pixels % 32 == 0 { return 0.5 }
+    return 0.0
+}
+
+// Yaw and pitch of a direction as HangingEntity.setDirection sets them.
+fn turn(e: *mut ent_table.Entity, dir: i32) {
+    var yaw: f32 = 0.0f
+    var pitch: f32 = 0.0f
+    if dir == rs_dir.WEST { yaw = 90.0f }
+    if dir == rs_dir.NORTH { yaw = 180.0f }
+    if dir == rs_dir.EAST { yaw = 270.0f }
+    if dir == rs_dir.UP { pitch = 0.0f - 90.0f }
+    if dir == rs_dir.DOWN { pitch = 90.0f }
+    unsafe {
+        (*e).yaw = yaw
+        (*e).head_yaw = yaw
+        (*e).pitch = pitch
+        (*e).sent_yaw = yaw
+        (*e).sent_pitch = pitch
+    }
+}
+
+fn anchor(h: *mut Hanging) -> [f64; 3] {
+    unsafe {
+        var at: [f64; 3] = [(*h).px as f64 + 0.5, (*h).py as f64 + 0.5, (*h).pz as f64 + 0.5]
+        let d: i32 = (*h).dir
+        at[0] = at[0] - (rs_dir.dir_dx(d) as f64) * TOWARDS_WALL
+        at[1] = at[1] - (rs_dir.dir_dy(d) as f64) * TOWARDS_WALL
+        at[2] = at[2] - (rs_dir.dir_dz(d) as f64) * TOWARDS_WALL
+        if !rs_dir.dir_horizontal(d) { return at }
+        // Wider paintings reach towards the counter-clockwise side, taller ones upwards.
+        let side: i32 = rs_dir.dir_ccw(d)
+        let across: f64 = offs((*h).width)
+        at[0] = at[0] + across * rs_dir.dir_dx(side) as f64
+        at[1] = at[1] + offs((*h).height)
+        at[2] = at[2] + across * rs_dir.dir_dz(side) as f64
+        return at
+    }
+}
+
+// Puts the entity where its record says; call after the direction or size changed.
+fn hanging_place_at(e: *mut ent_table.Entity) {
+    let h: *mut Hanging = hanging_of(e)
+    let at: [f64; 3] = anchor(h)
+    unsafe {
+        (*e).x = at[0]
+        (*e).y = at[1]
+        (*e).z = at[2]
+        (*e).sent_x = at[0]
+        (*e).sent_y = at[1]
+        (*e).sent_z = at[2]
+        turn(e, (*h).dir)
+    }
+}
+
+// Something pushed it off its spot (a piston).
+fn hanging_moved(e: *mut ent_table.Entity) -> bool {
+    let at: [f64; 3] = anchor(hanging_of(e))
+    unsafe { return (*e).x != at[0] || (*e).y != at[1] || (*e).z != at[2] }
+}
+
+// The flat box: one pixel thick along the direction, centred on the entity.
+fn hanging_box(e: *mut ent_table.Entity, out: *mut ent_move.Aabb) {
+    let h: *mut Hanging = hanging_of(e)
+    unsafe {
+        // Vanilla: size/32 to each side across and up, 1/32 along the direction.
+        var half: [f64; 3] = [(*h).width as f64 / HALF_PIXELS, (*h).height as f64 / HALF_PIXELS, (*h).width as f64 / HALF_PIXELS]
+        var thin: usize = 2
+        if !rs_dir.dir_horizontal((*h).dir) { thin = 1 } else if rs_dir.dir_dx((*h).dir) != 0 { thin = 0 }
+        half[thin] = 1.0 / HALF_PIXELS
+        *out = ent_move.Aabb { lo: [(*e).x - half[0], (*e).y - half[1], (*e).z - half[2]], hi: [(*e).x + half[0], (*e).y + half[1], (*e).z + half[2]] }
+    }
+}
+
+// A new frame or painting in block (px, py, pz) facing `dir`; null when there is no room for it.
+fn hang(srv: *mut sv_state.Server, kind: i32, px: i32, py: i32, pz: i32, dir: i32) -> *mut ent_table.Entity {
+    unsafe {
+        let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, kind, px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5, 0.0f)
+        if e as u64 == 0 as u64 { return e }
+        let h: *mut Hanging = rt.heap_alloc(size_of[Hanging]()) as *mut Hanging
+        *h = Hanging { px: px, py: py, pz: pz, dir: dir, width: FRAME_SIZE, height: FRAME_SIZE, rotation: 0, variant: 0,
+            fixed: false, invisible: false, drop_chance: 1.0f }
+        (*e).data = h as u64
+        (*e).object_data = dir
+        hanging_place_at(e)
+        return e
+    }
+}
+
+fn hanging_released(e: *mut ent_table.Entity) {
+    unsafe {
+        if (*e).data != 0 as u64 { rt.heap_free((*e).data, size_of[Hanging]()) }
+        (*e).data = 0
+    }
+}
+
+// Vanilla sends the block, not the centre: the client derives the position from block, direction and size.
+// allow_escape: the spawn sender only reads the copy during the call.
+#[allow_escape]
+fn hanging_spawn_packet(ctx: u64, viewer: u64, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+        let h: *mut Hanging = hanging_of(e)
+        var copy: ent_table.Entity = *e
+        copy.sent_x = (*h).px as f64
+        copy.sent_y = (*h).py as f64
+        copy.sent_z = (*h).pz as f64
+        copy.object_data = (*h).dir
+        let send: fn(u64, u64, *mut ent_table.Entity) = (*srv).ents.ops.spawn
+        send(ctx, viewer, &copy)
+        return true
+    }
+}

@@ -56,6 +56,22 @@ public class AnimOracle {
         print(f[1], "root", root);
     }
 
+    // crossbow <id> swing amount headYawDeg headPitchDeg: IllagerModel needs a live entity, so only its static arm pose runs
+    // here, on top of the walk it applies first
+    static void crossbow(String[] f) throws Exception {
+        ModelPart root = bake("pillager");
+        float swing = Float.parseFloat(f[2]);
+        float amount = Float.parseFloat(f[3]);
+        ModelPart head = root.getChild("head");
+        head.yRot = Float.parseFloat(f[4]) * ((float) Math.PI / 180.0F);
+        head.xRot = Float.parseFloat(f[5]) * ((float) Math.PI / 180.0F);
+        root.getChild("right_leg").xRot = net.minecraft.util.Mth.cos(swing * 0.6662F) * 1.4F * amount * 0.5F;
+        root.getChild("left_leg").xRot = net.minecraft.util.Mth.cos(swing * 0.6662F + (float) Math.PI) * 1.4F * amount * 0.5F;
+        net.minecraft.client.model.AnimationUtils.animateCrossbowHold(root.getChild("right_arm"), root.getChild("left_arm"),
+                head, true);
+        print(f[1], "root", root);
+    }
+
     // keys <id> <Family> <FIELD> <layer> millis
     static void keys(String[] f) throws Exception {
         ModelPart root = bake(f[4]);
@@ -73,6 +89,7 @@ public class AnimOracle {
             String[] f = line.trim().split("\\s+");
             if (f[0].equals("setup")) setup(f);
             if (f[0].equals("keys")) keys(f);
+            if (f[0].equals("crossbow")) crossbow(f);
         }
         dyes();
     }

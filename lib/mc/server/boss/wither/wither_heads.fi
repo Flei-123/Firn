@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/wither/wither_heads.fi -- who the three heads look at and when they shoot (vanilla WitherBoss
+// customServerAiStep and its ranged attack goal).
+
+import std.math
+import mc.server.boss.wither.wither_skull
+import mc.server.boss.wither.wither_state as ws
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+
+export { heads_tick, retaliate }
+
+const HEAD_RANGE_SQ: f64 = 900.0
+const MAIN_RANGE_SQ: f64 = 400.0
+const FOLLOW: f64 = 40.0
+const PICK_WIDE: f64 = 20.0
+const PICK_HIGH: f64 = 8.0
+const MAIN_EVERY: i32 = 40
+const IDLE_LIMIT: i32 = 15
+const CHOICES: usize = 16
+const NORMAL: i32 = 2
+const RAD: f64 = 0.017453292519943295
+
+// Alive, attackable and not undead; players only in survival and adventure.
+fn fair(srv: *mut sv_state.Server, e: *mut ent_table.Entity, o: *mut ent_table.Entity) -> bool {
+    unsafe {
+        if o as u64 == 0 as u64 || o == e || (*o).dead { return false }
+        if (*o).kind == ent_table.KIND_PLAYER {
+            let s: *mut sv_state.Session = sense.player_session(srv, o)
+            return s as u64 != 0 as u64 && !(*s).vit.dead && (*s).gamemode != 1 && (*s).gamemode != 3
+        }
+        if !mob_rec.is_mob(o) || (*mob_rec.mob_of(o)).health <= 0.0f { return false }
+        return ((*mob_world.species_of(o)).flags & mob_species.SP_UNDEAD) == 0 as u32
+    }
+}
+
+fn head_at(e: *mut ent_table.Entity, head: i32) -> [f64; 3] {
+    unsafe {
+        if head <= 0 { return [(*e).x, (*e).y + 3.0, (*e).z] }
+        let turn: f64 = ((*mob_rec.mob_of(e)).body_yaw as f64 + (180 * (head - 1)) as f64) * RAD
+        return [(*e).x + math.cos(turn) * 1.3, (*e).y + 2.2, (*e).z + math.sin(turn) * 1.3]
+    }
+}
+
+fn shoot_at(srv: *mut sv_state.Server, e: *mut ent_table.Entity, head: i32, x: f64, y: f64, z: f64, dangerous: bool) {
+    let from: [f64; 3] = head_at(e, head)
+    wither_skull.shoot_skull(srv, e, from, [x - from[0], y - from[1], z - from[2]], dangerous)
+}
+
+fn shoot(srv: *mut sv_state.Server, e: *mut ent_table.Entity, head: i32, t: *mut ent_table.Entity) {
+    unsafe {
+        let blue: bool = head == 0 && sense.chance(srv, 1000)
+        shoot_at(srv, e, head, (*t).x, (*t).y + (*t).height * 0.85 * 0.5, (*t).z, blue)
+    }
+}
+
+fn distance_sq(a: *mut ent_table.Entity, b: *mut ent_table.Entity) -> f64 {
+    unsafe {
+        let dx: f64 = (*a).x - (*b).x
+        let dy: f64 = (*a).y - (*b).y
+        let dz: f64 = (*a).z - (*b).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+// A random victim within `wide` blocks sideways and `high` up or down; 0 for none.
+fn pick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, wide: f64, high: f64) -> i32 {
+    var found: [i32; 16] = [0; 16]
+    var n: usize = 0
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP && n < CHOICES {
+            let o: *mut ent_table.Entity = ent_table.table_at(t, i)
+            if math.fabs((*o).x - (*e).x) <= wide && math.fabs((*o).z - (*e).z) <= wide && math.fabs((*o).y - (*e).y) <= high && fair(srv, e, o) {
+                found[n] = (*o).eid
+                n = n + 1
+            }
+            i = ent_table.table_next(t, i + 1)
+        }
+    }
+    if n == 0 { return 0 }
+    return found[sense.roll(srv, n as i32) as usize]
+}
+
+// One of the side heads (1 or 2).
+fn side_head(srv: *mut sv_state.Server, e: *mut ent_table.Entity, w: *mut ws.Wither, head: i32) {
+    unsafe {
+        let i: usize = (head - 1) as usize
+        if (*e).age < (*w).next_update[i] { return }
+        (*w).next_update[i] = (*e).age + 10 + sense.roll(srv, 10)
+        if (*sv_state.srv_root(srv)).cfg.difficulty >= NORMAL {
+            (*w).idle[i] = (*w).idle[i] + 1
+            if (*w).idle[i] > IDLE_LIMIT + 1 {
+                let x: f64 = (*e).x - 10.0 + ent_table.rng_unit(&(*srv).ents) * 20.0
+                let y: f64 = (*e).y - 5.0 + ent_table.rng_unit(&(*srv).ents) * 10.0
+                let z: f64 = (*e).z - 10.0 + ent_table.rng_unit(&(*srv).ents) * 20.0
+                shoot_at(srv, e, head, x, y, z, true)
+                (*w).idle[i] = 0
+            }
+        }
+        if (*w).targets[i + 1] == 0 {
+            (*w).targets[i + 1] = pick(srv, e, PICK_WIDE, PICK_HIGH)
+            if (*w).targets[i + 1] != 0 { (*e).meta_dirty = true }
+            return
+        }
+        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*w).targets[i + 1])
+        if !fair(srv, e, t) || distance_sq(e, t) > HEAD_RANGE_SQ || !sense.sees(srv, e, t) {
+            (*w).targets[i + 1] = 0
+            (*e).meta_dirty = true
+            return
+        }
+        shoot(srv, e, head, t)
+        (*w).next_update[i] = (*e).age + 40 + sense.roll(srv, 20)
+        (*w).idle[i] = 0
+    }
+}
+
+fn main_head(srv: *mut sv_state.Server, e: *mut ent_table.Entity, w: *mut ws.Wither) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        var t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*m).target_eid)
+        if !fair(srv, e, t) || distance_sq(e, t) > FOLLOW * FOLLOW {
+            (*m).target_eid = pick(srv, e, FOLLOW, FOLLOW)
+            t = sense.entity_by_eid(srv, (*m).target_eid)
+        }
+        if (*w).targets[0] != (*m).target_eid {
+            (*w).targets[0] = (*m).target_eid
+            (*e).meta_dirty = true
+        }
+        if (*w).main_wait > 0 { (*w).main_wait = (*w).main_wait - 1 }
+        if t as u64 == 0 as u64 || (*w).main_wait > 0 || distance_sq(e, t) > MAIN_RANGE_SQ || !sense.sees(srv, e, t) { return }
+        shoot(srv, e, 0, t)
+        (*w).main_wait = MAIN_EVERY
+    }
+}
+
+fn heads_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, w: *mut ws.Wither) {
+    side_head(srv, e, w, 1)
+    side_head(srv, e, w, 2)
+    main_head(srv, e, w)
+}
+
+// Whoever hits it gets the main head's attention.
+fn retaliate(srv: *mut sv_state.Server, e: *mut ent_table.Entity, attacker: *mut ent_table.Entity) {
+    if fair(srv, e, attacker) { unsafe { (*mob_rec.mob_of(e)).target_eid = (*attacker).eid } }
+}

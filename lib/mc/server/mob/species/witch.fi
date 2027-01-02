@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/server/mob/species/witch.fi -- the witch (vanilla 1.20.1 Witch): picks the splash potion that fits her victim, drinks when
-// hurt and shrugs off most magic. Mobs keep no effects here, so the healing potion is the only one she drinks. `state` counts down
+// hurt and shrugs off most magic. `state` counts down
 // the drinking.
 
 import std.math
@@ -11,6 +11,7 @@ import mc.server.item.equip
 import mc.server.mob.ai.ai_state as st
 import mc.server.mob.ai.goal.hunt
 import mc.server.mob.ai.goal.idle
+import mc.server.mob.ai.goal.march
 import mc.server.mob.ai.goal.ranged
 import mc.server.mob.ai.selector
 import mc.server.mob.ai.sense
@@ -21,10 +22,15 @@ import mc.server.mob.mob_species
 import mc.server.mob.spawn.spawn_rules
 import mc.server.proj.proj_launch
 import mc.server.proj.proj_rec
+import mc.server.raid.raider_death
 import mc.server.recipes.brewing
+import mc.server.sv_effects
 import mc.server.sv_state
 import mc.server.vitals.damage_kind
+import mc.server.mob.mob_effects
+import mc.server.potion.potion_apply
 import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.living_effects
 
 export { witch }
 
@@ -35,26 +41,19 @@ const THROW_RANGE: f64 = 10.0
 const SLOW_BEYOND: f64 = 8.0
 const POISON_ABOVE: f32 = 8.0f
 const WEAKEN_WITHIN: f64 = 3.0
-const DRINK_ONE_IN: i32 = 20
+const EYE_SHARE: f64 = 0.85
+const SWIFTNESS_BEYOND_SQ: f64 = 121.0
 const DRINK_TICKS: i32 = 32
-const HEALING: f32 = 4.0f
 const MAGIC_SHARE: f32 = 0.15f
-
-fn has(srv: *mut sv_state.Server, target: *mut ent_table.Entity, effect: i32) -> bool {
-    unsafe {
-        let s: *mut sv_state.Session = sense.player_session(srv, target)
-        return s as u64 != 0 as u64 && effect_state.level(&(*s).vit, effect) > 0
-    }
-}
 
 fn brew_for(srv: *mut sv_state.Server, target: *mut ent_table.Entity, flat: f64) -> str {
     unsafe {
         var health: f32 = 0.0f
         let s: *mut sv_state.Session = sense.player_session(srv, target)
         if s as u64 != 0 as u64 { health = (*s).health } else if mob_rec.is_mob(target) { health = (*mob_rec.mob_of(target)).health }
-        if flat >= SLOW_BEYOND && !has(srv, target, effect_state.SLOWNESS) { return "slowness" }
-        if health >= POISON_ABOVE && !has(srv, target, effect_state.POISON) { return "poison" }
-        if flat <= WEAKEN_WITHIN && !has(srv, target, effect_state.WEAKNESS) && sense.chance(srv, 4) { return "weakness" }
+        if flat >= SLOW_BEYOND && living_effects.level(srv, target, effect_state.SLOWNESS) == 0 { return "slowness" }
+        if health >= POISON_ABOVE && living_effects.level(srv, target, effect_state.POISON) == 0 { return "poison" }
+        if flat <= WEAKEN_WITHIN && living_effects.level(srv, target, effect_state.WEAKNESS) == 0 && sense.chance(srv, 4) { return "weakness" }
         return "harming"
     }
 }
@@ -69,7 +68,10 @@ fn throw_potion(srv: *mut sv_state.Server, e: *mut ent_table.Entity, target: *mu
         let potion: stack.Stack = brewing.with_potion(srv, stack.of(equip.item_named(srv, "splash_potion"), 1), brew_for(srv, target, flat))
         let shot: *mut ent_table.Entity = proj_launch.launch(srv, proj_rec.KIND_POTION, [(*e).x, sense.eye_of(srv, e) - 0.1, (*e).z],
             [dx, dy + flat * 0.2, dz], THROW_SPEED, INACCURACY, proj_rec.shot_new((*e).eid, 0.0))
-        if shot as u64 != 0 as u64 { (*shot).stack = potion }
+        if shot as u64 != 0 as u64 {
+            (*shot).stack = potion
+            voice(srv, e, "minecraft:entity.witch.throw")
+        }
     }
 }
 
@@ -77,6 +79,7 @@ fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     let a: *mut st.Ai = st.ai_of(e)
     selector.add_goal(a, 1, idle.float_goal())
     selector.add_goal(a, 2, ranged.ranged_goal(ranged.Volley { speed: 1.0, interval: THROW_EVERY, range: THROW_RANGE, fire: throw_potion }))
+    selector.add_goal(a, 2, march.march_goal(1.0))
     selector.add_goal(a, 2, idle.wander_goal(1.0))
     selector.add_goal(a, 3, idle.watch_player_goal())
     selector.add_goal(a, 3, idle.look_around_goal())
@@ -84,21 +87,64 @@ fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     selector.add_target(a, 2, hunt.target_player_goal())
 }
 
+// Her voice varies in pitch like vanilla's.
+fn voice(srv: *mut sv_state.Server, e: *mut ent_table.Entity, name: str) {
+    unsafe {
+        let pitch: f32 = 0.8f + (ent_table.rng_unit(&(*srv).ents) * 0.4) as f32
+        sv_effects.point_sound(srv, name, sv_effects.SOUND_HOSTILE, (*e).x, (*e).y, (*e).z, 1.0f, pitch)
+    }
+}
+
+fn roll_under(srv: *mut sv_state.Server, percent: u64) -> bool {
+    unsafe { return ent_table.rng_next(&(*srv).ents) % 100 < percent }
+}
+
+// Fire resistance also answers a burn that has just gone out.
+fn burning(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*mob_rec.mob_of(e)).fire_ticks > 0 }
+}
+
+// Vanilla Witch.aiStep: what she reaches for, "" when nothing is wrong.
+fn wish(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> str {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if roll_under(srv, 15) && (*e).water_depth >= (*e).height * EYE_SHARE && mob_effects.level(e, effect_state.WATER_BREATHING) == 0 {
+            return "water_breathing"
+        }
+        if roll_under(srv, 15) && burning(srv, e) && mob_effects.level(e, effect_state.FIRE_RESISTANCE) == 0 { return "fire_resistance" }
+        if roll_under(srv, 5) && (*m).health < mob_effects.max_health(m) { return "healing" }
+        if !roll_under(srv, 50) || (*m).target_eid == 0 || mob_effects.level(e, effect_state.SPEED) > 0 { return "" }
+        let target: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*m).target_eid)
+        if target as u64 == 0 as u64 { return "" }
+        let dx: f64 = (*target).x - (*e).x
+        let dy: f64 = (*target).y - (*e).y
+        let dz: f64 = (*target).z - (*e).z
+        if dx * dx + dy * dy + dz * dz > SWIFTNESS_BEYOND_SQ { return "swiftness" }
+        return ""
+    }
+}
+
+fn swallow(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let held: stack.Stack = gear.get(e, gear.SLOT_MAINHAND)
+    gear.put(e, gear.SLOT_MAINHAND, stack.none())
+    potion_apply.affect(srv, e, e, held, potion_apply.dose_new(1.0, 1))
+    unsafe { (*e).meta_dirty = true }
+}
+
 fn drink(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     unsafe {
         let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
         if (*m).state > 0 {
             (*m).state = (*m).state - 1
-            if (*m).state > 0 { return }
-            (*m).health = (*m).health + HEALING
-            if (*m).health > (*m).attrs.max_health { (*m).health = (*m).attrs.max_health }
-            gear.put(e, gear.SLOT_MAINHAND, stack.none())
-            (*e).meta_dirty = true
-        } else if (*m).health < (*m).attrs.max_health && sense.chance(srv, DRINK_ONE_IN) {
-            (*m).state = DRINK_TICKS
-            gear.put(e, gear.SLOT_MAINHAND, brewing.with_potion(srv, stack.of(equip.item_named(srv, "potion"), 1), "healing"))
-            (*e).meta_dirty = true
+            if (*m).state == 0 { swallow(srv, e) }
+            return
         }
+        let potion: str = wish(srv, e)
+        if potion.n == 0 { return }
+        (*m).state = DRINK_TICKS
+        gear.put(e, gear.SLOT_MAINHAND, brewing.with_potion(srv, stack.of(equip.item_named(srv, "potion"), 1), potion))
+        voice(srv, e, "minecraft:entity.witch.drink")
+        (*e).meta_dirty = true
     }
 }
 
@@ -115,8 +161,9 @@ fn witch() -> mob_species.Species {
     var sp: mob_species.Species = mob_species.species_default("witch")
     sp.xp_base = 5
     sp.xp_spread = 1
-    sp.flags = mob_species.SP_HOSTILE
+    sp.flags = mob_species.SP_HOSTILE | mob_species.SP_RAIDER
     sp.goals = goals
+    sp.died = raider_death.died
     sp.tick = drink
     sp.meta = meta
     sp.damage_share = resist

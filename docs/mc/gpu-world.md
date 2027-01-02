@@ -100,3 +100,9 @@ Section: 4084 vertices = 32672 B VBO + 24504 B IBO (test chunk). Not implemented
   new sort (`lib/mc/vk_mc_order.fi`).
 * Gate: `bash tools/gpu/list_gate.sh` (standing / turning camera: lists compiled, bytes and calls per frame; GL against
   the CPU rasterizer; negative control).
+
+## Occlusion culling (GL, opt-in: MCPLAY_OCCLUSION=1)
+* `lib/gpu/gl_mc_occ.fi`: per frame, draw what was visible last frame, build a max-depth pyramid, test every section box,
+  draw what became visible. Needs GL 4.3; off with multisampling. Vulkan has no such path.
+* Gate: `bash tools/gpu/occ_gate.sh` (pictures byte identical with and without, something is left out).
+* Open: no frame time gain is proven on real hardware, so it stays off by default.

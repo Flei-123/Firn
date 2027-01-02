@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/beam.fi -- a charged beam at a distant victim (vanilla 1.20.1 Guardian.GuardianAttackGoal). The client
+// draws the beam from the synced target id, which lives in the record's `variant`.
+
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.controls
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear_stats
+import mc.server.mob.mob_fx
+import mc.server.mob.mob_rec
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+
+export { beam_goal }
+
+const AIM_TICKS: i32 = 10
+const STATUS_BEAM: i32 = 21
+// Vanilla attacks nothing closer than this.
+const NEAR_SQ: f64 = 9.0
+const MAGIC_DAMAGE: f32 = 1.0f
+const EXTRA_DAMAGE: f32 = 2.0f
+const HARD: i32 = 3
+
+fn victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) }
+}
+
+fn far_enough(e: *mut ent_table.Entity, t: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let dx: f64 = (*t).x - (*e).x
+        let dy: f64 = (*t).y - (*e).y
+        let dz: f64 = (*t).z - (*e).z
+        return dx * dx + dy * dy + dz * dz > NEAR_SQ
+    }
+}
+
+fn can_aim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    let t: *mut ent_table.Entity = victim(srv, e)
+    return t as u64 != 0 as u64 && far_enough(e, t)
+}
+
+fn point_at(e: *mut ent_table.Entity, eid: i32) {
+    unsafe {
+        if (*mob_rec.mob_of(e)).variant == eid { return }
+        (*mob_rec.mob_of(e)).variant = eid
+        (*e).meta_dirty = true
+    }
+}
+
+// `timer` runs from -AIM_TICKS up to the length of the charge, `range`.
+fn start(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = 0 - AIM_TICKS
+        nav.nav_stop(st.ai_of(e))
+    }
+}
+
+fn stop(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe { (*mob_rec.mob_of(e)).target_eid = 0 }
+    point_at(e, 0)
+}
+
+fn fire(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        var magic: f32 = MAGIC_DAMAGE
+        if (*sv_state.srv_root(srv)).cfg.difficulty == HARD { magic = magic + EXTRA_DAMAGE }
+        // `eid` marks the elder, whose beam bites harder.
+        if (*g).eid != 0 { magic = magic + EXTRA_DAMAGE }
+        ent_hurt.hurt_entity(srv, t, damage_kind.INDIRECT_MAGIC, magic, e)
+        ent_hurt.hurt_entity(srv, t, damage_kind.MOB_ATTACK, gear_stats.attack_damage(srv, e), e)
+        (*mob_rec.mob_of(e)).target_eid = 0
+    }
+}
+
+fn charge(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let t: *mut ent_table.Entity = victim(srv, e)
+        if t as u64 == 0 as u64 { return }
+        controls.look_at(st.ai_of(e), (*t).x, sense.eye_of(srv, t), (*t).z)
+        if !sense.sees(srv, e, t) {
+            (*mob_rec.mob_of(e)).target_eid = 0
+            return
+        }
+        (*g).timer = (*g).timer + 1
+        if (*g).timer == 0 {
+            point_at(e, (*t).eid)
+            mob_fx.status(srv, e, STATUS_BEAM)
+        } else if (*g).timer >= (*g).range as i32 {
+            fire(srv, e, t, g)
+        }
+    }
+}
+
+fn beam_goal(duration: i32, elder: bool) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, can_aim)
+    g.start = start
+    g.stop = stop
+    g.tick = charge
+    g.range = duration as f64
+    if elder { g.eid = 1 }
+    g.every_tick = true
+    return g
+}

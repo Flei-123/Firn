@@ -24,7 +24,7 @@ run "$D/home" >"$D/out" || fail "first fetch"
 cmp "$D/mirror/client.jar" "$D/home/versions/1.20.1/1.20.1.jar" || fail "client jar differs"
 [ -f "$D/home/versions/1.20.1/fetch.done" ] || fail "no completion marker"
 [ -f "$D/home/assets/indexes/5.json" ] || fail "no asset index"
-[ "$(find "$D/home/assets/objects" -type f | wc -l)" = 2 ] || fail "expected the two sounds and no music"
+[ "$(find "$D/home/assets/objects" -type f | wc -l)" = 4 ] || fail "expected the two sounds, the two font files and no music"
 
 : >"$D/http.log"
 run "$D/home" >"$D/out" || fail "second fetch"

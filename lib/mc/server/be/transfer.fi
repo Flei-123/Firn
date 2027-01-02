@@ -15,8 +15,11 @@ import mc.server.be.be_kind
 import mc.server.be.be_store
 import mc.server.be.be_access
 import mc.server.be.chest_pair
+import mc.server.be.entity_cargo
+import mc.server.ent.ent_table
+import mc.server.ent.vehicle.vehicle_rec
 
-export { Box, box_at, box_of, found, size, get, put, accepts, gives, is_full, is_empty, insert }
+export { Box, box_at, box_of, kind_of, found, size, get, put, accepts, gives, is_full, is_empty, insert }
 
 const HALF: i32 = 27
 const FURNACE_INPUT: i32 = 0
@@ -29,15 +32,29 @@ struct Box {
     first: *mut be_store.Record,
     // The other half of a double chest, else null.
     second: *mut be_store.Record,
+    // A cart or chest boat instead of a block, else null; `slots` are its chest's and `dirty` the world's save flag.
+    holder: *mut ent_table.Entity,
+    slots: i32,
+    dirty: *mut bool,
 }
 
 fn box_of(r: *mut be_store.Record) -> Box {
-    return Box { first: r, second: 0 as *mut be_store.Record }
+    return Box { first: r, second: 0 as *mut be_store.Record, holder: 0 as *mut ent_table.Entity, slots: 0, dirty: 0 as *mut bool }
+}
+
+// The chest of an entity in the block, for a block without a container of its own.
+fn entity_box(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> Box {
+    var b: Box = box_of(0 as *mut be_store.Record)
+    b.holder = entity_cargo.cargo_at(srv, x, y, z)
+    if b.holder as u64 == 0 as u64 { return b }
+    b.slots = entity_cargo.cargo_slots(srv, b.holder)
+    unsafe { b.dirty = &(*srv).ent_dirty }
+    return b
 }
 
 fn box_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> Box {
     var b: Box = box_of(be_access.record_at(srv, x, y, z))
-    if b.first as u64 == 0 as u64 { return b }
+    if b.first as u64 == 0 as u64 { return entity_box(srv, x, y, z) }
     var px: i32 = 0
     var pz: i32 = 0
     if !chest_pair.partner(srv, x, y, z, &px, &pz) { return b }
@@ -56,9 +73,16 @@ fn box_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> Box {
     return b
 }
 
-fn found(b: Box) -> bool { return b.first as u64 != 0 as u64 }
+fn found(b: Box) -> bool { return b.first as u64 != 0 as u64 || b.holder as u64 != 0 as u64 }
+
+// Which block container this is; 0 for an entity's chest, which has no sided rules.
+fn kind_of(b: Box) -> i32 {
+    if b.first as u64 == 0 as u64 { return 0 }
+    unsafe { return (*b.first).kind }
+}
 
 fn size(b: Box) -> i32 {
+    if b.holder as u64 != 0 as u64 { return b.slots }
     unsafe {
         var n: i32 = be_kind.slots_of((*b.first).kind)
         if b.second as u64 != 0 as u64 { n = n + HALF }
@@ -77,10 +101,22 @@ fn local(b: Box, slot: i32) -> usize {
 }
 
 fn get(b: Box, slot: i32) -> stack.Stack {
+    if b.holder as u64 != 0 as u64 {
+        unsafe { return (*vehicle_rec.vehicle_of(b.holder)).cargo[slot as usize] }
+    }
     unsafe { return (*record(b, slot)).items[local(b, slot)] }
 }
 
 fn put(b: Box, slot: i32, st: stack.Stack) {
+    if b.holder as u64 != 0 as u64 {
+        let v: *mut vehicle_rec.Vehicle = vehicle_rec.vehicle_of(b.holder)
+        unsafe {
+            (*v).cargo[slot as usize] = st
+            (*v).version = (*v).version +% (1 as u32)
+            *b.dirty = true
+        }
+        return
+    }
     let r: *mut be_store.Record = record(b, slot)
     unsafe { (*r).items[local(b, slot)] = st }
     be_access.touch(r)
@@ -104,8 +140,7 @@ fn brewing_takes(srv: *mut sv_state.Server, b: Box, slot: i32, st: stack.Stack, 
 
 // May `st` enter `slot` through the face `side` of the container (a rs_dir direction)?
 fn accepts(srv: *mut sv_state.Server, b: Box, slot: i32, st: stack.Stack, side: i32) -> bool {
-    var kind: i32 = 0
-    unsafe { kind = (*b.first).kind }
+    let kind: i32 = kind_of(b)
     if kind == be_kind.BE_SHULKER { return !is_shulker(srv, st) }
     if kind == be_kind.BE_BREWING { return brewing_takes(srv, b, slot, st, side) }
     if !be_kind.is_furnace(kind) { return true }
@@ -118,8 +153,7 @@ fn accepts(srv: *mut sv_state.Server, b: Box, slot: i32, st: stack.Stack, side: 
 
 // May a hopper below take `slot` out? Furnaces only give their result and an emptied fuel bucket.
 fn gives(srv: *mut sv_state.Server, b: Box, slot: i32) -> bool {
-    var kind: i32 = 0
-    unsafe { kind = (*b.first).kind }
+    let kind: i32 = kind_of(b)
     // the fuel is not on the lower face, and only the empty bottle of a used up ingredient leaves the ingredient slot
     if kind == be_kind.BE_BREWING { return slot != BREWING_FUEL && (slot != BREWING_INGREDIENT || named(srv, get(b, slot), "glass_bottle")) }
     if !be_kind.is_furnace(kind) { return true }

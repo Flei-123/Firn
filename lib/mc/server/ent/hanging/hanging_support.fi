@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/hanging/hanging_support.fi -- whether a frame or painting can stay where it is (vanilla survives()).
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.ent.ent_move
+import mc.server.ent.ent_table
+import mc.server.ent.ent_world
+import mc.server.ent.hanging.hanging_rec
+import mc.server.rs.rs_dir
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { survives }
+
+// Boxes that only touch do not collide.
+const TOUCH: f64 = 0.0000001
+
+fn overlap(a: *mut ent_move.Aabb, b: *mut ent_move.Aabb) -> bool {
+    var i: usize = 0
+    while i < 3 {
+        unsafe { if (*a).hi[i] <= (*b).lo[i] + TOUCH || (*a).lo[i] >= (*b).hi[i] - TOUCH { return false } }
+        i = i + 1
+    }
+    return true
+}
+
+// A solid block, or for a wall also a repeater or comparator.
+fn holds(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, wall: bool) -> bool {
+    unsafe {
+        let state: i32 = sv_blocks.block_get(srv, x, y, z)
+        if state <= 0 { return false }
+        if mc_bdata.bd_has(&(*srv).rs.facts, state, mc_bdata.BF_SOLID) { return true }
+        let family: i32 = bk_query.family(&(*srv).rs, state)
+        return wall && (family == mc_bfamily.FAM_REPEATER || family == mc_bfamily.FAM_COMPARATOR)
+    }
+}
+
+// Every block behind a painting has to hold it.
+fn backed(srv: *mut sv_state.Server, h: *mut hanging_rec.Hanging) -> bool {
+    unsafe {
+        let d: i32 = (*h).dir
+        let wall: bool = rs_dir.dir_horizontal(d)
+        var across: i32 = (*h).width / 16
+        var up: i32 = (*h).height / 16
+        if across < 1 { across = 1 }
+        if up < 1 { up = 1 }
+        // A frame asks for the single block behind it.
+        if !wall || ((*h).width < 16 && (*h).height < 16) { return holds(srv, (*h).px - rs_dir.dir_dx(d), (*h).py - rs_dir.dir_dy(d), (*h).pz - rs_dir.dir_dz(d), wall) }
+        let side: i32 = rs_dir.dir_ccw(d)
+        var i: i32 = 0
+        while i < across {
+            var j: i32 = 0
+            while j < up {
+                let s: i32 = i + (across - 1) / (0 - 2)
+                let x: i32 = (*h).px - rs_dir.dir_dx(d) + rs_dir.dir_dx(side) * s
+                let y: i32 = (*h).py + j + (up - 1) / (0 - 2)
+                let z: i32 = (*h).pz - rs_dir.dir_dz(d) + rs_dir.dir_dz(side) * s
+                if !holds(srv, x, y, z, true) { return false }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn no_other_hanging(srv: *mut sv_state.Server, e: *mut ent_table.Entity, box: *mut ent_move.Aabb) -> bool {
+    unsafe {
+        var i: usize = ent_table.table_next(&(*srv).ents, 0)
+        while i < ent_table.TABLE_CAP {
+            let o: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if o as u64 != e as u64 && (*o).used && !(*o).dead && hanging_rec.is_hanging((*o).kind) {
+                var other: ent_move.Aabb = ent_move.aabb_at(0.0, 0.0, 0.0, 0.0, 0.0)
+                hanging_rec.hanging_box(o, &other)
+                if overlap(box, &other) { return false }
+            }
+            i = ent_table.table_next(&(*srv).ents, i + 1)
+        }
+        return true
+    }
+}
+
+fn survives(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    let h: *mut hanging_rec.Hanging = hanging_rec.hanging_of(e)
+    unsafe { if (*h).fixed { return true } }
+    var box: ent_move.Aabb = ent_move.aabb_at(0.0, 0.0, 0.0, 0.0, 0.0)
+    hanging_rec.hanging_box(e, &box)
+    var world: ent_move.MoveWorld = ent_world.world_for_entities(srv)
+    return ent_move.box_free(&world, box) && backed(srv, h) && no_other_hanging(srv, e, &box)
+}

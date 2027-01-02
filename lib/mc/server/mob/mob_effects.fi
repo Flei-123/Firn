@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mob_effects.fi -- a mob's status effects: who is immune, what a tick does, what goes with an effect (vanilla
+// LivingEntity). Others reach this through vitals/effects/living_effects.fi, which also takes players.
+
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.effects.effect_list
+import mc.server.vitals.effects.effect_rules
+import mc.server.vitals.effects.effect_state
+
+export { apply, remove, clear, tick, level, max_health, heal }
+
+fn species_flags(e: *mut ent_table.Entity) -> u32 {
+    unsafe { return (*mob_world.species_of(e)).flags }
+}
+
+fn undead(e: *mut ent_table.Entity) -> bool { return (species_flags(e) & mob_species.SP_UNDEAD) != 0 as u32 }
+
+fn immune(e: *mut ent_table.Entity, effect: i32) -> bool {
+    let flags: u32 = species_flags(e)
+    if (flags & mob_species.SP_SELF_DRIVEN) != 0 as u32 { return true }
+    if effect == effect_state.POISON { return undead(e) || (flags & mob_species.SP_NO_POISON) != 0 as u32 }
+    if effect == effect_state.REGENERATION { return undead(e) }
+    if effect == effect_state.WITHER { return (flags & mob_species.SP_NO_WITHER) != 0 as u32 }
+    return false
+}
+
+fn level(e: *mut ent_table.Entity, effect: i32) -> i32 {
+    unsafe { return effect_list.level(&(*mob_rec.mob_of(e)).effects, effect) }
+}
+
+fn max_health(m: *mut mob_rec.Mob) -> f32 {
+    unsafe { return (*m).attrs.max_health + effect_rules.max_health_bonus(&(*m).effects) }
+}
+
+fn heal(e: *mut ent_table.Entity, amount: f32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).health <= 0.0f { return }
+        let most: f32 = max_health(m)
+        var health: f32 = (*m).health + amount
+        if health > most { health = most }
+        (*m).health = health
+        (*e).meta_dirty = true
+    }
+}
+
+fn apply(e: *mut ent_table.Entity, want: effect_list.Instance) -> bool {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if want.ticks == 0 || (*m).health <= 0.0f || immune(e, want.effect) { return false }
+        let is_new: bool = effect_list.level(&(*m).effects, want.effect) == 0
+        if !effect_list.add(inout m.effects, want) { return false }
+        if want.effect == effect_state.ABSORPTION {
+            let amplifier: i32 = effect_list.level(&(*m).effects, want.effect) - 1
+            (*m).absorption = effect_rules.absorption_after((*m).absorption, amplifier, is_new)
+        }
+        (*e).meta_dirty = true
+        return true
+    }
+}
+
+// What goes with an effect that is gone.
+fn dropped(e: *mut ent_table.Entity, effect: i32, had: i32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if effect == effect_state.ABSORPTION {
+            let left: f32 = (*m).absorption - (4 * had) as f32
+            (*m).absorption = 0.0f
+            if left > 0.0f { (*m).absorption = left }
+        }
+        if (*m).health > max_health(m) { (*m).health = max_health(m) }
+        (*e).meta_dirty = true
+    }
+}
+
+fn remove(e: *mut ent_table.Entity, effect: i32) -> bool {
+    unsafe {
+        let had: i32 = level(e, effect)
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if !effect_list.remove(inout m.effects, effect) { return false }
+        dropped(e, effect, had)
+        return true
+    }
+}
+
+fn clear(e: *mut ent_table.Entity) -> i32 {
+    var removed: i32 = 0
+    var effect: i32 = effect_state.SPEED
+    while effect <= effect_state.DARKNESS {
+        if remove(e, effect) { removed = removed + 1 }
+        effect = effect + 1
+    }
+    return removed
+}
+
+fn act(srv: *mut sv_state.Server, e: *mut ent_table.Entity, effect: i32, amplifier: i32, pace: i32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let p: effect_rules.Pulse = effect_rules.pulse(effect, amplifier, pace, (*m).health, undead(e))
+        let nobody: *mut ent_table.Entity = 0 as u64 as *mut ent_table.Entity
+        if p.kind == effect_rules.PULSE_HEAL { heal(e, p.amount) }
+        else if p.kind == effect_rules.PULSE_MAGIC { ent_hurt.hurt_entity(srv, e, damage_kind.MAGIC, p.amount, nobody) }
+        else if p.kind == effect_rules.PULSE_WITHER { ent_hurt.hurt_entity(srv, e, damage_kind.WITHER, p.amount, nobody) }
+    }
+}
+
+fn run_one(srv: *mut sv_state.Server, e: *mut ent_table.Entity, effect: i32) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        let at: usize = effect_list.head(&(*m).effects, effect)
+        if at == effect_list.NONE { return }
+        let it: effect_list.Instance = (*m).effects.items[at]
+        var pace: i32 = it.ticks
+        if pace == effect_list.INFINITE { pace = (*e).age }
+        act(srv, e, effect, it.amplifier, pace)
+        let had: i32 = level(e, effect)
+        if had == 0 { return }
+        let state: i32 = effect_list.count_down(inout m.effects, effect)
+        if state == effect_list.TICK_ENDED { dropped(e, effect, had) }
+        else if state == effect_list.TICK_PROMOTED { (*e).meta_dirty = true }
+    }
+}
+
+fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { if (*mob_rec.mob_of(e)).effects.count == 0 { return } }
+    var effect: i32 = effect_state.SPEED
+    while effect <= effect_state.DARKNESS {
+        unsafe { if (*e).dead || (*mob_rec.mob_of(e)).health <= 0.0f { return } }
+        run_one(srv, e, effect)
+        effect = effect + 1
+    }
+}

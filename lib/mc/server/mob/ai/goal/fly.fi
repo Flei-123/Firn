@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/fly.fi -- what flyers with their own thrust share: roaming open air, going for a victim and keeping up
+// with an owner. Their path finding is straight flight.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.sense
+import mc.server.mob.ai.steer
+import mc.server.mob.mob_attack
+import mc.server.mob.mob_rec
+import mc.server.mob.tame
+import mc.server.sv_blocks
+import mc.server.sv_state
+
+export { roam_goal, chase_goal, heel_goal, fly_speed_goal }
+
+const REACH_FLAT: i32 = 8
+const REACH_UP: i32 = 3
+const ARRIVED_SQ: f64 = 1.0
+const PATIENCE: i32 = 80
+const ATTACK_PAUSE: i32 = 20
+const FAR_SQ: f64 = 25.0
+const NEAR_SQ: f64 = 4.0
+
+fn always(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return true }
+
+fn distance_sq(e: *mut ent_table.Entity, x: f64, y: f64, z: f64) -> f64 {
+    unsafe {
+        let dx: f64 = x - (*e).x
+        let dy: f64 = y - (*e).y
+        let dz: f64 = z - (*e).z
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+// `timer` counts down to the next choice of a free block.
+fn choose(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let x: i32 = math.floor((*e).x) as i32 + sense.roll(srv, 2 * REACH_FLAT + 1) - REACH_FLAT
+        let y: i32 = math.floor((*e).y) as i32 + sense.roll(srv, 2 * REACH_UP + 1) - REACH_UP
+        let z: i32 = math.floor((*e).z) as i32 + sense.roll(srv, 2 * REACH_FLAT + 1) - REACH_FLAT
+        if sv_blocks.block_get(srv, x, y, z) != 0 { return }
+        (*g).x = x as f64 + 0.5
+        (*g).y = y as f64 + 0.1
+        (*g).z = z as f64 + 0.5
+        (*g).timer = PATIENCE
+    }
+}
+
+fn roam(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = (*g).timer - 1
+        if (*g).timer <= 0 || distance_sq(e, (*g).x, (*g).y, (*g).z) < ARRIVED_SQ {
+            choose(srv, e, g)
+            return
+        }
+        steer.steer(e, (*g).x, (*g).y, (*g).z, (*g).speed)
+    }
+}
+
+// `push` is the thrust of one tick.
+fn fly_speed_goal(flags: u32, can_use: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal) -> bool,
+    tick: fn(*mut sv_state.Server, *mut ent_table.Entity, *mut st.Goal), push: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(flags, can_use)
+    g.tick = tick
+    g.speed = push
+    g.every_tick = true
+    return g
+}
+
+fn roam_goal(push: f64) -> st.Goal { return fly_speed_goal(st.FLAG_MOVE, always, roam, push) }
+
+fn victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    unsafe { return sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid) }
+}
+
+fn has_victim(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    return victim(srv, e) as u64 != 0 as u64
+}
+
+fn chase(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        let t: *mut ent_table.Entity = victim(srv, e)
+        if t as u64 == 0 as u64 { return }
+        steer.steer(e, (*t).x, (*t).y + (*t).height * 0.5, (*t).z, (*g).speed)
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).attack_cooldown <= 0 && mob_attack.in_reach(e, t) {
+            (*m).attack_cooldown = ATTACK_PAUSE
+            mob_attack.strike(srv, e, t)
+        }
+    }
+}
+
+fn chase_goal(push: f64) -> st.Goal { return fly_speed_goal(st.FLAG_MOVE | st.FLAG_LOOK, has_victim, chase, push) }
+
+fn owner_far(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    let owner: *mut ent_table.Entity = tame.owner_of(srv, e)
+    if owner as u64 == 0 as u64 || tame.is_sitting(e) { return false }
+    unsafe { return distance_sq(e, (*owner).x, (*owner).y, (*owner).z) > FAR_SQ }
+}
+
+fn heel(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let owner: *mut ent_table.Entity = tame.owner_of(srv, e)
+    if owner as u64 == 0 as u64 { return }
+    unsafe {
+        if distance_sq(e, (*owner).x, (*owner).y + 1.0, (*owner).z) > NEAR_SQ { steer.steer(e, (*owner).x, (*owner).y + 1.0, (*owner).z, (*g).speed) }
+    }
+}
+
+fn heel_goal(push: f64) -> st.Goal { return fly_speed_goal(st.FLAG_MOVE, owner_far, heel, push) }

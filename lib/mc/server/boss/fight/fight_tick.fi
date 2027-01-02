@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/boss/fight/fight_tick.fi -- the server phase of the fight (vanilla EndDragonFight.tick) and what the crystals
+// report to it.
+
+import mc.server.boss.boss_bar
+import mc.server.boss.dragon.dg_brain
+import mc.server.boss.dragon.dg_common
+import mc.server.boss.dragon.dg_state as ds
+import mc.server.boss.fight.fight_blocks
+import mc.server.boss.fight.fight_end
+import mc.server.boss.fight.fight_respawn
+import mc.server.boss.fight.fight_state
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_world
+import mc.server.sv_blocks
+import mc.server.sv_dim
+import mc.server.sv_dimsrv
+import mc.server.sv_state
+import mc.server.vitals.explosion.tnt
+
+export { fight_phase, crystal_hurt }
+
+const ARENA_RANGE_SQ: f64 = 36864.0
+const ARENA_Y: f64 = 128.0
+const PLAYER_SCAN: i64 = 20
+const CRYSTAL_SCAN: i32 = 100
+// A saved dragon gets this long to come back with its chunk before a new one is made.
+const LOST_AFTER: i32 = 1200
+const DYING_GRACE: i32 = 100
+const DRAGON_SPAWN_Y: f64 = 128.0
+
+// Who stands in the arena sees the bar.
+fn update_viewers(srv: *mut sv_state.Server, f: *mut fight_state.Fight) -> bool {
+    var any: bool = false
+    var i: usize = 0
+    while i < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+        unsafe {
+            let near: bool = sv_state.session_in(srv, s) && (*s).x * (*s).x + ((*s).y - ARENA_Y) * ((*s).y - ARENA_Y) + (*s).z * (*s).z <= ARENA_RANGE_SQ
+            boss_bar.bar_show(srv, &(*f).bar, s, i, near && !(*f).dragon_killed)
+            if near { any = true }
+        }
+        i = i + 1
+    }
+    unsafe { (*f).arena = any }
+    return any
+}
+
+fn find_dragon(srv: *mut sv_state.Server, f: *mut fight_state.Fight) -> *mut ent_table.Entity {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP {
+            let e: *mut ent_table.Entity = ent_table.table_at(t, i)
+            if mob_rec.is_mob(e) && !(*e).dead && (*mob_world.species_of(e)).name == "ender_dragon" {
+                (*f).dragon_eid = (*e).eid
+                return e
+            }
+            i = ent_table.table_next(t, i + 1)
+        }
+        return 0 as *mut ent_table.Entity
+    }
+}
+
+fn create_dragon(srv: *mut sv_state.Server, f: *mut fight_state.Fight) {
+    mob_registry.mobs_ensure(srv)
+    var roll: f64 = 0.0
+    unsafe { roll = ent_table.rng_unit(&(*srv).ents) }
+    let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, "ender_dragon", 0.0, DRAGON_SPAWN_Y, 0.0, (roll * 360.0) as f32)
+    if e as u64 == 0 as u64 { return }
+    dg_common.enter(srv, e, ds.dragon_of(e), ds.PH_HOLDING)
+    unsafe {
+        (*f).alive = true
+        (*f).dragon_eid = (*e).eid
+    }
+    fight_state.fight_save(srv)
+}
+
+// No dragon in sight: a lost one is replaced, one that was dying is counted as dead.
+fn missing(srv: *mut sv_state.Server, f: *mut fight_state.Fight) {
+    unsafe {
+        if !(*f).alive {
+            create_dragon(srv, f)
+            return
+        }
+        (*f).unseen = (*f).unseen + 1
+        if (*f).dying && (*f).unseen >= DYING_GRACE { fight_end.dragon_killed(srv) } else if (*f).unseen >= LOST_AFTER {
+            (*f).unseen = 0
+            create_dragon(srv, f)
+        }
+    }
+}
+
+fn count_crystals(srv: *mut sv_state.Server, f: *mut fight_state.Fight) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var n: i32 = 0
+        var i: usize = ent_table.table_next(t, 0)
+        while i < ent_table.TABLE_CAP {
+            if (*ent_table.table_at(t, i)).kind == ent_table.KIND_CRYSTAL && !(*ent_table.table_at(t, i)).dead { n = n + 1 }
+            i = ent_table.table_next(t, i + 1)
+        }
+        (*f).crystals = n
+        (*f).crystal_age = 0
+    }
+}
+
+fn watch_dragon(srv: *mut sv_state.Server, f: *mut fight_state.Fight) {
+    let e: *mut ent_table.Entity = find_dragon(srv, f)
+    if e as u64 == 0 as u64 {
+        missing(srv, f)
+        return
+    }
+    unsafe {
+        (*f).unseen = 0
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        boss_bar.bar_progress(srv, &(*f).bar, (*m).health / (*m).attrs.max_health as f32)
+        (*f).crystal_age = (*f).crystal_age + 1
+        if (*f).crystal_age >= CRYSTAL_SCAN { count_crystals(srv, f) }
+    }
+}
+
+// The first visit: the podium is built before the dragon appears.
+fn first_look(srv: *mut sv_state.Server, f: *mut fight_state.Fight) {
+    unsafe {
+        fight_blocks.podium(srv, false)
+        (*f).scanned = true
+    }
+    count_crystals(srv, f)
+    fight_state.fight_save(srv)
+}
+
+fn run(srv: *mut sv_state.Server) {
+    let f: *mut fight_state.Fight = fight_state.fight_of(srv)
+    unsafe {
+        if (*srv).game_time % PLAYER_SCAN == 0 { update_viewers(srv, f) }
+        if !(*f).arena || !sv_blocks.chunk_present(srv, 0, 0) { return }
+        if !(*f).scanned { first_look(srv, f) }
+        if fight_respawn.respawn_tick(srv, f) { create_dragon(srv, f) }
+        if !(*f).dragon_killed { watch_dragon(srv, f) }
+    }
+}
+
+fn fight_phase(ctx: u64) {
+    let root: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let end: *mut sv_state.Server = sv_dimsrv.dimsrv_peek(root, sv_dim.DIM_END)
+    if end as u64 != 0 as u64 { run(end) }
+}
+
+// A hit on an end crystal: it blows up, and the fight and the dragon hear of it.
+fn crystal_hurt(ctx: u64, c: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        if (*c).invulnerable { return false }
+        let eid: i32 = (*c).eid
+        if !tnt.crystal_hurt(ctx, c, kind, amount, by) { return false }
+        if (*srv).dim_kind != sv_dim.DIM_END || fight_respawn.respawn_aborted(srv, eid) { return true }
+        let f: *mut fight_state.Fight = fight_state.fight_of(srv)
+        count_crystals(srv, f)
+        let dragon: *mut ent_table.Entity = find_dragon(srv, f)
+        if dragon as u64 == 0 as u64 { return true }
+        var s: *mut sv_state.Session = 0 as *mut sv_state.Session
+        if by as u64 != 0 as u64 && (*by).kind == ent_table.KIND_PLAYER { s = sv_state.session_at(srv, (*by).owner as usize) }
+        dg_brain.crystal_broken(srv, dragon, eid, s)
+        return true
+    }
+}

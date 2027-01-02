@@ -11,7 +11,7 @@ Everything `demos/mcplay/main.fi` needs between "connected" and "session ended".
 | Tick (20 Hz) | `cl_tick`, `cl_dig`, `cl_use`, `cl_options` |
 | Picture | `cl_frame` (CPU), `cl_frame_gl`, `cl_frame_vk`, `cl_ents`, `cl_light`, `cl_stream`, `cl_hud`, `hud_pass/` (HUD order and change marker), `cl_shot` |
 | Windows and input | `cl_window` (events, keys), `cl_chat`, `cl_inv_view`, `cl_cont_view`, `cl_trade`, `cl_creative`, `cl_ui_input`, `cl_screen` |
-| Sound | `cl_audio_setup`, `cl_audio` |
+| Sound | `cl_audio_setup`, `cl_audio`; music, jukebox, ambience in `soundscape/` |
 | Screens | `cl_beacon` (beacon window buttons), `cl_sign` (sign editor), `cl_bed` (Leave Bed) |
 | Chat and HUD text | `cl_chat_setup` (chat types and language), `stats/` (statistics window), `f3/` (F3 combinations, game mode switcher); teams in `lib/mc/mc_teams` |
 | Operator windows | `gameblocks/` (command, structure, jigsaw block), widgets in `forms/`; `social/` (Social Interactions) |

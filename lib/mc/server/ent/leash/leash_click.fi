@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/leash/leash_click.fi -- the clicks: a lead on a mob, on a fence post, on a knot (vanilla Mob.interact,
+// LeadItem, LeashFenceKnotEntity).
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.ent.leash.leash
+import mc.server.ent.leash.leash_knot
+import mc.server.ent.leash.leash_table
+import mc.server.item.equip
+import mc.server.sv_state
+import mc.server.inv.sv_inv
+import mc.server.play.play_reach
+import mc.server.vitals.viewers
+import mc.server.use.use_hand
+
+export { mob_click, fence_click, lead_on_fence, knot_use, knot_hurt }
+
+// A post takes the mobs the player leads within this many blocks.
+const BIND_RANGE: f64 = 7.0
+
+// Unleashing your own mob, or tying a free one with a lead. True when the click was used up.
+fn mob_click(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, hand: i32) -> bool {
+    unsafe {
+        let me: *mut ent_table.Entity = viewers.entity_of(srv, s)
+        if me as u64 == 0 as u64 { return false }
+        let t: *mut ent_table.Table = &(*srv).ents
+        let holder: *mut ent_table.Entity = leash.holder_of(srv, (*e).eid)
+        if holder as u64 == me as u64 {
+            leash.untie(srv, leash_table.of_mob(t, (*e).eid), !use_hand.hand_is_creative(s))
+            return true
+        }
+        let slot: i32 = use_hand.hand_slot(s, hand)
+        if !equip.item_is(srv, sv_inv.slot_item(s, slot), "lead") || holder as u64 != 0 as u64 || !leash.leashable(e) { return false }
+        leash.tie_to_player(srv, e, me)
+        use_hand.hand_consume(srv, s, slot, 1)
+        return true
+    }
+}
+
+fn near(a: *mut ent_table.Entity, x: f64, y: f64, z: f64) -> bool {
+    unsafe {
+        return (*a).x > x - BIND_RANGE && (*a).x < x + BIND_RANGE && (*a).y > y - BIND_RANGE && (*a).y < y + BIND_RANGE
+        && (*a).z > z - BIND_RANGE && (*a).z < z + BIND_RANGE
+    }
+}
+
+// Moves every mob `from` leads around (x, y, z) to the post there; true when there was one.
+fn bind(srv: *mut sv_state.Server, from: i32, x: i32, y: i32, z: i32) -> bool {
+    var knot: *mut ent_table.Entity = 0 as *mut ent_table.Entity
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = 0
+        while i < leash_table.count(t) {
+            let l: leash_table.Leash = *leash_table.at(t, i)
+            let mob: *mut ent_table.Entity = ent_table.table_find_eid(t, l.mob_eid)
+            if l.holder_eid == from && mob as u64 != 0 as u64 && near(mob, x as f64, y as f64, z as f64) {
+                if knot as u64 == 0 as u64 { knot = leash_knot.knot_make(srv, x, y, z) }
+                if knot as u64 != 0 as u64 { leash.tie_to_knot(srv, mob, knot) }
+            }
+            i = i + 1
+        }
+    }
+    return knot as u64 != 0 as u64
+}
+
+// Using a fence with or without anything in hand ties what you lead to it.
+fn fence_click(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
+    if !leash_knot.is_fence(srv, x, y, z) { return false }
+    let me: *mut ent_table.Entity = viewers.entity_of(srv, s)
+    if me as u64 == 0 as u64 { return false }
+    unsafe { return bind(srv, (*me).eid, x, y, z) }
+}
+
+// The lead item on a fence, which also works while sneaking.
+fn lead_on_fence(srv: *mut sv_state.Server, s: *mut sv_state.Session, item: i32, x: i32, y: i32, z: i32) -> bool {
+    if !equip.item_is(srv, item, "lead") || !play_reach.block_in_reach(s, x, y, z) { return false }
+    return fence_click(srv, s, x, y, z)
+}
+
+// A knot takes what you lead; with nothing to take it comes undone.
+fn knot_use(ctx: u64, viewer: u64, e: *mut ent_table.Entity, hand: i32) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let s: *mut sv_state.Session = viewer as *mut sv_state.Session
+    unsafe {
+        let x: i32 = math.floor((*e).x) as i32
+        let y: i32 = math.floor((*e).y) as i32
+        let z: i32 = math.floor((*e).z) as i32
+        let me: *mut ent_table.Entity = viewers.entity_of(srv, s)
+        if me as u64 == 0 as u64 { return }
+        if bind(srv, (*me).eid, x, y, z) { return }
+        (*e).dead = true
+        // Survival players get the leads back when the leash notices its knot is gone; creative ones do not.
+        if !use_hand.hand_is_creative(s) { return }
+        let t: *mut ent_table.Table = &(*srv).ents
+        var i: usize = 0
+        while i < leash_table.count(t) {
+            if (*leash_table.at(t, i)).holder_eid == (*e).eid { leash.untie(srv, i, false) } else { i = i + 1 }
+        }
+    }
+}
+
+// Any hit undoes a knot.
+fn knot_hurt(ctx: u64, e: *mut ent_table.Entity, kind: i32, amount: f32, by: *mut ent_table.Entity) -> bool {
+    unsafe { if (*e).dead { return false } }
+    leash_knot.knot_break(ctx as *mut sv_state.Server, e)
+    return true
+}
