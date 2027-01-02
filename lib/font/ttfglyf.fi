@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/ttfglyf.fi -- the octets of one `glyf` entry: where it is (`loca`),
+// the points of a simple glyph, the component records of a composite one.
+// A leaf below font.ttf: it takes the file octets, never a `Font`, and it
+// allocates nothing (freestanding).
+//
+// Decoded points live in the caller's scratch: `ncont` i32 contour ends, then
+// three i32 per point (x, y, flag octet).
+
+import font.outline_cells
+import font.sfnt.sfntread
+
+export {
+    Component, glyf_range, glyf_point_count, glyf_decode, glyf_component,
+    COMP_XY_VALUES, COMP_MORE,
+}
+
+const FLAG_X_SHORT: i32 = 2
+const FLAG_Y_SHORT: i32 = 4
+const FLAG_REPEAT: u32 = 8
+const FLAG_X_SAME: i32 = 16
+const FLAG_Y_SAME: i32 = 32
+
+const COMP_WORD_ARGS: u32 = 1
+const COMP_XY_VALUES: u32 = 2
+const COMP_ONE_SCALE: u32 = 8
+const COMP_MORE: u32 = 32
+const COMP_XY_SCALE: u32 = 64
+const COMP_MATRIX: u32 = 128
+const F2DOT14_ONE: i32 = 16384
+
+// One component record of a composite glyph; the matrix stays in F2Dot14.
+struct Component {
+    flags: u32,
+    gid: u32,
+    arg1: i32,
+    arg2: i32,
+    s00: i32,
+    s01: i32,
+    s10: i32,
+    s11: i32,
+    next: usize, // offset of the record behind this one
+}
+
+// The glyph data of `gid`. false for an empty glyph (a space), which is not an error.
+#[no_gc]
+fn glyf_range(data: *mut u8, len: usize, loca_off: usize, loca_long: bool, glyf_off: usize, gid: u32,
+    off: *mut usize, size: *mut usize) -> bool {
+    var a: usize = 0
+    var b: usize = 0
+    if loca_long {
+        a = sfntread.rd32(data, len, loca_off + (gid as usize) * 4) as usize
+        b = sfntread.rd32(data, len, loca_off + (gid as usize) * 4 + 4) as usize
+    } else {
+        a = (sfntread.rd16(data, len, loca_off + (gid as usize) * 2) as usize) * 2
+        b = (sfntread.rd16(data, len, loca_off + (gid as usize) * 2 + 2) as usize) * 2
+    }
+    if b <= a {
+        return false
+    }
+    unsafe {
+        *off = glyf_off + a
+        *size = b - a
+    }
+    return true
+}
+
+// Points of the simple glyph at `o` with `ncont` > 0 contours.
+#[no_gc]
+fn glyf_point_count(data: *mut u8, len: usize, o: usize, ncont: usize) -> usize {
+    return (sfntread.rd16(data, len, o + 10 + (ncont - 1) * 2) as usize) + 1
+}
+
+// Fills the scratch at `base` with the simple glyph at `o`; the caller has
+// checked that it holds `ncont` and `npts` (see font.ttf.font_scratch_needed).
+#[no_gc]
+fn glyf_decode(data: *mut u8, len: usize, o: usize, ncont: usize, npts: usize, base: u64) {
+    let ends: usize = o + 10
+    var i: usize = 0
+    while i < ncont {
+        outline_cells.sc_seti(base, i, sfntread.rd16(data, len, ends + i * 2) as i32)
+        i = i + 1
+    }
+    let pbase: u64 = base + (ncont * 4) as u64
+    let ilen: usize = sfntread.rd16(data, len, ends + ncont * 2) as usize
+    var p: usize = decode_flags(data, len, ends + ncont * 2 + 2 + ilen, npts, pbase)
+    p = decode_axis(data, len, p, npts, pbase, 0, FLAG_X_SHORT, FLAG_X_SAME)
+    decode_axis(data, len, p, npts, pbase, 1, FLAG_Y_SHORT, FLAG_Y_SAME)
+}
+
+// The flags with their run length encoding; returns the offset behind them.
+#[no_gc]
+fn decode_flags(data: *mut u8, len: usize, start: usize, npts: usize, pbase: u64) -> usize {
+    var p: usize = start
+    var n: usize = 0
+    while n < npts {
+        let fl: u32 = sfntread.rd8(data, len, p)
+        p = p + 1
+        outline_cells.sc_seti(pbase, n * 3 + 2, fl as i32)
+        n = n + 1
+        if (fl & FLAG_REPEAT) != 0 as u32 {
+            var rep: u32 = sfntread.rd8(data, len, p)
+            p = p + 1
+            while rep > 0 as u32 && n < npts {
+                outline_cells.sc_seti(pbase, n * 3 + 2, fl as i32)
+                n = n + 1
+                rep = rep - 1
+            }
+        }
+    }
+    return p
+}
+
+// One coordinate of all points, stored as deltas; returns the offset behind them.
+#[no_gc]
+fn decode_axis(data: *mut u8, len: usize, start: usize, npts: usize, pbase: u64, axis: usize,
+    short_bit: i32, same_bit: i32) -> usize {
+    var p: usize = start
+    var v: i32 = 0
+    var n: usize = 0
+    while n < npts {
+        let fl: i32 = outline_cells.sc_geti(pbase, n * 3 + 2)
+        if (fl & short_bit) != 0 {
+            let d: i32 = sfntread.rd8(data, len, p) as i32
+            p = p + 1
+            if (fl & same_bit) != 0 {
+                v = v + d
+            } else {
+                v = v - d
+            }
+        } else if (fl & same_bit) == 0 {
+            v = v + sfntread.rds16(data, len, p)
+            p = p + 2
+        }
+        outline_cells.sc_seti(pbase, n * 3 + axis, v)
+        n = n + 1
+    }
+    return p
+}
+
+#[no_gc]
+fn signed_octet(v: u32) -> i32 {
+    if v >= 128 as u32 {
+        return (v as i32) - 256
+    }
+    return v as i32
+}
+
+// The component record at `p`. `arg1`/`arg2` are offsets only with COMP_XY_VALUES
+// in `flags` (else they number two points to be matched, which nothing here does).
+#[no_gc]
+fn glyf_component(data: *mut u8, len: usize, p: usize, c: *mut Component) {
+    unsafe {
+        let flags: u32 = sfntread.rd16(data, len, p)
+        (*c).flags = flags
+        (*c).gid = sfntread.rd16(data, len, p + 2)
+        var q: usize = p + 4
+        if (flags & COMP_WORD_ARGS) != 0 as u32 {
+            (*c).arg1 = sfntread.rds16(data, len, q)
+            (*c).arg2 = sfntread.rds16(data, len, q + 2)
+            q = q + 4
+        } else {
+            (*c).arg1 = signed_octet(sfntread.rd8(data, len, q))
+            (*c).arg2 = signed_octet(sfntread.rd8(data, len, q + 1))
+            q = q + 2
+        }
+        (*c).next = component_matrix(data, len, q, flags, c)
+    }
+}
+
+#[no_gc]
+fn component_matrix(data: *mut u8, len: usize, q: usize, flags: u32, c: *mut Component) -> usize {
+    unsafe {
+        (*c).s00 = F2DOT14_ONE
+        (*c).s01 = 0
+        (*c).s10 = 0
+        (*c).s11 = F2DOT14_ONE
+        if (flags & COMP_ONE_SCALE) != 0 as u32 {
+            (*c).s00 = sfntread.rds16(data, len, q)
+            (*c).s11 = (*c).s00
+            return q + 2
+        }
+        if (flags & COMP_XY_SCALE) != 0 as u32 {
+            (*c).s00 = sfntread.rds16(data, len, q)
+            (*c).s11 = sfntread.rds16(data, len, q + 2)
+            return q + 4
+        }
+        if (flags & COMP_MATRIX) != 0 as u32 {
+            (*c).s00 = sfntread.rds16(data, len, q)
+            (*c).s01 = sfntread.rds16(data, len, q + 2)
+            (*c).s10 = sfntread.rds16(data, len, q + 4)
+            (*c).s11 = sfntread.rds16(data, len, q + 6)
+            return q + 8
+        }
+    }
+    return q
+}

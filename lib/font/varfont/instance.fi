@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/varfont/instance.fi -- one instance of a variable font: the axes
+// (`fvar`, `avar`), the normalised coordinates and the metric deltas of that
+// point (`HVAR`, `MVAR`, the `GDEF` variation store). Read only after
+// `instance_set`, so raster threads may share it.
+
+import font.sfnt.sfntface
+import font.sfnt.sfntread
+import font.varfont.itemstore
+import font.varfont.varmath
+
+export {
+    Instance, instance_none, instance_open, instance_axis, instance_set, instance_apply_metrics,
+    instance_hvar_delta, instance_gdef_delta, instance_key, MAX_AXES,
+}
+
+const MAX_AXES: usize = 16
+const AXIS_RECORD_MIN: usize = 20
+const TAG_WGHT: u32 = 0x77676874
+const TAG_WDTH: u32 = 0x77647468
+const TAG_OPSZ: u32 = 0x6F70737A
+const TAG_HASC: u32 = 0x68617363
+const TAG_HDSC: u32 = 0x68647363
+const TAG_HLGP: u32 = 0x686C6770
+
+struct Instance {
+    axes: u32, // 0: not a variable font
+    active: u32, // 1: some normalised coordinate is not zero
+    coords: [i64; 16], // normalised, F2Dot14
+    records: usize, // the axis records of `fvar`
+    record_size: usize,
+    avar: usize,
+    gvar: usize,
+    hvar: usize,
+    mvar: usize,
+    gdef_store: usize, // ItemVariationStore of GDEF 1.3
+    ascent: i32, // the metrics of the default instance, MVAR moves from these
+    descent: i32,
+    line_gap: i32,
+}
+
+#[no_gc]
+fn instance_none() -> Instance {
+    return Instance { axes: 0, active: 0, coords: [0; 16], records: 0, record_size: 0, avar: 0, gvar: 0,
+        hvar: 0, mvar: 0, gdef_store: 0, ascent: 0, descent: 0, line_gap: 0 }
+}
+
+#[no_gc]
+fn table_at(face: *mut sfntface.SfntFace, a: u32, b: u32, c: u32, d: u32) -> usize {
+    var off: usize = 0
+    var size: usize = 0
+    unsafe {
+        if !sfntface.face_table(face, a, b, c, d, &off, &size) {
+            return 0
+        }
+    }
+    return off
+}
+
+#[no_gc]
+fn gdef_store_of(face: *mut sfntface.SfntFace) -> usize {
+    let gdef: usize = table_at(face, 71, 68, 69, 70) // GDEF
+    if gdef == 0 {
+        return 0
+    }
+    unsafe {
+        if sfntread.rd16((*face).data, (*face).len, gdef + 2) < 3 as u32 {
+            return 0
+        }
+        let off: usize = sfntread.rd32((*face).data, (*face).len, gdef + 14) as usize
+        if off == 0 {
+            return 0
+        }
+        return gdef + off
+    }
+}
+
+// Reads the axes of `face`; the instance stays the default one. A static font,
+// or one with more than MAX_AXES axes, gets `axes` 0.
+#[no_gc]
+fn instance_open(face: *mut sfntface.SfntFace, inst: *mut Instance) {
+    unsafe {
+        *inst = instance_none()
+        (*inst).ascent = (*face).ascent
+        (*inst).descent = (*face).descent
+        (*inst).line_gap = (*face).line_gap
+        let fvar: usize = table_at(face, 102, 118, 97, 114) // fvar
+        if fvar == 0 {
+            return
+        }
+        let data: *mut u8 = (*face).data
+        let len: usize = (*face).len
+        let count: usize = sfntread.rd16(data, len, fvar + 8) as usize
+        let size: usize = sfntread.rd16(data, len, fvar + 10) as usize
+        if count == 0 || count > MAX_AXES || size < AXIS_RECORD_MIN {
+            return
+        }
+        (*inst).axes = count as u32
+        (*inst).records = fvar + sfntread.rd16(data, len, fvar + 4) as usize
+        (*inst).record_size = size
+        (*inst).avar = table_at(face, 97, 118, 97, 114) // avar
+        let gvar: usize = table_at(face, 103, 118, 97, 114) // gvar
+        if gvar != 0 && sfntread.rd16(data, len, gvar + 4) as usize == count {
+            (*inst).gvar = gvar
+        }
+        (*inst).hvar = table_at(face, 72, 86, 65, 82) // HVAR
+        (*inst).mvar = table_at(face, 77, 86, 65, 82) // MVAR
+        (*inst).gdef_store = gdef_store_of(face)
+    }
+}
+
+// Axis `i`: its tag and range in 16.16 design units. false = no such axis.
+#[no_gc]
+fn instance_axis(face: *mut sfntface.SfntFace, inst: *mut Instance, i: usize, tag: *mut u32, low: *mut i64,
+    def: *mut i64, high: *mut i64) -> bool {
+    unsafe {
+        if i >= (*inst).axes as usize {
+            return false
+        }
+        let at: usize = (*inst).records + i * (*inst).record_size
+        *tag = sfntread.rd32((*face).data, (*face).len, at)
+        *low = varmath.rds32((*face).data, (*face).len, at + 4)
+        *def = varmath.rds32((*face).data, (*face).len, at + 8)
+        *high = varmath.rds32((*face).data, (*face).len, at + 12)
+    }
+    return true
+}
+
+// A design value on [low, def, high] as 16.16 on [-1, 0, 1].
+#[no_gc]
+fn normalize(value: i64, low: i64, def: i64, high: i64) -> i64 {
+    var v: i64 = value
+    if v < low {
+        v = low
+    }
+    if v > high {
+        v = high
+    }
+    if v > def && high > def {
+        return varmath.mul_div(v - def, varmath.ONE, high - def)
+    }
+    if v < def && def > low {
+        return varmath.mul_div(v - def, varmath.ONE, def - low)
+    }
+    return 0
+}
+
+// The `avar` segment map of axis `axis` applied to a 16.16 coordinate.
+#[no_gc]
+fn avar_map(data: *mut u8, len: usize, avar: usize, axis: usize, v: i64) -> i64 {
+    var p: usize = avar + 8
+    var a: usize = 0
+    while a < axis {
+        p = p + 2 + (sfntread.rd16(data, len, p) as usize) * 4
+        a = a + 1
+    }
+    let pairs: usize = sfntread.rd16(data, len, p) as usize
+    if pairs < 2 {
+        return v
+    }
+    p = p + 2
+    var k: usize = 1
+    while k < pairs - 1 && v > (sfntread.rds16(data, len, p + k * 4) as i64) * 4 {
+        k = k + 1
+    }
+    // F2Dot14 in the table, 16.16 here
+    let from0: i64 = (sfntread.rds16(data, len, p + (k - 1) * 4) as i64) * 4
+    let to0: i64 = (sfntread.rds16(data, len, p + (k - 1) * 4 + 2) as i64) * 4
+    let from1: i64 = (sfntread.rds16(data, len, p + k * 4) as i64) * 4
+    let to1: i64 = (sfntread.rds16(data, len, p + k * 4 + 2) as i64) * 4
+    if v <= from0 || from1 == from0 {
+        return to0
+    }
+    if v >= from1 {
+        return to1
+    }
+    return to0 + varmath.mul_div(v - from0, to1 - to0, from1 - from0)
+}
+
+// The F2Dot14 coordinate of axis `i` at the design value `value`.
+#[no_gc]
+fn coordinate(face: *mut sfntface.SfntFace, inst: *mut Instance, i: usize, value: i64, low: i64, def: i64,
+    high: i64) -> i64 {
+    var v: i64 = normalize(value, low, def, high)
+    unsafe {
+        if (*inst).avar != 0 {
+            v = avar_map((*face).data, (*face).len, (*inst).avar, i, v)
+        }
+    }
+    return (v + 2) >> 2
+}
+
+// Selects the instance: `wght`/`wdth`/`opsz` in 16.16 design units, a negative
+// value (and every other axis) stays at the default. false for a static font.
+#[no_gc]
+fn instance_set(face: *mut sfntface.SfntFace, inst: *mut Instance, wght: i64, wdth: i64, opsz: i64) -> bool {
+    unsafe {
+        if (*inst).axes == 0 as u32 {
+            return false
+        }
+        var active: u32 = 0
+        var i: usize = 0
+        while i < (*inst).axes as usize {
+            var tag: u32 = 0
+            var low: i64 = 0
+            var def: i64 = 0
+            var high: i64 = 0
+            instance_axis(face, inst, i, &tag, &low, &def, &high)
+            var value: i64 = def
+            if tag == TAG_WGHT && wght >= 0 {
+                value = wght
+            } else if tag == TAG_WDTH && wdth >= 0 {
+                value = wdth
+            } else if tag == TAG_OPSZ && opsz >= 0 {
+                value = opsz
+            }
+            (*inst).coords[i] = coordinate(face, inst, i, value, low, def, high)
+            if (*inst).coords[i] != 0 {
+                active = 1
+            }
+            i = i + 1
+        }
+        (*inst).active = active
+    }
+    return true
+}
+
+// A number that differs between instances, for caches keyed by font data.
+#[no_gc]
+fn instance_key(inst: *mut Instance) -> u64 {
+    var h: u64 = 0
+    unsafe {
+        if (*inst).active == 0 as u32 {
+            return 0
+        }
+        var i: usize = 0
+        while i < (*inst).axes as usize {
+            h = h *% 1099511628211 as u64 +% ((*inst).coords[i] + 16385) as u64
+            i = i + 1
+        }
+    }
+    return h
+}
+
+#[no_gc]
+fn store_units(face: *mut sfntface.SfntFace, inst: *mut Instance, store: usize, outer: usize,
+    inner: usize) -> i32 {
+    unsafe {
+        let sum: i64 = itemstore.store_delta((*face).data, (*face).len, store, outer, inner,
+            &(*inst).coords[0], (*inst).axes as usize)
+        return varmath.round16(sum) as i32
+    }
+}
+
+// Writes ascent, descent (kept positive) and line gap of this instance into `face`.
+#[no_gc]
+fn instance_apply_metrics(face: *mut sfntface.SfntFace, inst: *mut Instance) {
+    unsafe {
+        (*face).ascent = (*inst).ascent
+        (*face).descent = (*inst).descent
+        (*face).line_gap = (*inst).line_gap
+        let mvar: usize = (*inst).mvar
+        if mvar == 0 || (*inst).active == 0 as u32 {
+            return
+        }
+        let size: usize = sfntread.rd16((*face).data, (*face).len, mvar + 6) as usize
+        let count: usize = sfntread.rd16((*face).data, (*face).len, mvar + 8) as usize
+        let store: usize = mvar + sfntread.rd16((*face).data, (*face).len, mvar + 10) as usize
+        var i: usize = 0
+        while i < count && size >= 8 {
+            let rec: usize = mvar + 12 + i * size
+            let tag: u32 = sfntread.rd32((*face).data, (*face).len, rec)
+            if tag == TAG_HASC || tag == TAG_HDSC || tag == TAG_HLGP {
+                let d: i32 = store_units(face, inst, store,
+                    sfntread.rd16((*face).data, (*face).len, rec + 4) as usize,
+                    sfntread.rd16((*face).data, (*face).len, rec + 6) as usize)
+                if tag == TAG_HASC {
+                    (*face).ascent = (*inst).ascent + d
+                } else if tag == TAG_HDSC {
+                    (*face).descent = (*inst).descent - d
+                } else {
+                    (*face).line_gap = (*inst).line_gap + d
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The advance delta of `gid` out of `HVAR`; false without that table (then the
+// phantom points of `gvar` carry it, see font.varfont.gvar).
+#[no_gc]
+fn instance_hvar_delta(face: *mut sfntface.SfntFace, inst: *mut Instance, gid: u32, out: *mut i32) -> bool {
+    unsafe {
+        let hvar: usize = (*inst).hvar
+        if hvar == 0 {
+            return false
+        }
+        *out = 0
+        let store: usize = hvar + sfntread.rd32((*face).data, (*face).len, hvar + 4) as usize
+        let map: usize = sfntread.rd32((*face).data, (*face).len, hvar + 8) as usize
+        var outer: usize = 0
+        var inner: usize = gid as usize
+        if map != 0 && !itemstore.map_index((*face).data, (*face).len, hvar + map, gid as usize, &outer, &inner) {
+            return true
+        }
+        *out = store_units(face, inst, store, outer, inner)
+    }
+    return true
+}
+
+// The delta of a GPOS VariationIndex packed as (outer << 16) | inner, out of
+// the GDEF store. 0 for the default instance or no reference (< 0).
+#[no_gc]
+fn instance_gdef_delta(face: *mut sfntface.SfntFace, inst: *mut Instance, packed: i32) -> i32 {
+    unsafe {
+        if packed < 0 || (*inst).active == 0 as u32 || (*inst).gdef_store == 0 {
+            return 0
+        }
+        return store_units(face, inst, (*inst).gdef_store, ((packed as u32) >> 16) as usize,
+            ((packed as u32) & 65535 as u32) as usize)
+    }
+}
