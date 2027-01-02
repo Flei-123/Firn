@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/sniffer/brain.fi -- the calm life of a sniffer (vanilla SnifferAi): scent, sniff, search, dig, rise, be happy.
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.goal.idle
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_fx
+import mc.server.mob.mob_rec
+import mc.server.mob.sniffer.dig
+import mc.server.mob.sniffer.memory
+import mc.server.sv_state
+
+export { brain_goal }
+
+const STATUS_DIG: i32 = 63
+const DIG_COOLDOWN: i32 = 9600
+const SEARCH_LIMIT: i32 = 600
+const DIG_MIN: i32 = 160
+const DIG_SPREAD: i32 = 21
+const DROP_AFTER: i32 = 120
+const RISE_TICKS: i32 = 40
+const HAPPY_MIN: i32 = 40
+const HAPPY_SPREAD: i32 = 61
+const SHORT_MIN: i32 = 40
+const SHORT_SPREAD: i32 = 41
+const REST_MIN: i32 = 5
+const REST_SPREAD: i32 = 16
+const SEARCH_SPEED: f64 = 1.25
+const STROLL_SPEED: f64 = 1.0
+// Vanilla's idle lottery in eighths: scent 1, sniff 1, stroll 1, the rest is looking about and doing nothing.
+const LOTTERY: i32 = 8
+const PICK_SCENT: i32 = 0
+const PICK_SNIFF: i32 = 1
+const PICK_STROLL: i32 = 2
+const TRIES: i32 = 5
+
+fn enter(e: *mut ent_table.Entity, state: i32, ticks: i32) {
+    unsafe {
+        (*mob_rec.mob_of(e)).state = state
+        (*memory.memory_of(e)).left = ticks
+        (*e).meta_dirty = true
+    }
+}
+
+fn span(srv: *mut sv_state.Server, least: i32, spread: i32) -> i32 { return least + sense.roll(srv, spread) }
+
+// A path that only gets near would end with the head over other ground (vanilla Path.canReach).
+fn reaches(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: i32, y: i32, z: i32) -> bool {
+    let a: *mut st.Ai = st.ai_of(e)
+    if !nav.nav_to(srv, e, x as f64 + 0.5, y as f64, z as f64 + 0.5, 0, SEARCH_SPEED) { return false }
+    unsafe { if (*a).path.reached { return true } }
+    nav.nav_stop(a)
+    return false
+}
+
+// LandRandomPos with a growing radius; the first diggable ground it can walk to wins.
+fn seek(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    let mem: *mut memory.Memory = memory.memory_of(e)
+    unsafe {
+        for i in 0..TRIES {
+            let reach: i32 = 10 + 2 * i as i32
+            let x: i32 = math.floor((*e).x) as i32 + sense.roll(srv, 2 * reach + 1) - reach
+            let z: i32 = math.floor((*e).z) as i32 + sense.roll(srv, 2 * reach + 1) - reach
+            var y: i32 = math.floor((*e).y) as i32 + 2
+            while y >= math.floor((*e).y) as i32 - 4 {
+                if dig.can_dig_block(srv, e, x, y, z) && reaches(srv, e, x, y + 1, z) {
+                    (*mem).target_x = x
+                    (*mem).target_y = y
+                    (*mem).target_z = z
+                    return true
+                }
+                y = y - 1
+            }
+        }
+    }
+    return false
+}
+
+fn choose(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let pick: i32 = sense.roll(srv, LOTTERY)
+    unsafe {
+        if (*memory.memory_of(e)).happy {
+            enter(e, memory.FEELING_HAPPY, span(srv, HAPPY_MIN, HAPPY_SPREAD))
+        } else if pick == PICK_SCENT {
+            enter(e, memory.SCENTING, span(srv, SHORT_MIN, SHORT_SPREAD))
+        } else if pick == PICK_SNIFF && (*mob_rec.mob_of(e)).timer == 0 && dig.can_sniff(srv, e) {
+            nav.nav_stop(st.ai_of(e))
+            enter(e, memory.SNIFFING, span(srv, SHORT_MIN, SHORT_SPREAD))
+        } else {
+            if pick == PICK_STROLL { idle.stroll(srv, e, STROLL_SPEED) }
+            (*memory.memory_of(e)).left = span(srv, REST_MIN, REST_SPREAD)
+        }
+    }
+}
+
+fn start_dig(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    enter(e, memory.DIGGING, span(srv, DIG_MIN, DIG_SPREAD))
+    unsafe { (*memory.memory_of(e)).drop_at = (*e).age + DROP_AFTER }
+    mob_fx.status(srv, e, STATUS_DIG)
+}
+
+// Walking to the scented spot ends on arrival or after half a minute.
+fn searching(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let mem: *mut memory.Memory = memory.memory_of(e)
+    unsafe {
+        (*mem).left = (*mem).left - 1
+        if dig.can_sniff(srv, e) && (*mem).left > 0 && !nav.nav_done(st.ai_of(e)) { return }
+    }
+    nav.nav_stop(st.ai_of(e))
+    if dig.can_dig_here(srv, e) { start_dig(srv, e) } else { enter(e, memory.IDLING, 0) }
+}
+
+// The timed behaviours; `left` just ran out.
+fn finish(srv: *mut sv_state.Server, e: *mut ent_table.Entity, state: i32) {
+    let mem: *mut memory.Memory = memory.memory_of(e)
+    unsafe {
+        if state == memory.SNIFFING && seek(srv, e) {
+            enter(e, memory.SEARCHING, SEARCH_LIMIT)
+        } else if state == memory.DIGGING {
+            (*mob_rec.mob_of(e)).timer = DIG_COOLDOWN
+            enter(e, memory.RISING, RISE_TICKS)
+        } else if state == memory.RISING {
+            memory.remember(e, math.floor((*e).x) as i32, math.floor((*e).y - 0.2) as i32, math.floor((*e).z) as i32)
+            (*mem).happy = true
+            enter(e, memory.IDLING, 0)
+        } else {
+            if state == memory.FEELING_HAPPY { (*mem).happy = false }
+            if state != memory.IDLING { enter(e, memory.IDLING, 0) } else { choose(srv, e) }
+        }
+    }
+}
+
+fn think(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let mem: *mut memory.Memory = memory.memory_of(e)
+    unsafe {
+        let state: i32 = (*mob_rec.mob_of(e)).state
+        if state == memory.SEARCHING {
+            searching(srv, e)
+            return
+        }
+        if state == memory.DIGGING && (*e).age == (*mem).drop_at { dig.drop_seed(srv, e) }
+        if (*mem).left > 0 { (*mem).left = (*mem).left - 1 }
+        if (*mem).left == 0 { finish(srv, e, state) }
+    }
+}
+
+fn always(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return true }
+
+// Panic, mating and temptation take over: whatever was going on is forgotten.
+fn interrupted(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    nav.nav_stop(st.ai_of(e))
+    enter(e, memory.IDLING, 0)
+}
+
+fn brain_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, always)
+    g.stop = interrupted
+    g.tick = think
+    g.every_tick = true
+    return g
+}

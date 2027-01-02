@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/warden/acts.fi -- the timed behaviours: emerging, digging away, roaring, sniffing (vanilla WardenAi activities).
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.warden.anger
+import mc.server.mob.warden.brain_rec
+import mc.server.mob.warden.fight
+import mc.server.mob.warden.hearing
+import mc.server.sv_effects
+import mc.server.sv_state
+
+export { EMERGE_TICKS, emerge, emerge_tick, dig_tick, start_dig, start_roar, roar_tick, try_sniff, sniff_tick }
+
+const EMERGE_TICKS: i32 = 134
+const DIG_TICKS: i32 = 100
+const ROAR_TICKS: i32 = 84
+const ROAR_SOUND_AT: i32 = 25
+const ROAR_ANGER: i32 = 20
+const SNIFF_TICKS: i32 = 84
+const SNIFF_WAIT_MIN: i32 = 100
+const SNIFF_WAIT_SPREAD: i32 = 101
+const NOTICE_RANGE: f64 = 24.0
+const SNIFF_ANGER_RANGE_SQ: f64 = 36.0
+const SNIFF_ANGER: i32 = 35
+
+fn voice(srv: *mut sv_state.Server, e: *mut ent_table.Entity, name: str, volume: f32) {
+    unsafe { sv_effects.point_sound(srv, name, sv_effects.SOUND_HOSTILE, (*e).x, (*e).y, (*e).z, volume, 1.0f) }
+}
+
+fn emerge(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        (*brain_rec.brain_of(e)).emerge_ticks = EMERGE_TICKS
+        (*e).meta_dirty = true
+    }
+    voice(srv, e, "entity.warden.emerge", 5.0f)
+}
+
+fn emerge_tick(e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe { (*b).emerge_ticks = (*b).emerge_ticks - 1 }
+}
+
+fn start_dig(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    nav.nav_stop(st.ai_of(e))
+    unsafe { (*brain_rec.brain_of(e)).dig_ticks = DIG_TICKS }
+    voice(srv, e, "entity.warden.dig", 5.0f)
+}
+
+// Gone for good at the end, without drops.
+fn dig_tick(e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        (*b).dig_ticks = (*b).dig_ticks - 1
+        if (*b).dig_ticks <= 0 { (*e).dead = true }
+    }
+}
+
+// Angry at somebody: announce it before going for him.
+fn start_roar(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    var level: i32 = 0
+    let eid: i32 = anger.top(srv, e, &level)
+    if level < anger.ANGRY { return false }
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        (*b).roar_eid = eid
+        (*b).roar_ticks = ROAR_TICKS
+        (*b).sniff_ticks = 0
+        (*b).disturbance = 0
+    }
+    nav.nav_stop(st.ai_of(e))
+    anger.raise(srv, e, sense.entity_by_eid(srv, eid), ROAR_ANGER)
+    return true
+}
+
+fn roar_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        (*b).roar_ticks = (*b).roar_ticks - 1
+        if (*b).roar_ticks == ROAR_TICKS - ROAR_SOUND_AT { voice(srv, e, "entity.warden.roar", 3.0f) }
+        if (*b).roar_ticks <= 0 { fight.set_target(e, (*b).roar_eid) }
+    }
+}
+
+fn living_near(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> *mut ent_table.Entity {
+    return sense.nearest_entity(srv, e, NOTICE_RANGE, anger_wants)
+}
+
+fn anger_wants(srv: *mut sv_state.Server, t: *mut ent_table.Entity) -> bool { return anger.targetable(srv, t) }
+
+fn try_sniff(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe { if (*b).sniff_wait > 0 { return false } }
+    if living_near(srv, e) as u64 == 0 as u64 { return false }
+    nav.nav_stop(st.ai_of(e))
+    unsafe {
+        (*b).sniff_ticks = SNIFF_TICKS
+        (*b).sniff_wait = SNIFF_WAIT_MIN + sense.roll(srv, SNIFF_WAIT_SPREAD)
+    }
+    voice(srv, e, "entity.warden.sniff", 5.0f)
+    return true
+}
+
+fn sniff_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        (*b).sniff_ticks = (*b).sniff_ticks - 1
+        if (*b).sniff_ticks > 0 { return }
+        let t: *mut ent_table.Entity = living_near(srv, e)
+        if t as u64 == 0 as u64 { return }
+        let dx: f64 = (*t).x - (*e).x
+        let dy: f64 = (*t).y - (*e).y
+        let dz: f64 = (*t).z - (*e).z
+        if dx * dx + dz * dz < SNIFF_ANGER_RANGE_SQ && dy < 20.0 && dy > 0.0 - 20.0 { anger.raise(srv, e, t, SNIFF_ANGER) }
+        hearing.disturb(e, (*t).x, (*t).y, (*t).z)
+    }
+}

@@ -35,6 +35,8 @@ Gate: `tools/mc/server/mob_group_run.sh bot_mobair.cjs`.
 
 Shulker (bullet in `../proj/proj_bullet.fi`), warden, frog, goat, sniffer: gate `bot_mobmisc.cjs`.
 
+`warden/`: senses, anger and activities of the warden (own README); gate `bot_mobwarden.cjs`.
+
 `piglin/`: barter and gold (own README); `zombify.fi`: piglins and hoglins outside the nether; `SP_WALKS_ON_LAVA`: the strider.
 
 Water: `SP_AQUATIC` (or the `swims` hook) swims (`mob_travel`), `SP_GILLS` suffocates in air (`mob_environment`, `air_max` and

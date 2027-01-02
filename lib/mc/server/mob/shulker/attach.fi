@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/shulker/attach.fi -- the block face a shulker clings to (vanilla Shulker.canStayAt and teleportSomewhere).
+
+import std.math
+import mc.server.block.bk_query
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.sv_effects
+import mc.server.sv_state
+
+export { face_of, settle, teleport_somewhere }
+
+const FACES: i32 = 6
+const TRIES: i32 = 5
+const REACH: i32 = 8
+
+// `variant` holds the face in vanilla's direction order, so it is saved with the mob.
+fn face_of(e: *mut ent_table.Entity) -> i32 {
+    unsafe { return (*mob_rec.mob_of(e)).variant }
+}
+
+fn free(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe { return bk_query.is_air(&(*srv).rs, rs_core.rs_get(&(*srv).rs, x, y, z)) }
+}
+
+// The neighbour holds it and there is room for the lid on the other side.
+fn can_stay(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, face: i32) -> bool {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let hold: i32 = rs_core.rs_get(rs, x + rs_dir.dir_dx(face), y + rs_dir.dir_dy(face), z + rs_dir.dir_dz(face))
+        if !bk_query.sturdy(rs, hold, rs_dir.dir_opposite(face)) { return false }
+        let out: i32 = rs_dir.dir_opposite(face)
+        return !bk_query.is_solid(rs, rs_core.rs_get(rs, x + rs_dir.dir_dx(out), y + rs_dir.dir_dy(out), z + rs_dir.dir_dz(out)))
+    }
+}
+
+fn attachable(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    for face in 0..FACES {
+        if can_stay(srv, x, y, z, face) { return face }
+    }
+    return 0 - 1
+}
+
+fn set_face(e: *mut ent_table.Entity, face: i32) {
+    unsafe {
+        (*mob_rec.mob_of(e)).variant = face
+        (*e).meta_dirty = true
+    }
+}
+
+fn offset(srv: *mut sv_state.Server) -> i32 { return sense.roll(srv, 2 * REACH + 1) - REACH }
+
+// Jumps to a free cell nearby that has something to cling to, shutting itself and forgetting its victim.
+fn teleport_somewhere(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let bx: i32 = math.floor((*e).x) as i32
+        let by: i32 = math.floor((*e).y) as i32
+        let bz: i32 = math.floor((*e).z) as i32
+        for i in 0..TRIES {
+            let x: i32 = bx + offset(srv)
+            let y: i32 = by + offset(srv)
+            let z: i32 = bz + offset(srv)
+            if y > (*srv).world.min_y && free(srv, x, y, z) {
+                let face: i32 = attachable(srv, x, y, z)
+                if face >= 0 {
+                    set_face(e, face)
+                    sv_effects.point_sound(srv, "entity.shulker.teleport", sv_effects.SOUND_HOSTILE, (*e).x, (*e).y, (*e).z, 1.0f, 1.0f)
+                    (*e).x = x as f64 + 0.5
+                    (*e).y = y as f64
+                    (*e).z = z as f64 + 0.5
+                    (*mob_rec.mob_of(e)).target_eid = 0
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// Every tick: sits on the block grid and finds a new hold when the old one is gone.
+fn settle(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        (*e).x = math.floor((*e).x) + 0.5
+        (*e).y = math.floor((*e).y + 0.5)
+        (*e).z = math.floor((*e).z) + 0.5
+        (*e).vx = 0.0
+        (*e).vy = 0.0
+        (*e).vz = 0.0
+        let x: i32 = math.floor((*e).x) as i32
+        let y: i32 = math.floor((*e).y) as i32
+        let z: i32 = math.floor((*e).z) as i32
+        if free(srv, x, y, z) && can_stay(srv, x, y, z, face_of(e)) { return }
+        let face: i32 = attachable(srv, x, y, z)
+        if free(srv, x, y, z) && face >= 0 { set_face(e, face) } else { teleport_somewhere(srv, e) }
+    }
+}

@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/mob/species/warden.fi -- the warden (vanilla 1.20.1 Warden): darkness around it, a heavy blow and the sonic boom
-// for what it cannot reach. It goes for whoever hurts it; not simulated: hearing vibrations, sniffing, emerging and digging away.
+// lib/mc/server/mob/species/warden.fi -- the warden (vanilla 1.20.1 Warden): registry entry; its behaviour lives in ../warden/.
 
-import mc.server.ent.ent_hurt
+import mc.server.ent.ent_meta
 import mc.server.ent.ent_table
 import mc.server.mob.ai.ai_state as st
-import mc.server.mob.ai.goal.hunt
 import mc.server.mob.ai.goal.idle
 import mc.server.mob.ai.selector
 import mc.server.mob.ai.sense
-import mc.server.mob.mob_attack
-import mc.server.mob.mob_fx
+import mc.server.mob.mob_meta
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_species
+import mc.server.mob.warden.anger
+import mc.server.mob.warden.brain
+import mc.server.mob.warden.brain_rec
+import mc.server.mob.warden.fight
+import mc.server.mob.warden.hearing
 import mc.server.sv_state
 import mc.server.sv_ver
 import mc.server.vitals.damage_kind
@@ -25,12 +27,7 @@ export { warden }
 const DARK_EVERY: i32 = 120
 const DARK_TICKS: i32 = 260
 const DARK_RANGE_SQ: f64 = 400.0
-const BOOM_PAUSE: i32 = 200
-const BOOM_CHARGE: i32 = 40
-const BOOM_REACH_SQ: f64 = 225.0
-const BOOM_RISE: f64 = 20.0
-const BOOM_DAMAGE: f32 = 10.0f
-const STATUS_BOOM: i32 = 62
+const HURT_ANGER: i32 = 100
 
 fn darken(srv: *mut sv_state.Server, e: *mut ent_table.Entity, s: *mut sv_state.Session) {
     unsafe {
@@ -42,28 +39,35 @@ fn darken(srv: *mut sv_state.Server, e: *mut ent_table.Entity, s: *mut sv_state.
     }
 }
 
-fn hurt_by(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, attacker: *mut ent_table.Entity) {
-    if attacker as u64 == 0 as u64 { return }
-    unsafe { (*mob_rec.mob_of(e)).variant = (*attacker).eid }
+// A fresh warden stays up for a minute before it may dig away again.
+fn init(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    brain_rec.brain_make(e)
+    unsafe { (*mob_rec.mob_of(e)).timer = anger.DIG_COOLDOWN }
 }
 
-// Its anger needs no line of sight: `variant` holds whom it is after until he is gone.
-fn remember(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+fn restored(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe { if (*mob_rec.mob_of(e)).ext == 0 as u64 { brain_rec.brain_make(e) } }
+}
+
+fn hurt_by(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, attacker: *mut ent_table.Entity) {
+    if attacker as u64 == 0 as u64 { return }
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
     unsafe {
-        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
-        if (*m).variant == 0 { return }
-        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*m).variant)
-        if t as u64 == 0 as u64 || (sense.is_player(srv, t) && !sense.is_prey(srv, t)) {
-            (*m).variant = 0
-            (*m).target_eid = 0
-            return
-        }
-        (*m).target_eid = (*m).variant
+        if anger.raise(srv, e, attacker, HURT_ANGER) > 0 && (*b).attack_eid == 0 { fight.set_target(e, (*attacker).eid) }
     }
 }
 
+// Nothing but the void and /kill reaches it while it is half in the ground.
+fn absorbs(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, amount: f32, attacker: *mut ent_table.Entity) -> f32 {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        if ((*b).emerge_ticks > 0 || (*b).dig_ticks > 0) && !damage_kind.bypasses_invulnerability(kind) { return 0.0f }
+    }
+    return amount
+}
+
 fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
-    remember(srv, e)
+    brain.clocks(srv, e)
     unsafe {
         if ((*e).age + (*e).eid) % DARK_EVERY != 0 { return }
         for i in 0..sv_state.session_slots(srv) {
@@ -73,49 +77,33 @@ fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     }
 }
 
-// Far enough that only the boom gets there.
-fn out_of_arm(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
     unsafe {
-        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid)
-        if t as u64 == 0 as u64 || mob_attack.in_reach(e, t) { return false }
-        let dx: f64 = (*t).x - (*e).x
-        let dy: f64 = (*t).y - (*e).y
-        let dz: f64 = (*t).z - (*e).z
-        return dx * dx + dz * dz <= BOOM_REACH_SQ && dy <= BOOM_RISE && dy >= 0.0 - BOOM_RISE
-    }
-}
-
-// `timer` counts up through the pause and the charge.
-fn boom(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
-    unsafe {
-        (*g).timer = (*g).timer + 1
-        if (*g).timer == BOOM_PAUSE - BOOM_CHARGE { mob_fx.status(srv, e, STATUS_BOOM) }
-        if (*g).timer < BOOM_PAUSE { return }
-        (*g).timer = 0
-        let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*mob_rec.mob_of(e)).target_eid)
-        if t as u64 != 0 as u64 { ent_hurt.hurt_entity(srv, t, damage_kind.SONIC_BOOM, BOOM_DAMAGE, e) }
+        let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+        mob_meta.put_pose(e, list, brain.pose_of(e), brain.POSE_STANDING)
+        mob_meta.put_int(e, list, "CLIENT_ANGER_LEVEL", (*b).shown_anger, 0)
     }
 }
 
 fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     let a: *mut st.Ai = st.ai_of(e)
-    // No flags: it booms while it walks.
-    var g: st.Goal = st.goal_new(0 as u32, out_of_arm)
-    g.tick = boom
-    g.every_tick = true
-    selector.add_goal(a, 1, g)
-    selector.add_goal(a, 2, hunt.melee_goal(1.2))
-    selector.add_goal(a, 7, idle.wander_goal(0.5))
-    selector.add_goal(a, 8, idle.look_around_goal())
+    selector.add_goal(a, 0, idle.float_goal())
+    selector.add_goal(a, 1, brain.brain_goal())
 }
 
 fn warden() -> mob_species.Species {
     var sp: mob_species.Species = mob_species.species_default("warden")
     sp.flags = mob_species.SP_HOSTILE
     sp.step = 1.0
+    sp.init = init
+    sp.restored = restored
+    sp.released = brain_rec.brain_drop
     sp.goals = goals
     sp.tick = tick
+    sp.meta = meta
     sp.hurt_by = hurt_by
+    sp.absorbs = absorbs
+    sp.hears = hearing.hears
     sp.xp_base = 5
     sp.xp_spread = 1
     return sp
