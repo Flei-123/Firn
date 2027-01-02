@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/dedi/dd_cmd_whitelist.fi -- /whitelist with vanilla's messages; enforce-whitelist throws the others out.
+
+import std.rt
+import brigadier.bmem as m
+import brigadier.exc as ex
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.dedi.dd_cmd_kit as kit
+import mc.dedi.dd_state
+import mc.dedi.dd_lists
+import mc.dedi.dd_cfg
+
+export { whitelist_register }
+
+const NOT_WHITELISTED: str = "You are not white-listed on this server!"
+
+fn enforce(srv: *mut sv_state.Server) {
+    unsafe {
+        let d: *mut dd_state.Dedi = dd_state.dedi_get()
+        if !(*srv).cfg.whitelist_on || !(*d).enforce_whitelist { return }
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            i = i + 1
+            if !(*s).used || !(*s).joined || (*s).closing { continue }
+            if !dd_lists.whitelist_has(kit.name_of(s)) { sv_send.send_kick(srv, s, NOT_WHITELISTED) }
+        }
+    }
+}
+
+fn h_on(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        if (*(*c).srv).cfg.whitelist_on { return cu.fail(c, err, "Whitelist is already turned on") }
+        (*(*c).srv).cfg.whitelist_on = true
+        kit.say(c, "Whitelist is now turned on")
+        enforce((*c).srv)
+        return 1
+    }
+}
+
+fn h_off(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        if !(*(*c).srv).cfg.whitelist_on { return cu.fail(c, err, "Whitelist is already turned off") }
+        (*(*c).srv).cfg.whitelist_on = false
+        kit.say(c, "Whitelist is now turned off")
+        return 1
+    }
+}
+
+// The list is kept as one comma separated string.
+fn push_listed(b: *mut rt.Buf, list: str) -> i64 {
+    var count: i64 = 1
+    var i: usize = 0
+    while i < list.n {
+        var ch: u8 = 0 as u8
+        unsafe { ch = rt.ld8(list.p as u64, i) }
+        if ch == 44 as u8 {
+            count = count + 1
+            sv_send.push_str(b, ", ")
+        } else {
+            rt.buf_push(b, ch)
+        }
+        i = i + 1
+    }
+    return count
+}
+
+fn h_list(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        let list: str = rt.buf_str(&(*dd_state.dedi_get()).whitelist)
+        var b: rt.Buf = rt.buf_new()
+        var names: rt.Buf = rt.buf_new()
+        var count: i64 = 0
+        if list.n == 0 {
+            sv_send.push_str(&b, "There are no whitelisted players")
+        } else {
+            count = push_listed(&names, list)
+            sv_send.push_str(&b, "There are ")
+            rt.buf_push_dec_i64(&b, count)
+            sv_send.push_str(&b, " whitelisted player(s): ")
+            rt.buf_push_bytes(&b, rt.buf_ptr(&names), rt.buf_len(&names))
+        }
+        cu.answer_buf(c, &b)
+        rt.buf_free(&names)
+        rt.buf_free(&b)
+        return count as i32
+    }
+}
+
+fn h_reload(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        dd_lists.lists_load()
+        dd_cfg.sync_lists((*c).srv)
+        kit.say(c, "Reloaded the whitelist")
+        enforce((*c).srv)
+        return 1
+    }
+}
+
+fn save(c: *mut sv_cmd_state.Cmds) {
+    unsafe {
+        dd_lists.lists_save_whitelist()
+        dd_cfg.sync_lists((*c).srv)
+    }
+}
+
+fn h_add(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        var names: m.Arr[str] = m.arr_new[str]()
+        if !kit.player_names(c, ctx, &names, err) { return 0 }
+        var done: i32 = 0
+        var i: usize = 0
+        while i < m.arr_len[str](&names) {
+            let name: str = *m.arr_at[str](&names, i)
+            i = i + 1
+            if !dd_lists.whitelist_add(name) { continue }
+            save(c)
+            kit.say3(c, "Added ", name, " to the whitelist")
+            done = done + 1
+        }
+        if done == 0 { return cu.fail(c, err, "Player is already whitelisted") }
+        return done
+    }
+}
+
+fn h_remove(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        var names: m.Arr[str] = m.arr_new[str]()
+        if !kit.player_names(c, ctx, &names, err) { return 0 }
+        var done: i32 = 0
+        var i: usize = 0
+        while i < m.arr_len[str](&names) {
+            let name: str = *m.arr_at[str](&names, i)
+            i = i + 1
+            if !dd_lists.whitelist_remove(name) { continue }
+            save(c)
+            kit.say3(c, "Removed ", name, " from the whitelist")
+            done = done + 1
+        }
+        if done == 0 { return cu.fail(c, err, "Player is not whitelisted") }
+        enforce((*c).srv)
+        return done
+    }
+}
+
+fn whitelist_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "whitelist on", h_on)
+    cu.add(c, "whitelist off", h_off)
+    cu.add(c, "whitelist list", h_list)
+    cu.add(c, "whitelist reload", h_reload)
+    cu.add(c, "whitelist add targets", h_add)
+    cu.add(c, "whitelist remove targets", h_remove)
+}

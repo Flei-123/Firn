@@ -13,6 +13,7 @@ import mc.server.ent.ent_table
 import mc.server.sv_select
 import mc.server.sv_chunks
 import mc.server.sv_cmd_state
+import mc.server.sv_cmd_source as cs
 import mc.server.ent.ride.ride
 import mc.server.sv_cmd_util as cu
 import mc.server.sv_ver
@@ -48,8 +49,8 @@ fn travel_dim(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, kind: i32, x:
 
 fn move_to_location(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, cs: *mut ca.Coords, w: ca.V3) {
     unsafe {
-        if (*c).exec_dim >= 0 && (*c).exec_dim != (*t).dim {
-            travel_dim(c, t, (*c).exec_dim, w.x, w.y, w.z)
+        if (*c).src.dim != (*t).dim {
+            travel_dim(c, t, (*c).src.dim, w.x, w.y, w.z)
             return
         }
         let ad: *mut sv_ver.ServerVersion = sv_ver.adapter_of((*c).srv)
@@ -91,7 +92,7 @@ fn place_of(c: *mut sv_cmd_state.Cmds, ref: u64) -> Place {
     unsafe {
         if tg.is_entity(ref) {
             let e: *mut ent_table.Entity = tg.entity_at_ref(ref)
-            return Place { x: (*e).x, y: (*e).y, z: (*e).z, yaw: (*e).yaw, pitch: (*e).pitch, dim: (*(*c).cur).dim }
+            return Place { x: (*e).x, y: (*e).y, z: (*e).z, yaw: (*e).yaw, pitch: (*e).pitch, dim: (*c).src.dim }
         }
         let s: *mut sv_state.Session = tg.session_at_ref(ref)
         return Place { x: (*s).x, y: (*s).y, z: (*s).z, yaw: (*s).yaw, pitch: (*s).pitch, dim: (*s).dim }
@@ -116,7 +117,7 @@ fn move_to_place(c: *mut sv_cmd_state.Cmds, ref: u64, d: Place) {
         if tg.is_entity(ref) {
             let e: *mut ent_table.Entity = tg.entity_at_ref(ref)
             // An entity cannot follow into another dimension yet.
-            if d.dim != (*(*c).cur).dim { return }
+            if d.dim != (*c).src.dim { return }
             (*e).yaw = d.yaw
             (*e).pitch = d.pitch
             move_entity(e, d.x, d.y, d.z)
@@ -141,11 +142,10 @@ fn teleport_coords(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], e
     unsafe {
         let v: *mut at.Value = cu.arg_of(c, ctx, "location")
         let cs: *mut ca.Coords = (*v).i as u64 as *mut ca.Coords
-        let s: *mut sv_state.Session = (*c).cur
         if (*cs).local {
             return cu.fail(c, err, "Local coordinates are not supported")
         }
-        let w: ca.V3 = ca.coords_world(cs, (*s).x, (*s).y, (*s).z)
+        let w: ca.V3 = ca.coords_world(cs, (*c).src.x, (*c).src.y, (*c).src.z)
         if !cu.in_bounds(w.x, w.y, w.z) {
             return cu.fail(c, err, "Invalid position for teleport")
         }
@@ -162,13 +162,13 @@ fn teleport_coords(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], e
         }
         var b: rt.Buf = rt.buf_new()
         sv_send.push_str(&b, "Teleported ")
-        push_target(&b, sv_state.srv_dim((*c).srv, (*c).cur), list)
+        push_target(&b, cu.world_of(c), list)
         sv_send.push_str(&b, " to ")
-        cu.push_fixed6(&b, w.x)
+        cu.push_decimal6(&b, w.x)
         sv_send.push_str(&b, ", ")
-        cu.push_fixed6(&b, w.y)
+        cu.push_decimal6(&b, w.y)
         sv_send.push_str(&b, ", ")
-        cu.push_fixed6(&b, w.z)
+        cu.push_decimal6(&b, w.z)
         cu.reply_buf(c, &b)
         rt.buf_free(&b)
         return n as i32
@@ -190,24 +190,20 @@ fn teleport_session(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], 
     }
     var b: rt.Buf = rt.buf_new()
     sv_send.push_str(&b, "Teleported ")
-    push_target(&b, sv_state.srv_dim((*c).srv, (*c).cur), list)
+    push_target(&b, cu.world_of(c), list)
     sv_send.push_str(&b, " to ")
-    tg.push_target_name(&b, sv_state.srv_dim((*c).srv, (*c).cur), to)
+    tg.push_target_name(&b, cu.world_of(c), to)
     cu.reply_buf(c, &b)
     rt.buf_free(&b)
     return n as i32
 }
 
-fn self_list(c: *mut sv_cmd_state.Cmds) -> m.Arr[u64] {
-    var list: m.Arr[u64] = m.arr_new[u64]()
-    unsafe { m.arr_push[u64](&(*c).work, &list, (*c).cur as u64) }
-    return list
-}
 
 fn h_teleport_location(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
     unsafe {
         let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = self_list(c)
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.self_entity(c, &list, err) { return 0 }
         return teleport_coords(c, ctx, &list, err)
     }
 }
@@ -215,7 +211,8 @@ fn h_teleport_location(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
 fn h_teleport_destination(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
     unsafe {
         let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = self_list(c)
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.self_entity(c, &list, err) { return 0 }
         return teleport_session(c, ctx, &list, err)
     }
 }
@@ -265,7 +262,7 @@ fn apply_mode(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], mode: i32) -> i3
             send_mode((*c).srv, t)
             changed = changed + 1
             var b: rt.Buf = rt.buf_new()
-            if t as u64 == (*c).cur as u64 {
+            if t as u64 == cs.player_of(&(*c).src) as u64 {
                 sv_send.push_str(&b, "Set own game mode to ")
             } else {
                 var told: rt.Buf = rt.buf_new()
@@ -288,7 +285,8 @@ fn apply_mode(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], mode: i32) -> i3
 fn h_gamemode_self(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
     unsafe {
         let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = self_list(c)
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.self_player(c, &list, err) { return 0 }
         return apply_mode(c, &list, (*cu.arg_of(c, ctx, "gamemode")).i as i32)
     }
 }
