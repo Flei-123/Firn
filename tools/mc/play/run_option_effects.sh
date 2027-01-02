@@ -37,6 +37,8 @@ run() {
     sleep 2
     cmd "effect clear $NAME"
     cmd "tp $NAME 0.5 -60 -5.5 0 40"
+    # captures the pointer: the client says whether it reads raw motion
+    click_at $((WIN_W / 2)) $((WIN_H / 2)) 1
     sleep 4
     ground_shot "$label-ground"
     cmd "tp $NAME 0.5 -60 20.5 0 10"
@@ -69,11 +71,16 @@ cmd "difficulty easy"
 cmd "summon minecraft:husk 0.5 -60 23.0 {NoAI:1b,Silent:1b,PersistenceRequired:1b,Rotation:[180f,0f],ArmorItems:[{},{},{},{id:\"minecraft:diamond_helmet\",Count:1b,tag:{Enchantments:[{id:\"minecraft:protection\",lvl:1}]}}]}"
 
 changed=(biomeBlendRadius:7 screenEffectScale:0.0 glintSpeed:0.0 glintStrength:1.0 notificationDisplayTime:3.0
-    onlyShowSecureChat:true reducedDebugInfo:true)
+    onlyShowSecureChat:true reducedDebugInfo:true rawMouseInput:false)
 [ "${SCREEN_NEG:-0}" = 1 ] && changed=()
 run normal biomeBlendRadius:0
 run changed "${changed[@]}"
 run dark glintStrength:0.0
 
 python3 -I tools/mc/play/option_effects_check.py "$W" || ERR=1
+if grep -q 'mouse captured raw=true' "$W/normal.out" && grep -q 'mouse captured raw=false' "$W/changed.out"; then
+    ok "raw input off reads the pointer without XInput2 raw motion"
+else
+    bad "raw input: $(grep -h -m1 'mouse captured' "$W/normal.out" "$W/changed.out" | tr '\n' ' ')"
+fi
 finish

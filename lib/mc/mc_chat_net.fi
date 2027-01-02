@@ -23,8 +23,10 @@ import mc.mc_chat_lang
 import mc.mc_chat_types
 import mc.mc_play
 import mc.mc_pkt_field
+import mc.chat_delay
+import mc.chat_hidden
 
-export { ChatNet, chat_net_new, chat_net_is_hidden, chat_net_toggle_hidden, chat_net_free, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, chat_net_load_registry, field_of, component_plain, NBT_PROTOCOL }
+export { ChatNet, chat_net_new, chat_net_free, chat_net_delay_tick, chat_on_packet, chat_send_input, chat_send_script, chat_net_set_language, chat_net_load_types, chat_net_load_registry, field_of, component_plain, NBT_PROTOCOL }
 
 const NBT_PROTOCOL: i32 = 765
 const TYPE_HOLDER_PROTOCOL: i32 = 767 // 1.21: the chat type is a holder, registry id + 1 (0 = spelled out in the packet)
@@ -35,13 +37,15 @@ struct ChatNet {
     // The parsed translation table points into these bytes.
     lang: rt.Buf,
     types: mc_chat_types.ChatTypes,
-    hidden: rt.Buf, // u64 pairs: players whose chat messages are not shown (Social Interactions)
+    hidden: chat_hidden.Hidden, // Social Interactions
+    hide_matched: bool, // "Hide Matched Names"
+    delay: chat_delay.ChatDelay,
     secure_only: bool, // "Only Show Secure Chat"
     n_unsigned_hidden: u64,
 }
 
 fn chat_net_new() -> ChatNet {
-    var n: ChatNet = ChatNet { tr: mc_text.tr_new(), lang: rt.buf_new(), types: mc_chat_types.chat_types_new(), hidden: rt.buf_new(), secure_only: false, n_unsigned_hidden: 0 as u64 }
+    var n: ChatNet = ChatNet { tr: mc_text.tr_new(), lang: rt.buf_new(), types: mc_chat_types.chat_types_new(), hidden: chat_hidden.hidden_new(), hide_matched: true, delay: chat_delay.delay_new(), secure_only: false, n_unsigned_hidden: 0 as u64 }
     var j: rt.Buf = rt.buf_new()
     mc_chat_lang.lang_basic(&j)
     mc_text.tr_load(&n.tr, rt.buf_ptr(&j), rt.buf_len(&j))
@@ -54,41 +58,13 @@ fn chat_net_free(n: *mut ChatNet) {
         mc_text.tr_free(&(*n).tr)
         rt.buf_free(&(*n).lang)
     }
-    unsafe { rt.buf_free(&(*n).hidden) }
+    unsafe {
+        chat_hidden.hidden_free(&(*n).hidden)
+        chat_delay.delay_free(&(*n).delay)
+    }
 }
 
 // `p`/`n` = the bytes of a language file; the table is copied.
-// Index of the pair in `hidden`, or -1.
-fn hidden_at(net: *mut ChatNet, hi: u64, lo: u64) -> i64 {
-    unsafe {
-        var i: usize = 0
-        while i * 16 < rt.buf_len(&(*net).hidden) {
-            let p: u64 = rt.buf_ptr(&(*net).hidden)
-            if rt.ld64(p, i * 2) == hi && rt.ld64(p, i * 2 + 1) == lo { return i as i64 }
-            i = i + 1
-        }
-    }
-    return 0 - 1
-}
-
-fn chat_net_is_hidden(net: *mut ChatNet, hi: u64, lo: u64) -> bool { return hidden_at(net, hi, lo) >= 0 }
-
-fn chat_net_toggle_hidden(net: *mut ChatNet, hi: u64, lo: u64) {
-    let at: i64 = hidden_at(net, hi, lo)
-    unsafe {
-        if at < 0 {
-            var pair: [u64; 2] = [hi, lo]
-            rt.buf_push_bytes(&(*net).hidden, (&pair[0]) as u64, 16)
-            return
-        }
-        // the last pair takes the freed slot
-        let p: u64 = rt.buf_ptr(&(*net).hidden)
-        let last: usize = rt.buf_len(&(*net).hidden) / 16 - 1
-        rt.mem_copy(p + (at as u64) * 16, p + (last * 16) as u64, 16)
-        rt.buf_set_len(&(*net).hidden, last * 16)
-    }
-}
-
 fn from_hidden_player(net: *mut ChatNet, cl: *mut mc_client.Client, id: i32) -> bool {
     var p: u64 = 0
     var n: usize = 0
@@ -97,7 +73,7 @@ fn from_hidden_player(net: *mut ChatNet, cl: *mut mc_client.Client, id: i32) -> 
     var hi: u64 = 0
     var lo: u64 = 0
     let ok: bool = bytes.get_uuid(&b, &hi, &lo) catch false
-    return ok && chat_net_is_hidden(net, hi, lo)
+    unsafe { return ok && chat_hidden.hidden_has(&(*net).hidden, hi, lo) }
 }
 
 fn chat_net_set_language(net: *mut ChatNet, p: u64, n: usize) -> bool {
@@ -232,14 +208,34 @@ fn add_decorated(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Cl
         if !mc_chat_types.chat_types_json(&(*net).types, kind, sender, target, content, &line) {
             fallback_json(sender, content, &line)
         }
-        var t: mc_text.TextDoc = mc_text.text_new()
-        if mc_text.text_from_json(&t, rt.buf_ptr(&line), rt.buf_len(&line), &(*net).tr) {
+        if chat_delay.delay_holds(&(*net).delay, now) {
+            chat_delay.delay_push(&(*net).delay, rt.buf_ptr(&line), rt.buf_len(&line))
+        } else {
+            show_player_line(net, ch, &line, now)
+        }
+    }
+    rt.buf_free(&line)
+}
+
+fn show_player_line(net: *mut ChatNet, ch: *mut mc_chat.Chat, line: *mut rt.Buf, now: u64) {
+    var t: mc_text.TextDoc = mc_text.text_new()
+    unsafe {
+        if mc_text.text_from_json(&t, rt.buf_ptr(line), rt.buf_len(line), &(*net).tr) {
             mc_chat.chat_add_doc(ch, &t, now)
+            chat_delay.delay_shown(&(*net).delay, now)
         } else {
             io.print_line("mcplay: unreadable chat message")
         }
-        mc_text.text_free(&t)
     }
+    mc_text.text_free(&t)
+}
+
+// Shows the next queued player message once its time has come.
+fn chat_net_delay_tick(net: *mut ChatNet, ch: *mut mc_chat.Chat, now: u64) {
+    unsafe { if !chat_delay.delay_due(&(*net).delay, now) { return } }
+    var line: rt.Buf = rt.buf_new()
+    unsafe { chat_delay.delay_pop(&(*net).delay, &line) }
+    show_player_line(net, ch, &line, now)
     rt.buf_free(&line)
 }
 
@@ -285,10 +281,23 @@ fn on_disguised_chat(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_clien
     rt.buf_free(&msg)
 }
 
+// A system message that names a hidden player is treated as theirs.
+fn names_hidden_player(net: *mut ChatNet, cl: *mut mc_client.Client, id: i32) -> bool {
+    var plain: rt.Buf = rt.buf_new()
+    var hit: bool = false
+    unsafe {
+        if (*net).hide_matched && component_plain(net, cl, id, "content", &plain) {
+            hit = chat_hidden.hidden_has_sender(&(*net).hidden, rt.buf_ptr(&plain), rt.buf_len(&plain))
+        }
+    }
+    rt.buf_free(&plain)
+    return hit
+}
+
 fn chat_on_packet(net: *mut ChatNet, ch: *mut mc_chat.Chat, cl: *mut mc_client.Client, id: i32, now: u64) -> bool {
     unsafe {
         if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_SYSTEM_CHAT) {
-            add_component(net, ch, cl, id, "content", now, flag_of(cl, id, "isActionBar"))
+            if !names_hidden_player(net, cl, id) { add_component(net, ch, cl, id, "content", now, flag_of(cl, id, "isActionBar")) }
             return true
         }
         if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_ACTION_BAR) {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# tools/mc/play/run_unicode_text.sh [off|gl|vk] -- text beyond ASCII (accented, Greek, Cyrillic, CJK, Hangul, symbols) on
+# tools/mc/play/run_unicode_text.sh [off|gl|vk|uniform|uniform-off] -- text beyond ASCII (accented, Greek, Cyrillic, CJK, Hangul, symbols) on
 # signs, as title, action bar and in chat, mcplay against the real 1.20.1 client, glyph pixels region by region. `off` gives
-# mcplay no unihex font (negative control, must fail with "text differs").
+# mcplay no unihex font (negative control, must fail with "text differs"). `uniform` sets "Force Unicode Font" in both
+# clients; `uniform-off` only in vanilla (negative control).
 set -uo pipefail
 GATE=mc-play-unicode-text
 MODE=${1:-on}
@@ -10,6 +11,12 @@ MODE=${1:-on}
 . tools/mc/play/font_assets.sh
 [ "$MODE" = gl ] && export MCPLAY_GL=1
 [ "$MODE" = vk ] && export MCPLAY_GFX=vk
+# its own settings: the gate must not read the user's options.txt
+export MCPLAY_CONFIG="$W/m.cfg"
+printf 'name=WorldA\nprotocol=763\n' > "$MCPLAY_CONFIG"
+echo version:3465 > "$W/options.txt"
+case "$MODE" in uniform*) export VAN_OPTIONS=forceUnicodeFont:true ;; esac
+[ "$MODE" = uniform ] && echo forceUnicodeFont:true >> "$W/options.txt"
 LIMIT=${TEXT_LIMIT:-80}
 
 sign() { # x, four lines as JSON string contents
@@ -67,14 +74,26 @@ client_up 60
 signs_scene WorldA; shot mc_signs
 hud_scene WorldA; shot mc_hud
 
-check signs sign_latin 170 200 272 300 dark
-check signs sign_cjk 272 200 368 300 dark
-check signs sign_symbols 368 200 470 300 dark
-check hud title 160 128 480 176 white
-check hud subtitle 160 180 480 220 white
-# upper half only: vanilla's own "Saved screenshot" chat line covers the rest
-check hud actionbar 240 284 400 293 white
-check hud chat 0 303 280 320 white
+if [ "${MODE#uniform}" = "$MODE" ]; then
+    check signs sign_latin 170 200 272 300 dark
+    check signs sign_cjk 272 200 368 300 dark
+    check signs sign_symbols 368 200 470 300 dark
+    check hud title 160 128 480 176 white
+    check hud subtitle 160 180 480 220 white
+    # upper half only: vanilla's own "Saved screenshot" chat line covers the rest
+    check hud actionbar 240 284 400 293 white
+    check hud chat 0 303 280 320 white
+else
+    # "Force Unicode Font" raises the GUI scale of this window from 1 to 2, so the HUD stands elsewhere. The signs are
+    # compared above vanilla's "Saved screenshot" chat line.
+    check signs sign_latin 170 200 272 261 dark
+    check signs sign_cjk 272 200 368 261 dark
+    check signs sign_symbols 368 200 470 261 dark
+    check hud title 160 96 480 170 white
+    check hud subtitle 160 195 480 215 white
+    check hud actionbar 260 216 380 226 white
+    check hud chat 0 246 290 280 white
+fi
 
 [ "$ERR" = 0 ] && echo "RESULT $GATE: ok" && exit 0
 echo "RESULT $GATE: FAIL"

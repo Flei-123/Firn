@@ -4,6 +4,9 @@
 import std.rt
 import input.raw
 import std.env
+import mc.chat_delay
+import mc.font.utf8
+import mc.mc_text
 import mc.client.cl_ctx
 import mc.client.cl_chat_click
 import mc.client.cl_env
@@ -38,7 +41,9 @@ fn chat_allowed(c: *mut cl_ctx.Ctx) -> bool {
 fn chat_pump_end(c: *mut cl_ctx.Ctx) {
     unsafe {
         let ch: *mut mc_chat.Chat = &(*c).chat
-        let k: i32 = mc_chat_ui.chat_ui_keys(ch, &(*c).chat_ui, &(*c).kb, &(*c).rw, chat_allowed(c))
+        // the open chat keeps still while the link prompt is over it
+        var k: i32 = 0
+        if cl_screen.screen_active(c) != cl_screen.SCR_LINK { k = mc_chat_ui.chat_ui_keys(ch, &(*c).chat_ui, &(*c).kb, &(*c).rw, chat_allowed(c)) }
         if (*ch).open && !(*ch).was_open {
             (*ch).was_open = true
             (*ch).regrab = (*c).grab
@@ -52,7 +57,7 @@ fn chat_pump_end(c: *mut cl_ctx.Ctx) {
             if (*ch).regrab { cl_window.grab_mouse(c, true) }
             (*ch).regrab = false
         }
-        cl_chat_click.chat_click_pump(c)
+        if cl_screen.screen_active(c) != cl_screen.SCR_LINK { cl_chat_click.chat_click_pump(c) }
         cl_health.death_grab_sync(c)
         if !cl_health.death_screen_ready(c) && mc_health_ui.health_ui_keys(&(*c).health, &(*c).rw) {
             mc_health.health_respawn(&(*c).health, &(*c).cl, cl_env.now_ms())
@@ -60,18 +65,55 @@ fn chat_pump_end(c: *mut cl_ctx.Ctx) {
         }
         if k != 0 { raw.raw_clear(&(*c).rw) }
     }
+    show_delayed(c)
+}
+
+// Gates read what the chat shows, so a line is logged when it appears, not when its packet arrives.
+fn log_new_line(c: *mut cl_ctx.Ctx, before: u64) {
+    unsafe {
+        if (*c).chat.received == before || !cl_env.env_flag("MCPLAY_CHAT_LOG", false) { return }
+        var text: rt.Buf = rt.buf_new()
+        mc_chat.chat_line_utf8(&(*c).chat, 0, &text)
+        let line: str = str { p: rt.buf_ptr(&text) as *u8, n: rt.buf_len(&text) }
+        cl_env.say(f"mcplay: chat line={line}\n")
+        rt.buf_free(&text)
+    }
+}
+
+// The "Chat Delay" queue: shows what is due and keeps the "pending messages" line up to date.
+fn show_delayed(c: *mut cl_ctx.Ctx) {
+    unsafe {
+        let before: u64 = (*c).chat.received
+        mc_chat_net.chat_net_delay_tick(&(*c).chat_net, &(*c).chat, cl_env.now_ms())
+        log_new_line(c, before)
+        rt.buf_clear(&(*c).chat_ui.queue_text)
+        let waiting: usize = chat_delay.delay_count(&(*c).chat_net.delay)
+        if waiting > 0 { queue_line(c, waiting) }
+    }
+}
+
+fn queue_line(c: *mut cl_ctx.Ctx, waiting: usize) {
+    var json: rt.Buf = rt.buf_new()
+    let head: str = "{\"translate\":\"chat.queue\",\"with\":[\""
+    rt.buf_push_bytes(&json, head.p as u64, head.n)
+    rt.buf_push_dec_i64(&json, waiting as i64)
+    let tail: str = "\"]}"
+    rt.buf_push_bytes(&json, tail.p as u64, tail.n)
+    var doc: mc_text.TextDoc = mc_text.text_new()
+    unsafe {
+        if mc_text.text_from_json(&doc, rt.buf_ptr(&json), rt.buf_len(&json), &(*c).chat_net.tr) {
+            utf8.append(mc_text.text_ptr(&doc), mc_text.text_len(&doc), &(*c).chat_ui.queue_text)
+        }
+    }
+    mc_text.text_free(&doc)
+    rt.buf_free(&json)
 }
 
 fn on_chat(c: *mut cl_ctx.Ctx, id: i32) -> bool {
     unsafe {
+        let before: u64 = (*c).chat.received
         if !mc_chat_net.chat_on_packet(&(*c).chat_net, &(*c).chat, &(*c).cl, id, cl_env.now_ms()) { return false }
-        if cl_env.env_flag("MCPLAY_CHAT_LOG", false) && mc_chat.chat_line_count(&(*c).chat) > 0 {
-            var text: rt.Buf = rt.buf_new()
-            mc_chat.chat_line_utf8(&(*c).chat, 0, &text)
-            let line: str = str { p: rt.buf_ptr(&text) as *u8, n: rt.buf_len(&text) }
-            cl_env.say(f"mcplay: chat line={line}\n")
-            rt.buf_free(&text)
-        }
+        log_new_line(c, before)
         return true
     }
 }

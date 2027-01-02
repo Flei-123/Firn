@@ -14,6 +14,8 @@ import std.rt
 import mc.mc_chat_look
 import mc.mc_raster
 import mc.mc_hud
+import mc.mc_hud_zoom
+import mc.options.text_backdrop
 import mc.font.paint
 import mc.font.measure
 import mc.font.utf8
@@ -52,6 +54,7 @@ const COL_POPUP_BG: u32 = 0xD0000000
 const COL_POPUP_SEL: u32 = 0xFF00FFFF
 const COL_POPUP_ITEM: u32 = 0xFFAAAAAA
 const COL_WHITE: u32 = 0xFFFFFFFF
+const INPUT_BACKGROUND: u32 = 0x80000000 // ChatScreen: half black, not the chat's opacity
 const POPUP_ROW_H: i32 = 12
 
 struct ChatUi {
@@ -65,10 +68,11 @@ struct ChatUi {
     last_req_ok: bool,
     look: mc_chat_look.ChatLook,
     rows: rt.Buf, // visible rows of the last draw: line, from, to, bottom y, height (for the mouse)
+    queue_text: rt.Buf, // glyphs of the "pending messages" line, empty without a delayed message
 }
 
 fn chatui_new() -> ChatUi {
-    return ChatUi { hist: mc_chat_hist.hist_new(), sugg: mc_chat_suggest.sugg_new(), req_text: rt.buf_new(), glyphs: rt.buf_new(), cols: rt.buf_new(), wrap_w: CHAT_W, max_scroll: 0, last_req_ok: false, look: mc_chat_look.look_default(), rows: rt.buf_new() }
+    return ChatUi { hist: mc_chat_hist.hist_new(), sugg: mc_chat_suggest.sugg_new(), req_text: rt.buf_new(), glyphs: rt.buf_new(), cols: rt.buf_new(), wrap_w: CHAT_W, max_scroll: 0, last_req_ok: false, look: mc_chat_look.look_default(), rows: rt.buf_new(), queue_text: rt.buf_new() }
 }
 
 fn chatui_free(ui: *mut ChatUi) {
@@ -79,6 +83,7 @@ fn chatui_free(ui: *mut ChatUi) {
         rt.buf_free(&(*ui).glyphs)
         rt.buf_free(&(*ui).cols)
         rt.buf_free(&(*ui).rows)
+        rt.buf_free(&(*ui).queue_text)
     }
 }
 
@@ -290,7 +295,7 @@ fn chatui_row_at(ui: *mut ChatUi, uy: i32, k: *mut usize, from: *mut usize, to: 
 fn draw_lines(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, s: i32, now: u64, ybot: i32) {
     unsafe {
         rt.buf_clear(&(*ui).rows)
-        if (*ui).look.hidden { return }
+        if (*ui).look.hidden || (*ui).look.scale <= 0 { return }
         var budget: i32 = mc_chat_look.look_rows(&(*ui).look, (*ch).open)
         let row_h: i32 = 9 * (100 + (*ui).look.spacing) / 100
         let background: u32 = mc_chat_look.look_background(&(*ui).look)
@@ -334,9 +339,21 @@ fn draw_lines(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
     }
 }
 
+// ChatComponent: how many delayed messages wait, under the newest line.
+fn draw_queue(ui: *mut ChatUi, r: *mut mc_raster.Raster, s: i32, ybot: i32) {
+    unsafe {
+        let n: usize = utf8.cp_count(&(*ui).queue_text)
+        if n == 0 || (*ui).look.hidden { return }
+        mc_hud.hud_rect(r, 2 * s, ybot * s, ((*ui).wrap_w + 6) * s, 9 * s, mc_chat_look.look_background(&(*ui).look))
+        fill_colors(&(*ui).cols, n, COL_WHITE)
+        let alpha: i32 = mc_chat_look.look_text_alpha(&(*ui).look, 128)
+        paint.line(r, 4 * s, (ybot + 1) * s, s, alpha, rt.buf_ptr(&(*ui).queue_text), rt.buf_ptr(&(*ui).cols), 0 as u64, 0, n, true, 0 as u32)
+    }
+}
+
 fn draw_input(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, s: i32, now: u64, sw: i32, sh: i32) {
     unsafe {
-        mc_hud.hud_rect(r, 2 * s, (sh - 14) * s, (sw - 4) * s, 12 * s, mc_chat_look.look_background(&(*ui).look))
+        mc_hud.hud_rect(r, 2 * s, (sh - 14) * s, (sw - 4) * s, 12 * s, text_backdrop.backdrop_argb(INPUT_BACKGROUND))
         rt.buf_clear(&(*ui).glyphs)
         var cur_g: usize = 0
         utf8.append_cursor(mc_chat.chat_input_ptr(ch), mc_chat.chat_input_len(ch), &(*ui).glyphs, mc_chat.chat_input_cursor(ch), &cur_g)
@@ -413,6 +430,8 @@ fn draw_action(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster,
     let p: u64 = mc_chat.chat_action_ptr(ch)
     unsafe { fill_colors(&(*ui).cols, n, mc_chat.chat_action_color(ch)) }
     let w: i32 = measure.width(p, 0 as u64, 0, n)
+    // Gui.drawBackdrop: nothing unless "Text Background" is set to everywhere
+    mc_hud.hud_rect(r, ((sw - w) / 2 - 2) * s, (sh - 74) * s, (w + 4) * s, 13 * s, text_backdrop.backdrop_argb(0))
     unsafe { paint.line(r, ((sw - w) / 2) * s, (sh - 72) * s, s, 255, p, rt.buf_ptr(&(*ui).cols), 0 as u64, 0, n, true, 0 as u32) }
 }
 
@@ -420,11 +439,12 @@ fn chat_ui_draw(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster
     unsafe {
         let sw: i32 = (*r).w / s
         let sh: i32 = (*r).h / s
-        var wrap_w: i32 = (*ui).look.width
-        if wrap_w > sw - 8 { wrap_w = sw - 8 }
-        if wrap_w < 40 { return }
-        (*ui).wrap_w = wrap_w
+        var wrap_w: i32 = mc_chat_look.look_unscaled(&(*ui).look, (*ui).look.width)
+        let room: i32 = mc_chat_look.look_unscaled(&(*ui).look, sw) - 8
+        if wrap_w > room { wrap_w = room }
         draw_action(ch, ui, r, s, now, sw, sh)
+        if wrap_w < 40 && (*ui).look.scale > 0 { return }
+        (*ui).wrap_w = wrap_w
         if (*ch).open {
             var ms: i32 = chat_ui_rows(ch, wrap_w) - mc_chat_look.look_rows(&(*ui).look, true)
             if ms < 0 { ms = 0 }
@@ -433,7 +453,11 @@ fn chat_ui_draw(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster
         } else {
             (*ui).max_scroll = 0
         }
-        draw_lines(ch, ui, r, s, now, sh - 40)
+        mc_hud_zoom.zoom_set((*ui).look.scale)
+        let bottom: i32 = mc_chat_look.look_unscaled(&(*ui).look, sh - 40)
+        draw_lines(ch, ui, r, s, now, bottom)
+        draw_queue(ui, r, s, bottom)
+        mc_hud_zoom.zoom_set(100)
         if (*ch).open {
             draw_input(ch, ui, r, s, now, sw, sh)
             draw_popup(ch, ui, r, s, sw, sh)
