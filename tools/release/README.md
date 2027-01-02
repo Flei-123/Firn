@@ -6,7 +6,7 @@ Release channels for the toolchain (`firn update`).
 - `manifest.py`: manifest writer, version check, retention of old versions.
 - `gate.sh`, `known_red.txt`: gate for the `stable` channel.
 - `install.sh`: POSIX bootstrap (Linux); adds `~/.firn/bin` to the shell profiles and stops early when `ld` is missing.
-- `newcomer.sh` (+ `window_check.py`): the stranger's 5-minute path from a local package in an empty HOME (merge check `newcomer`).
+- `newcomer.sh` (+ `newcomer/`): the stranger's 5-minute path on Linux and Windows, from a package of HEAD or from the published channel (`--live`).
 - `windows/`: Windows archive content and installer.
 - `nightly/`: automatic nightly publish (systemd timer, gates, smoke program).
 

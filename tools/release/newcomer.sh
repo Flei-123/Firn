@@ -1,15 +1,38 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
-# The stranger's path: package HEAD, install it into an empty HOME, reach a running console
+# The stranger's path: install with the README command into an empty HOME, reach a running console
 # program, web API and fUi window within 5 minutes. publish.sh packages HEAD, not the work tree.
+# Usage: newcomer.sh [--windows] [--live]
+#   --windows  also run the path on a free Windows PC (without --live: WIN_FIRNC=firnc.exe of HEAD)
+#   --live     install from the published channel instead of a package of HEAD
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-. "$ROOT/tools/testkit/firnc.sh"
+NEWCOMER=$ROOT/tools/release/newcomer
+WINDOWS=0
+LIVE=0
+for arg in "$@"; do
+    case $arg in
+        --windows) WINDOWS=1 ;;
+        --live) LIVE=1 ;;
+        *) echo "usage: newcomer.sh [--windows] [--live]" >&2; exit 2 ;;
+    esac
+done
+PACKAGE_ARGS=()
+if [ $LIVE = 0 ]; then
+    . "$ROOT/tools/testkit/firnc.sh"
+    if [ $WINDOWS = 1 ]; then
+        [ -f "${WIN_FIRNC:-}" ] || { echo "--windows needs WIN_FIRNC=/path/to/firnc.exe" >&2; exit 2; }
+        PACKAGE_ARGS=(--firnc-for "windows-x86_64=$WIN_FIRNC")
+    fi
+fi
 BUDGET_S=300
+NO_FREE_MACHINE=75
 D=$(mktemp -d)
+# A fixed folder: heavy keeps one workspace per folder on the other PC.
+STAGE=$ROOT/.newcomer-windows
 SERVER_PID=
-trap 'kill $SERVER_PID 2>/dev/null; rm -rf "$D"' EXIT
+trap 'kill $SERVER_PID 2>/dev/null; rm -rf "$D" "$STAGE"' EXIT
 H=$D/home
 BIN=$H/.firn/bin
 PASS=0
@@ -25,12 +48,21 @@ check() {
     fi
 }
 
+readme_line() { grep -m1 -E "$1" "$ROOT/README.md"; }
+LINUX_INSTALL=$(readme_line '^curl -fsSL https://.*/install\.sh \| sh$')
+WINDOWS_INSTALL=$(readme_line '^irm https://.*/install\.ps1 \| iex$')
+
 # A new login terminal of the stranger: nothing from the caller's environment.
 TERMINAL=(env -i HOME="$H" PATH=/usr/bin:/bin SHELL=/bin/bash bash -lc)
 terminal() { "${TERMINAL[@]}" "cd '$D/work' && $1"; }
 
 bootstrap() {
-    env -i HOME="$H" PATH="$1" SHELL=/bin/bash /bin/sh -s -- "file://$D/pub" < "$ROOT/tools/release/install.sh"
+    local stranger=(env -i HOME="$H" PATH="$1" SHELL=/bin/bash /bin/sh)
+    if [ $LIVE = 1 ]; then
+        "${stranger[@]}" -c "$LINUX_INSTALL"
+    else
+        "${stranger[@]}" -s -- "file://$D/pub" < "$ROOT/tools/release/install.sh"
+    fi
 }
 
 serves_greeting() {
@@ -46,37 +78,62 @@ serves_greeting() {
     return $rc
 }
 
-install_line_in_docs() {
-    grep -F 'curl -fsSL https://playground.fleitec.com/firn/install.sh | sh' "$ROOT/$1" >/dev/null &&
-        grep -F 'irm https://playground.fleitec.com/firn/install.ps1 | iex' "$ROOT/$1" >/dev/null
-}
-
 missing_linker() {
     ! bootstrap "$D/nold" > "$D/nold.log" 2>&1 &&
         grep "linker 'ld' is missing" "$D/nold.log" >/dev/null && [ ! -e "$H/.firn" ]
 }
 
-mkdir -p "$H" "$D/work"
-check "README shows the install commands" install_line_in_docs README.md
-check "package HEAD" bash tools/release/publish.sh --out "$D/pub" --version 0.1.1 --firnc "$FIRNC"
-START=$(date +%s)
-check "install with the README command" bootstrap /usr/bin:/bin
-check "new terminal finds firn" terminal "firn version && firnc --help >/dev/null"
-check "console: new, run, test" terminal "firn new hello && cd hello && firn run && firn test"
-check "web-api: new, test, build" terminal "firn new web-api api && cd api && firn test && firn build . -o api"
-check "web-api: answers a request" serves_greeting
-check "desktop-app: new, test, build" terminal "firn new desktop-app win && cd win && firn test && firn build . -o win"
-check "desktop-app: opens its window" python3 -I "$ROOT/tools/release/window_check.py" "$ROOT/tools" "$D/work/win/win" win
-ELAPSED=$(($(date +%s) - START))
-check "running apps after ${ELAPSED}s (limit ${BUDGET_S}s)" test "$ELAPSED" -le "$BUDGET_S"
-check "uninstall takes the PATH line back" terminal "firn uninstall --yes && ! grep -r '$BIN' '$H/.profile'"
+run_steps() {
+    local name folder command
+    # fd 3: a step that reads stdin must not swallow the remaining steps
+    while IFS=$'\t' read -r -u 3 name folder command; do
+        check "$name" terminal "cd $folder && ${command//\{exe\}/}"
+    done 3< "$NEWCOMER/steps.tsv"
+}
 
-# A fresh system without binutils: every tool of the installer, but no ld.
-mkdir -p "$D/nold"
-for tool in cat cp curl dirname env grep gzip ln mkdir mktemp mv readlink rm sed sh sha256sum tar uname; do
-    ln -s "$(command -v $tool)" "$D/nold/$tool"
-done
-rm -rf "$H"; mkdir -p "$H"
-check "a missing linker stops the installer before the download, with the fix" missing_linker
-echo "newcomer: $PASS ok, $FAIL errors"
-[ "$FAIL" -eq 0 ]
+linux_path() {
+    local start elapsed
+    start=$(date +%s)
+    check "install with the README command" bootstrap /usr/bin:/bin
+    run_steps
+    check "web-api: answers a request" serves_greeting
+    check "desktop-app: opens its window" python3 -I "$NEWCOMER/window_check.py" "$ROOT/tools" "$D/work/win/win" win
+    elapsed=$(($(date +%s) - start))
+    check "running apps after ${elapsed}s (limit ${BUDGET_S}s)" test "$elapsed" -le "$BUDGET_S"
+    check "uninstall takes the PATH line back" terminal "firn uninstall --yes && ! grep -r '$BIN' '$H/.profile'"
+
+    # A fresh system without binutils: every tool of the installer, but no ld.
+    mkdir -p "$D/nold"
+    for tool in cat cp curl dirname env grep gzip ln mkdir mktemp mv readlink rm sed sh sha256sum tar uname; do
+        ln -s "$(command -v $tool)" "$D/nold/$tool"
+    done
+    rm -rf "$H"; mkdir -p "$H"
+    check "a missing linker stops the installer before the download, with the fix" missing_linker
+}
+
+windows_path() {
+    rm -rf "$STAGE" && mkdir -p "$STAGE"
+    cp "$NEWCOMER"/{windows.ps1,user_environment.ps1,steps.tsv} "$STAGE/"
+    local payload=pub
+    if [ $LIVE = 1 ]; then
+        payload=install-line.txt
+        echo "$WINDOWS_INSTALL" > "$STAGE/$payload"
+    else
+        cp -r "$D/pub" "$STAGE/pub"
+    fi
+    (cd "$STAGE" && HEAVY_WAIT=${NEWCOMER_WINDOWS_WAIT:-1800} /root/jarvis/bin/heavy --anywhere \
+        --send windows.ps1 --send user_environment.ps1 --send steps.tsv --send "$payload" \
+        --windows 'powershell -NoProfile -ExecutionPolicy Bypass -File windows.ps1')
+}
+
+mkdir -p "$H" "$D/work"
+check "README shows the install commands" test -n "$LINUX_INSTALL" -a -n "$WINDOWS_INSTALL"
+[ $LIVE = 1 ] || check "package HEAD" bash tools/release/publish.sh --out "$D/pub" --version 0.1.1 --firnc "$FIRNC" "${PACKAGE_ARGS[@]}"
+linux_path
+echo "newcomer linux: $PASS ok, $FAIL errors"
+[ $WINDOWS = 1 ] || exit $((FAIL > 0))
+windows_path
+windows_rc=$?
+# A busy PC is no defect of the release; say so loudly instead of counting it as passed.
+[ $windows_rc = $NO_FREE_MACHINE ] && { echo "newcomer windows: SKIPPED, no free Windows machine"; windows_rc=0; }
+exit $((FAIL > 0 || windows_rc != 0))
