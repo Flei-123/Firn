@@ -3,6 +3,7 @@
 //! every other one takes part with its declaration and with what the last full
 //! check found out about it. README.md in this folder explains the parts.
 
+mod carried;
 mod codec;
 mod cycles;
 mod driver;

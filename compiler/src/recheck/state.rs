@@ -40,6 +40,7 @@ pub(super) const KINDS: [Kind; 12] = [
 
 /// Added to the code of the kind.
 const EVALUATED: u8 = 0x80;
+const PINNED: u8 = 0x40;
 
 /// Place of a declaration: file and number of the item in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -53,6 +54,7 @@ pub(super) struct StoredItem {
     pub kind: Kind,
     /// as in `Item`
     pub evaluated: bool,
+    pub pinned: bool,
     name: u32,
     owner: u32,
     pub line: u32,
@@ -271,7 +273,9 @@ fn write_file(
     }
     out.length(items.len());
     for item in items {
-        out.byte(item.kind as u8 | if item.evaluated { EVALUATED } else { 0 });
+        let evaluated = if item.evaluated { EVALUATED } else { 0 };
+        let pinned = if item.pinned { PINNED } else { 0 };
+        out.byte(item.kind as u8 | evaluated | pinned);
         out.number(words.number_of(&item.name).into());
         out.number(words.number_of(&item.owner).into());
         out.number(toks[item.start].span.col.into());
@@ -380,11 +384,12 @@ fn read_file(r: &mut Reader) -> Option<StoredFile> {
 
 fn read_item(r: &mut Reader) -> Option<StoredItem> {
     let code = r.byte()?;
-    let kind = *KINDS.get(usize::from(code & !EVALUATED))?;
+    let kind = *KINDS.get(usize::from(code & !(EVALUATED | PINNED)))?;
     let (name, owner, col) = (r.small()?, r.small()?, r.small()?);
     let (line, head) = (r.small()?, r.range()?);
     let (body_line, body) = (r.small()?, r.range()?);
-    Some(StoredItem { kind, evaluated: code & EVALUATED != 0, name, owner, line, col, head, body_line, body })
+    let (evaluated, pinned) = (code & EVALUATED != 0, code & PINNED != 0);
+    Some(StoredItem { kind, evaluated, pinned, name, owner, line, col, head, body_line, body })
 }
 
 fn read_function(r: &mut Reader) -> Option<Function> {

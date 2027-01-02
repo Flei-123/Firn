@@ -288,10 +288,10 @@ impl Plan {
             return Part::Whole;
         }
         match self.view.kind(at) {
-            Kind::Function if self.declared.contains(&at) => Part::Head,
+            Kind::Function if self.declared.contains(&at) || self.view.is_pinned(at) => Part::Head,
             Kind::Function => Part::Nothing,
             Kind::GenericFunction | Kind::Method | Kind::Static => Part::Head,
-            Kind::Const if self.view.is_long(at) => Part::Nothing,
+            Kind::Const if self.view.is_long(at) && !self.view.is_pinned(at) => Part::Nothing,
             _ => Part::Whole,
         }
     }

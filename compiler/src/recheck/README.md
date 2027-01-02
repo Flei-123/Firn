@@ -9,6 +9,7 @@ others take part with their declaration. When that is not exact, the full check 
 | `store.rs` | the file: load, save, which one follows which build |
 | `state.rs`, `codec.rs` | what is in it, and its bytes |
 | `split.rs`, `tokens.rs`, `names.rs` | a module in declarations; which names a function mentions |
+| `carried.rs` | attributes that pass a `static` or `const` and reach a later declaration |
 | `edit.rs`, `moves.rs` | which functions changed; which lines moved |
 | `plan.rs` | which functions must be checked again, or why a full check is needed |
 | `view.rs`, `session.rs`, `cycles.rs`, `instance.rs` | the reduced program the checker sees |

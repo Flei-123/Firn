@@ -77,6 +77,14 @@ impl View {
         }
     }
 
+    /// See `carried.rs`.
+    pub fn is_pinned(&self, at: Place) -> bool {
+        match self.edits.get(&at.file) {
+            Some(edit) => edit.items[at.item as usize].pinned,
+            None => self.state.item(at).pinned,
+        }
+    }
+
     /// Does it take much time to read, for a constant?
     pub fn is_long(&self, at: Place) -> bool {
         const LONG: usize = 256;

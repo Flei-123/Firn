@@ -5,6 +5,7 @@
 //! test at the end compares them over every file of the library. A file this
 //! cannot cut (a missing brace, an unknown start) yields `None`.
 
+use super::carried;
 use crate::lexer::{TokKind, Token};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,6 +54,8 @@ pub(crate) struct Item {
     pub end: usize,
     /// `const fn`: other declarations may be computed with its body.
     pub evaluated: bool,
+    /// part of every partial program (`carried.rs`)
+    pub pinned: bool,
 }
 
 struct Cutter<'a> {
@@ -69,6 +72,7 @@ pub(crate) fn split(toks: &[Token]) -> Option<Vec<Item>> {
     loop {
         c.skip_semicolons();
         if c.at(&TokKind::Eof) {
+            carried::pin(&mut c.out, toks);
             return Some(c.out);
         }
         c.item()?;
@@ -145,7 +149,7 @@ impl Cutter<'_> {
     }
 
     fn push_with_body(&mut self, kind: Kind, name: String, start: usize, body: usize, end: usize) {
-        self.out.push(Item { kind, name, owner: self.owner.clone(), start, body, end, evaluated: false });
+        self.out.push(Item { kind, name, owner: self.owner.clone(), start, body, end, evaluated: false, pinned: false });
         self.pos = end;
     }
 
