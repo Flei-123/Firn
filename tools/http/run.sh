@@ -15,6 +15,11 @@ export FIRNLIB="$(pwd)/lib"
 WORK=".http-work"
 mkdir -p "$WORK"
 rc=0
+# The server waits through lib/async/loop.fi only: no second loop of its own.
+if grep -rnE 'SYS_POLL|SYS_EPOLL|push_poll' lib/http; then
+    echo "FAIL lib/http waits on its own instead of using async.loop"
+    rc=1
+fi
 "$FIRNC" -o "$WORK/srv" tools/http/test_main.fi > "$WORK/b1.log" 2>&1 || { grep -v RWX "$WORK/b1.log" | head; exit 1; }
 "$FIRNC" -o "$WORK/wscli" tools/ws/client_main.fi > "$WORK/b2.log" 2>&1 || { grep -v RWX "$WORK/b2.log" | head; exit 1; }
 "$FIRNC" -o "$WORK/hold" tools/http/hold_main.fi > "$WORK/b3.log" 2>&1 || { grep -v RWX "$WORK/b3.log" | head; exit 1; }
