@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/aria/aria_walk.fi -- the a11y tree in document order, one record per element.
+// Reads only through fui.a11y: the mirror is a translation, never a second model.
+
+import std.rt
+import fui.a11y
+import fui.scene
+import fui.aria.aria_record
+import fui.aria.aria_diff
+
+export { Source, Item, NAME_CAP, walk, no_rows, head, text_field, tail }
+
+// What the program behind the tree answers. `text` is never asked for a secret field.
+struct Source {
+    sc: *mut scene.Scene,
+    ax: *mut a11y.A11y,
+    ud: u64,
+    text: fn(u64, usize) -> str,
+    // the virtual children of a list (aria_rows.rows); `no_rows` for a tree without bound lists,
+    // which then does not link them
+    rows: fn(*mut aria_diff.Mirror, *mut Source, aria_record.Key, *mut aria_record.Key, *mut bool),
+}
+
+// `prev` / `has_prev`: the last element written under the list, so that its real children follow it
+fn no_rows(m: *mut aria_diff.Mirror, s: *mut Source, list: aria_record.Key, prev: *mut aria_record.Key, has_prev: *mut bool) {
+}
+
+const NAME_CAP: usize = 1024
+const DEPTH_MAX: usize = 64
+
+// one element about to be written; `role` .. `size` are the fields between id/parent/prev and the rectangle
+struct Item {
+    role: u32,
+    st: u32,
+    level: u32,
+    pos: usize,
+    size: usize,
+}
+
+fn head(m: *mut aria_diff.Mirror, id: aria_record.Key, parent: aria_record.Key, prev: aria_record.Key, has_parent: bool, has_prev: bool, it: Item) -> *mut rt.Buf {
+    let o: *mut rt.Buf = aria_diff.begin(m)
+    rt.buf_push(o, 43 as u8) // '+'
+    aria_record.field(o)
+    aria_record.put_id(o, id)
+    aria_record.field(o)
+    if has_parent { aria_record.put_id(o, parent) }
+    aria_record.field(o)
+    if has_prev { aria_record.put_id(o, prev) }
+    aria_record.field(o)
+    aria_record.put_role(o, it.role)
+    aria_record.field(o)
+    aria_record.put_flags(o, it.st)
+    aria_record.field(o)
+    return o
+}
+
+fn text_field(o: *mut rt.Buf, p: u64, n: usize) {
+    var k: usize = n
+    if k > NAME_CAP { k = NAME_CAP }
+    aria_record.put_text(o, p, k)
+    aria_record.field(o)
+}
+
+// now, min, max: empty without a value range
+fn range_fields(o: *mut rt.Buf, s: *mut Source, i: usize, ranged: bool) {
+    unsafe {
+        if ranged { aria_record.number(o, a11y.a11y_value((*s).sc, (*s).ax, i) as i64) }
+        aria_record.field(o)
+        if ranged { aria_record.number(o, a11y.a11y_min((*s).ax, i) as i64) }
+        aria_record.field(o)
+        if ranged { aria_record.number(o, a11y.a11y_max((*s).ax, i) as i64) }
+        aria_record.field(o)
+    }
+}
+
+fn tail(o: *mut rt.Buf, it: Item) {
+    aria_record.number(o, it.level as i64)
+    aria_record.field(o)
+    aria_record.number(o, it.pos as i64)
+    aria_record.field(o)
+    aria_record.number(o, it.size as i64)
+}
+
+// The value field of a node: the text of a text field, the spoken value of a range.
+fn value_field(o: *mut rt.Buf, s: *mut Source, i: usize, it: Item, ranged: bool) {
+    unsafe {
+        if it.role == a11y.ROLE_TEXTBOX && (it.st & a11y.ST_SECRET) == 0 as u32 {
+            let t: str = ((*s).text)((*s).ud, i)
+            aria_record.put_text(o, t.p as u64, t.n)
+        } else if ranged {
+            var v: [u8; 64] = [0 as u8; 64]
+            let n: usize = a11y.a11y_value_text((*s).sc, (*s).ax, i, (&v[0]) as u64, 64)
+            aria_record.put_text(o, (&v[0]) as u64, n)
+        }
+        aria_record.field(o)
+    }
+}
+
+fn node_record(m: *mut aria_diff.Mirror, s: *mut Source, id: aria_record.Key, parent: aria_record.Key, prev: aria_record.Key, has_parent: bool, has_prev: bool) {
+    unsafe {
+        let i: usize = id.node
+        let sc: *mut scene.Scene = (*s).sc
+        let ax: *mut a11y.A11y = (*s).ax
+        let it: Item = Item { role: a11y.a11y_role(sc, ax, i), st: a11y.a11y_state(sc, ax, i), level: a11y.a11y_level(sc, ax, i),
+            pos: a11y.a11y_pos(sc, ax, i), size: a11y.a11y_set_size(sc, ax, i) }
+        let o: *mut rt.Buf = head(m, id, parent, prev, has_parent, has_prev, it)
+        var buf: [u8; 1024] = [0 as u8; 1024]
+        var n: usize = a11y.a11y_name(sc, ax, i, (&buf[0]) as u64, NAME_CAP)
+        text_field(o, (&buf[0]) as u64, n)
+        n = a11y.a11y_description(sc, ax, i, (&buf[0]) as u64, NAME_CAP)
+        text_field(o, (&buf[0]) as u64, n)
+        let ranged: bool = a11y.a11y_has_range(sc, ax, i)
+        value_field(o, s, i, it, ranged)
+        range_fields(o, s, i, ranged)
+        tail(o, it)
+        aria_record.put_rect(o, scene.node_x(sc, i) as i64, scene.node_y(sc, i) as i64, scene.node_w(sc, i) as i64, scene.node_h(sc, i) as i64)
+        aria_diff.commit(m, aria_record.key(id))
+    }
+}
+
+fn visit(m: *mut aria_diff.Mirror, s: *mut Source, id: aria_record.Key, parent: aria_record.Key, prev: aria_record.Key, has_parent: bool, has_prev: bool, depth: usize) {
+    unsafe {
+        if depth > DEPTH_MAX { return }
+        node_record(m, s, id, parent, prev, has_parent, has_prev)
+        var last: aria_record.Key = id
+        var any: bool = false
+        ((*s).rows)(m, s, id, &last, &any)
+        var c: usize = a11y.a11y_kid_first((*s).sc, (*s).ax, id.node)
+        while c != scene.SCENE_NONE {
+            let kid: aria_record.Key = aria_record.Key { kind: aria_record.K_NODE, node: c, row: 0, col: 0 }
+            visit(m, s, kid, id, last, true, any, depth + 1)
+            last = kid
+            any = true
+            c = a11y.a11y_kid_next((*s).sc, (*s).ax, c)
+        }
+    }
+}
+
+fn walk(m: *mut aria_diff.Mirror, s: *mut Source) {
+    unsafe {
+        let root: usize = scene.scene_root((*s).sc)
+        if root == scene.SCENE_NONE { return }
+        let id: aria_record.Key = aria_record.Key { kind: aria_record.K_NODE, node: root, row: 0, col: 0 }
+        visit(m, s, id, id, id, false, false, 0)
+    }
+}

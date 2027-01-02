@@ -11,6 +11,7 @@ tools/doc/fui_controls.spec.
 |---|---|
 | app_state | constants and the window state (`App`, `VlSlot`, `CtxApp`) |
 | app_init | the blank `App`: no-op callbacks, empty slots, size |
+| app_a11y_act | what a screen reader bridge may do with a node (AT-SPI, web ARIA) |
 | app_window | creating, running and auditing a window |
 | app_settings | quit, user data, pump, look, close guard, minimum size |
 | app_insets | safe area, root padding, text scale of the host |

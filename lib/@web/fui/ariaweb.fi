@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/@web/fui/ariaweb.fi -- the canvas program's DOM mirror for screen readers.
+// A program registers its tree and actions; nothing is built until the reader asks
+// (demos/webdemo/webaria.js), because a page cannot detect a screen reader.
+
+import std.rt
+import fui.a11y
+import fui.scene
+import plat.web
+import fui.app.app_a11y_act
+import fui.aria.aria_record
+import fui.aria.aria_walk
+import fui.aria.aria_diff
+
+export { Program, register }
+
+// `row` is app_a11y_act.NO_ROW for a plain node.
+struct Program {
+    tree: aria_walk.Source,
+    act: fn(u64, usize, usize) -> bool,
+    focus: fn(u64, usize) -> bool,
+    reveal: fn(u64, usize, usize) -> bool,
+    setnum: fn(u64, usize, i64) -> bool,
+    settext: fn(u64, usize, str) -> bool,
+    // called once, when a reader switches the mirror on
+    start: fn(u64),
+}
+
+const DO_CLICK: u32 = 1
+const DO_FOCUS: u32 = 2
+const DO_SET: u32 = 3
+
+static mut PROGRAM: u64 = 0
+static mut MIRROR: u64 = 0
+// announcements already spoken
+static mut SAID: u64 = 0
+
+fn register(p: Program) {
+    unsafe {
+        let m: u64 = rt.heap_alloc(512)
+        if m == 0 { return }
+        *(m as *mut Program) = p
+        PROGRAM = m
+    }
+}
+
+fn program() -> *mut Program { unsafe { return PROGRAM as *mut Program } }
+
+fn announcements(s: *mut aria_walk.Source, out: *mut rt.Buf) {
+    unsafe {
+        let sent: usize = a11y.a11y_live_sync((*s).sc, (*s).ax)
+        let seq: u64 = a11y.a11y_announce_seq((*s).ax)
+        while SAID < seq {
+            SAID = SAID + 1
+            var text: [u8; 160] = [0 as u8; 160]
+            var mode: u32 = 0 as u32
+            let n: usize = a11y.a11y_announce_get((*s).ax, SAID, (&text[0]) as u64, 160, &mode)
+            if n > 0 {
+                rt.buf_push(out, 33 as u8) // '!'
+                aria_record.field(out)
+                rt.buf_push(out, if_assertive(mode))
+                aria_record.field(out)
+                aria_record.put_text(out, (&text[0]) as u64, n)
+                aria_record.end(out)
+            }
+        }
+    }
+}
+
+fn if_assertive(mode: u32) -> u8 {
+    if mode == a11y.LIVE_ASSERTIVE { return 97 as u8 } // a
+    return 112 as u8 // p
+}
+
+// The imports stay untouched (hosts without a DOM need nothing): the loader asks.
+#[export_c]
+fn firn_web_aria_ready() -> u32 {
+    unsafe {
+        if PROGRAM == 0 { return 0 as u32 }
+        return 1 as u32
+    }
+}
+
+#[export_c]
+fn firn_web_aria_on() {
+    unsafe {
+        if PROGRAM == 0 || MIRROR != 0 { return }
+        let m: u64 = rt.heap_alloc(512)
+        if m == 0 { return }
+        *(m as *mut aria_diff.Mirror) = aria_diff.mirror_new()
+        MIRROR = m
+        SAID = a11y.a11y_announce_seq((*program()).tree.ax)
+        ((*program()).start)((*program()).tree.ud)
+        web.web_poke()
+    }
+}
+
+// What changed since the last call; called by the loader after a frame. Returns the records' address.
+#[export_c]
+fn firn_web_aria_pull() -> u32 {
+    unsafe {
+        if MIRROR == 0 { return 0 as u32 }
+        let m: *mut aria_diff.Mirror = MIRROR as *mut aria_diff.Mirror
+        let s: *mut aria_walk.Source = &(*program()).tree
+        aria_diff.frame_begin(m)
+        aria_walk.walk(m, s)
+        aria_diff.frame_end(m)
+        announcements(s, &(*m).out)
+        return rt.buf_data(&(*m).out) as u64 as u32
+    }
+}
+
+// The length of what the last pull answered.
+#[export_c]
+fn firn_web_aria_len() -> u32 {
+    unsafe {
+        if MIRROR == 0 { return 0 as u32 }
+        return rt.buf_len(&(*(MIRROR as *mut aria_diff.Mirror)).out) as u32
+    }
+}
+
+#[allow_escape]
+fn set_value(p: *mut Program, node: usize, v: u64, n: usize) -> bool {
+    unsafe {
+        let sc: *mut scene.Scene = (*p).tree.sc
+        if a11y.a11y_has_range(sc, (*p).tree.ax, node) {
+            var neg: bool = false
+            var x: i64 = 0
+            var i: usize = 0
+            while i < n && i < 18 {
+                let c: u8 = rt.ld8(v, i)
+                if c == 45 as u8 && i == 0 { neg = true }
+                else if c == 46 as u8 { i = n }
+                else if c >= 48 as u8 && c <= 57 as u8 { x = x * 10 + (c - 48 as u8) as i64 }
+                else { return false }
+                i = i + 1
+            }
+            if neg { x = 0 - x }
+            return ((*p).setnum)((*p).tree.ud, node, x)
+        }
+        let st: u32 = a11y.a11y_state(sc, (*p).tree.ax, node)
+        if (st & (a11y.ST_DISABLED | a11y.ST_READONLY)) != 0 as u32 { return false }
+        return ((*p).settext)((*p).tree.ud, node, str { p: v as *mut u8, n: n })
+    }
+}
+
+// Headers and rows are clicked through their list node.
+fn row_of(kind: u32, row: usize, col: usize) -> usize {
+    if kind == aria_record.K_ROW || kind == aria_record.K_CELL { return row }
+    if kind == aria_record.K_HEAD { return app_a11y_act.HEAD_BASE + col }
+    return app_a11y_act.NO_ROW
+}
+
+fn perform(p: *mut Program, action: u32, kind: u32, node: usize, row: usize, col: usize, v: u64, n: usize) -> bool {
+    unsafe {
+        let ud: u64 = (*p).tree.ud
+        if action == DO_CLICK { return ((*p).act)(ud, node, row_of(kind, row, col)) }
+        if action == DO_SET { return kind == aria_record.K_NODE && set_value(p, node, v, n) }
+        if action != DO_FOCUS { return false }
+        if kind == aria_record.K_NODE { return ((*p).focus)(ud, node) }
+        let focused: bool = ((*p).focus)(ud, node)
+        if kind == aria_record.K_ROW || kind == aria_record.K_CELL {
+            let moved: bool = ((*p).reveal)(ud, node, row)
+        }
+        return focused
+    }
+}
+
+// The reader acted on an element of the mirror (ids as aria_record.put_id wrote them).
+#[export_c]
+fn firn_web_aria_act(action: u32, kind: u32, node: u32, row: u32, col: u32, v: u32, n: u32) -> u32 {
+    unsafe {
+        var done: bool = false
+        if MIRROR != 0 && (node as usize) < scene.scene_count((*program()).tree.sc) {
+            done = perform(program(), action, kind, node as usize, row as usize, col as usize, v as u64, n as usize)
+        }
+        web.give_back(v, n)
+        if !done { return 0 as u32 }
+        web.web_poke()
+        return 1 as u32
+    }
+}

@@ -165,6 +165,7 @@ self.onmessage = (ev) => {
     const tick = (t) => {
         raf = 0;
         const r = x.firn_web_frame(t);
+        if (aria.active) aria.active();
         if (started && window.firnFrames) document.body.dataset.ready = 'yes';
         if (!onDemand || (r & 2)) frame();
     };
@@ -174,10 +175,14 @@ self.onmessage = (ev) => {
     const ev = (r) => { frame(); return r; };
     let frames = 0, es = null;
     const ta = document.createElement('textarea'); // the keyboard's door
+    const aria = { active: null, field: null }; // filled by webaria.js, once a screen reader asked
     const MARK = '​'; // the marker letter of the unmirrored field (below)
     // Where the page wants the keyboard (CSS px, null = nowhere), and whether a finger or pen is on the glass.
     let keyboard = null, fingerDown = false;
-    const focusField = () => { if (document.activeElement !== ta) ta.focus({ preventScroll: true }); };
+    const focusField = () => {
+        const field = (aria.field && aria.field()) || ta; // the mirrored field, once a reader asked
+        if (document.activeElement !== field) field.focus({ preventScroll: true });
+    };
     // A phone opens its keyboard only for focus() inside the release of a finger (a press is no user
     // activation), and only when that finger is on the field: a field that merely has the focus stays quiet.
     const releaseFinger = (e) => {
@@ -836,7 +841,7 @@ self.onmessage = (ev) => {
         if (e.isComposing || e.key === 'Process' || e.key === 'Unidentified') return;
         // The mirrored field edits itself (Backspace, the arrows, Home/End,
         // Ctrl+A/C/V/X/Z): only the keys that are no editing go to the page.
-        if (mirror && e.target === ta && !PAGE_KEYS.has(e.key)) return;
+        if (((mirror && e.target === ta) || e.target.dataset.edits) && !PAGE_KEYS.has(e.key)) return;
         // Printable keys in the text field arrive as text (input below).
         if (e.target === ta && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey) return;
         const k = utf8.encode(e.key).subarray(0, 255);
@@ -875,6 +880,12 @@ self.onmessage = (ev) => {
     ta.addEventListener('input', (e) => { if (mirror) editSend(); else if (!e.isComposing) flush(); });
     ta.addEventListener('compositionend', () => { if (mirror) { composing = false; compText = ''; editSend(); } else flush(); });
 
+
+    // A program that has an accessibility tree offers it to screen readers (webaria.js).
+    if (x.firn_web_aria_ready && x.firn_web_aria_ready()) {
+        loadScript('webaria.js').then(() => window.firnWebAria && window.firnWebAria(
+            { exports: x, canvas, field: ta, str, give, ev, onKey: (down) => key(down ? 1 : 0), loader: aria }));
+    }
 
     // The first frame; every later one is asked for (THE FRAME CLOCK above).
     started = true;

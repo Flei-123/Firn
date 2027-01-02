@@ -15,7 +15,7 @@ web_font_sources() {
 web_site_prepare() {
     local site=$1 data=$2
     mkdir -p "$site"
-    cp "$ROOT/demos/webdemo/firn.js" "$site/"
+    cp "$ROOT/demos/webdemo/"{firn,webaria}.js "$site/"
     local fonts
     mapfile -t fonts < <(web_font_sources)
     python3 -I "$WEB_TOOLS/webfonts.py" "$site" "${fonts[@]}" || return 1

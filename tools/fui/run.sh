@@ -1164,6 +1164,7 @@ echo "== 18p5d. THE APPS IN THE BROWSER, OPERATED (tools/wasm/inputgate.sh): inp
 bash tools/wasm/onedriver.sh || exit 1
 if command -v chromium >/dev/null 2>&1; then
     FIRNC="$FIRNC" bash tools/wasm/inputgate.sh || exit 1
+    FIRNC="$FIRNC" bash tools/wasm/ariagate.sh || exit 1
 else
     echo "  chromium missing -- skipped"
 fi

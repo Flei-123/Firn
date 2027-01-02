@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_a11y_act.fi -- what an assistive technology may do with a node of an App.
+// The one way for every bridge (AT-SPI, web ARIA): act like the pointer and the keyboard do.
+// Imports the parts of fui.app, not its door: app_window reaches this file on the web.
+
+import fui.a11y
+import fui.control
+import fui.editor
+import fui.scene
+import fui.vlist
+import fui.widget
+import plat.fuiwirt
+import fui.app.app_fields
+import fui.app.app_host_side
+import fui.app.app_keys
+import fui.app.app_state
+import fui.app.app_text
+import fui.app.app_vlist
+
+export { NO_ROW, HEAD_BASE, click, focus, reveal_row, set_number, set_text, text }
+
+// `row` of a node that is no virtual row
+const NO_ROW: usize = 4294967295
+// `row` = HEAD_BASE + column: a column header of a virtual table
+const HEAD_BASE: usize = 1099511627776
+
+// The middle of the node, or of a virtual row / column header of it (a header click sorts).
+fn target(a: *mut app_state.App, node: usize, row: usize, out: *mut [f64; 2]) -> bool {
+    unsafe {
+        let sc: *mut scene.Scene = app_host_side.app_scene(a)
+        if row == NO_ROW {
+            *out = [scene.node_x(sc, node) + scene.node_w(sc, node) / 2.0, scene.node_y(sc, node) + scene.node_h(sc, node) / 2.0]
+            return true
+        }
+        var q: [i64; 4] = [0; 4]
+        if row >= HEAD_BASE {
+            a11y.a11y_vhead_rect(sc, &(*a).ax, node, row - HEAD_BASE, &q)
+        } else {
+            a11y.a11y_vrow_rect(sc, &(*a).ax, node, row, &q)
+        }
+        if q[2] <= 0 || q[3] <= 0 { return false }
+        *out = [(q[0] as f64) + (q[2] as f64) / 2.0, (q[1] as f64) + (q[3] as f64) / 2.0]
+        return true
+    }
+}
+
+// A click in the middle through the host's pointer path, exactly what a mouse does
+// (so a check box flips, a button calls back). `ud` is the *mut app.App.
+fn click(ud: u64, node: usize, row: usize) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if node >= scene.scene_count(app_host_side.app_scene(a)) { return false }
+        var p: [f64; 2] = [0.0; 2]
+        if !target(a, node, row, &p) { return false }
+        let w: *mut fuiwirt.Host = app_host_side.app_host(a)
+        let c1: u32 = fuiwirt.host_pointer_move(w, p[0], p[1])
+        let c2: u32 = fuiwirt.host_pointer_down(w, p[0], p[1], fuiwirt.BTN_LEFT)
+        let c3: u32 = fuiwirt.host_pointer_up(w, p[0], p[1], fuiwirt.BTN_LEFT)
+        let i: usize = fuiwirt.host_take_activated(w)
+        if i != fuiwirt.KEINER {
+            app_host_side.app_act(a as u64, i)
+        }
+        fuiwirt.host_touch(w)
+        return true
+    }
+}
+
+// Keyboard focus, scrolled into view.
+fn focus(ud: u64, node: usize) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        let sc: *mut scene.Scene = app_host_side.app_scene(a)
+        if node >= scene.scene_count(sc) { return false }
+        let w: *mut fuiwirt.Host = app_host_side.app_host(a)
+        let pn: *mut control.Panel = fuiwirt.host_panel(w)
+        let r: u32 = control.panel_set_focus(pn, node)
+        if a11y.a11y_reveal(sc, node) {
+            fuiwirt.host_touch_content(w)
+        } else {
+            fuiwirt.host_touch(w)
+        }
+        return true
+    }
+}
+
+// A screen reader stands on a virtual row: its neighbour must exist too, or it cannot walk on.
+fn reveal_row(ud: u64, node: usize, row: usize) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        let v: *mut vlist.Vlist = app_vlist.vlist_model(a, node)
+        if v as u64 == 0 || row >= vlist.vl_count(v) { return false }
+        var moved: bool = false
+        if row + 1 < vlist.vl_count(v) && row + 1 >= vlist.vl_end(v) {
+            moved = vlist.vl_reveal(v, row + 1)
+        } else if row > 0 && row <= vlist.vl_first(v) {
+            moved = vlist.vl_reveal(v, row - 1)
+        }
+        if moved {
+            fuiwirt.host_touch_content(app_host_side.app_host(a))
+        }
+        return moved
+    }
+}
+
+fn press(ud: u64, key: u32, times: i64) {
+    var k: i64 = 0
+    while k < times {
+        let used: bool = app_keys.app_key(ud, key, 0 as u32)
+        k = k + 1
+    }
+}
+
+// A slider takes its value from its own keys, so that it fires `on_change` like a user would:
+// at most ten page steps plus less than a page of single steps.
+fn set_number(ud: u64, node: usize, v: i64) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        let sc: *mut scene.Scene = app_host_side.app_scene(a)
+        if !a11y.a11y_has_range(sc, &(*a).ax, node) || a11y.a11y_role(sc, &(*a).ax, node) != a11y.ROLE_SLIDER { return false }
+        if widget.w_is_disabled(scene.node_widget(sc, node)) { return false }
+        let lo: i64 = a11y.a11y_min(&(*a).ax, node) as i64
+        let hi: i64 = a11y.a11y_max(&(*a).ax, node) as i64
+        var want: i64 = v
+        if want < lo { want = lo }
+        if want > hi { want = hi }
+        if !focus(ud, node) { return false }
+        var diff: i64 = want - (a11y.a11y_value(sc, &(*a).ax, node) as i64)
+        var step_key: u32 = editor.KEY_DOWN
+        var page_key: u32 = editor.KEY_PGUP
+        if diff < 0 {
+            diff = 0 - diff
+            step_key = editor.KEY_UP
+            page_key = editor.KEY_PGDN
+        }
+        var page: i64 = (hi - lo) / 10
+        if page < 1 { page = 1 }
+        press(ud, page_key, diff / page)
+        press(ud, step_key, diff % page)
+        return true
+    }
+}
+
+// The text of a node as the program has it. Callers must not ask for a secret field.
+fn text(ud: u64, node: usize) -> str {
+    return app_text.text(ud as *mut app_state.App, node)
+}
+
+// A reader's typing is typing: a text field tells the program (on_edit) as it does for the keyboard.
+#[allow_escape]
+fn set_text(ud: u64, node: usize, t: str) -> bool {
+    let a: *mut app_state.App = ud as *mut app_state.App
+    app_text.set_text(a, node, t)
+    let k: usize = app_fields.slot_of(a, node)
+    if k != app_state.NONE {
+        app_fields.edit_done(a, k)
+        fuiwirt.host_touch_content(app_host_side.app_host(a))
+    }
+    return true
+}

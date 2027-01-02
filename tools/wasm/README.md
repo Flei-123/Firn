@@ -15,6 +15,7 @@ Node and headless-Chromium test harnesses for `--target=wasm32-browser`.
 - `shot.py` (`weblib.sh` `web_shot`, `tools/fui/ds_ref/shot.sh`): one screenshot, taken on the page's ready signal (`body[data-ready]` of `firn.js`), error when blank; `picture.py` says what blank is. `shotgate.sh` (`tools/fui/run.sh`) proves it with a late, an unpainted and a silent page.
 - `sizegate.sh` + `size_budget.tsv` (`tools/fui/run.sh`): web build size of the settings and gallery apps and of the font downloads (`@fonts`) against a fixed budget.
 - `webfonts.py` (`weblib.sh` `web_site_prepare`): writes the page fonts as `.ttf.gz` without hinting and glyph names; `webfonts_check.py` (run by `sizegate.sh`) proves characters, outlines, advances and licence records unchanged. Needs python3 fontTools.
+- `ariagate.sh`: the accessibility tree a screen reader gets from a canvas program (`ariacheck.py`, `probe/aria_app.fi`, and the settings screen app).
 - `inputgate.sh` (`tools/fui/run.sh` 18p5d): operates the apps through `page.py` -- `screeninput.py` (screen apps), `menucheck.py` (context menus), `servicecheck.py` (svcdemo), `phonecheck.py` (emulated phone: soft keyboard focus; Shift/Ctrl+click; programs in `probe/`) -- and proves it can turn red.
 - `threadcheck.py`: the browser half of `test_threads.sh`.
 

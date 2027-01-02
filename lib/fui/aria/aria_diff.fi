@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/aria/aria_diff.fi -- only what changed leaves: a hash per element, kept from frame to frame.
+
+import std.rt
+import std.hash
+import fui.aria.aria_record
+
+export { Mirror, mirror_new, frame_begin, begin, commit, frame_end }
+
+// twice A11Y_MAX, a power of two: rows and cells come on top of the scene nodes
+const SLOTS: usize = 8192
+// key, hash
+const SLOT_BYTES: usize = 16
+
+struct Mirror {
+    old: u64,
+    new: u64,
+    used: usize,
+    // the records of this frame that differ
+    out: rt.Buf,
+    one: rt.Buf,
+}
+
+fn mirror_new() -> Mirror {
+    let a: u64 = rt.heap_alloc(SLOTS * SLOT_BYTES)
+    let b: u64 = rt.heap_alloc(SLOTS * SLOT_BYTES)
+    rt.mem_set(a, 0 as u8, SLOTS * SLOT_BYTES)
+    rt.mem_set(b, 0 as u8, SLOTS * SLOT_BYTES)
+    return Mirror { old: a, new: b, used: 0, out: rt.buf_new(), one: rt.buf_new() }
+}
+
+// Keys are stored plus one: 0 is a free slot (the root node's key is 0).
+fn slot(table: u64, stored: u64) -> u64 {
+    var i: usize = ((stored *% 11400714819323198485) >> 51) as usize
+    while true {
+        let p: u64 = table + ((i & (SLOTS - 1)) * SLOT_BYTES) as u64
+        let k: u64 = rt.ld64(p, 0)
+        if k == stored || k == 0 { return p }
+        i = i + 1
+    }
+    return table
+}
+
+fn frame_begin(m: *mut Mirror) {
+    unsafe {
+        rt.mem_set((*m).new, 0 as u8, SLOTS * SLOT_BYTES)
+        (*m).used = 0
+        rt.buf_clear(&(*m).out)
+    }
+}
+
+// The buffer the next record is written into.
+fn begin(m: *mut Mirror) -> *mut rt.Buf {
+    unsafe {
+        rt.buf_clear(&(*m).one)
+        return &(*m).one
+    }
+}
+
+fn commit(m: *mut Mirror, key: u64) {
+    unsafe {
+        // one slot must stay free or `slot` would not stop
+        if (*m).used >= SLOTS - 1 { return }
+        let h: u64 = hash.fnv1a32(rt.buf_data(&(*m).one) as u64, rt.buf_len(&(*m).one)) as u64
+        let now: u64 = slot((*m).new, key + 1)
+        rt.st64(now, 0, key + 1)
+        rt.st64(now, 1, h)
+        (*m).used = (*m).used + 1
+        let before: u64 = slot((*m).old, key + 1)
+        if rt.ld64(before, 0) == 0 || rt.ld64(before, 1) != h {
+            rt.buf_push_bytes(&(*m).out, rt.buf_data(&(*m).one) as u64, rt.buf_len(&(*m).one))
+            aria_record.end(&(*m).out)
+        }
+    }
+}
+
+fn gone(m: *mut Mirror, key: u64) {
+    unsafe {
+        rt.buf_push(&(*m).out, 45 as u8) // '-'
+        aria_record.field(&(*m).out)
+        aria_record.put_id(&(*m).out, aria_record.Key { kind: (key >> 60) as u32, node: ((key >> 44) & 65535) as usize,
+                row: ((key >> 12) & 4294967295) as usize, col: (key & 4095) as usize })
+        aria_record.end(&(*m).out)
+    }
+}
+
+// Names the elements that were there last frame and are not now, then swaps the tables.
+fn frame_end(m: *mut Mirror) {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            let stored: u64 = rt.ld64((*m).old, i * 2)
+            if stored != 0 && rt.ld64(slot((*m).new, stored), 0) == 0 {
+                gone(m, stored - 1)
+            }
+            i = i + 1
+        }
+        let t: u64 = (*m).old
+        (*m).old = (*m).new
+        (*m).new = t
+    }
+}
