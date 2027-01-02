@@ -99,8 +99,8 @@
 //    switches it off (to measure it).
 //
 // WHAT DOES NOT WORK (still): dead keys and compose (a dead key gives no
-// character), the old Latin-2..9/Cyrillic keysym tables (only Latin-1
-// and the Unicode keysyms become characters), TCP displays
+// character), the old Latin-2..9 keysym tables (only Latin-1, Greek,
+// Cyrillic and the Unicode keysyms become characters), TCP displays
 // (`host:0`), and more than the first screen.
 import std.rt
 import std.str
@@ -111,6 +111,7 @@ import window.hostmetrics
 import window.x11_proc
 import window.sysprefs
 import window.x11_prefs
+import window.keysym_legacy
 import desktop.notify
 // THE MESSAGE "AN INPUT HAS ARRIVED" -- to whom, the host says.
 //
@@ -1462,8 +1463,9 @@ fn ks_key(ks: u32) -> u32 {
 //     the capital sharp s like this: U1E9E).
 //   * the numeric keypad: KP_Space, KP_Equal, KP_Multiply .. KP_9.
 //   * EuroSign 0x20AC is at the same time U+20AC.
-// NOT here: dead keys (0xFE50..) and the old Latin-2..-9 and
-// Cyrillic keysym tables -- see "WHAT DOES NOT WORK" in the header.
+//   * the legacy Greek and Cyrillic keysyms (window.keysym_legacy).
+// NOT here: dead keys (0xFE50..) and the old Latin-2..-9 tables
+// -- see "WHAT DOES NOT WORK" in the header.
 fn ks_char(ks: u32) -> u32 {
     if ks >= 32 as u32 && ks <= 126 as u32 {
         return ks
@@ -1483,7 +1485,7 @@ fn ks_char(ks: u32) -> u32 {
         var t: [u8; 16] = "*+,-./0123456789"
         return t[(ks - 65450 as u32) as usize] as u32
     }
-    return 0 as u32
+    return keysym_legacy.keysym_legacy_char(ks)
 }
 
 // ======================================================================
@@ -2076,6 +2078,35 @@ fn fetch_keymap(x: *mut Platte, kmin: u32, kmax: u32) {
             let ok2: bool = keymap_mods_from_reply(&(*x).km,
                 (*x).rb.ptr + at as u64, m)
         }
+        rt.buf_free(&r)
+    }
+}
+
+// A server may remap key codes while the window is open (layout switch, tools
+// that type Unicode through spare codes). `question` would eat queued input
+// here, so the replies are fetched by sequence number instead.
+fn refetch_keymap(x: *mut Platte) {
+    unsafe {
+        if !keymap_ok(&(*x).km) {
+            return
+        }
+        let kmin: u32 = (*x).km.kmin
+        var r: rt.Buf = rt.buf_new()
+        var rep: rt.Buf = rt.buf_new()
+        req_get_keyboard_mapping(&r, kmin, (*x).km.n as u32)
+        if send(x, r.ptr, r.len) && wait_record(x, 1 as u32, (*x).seq, 2000, &rep) {
+            // A rejected reply leaves the old mapping in place, as at startup.
+            let keys_applied: bool = keymap_from_reply(&(*x).km, rt.buf_ptr(&rep),
+                rt.buf_len(&rep), kmin)
+        }
+        rt.buf_clear(&r)
+        rt.buf_clear(&rep)
+        req_get_modifier_mapping(&r)
+        if send(x, r.ptr, r.len) && wait_record(x, 1 as u32, (*x).seq, 2000, &rep) {
+            let mods_applied: bool = keymap_mods_from_reply(&(*x).km, rt.buf_ptr(&rep),
+                rt.buf_len(&rep))
+        }
+        rt.buf_free(&rep)
         rt.buf_free(&r)
     }
 }
@@ -3470,6 +3501,12 @@ fn r_next(x: *mut Platte, k: *mut u32, a: *mut u32, ox: *mut u32,
                     ein_weg(x)
                 }
                 xi_event(x, q)
+                continue
+            }
+            if code == 34 as u8 { // MappingNotify; request 2 is the pointer map
+                if rt.ld8((*x).rb.ptr + ((*x).rpos - consume) as u64, 4) != 2 as u8 {
+                    refetch_keymap(x)
+                }
                 continue
             }
             if code == 2 as u8 || code == 4 as u8 {

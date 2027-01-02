@@ -4,7 +4,7 @@
 //   chatui_new() / chatui_free(&ui)            history + suggestion state that lives next to the Chat
 //   chat_ui_keys(&ch, &ui, &kb, &raw, allow)   once per frame after the window events; returns CK_* flags
 //   chat_ui_char(&ch, &ui, code, allow)        one EV_CHAR code point typed into the open line
-//   chat_ui_draw(&ch, &ui, r, scale, now_ms)   lines, input line, popup, action bar (all through mc_hud_vfont / mc_hud.hud_rect)
+//   chat_ui_draw(&ch, &ui, r, scale, now_ms)   lines, input line, popup, action bar (all through mc.font.paint / mc_hud.hud_rect)
 //   chat_ui_rows(&ch, wrap_w)                  number of wrapped rows held (needs the font loaded for exact widths)
 //
 // Layout in unscaled GUI pixels like vanilla: newest row bottom at h - 40, 9 px rows, 10 rows closed / 20 open, 320 px wide, row background
@@ -14,8 +14,9 @@ import std.rt
 import mc.mc_chat_look
 import mc.mc_raster
 import mc.mc_hud
-import mc.mc_hud_vfont
-import mc.mc_fontmap
+import mc.font.paint
+import mc.font.measure
+import mc.font.utf8
 import mc.mc_chat
 import mc.mc_chat_hist
 import mc.mc_chat_suggest
@@ -220,10 +221,10 @@ fn fill_colors(b: *mut rt.Buf, n: usize, argb: u32) {
 fn chat_ui_fade(age_ticks: u32, open: bool) -> i32 {
     if open { return 255 }
     if age_ticks >= FADE_TICKS { return 0 }
-    var d: i32 = (((FADE_TICKS - age_ticks) as i32) * 10) / (FADE_TICKS as i32)
-    if d > 10 { d = 10 }
-    if d < 0 { d = 0 }
-    return (255 * d * d) / 100
+    // vanilla: d = clamp((1 - age / 200) * 10, 0, 1), so a line stays opaque until the last tenth
+    var d: i32 = (((FADE_TICKS - age_ticks) as i32) * 1000) / (FADE_TICKS as i32)
+    if d > 100 { d = 100 }
+    return (255 * d * d) / 10000
 }
 
 fn chat_ui_wrap_rows(ch: *mut mc_chat.Chat, k: usize, wrap_w: i32, starts: u64) -> usize {
@@ -235,7 +236,7 @@ fn chat_ui_wrap_rows(ch: *mut mc_chat.Chat, k: usize, wrap_w: i32, starts: u64) 
     while from < len && n < MAX_ROW_SPLITS {
         rt.st64(starts, n, from as u64)
         n = n + 1
-        var used: usize = mc_hud_vfont.vtext_wrap(p, fl, from, len - from, wrap_w)
+        var used: usize = measure.wrap(p, fl, from, len - from, wrap_w)
         if used == 0 { used = 1 }
         from = from + used
     }
@@ -314,10 +315,10 @@ fn draw_lines(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
                     let from: usize = rt.ld64((&starts[0]) as u64, row as usize) as usize
                     var to: usize = len
                     if (row as usize) + 1 < nrows { to = rt.ld64((&starts[0]) as u64, (row as usize) + 1) as usize }
-                    mc_hud.hud_rect(r, 0, (y - row_h) * s, (wrap_w + 8) * s, row_h * s, mc_hud_vfont.vtext_colour_alpha(background, alpha))
+                    mc_hud.hud_rect(r, 0, (y - row_h) * s, (wrap_w + 8) * s, row_h * s, paint.fade(background, alpha))
                     var colors: u64 = 0 as u64
                     if (*ui).look.colors { colors = mc_chat.chat_line_colors_ptr(ch, k) }
-                    mc_hud_vfont.vtext_line(r, 4 * s, (y - 8) * s, s, mc_chat_look.look_text_alpha(&(*ui).look, alpha), mc_chat.chat_line_ptr(ch, k), colors, mc_chat.chat_line_flags_ptr(ch, k), from, to, true, now32 / 50 as u32)
+                    paint.line(r, 4 * s, (y - 8) * s, s, mc_chat_look.look_text_alpha(&(*ui).look, alpha), mc_chat.chat_line_ptr(ch, k), colors, mc_chat.chat_line_flags_ptr(ch, k), from, to, true, now32 / 50 as u32)
                     push_row(&(*ui).rows, k)
                     push_row(&(*ui).rows, from)
                     push_row(&(*ui).rows, to)
@@ -338,18 +339,18 @@ fn draw_input(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
         mc_hud.hud_rect(r, 2 * s, (sh - 14) * s, (sw - 4) * s, 12 * s, mc_chat_look.look_background(&(*ui).look))
         rt.buf_clear(&(*ui).glyphs)
         var cur_g: usize = 0
-        mc_fontmap.fontmap_utf8_to_glyphs(mc_chat.chat_input_ptr(ch), mc_chat.chat_input_len(ch), &(*ui).glyphs, mc_chat.chat_input_cursor(ch), &cur_g)
-        let n: usize = rt.buf_len(&(*ui).glyphs)
+        utf8.append_cursor(mc_chat.chat_input_ptr(ch), mc_chat.chat_input_len(ch), &(*ui).glyphs, mc_chat.chat_input_cursor(ch), &cur_g)
+        let n: usize = utf8.cp_count(&(*ui).glyphs)
         fill_colors(&(*ui).cols, n, COL_WHITE)
         let p: u64 = rt.buf_ptr(&(*ui).glyphs)
         let room: i32 = sw - 4 - 8
         var start: usize = 0
-        while start < cur_g && mc_hud_vfont.vtext_width(p, 0 as u64, start, cur_g) > room { start = start + 1 }
+        while start < cur_g && measure.width(p, 0 as u64, start, cur_g) > room { start = start + 1 }
         var end: usize = start
-        while end < n && mc_hud_vfont.vtext_width(p, 0 as u64, start, end + 1) <= room { end = end + 1 }
-        mc_hud_vfont.vtext_line(r, 4 * s, (sh - 10) * s, s, 255, p, rt.buf_ptr(&(*ui).cols), 0 as u64, start, end, true, 0 as u32)
+        while end < n && measure.width(p, 0 as u64, start, end + 1) <= room { end = end + 1 }
+        paint.line(r, 4 * s, (sh - 10) * s, s, 255, p, rt.buf_ptr(&(*ui).cols), 0 as u64, start, end, true, 0 as u32)
         if (now / 300 as u64) % 2 as u64 == 0 as u64 {
-            let cx: i32 = 4 + mc_hud_vfont.vtext_width(p, 0 as u64, start, cur_g)
+            let cx: i32 = 4 + measure.width(p, 0 as u64, start, cur_g)
             if cur_g < n {
                 mc_hud.hud_rect(r, cx * s, (sh - 11) * s, s, 10 * s, COL_WHITE)
             } else {
@@ -372,8 +373,8 @@ fn draw_popup(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
         while k < total {
             rt.buf_clear(&tmp)
             var c0: usize = 0
-            mc_fontmap.fontmap_utf8_to_glyphs(mc_chat_suggest.sugg_item_ptr(sg, k), mc_chat_suggest.sugg_item_len(sg, k), &tmp, 0, &c0)
-            let w: i32 = mc_hud_vfont.vtext_width(rt.buf_ptr(&tmp), 0 as u64, 0, rt.buf_len(&tmp))
+            utf8.append_cursor(mc_chat_suggest.sugg_item_ptr(sg, k), mc_chat_suggest.sugg_item_len(sg, k), &tmp, 0, &c0)
+            let w: i32 = measure.width(rt.buf_ptr(&tmp), 0 as u64, 0, utf8.cp_count(&tmp))
             if w > widest { widest = w }
             k = k + 1
         }
@@ -381,8 +382,8 @@ fn draw_popup(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
         var c1: usize = 0
         var before: usize = (*sg).start as usize
         if before > mc_chat.chat_input_len(ch) { before = mc_chat.chat_input_len(ch) }
-        mc_fontmap.fontmap_utf8_to_glyphs(mc_chat.chat_input_ptr(ch), before, &tmp, 0, &c1)
-        var x: i32 = 4 + mc_hud_vfont.vtext_width(rt.buf_ptr(&tmp), 0 as u64, 0, rt.buf_len(&tmp)) - 1
+        utf8.append_cursor(mc_chat.chat_input_ptr(ch), before, &tmp, 0, &c1)
+        var x: i32 = 4 + measure.width(rt.buf_ptr(&tmp), 0 as u64, 0, utf8.cp_count(&tmp)) - 1
         if x + widest + 2 > sw { x = sw - widest - 2 }
         if x < 0 { x = 0 }
         let top: i32 = sh - 12 - rows * POPUP_ROW_H
@@ -393,12 +394,12 @@ fn draw_popup(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, 
             if idx < total {
                 rt.buf_clear(&tmp)
                 var c2: usize = 0
-                mc_fontmap.fontmap_utf8_to_glyphs(mc_chat_suggest.sugg_item_ptr(sg, idx), mc_chat_suggest.sugg_item_len(sg, idx), &tmp, 0, &c2)
-                let n: usize = rt.buf_len(&tmp)
+                utf8.append_cursor(mc_chat_suggest.sugg_item_ptr(sg, idx), mc_chat_suggest.sugg_item_len(sg, idx), &tmp, 0, &c2)
+                let n: usize = utf8.cp_count(&tmp)
                 var col: u32 = COL_POPUP_ITEM
                 if (idx as i32) == (*sg).sel { col = COL_POPUP_SEL }
                 fill_colors(&(*ui).cols, n, col)
-                mc_hud_vfont.vtext_line(r, (x + 1) * s, (top + i * POPUP_ROW_H + 2) * s, s, 255, rt.buf_ptr(&tmp), rt.buf_ptr(&(*ui).cols), 0 as u64, 0, n, true, 0 as u32)
+                paint.line(r, (x + 1) * s, (top + i * POPUP_ROW_H + 2) * s, s, 255, rt.buf_ptr(&tmp), rt.buf_ptr(&(*ui).cols), 0 as u64, 0, n, true, 0 as u32)
             }
             i = i + 1
         }
@@ -411,8 +412,8 @@ fn draw_action(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster,
     let n: usize = mc_chat.chat_action_len(ch)
     let p: u64 = mc_chat.chat_action_ptr(ch)
     unsafe { fill_colors(&(*ui).cols, n, mc_chat.chat_action_color(ch)) }
-    let w: i32 = mc_hud_vfont.vtext_width(p, 0 as u64, 0, n)
-    unsafe { mc_hud_vfont.vtext_line(r, ((sw - w) / 2) * s, (sh - 59) * s, s, 255, p, rt.buf_ptr(&(*ui).cols), 0 as u64, 0, n, true, 0 as u32) }
+    let w: i32 = measure.width(p, 0 as u64, 0, n)
+    unsafe { paint.line(r, ((sw - w) / 2) * s, (sh - 72) * s, s, 255, p, rt.buf_ptr(&(*ui).cols), 0 as u64, 0, n, true, 0 as u32) }
 }
 
 fn chat_ui_draw(ch: *mut mc_chat.Chat, ui: *mut ChatUi, r: *mut mc_raster.Raster, s: i32, now: u64) {

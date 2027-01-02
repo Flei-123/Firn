@@ -1,4 +1,4 @@
-"""Builds a miniature Mojang mirror in argv[1], served at argv[2]: one fake jar, two kept sounds, one music track."""
+"""Builds a miniature Mojang mirror in argv[1], served at argv[2]: one fake jar, two kept sounds, the two font files, one music track."""
 import hashlib
 import json
 import pathlib
@@ -20,7 +20,7 @@ def entry(rel, data):
 
 
 objects = {}
-for name in ["minecraft/sounds.json", "minecraft/sounds/dig/stone1.ogg", "minecraft/sounds/music/menu1.ogg"]:
+for name in ["minecraft/sounds.json", "minecraft/sounds/dig/stone1.ogg", "minecraft/font/include/unifont.json", "minecraft/font/unifont.zip", "minecraft/sounds/music/menu1.ogg"]:
     data = ("content of " + name).encode()
     digest = hashlib.sha1(data).hexdigest()
     put(f"objects/{digest[:2]}/{digest}", data)
