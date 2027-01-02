@@ -56,6 +56,10 @@ run "ORDER BY without a sort" 1 ${RUNNER:-} "$W/order_probe" "$W/order.db"
 run "DML, DDL, transactions" 8 python3 tools/db/check_dml.py "$W/sql_probe"
 run "crashes" 8 python3 tools/db/check_crash.py "$W/sql_probe"
 run "locks" 12 python3 tools/db/check_lock.py "$W/sql_probe"
+run "RETURNING" 3 python3 tools/db/check_returning.py "$W/sql_probe"
+run "WAL beside SQLite" 3 python3 tools/db/check_wal.py "$W/sql_probe"
+run "WAL crashes" 8 python3 tools/db/check_crash.py "$W/sql_probe" wal
+run "damaged WAL files" 3 python3 tools/db/check_wal_damage.py "$W/sql_probe"
 run "damaged files ($HOSTILE)" 4 python3 tools/db/check_hostile.py "$W/sql_probe" "$HOSTILE"
 run "damaged files harness (daemon left behind, r581)" 3 python3 tools/db/check_hostile_selftest.py
 if [ "${1:-}" != "quick" ] && [ -z "${DB_TARGET:-}" ]; then
