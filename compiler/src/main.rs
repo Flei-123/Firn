@@ -104,6 +104,8 @@ mod demands;
 mod disk;
 mod deprecation;
 mod dwarf;
+mod size_level;
+mod debugfile;
 mod dwarf_info;
 mod lsp;
 mod lsp_alias;
@@ -414,6 +416,7 @@ struct Options {
     /// `--no-run`: build the test binary, do not start it.
     no_run: bool,
     no_cache: bool,
+    debug_file: bool,
     /// **ROUND FIRN-ENV** — `--env-allow=<prefix>`: which environment
     /// variables `__env_or`/`__env_has` may read. Adds to the default
     /// prefix `FIRN_`; may be given several times and may carry a comma
@@ -477,7 +480,7 @@ fn usage() -> String {
          --def=<file>       write a .def (LIBRARY/EXPORTS) of the #[export_c] functions (dlltool -> .lib)\n  \
          --cpu=<level>      baseline (default, SSE2) | avx (three operand form)\n  \
          --no-opt           switch off the optimizer (= --opt-level=dev)\n  \
-         --opt-level=<lvl>  dev | dev-fast | release-safe | release-fast\n  \
+         --opt-level=<lvl>  dev | dev-fast | release-safe | release-small | release-fast\n  \
          --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe'; default: error for the program's own files)\n  \
          --unsafe-scope=<p> enforce --unsafe only in files whose path contains <p> (repeatable; default: all files)\n  \
          --edition=<year>   language edition (default: the newest; unknown ones are refused)\n  \
@@ -513,6 +516,8 @@ fn usage() -> String {
          --test-each        first argument: run each following file as its own --test program\n  \
          --no-run           with --test: only build, do not run\n  \
          --keep-asm         keep the generated .s file\n  \
+         --debug-file       put DWARF, symbols and (x86-64) the call stack names\n                              \
+into <program>.debug; both carry the same build ID (Linux)\n  \
          --asm-intern       assemble with the built-in encoder (default for x86_64-linux)\n  \
          --asm-as           assemble with the system `as` (or set {use_as}=1)\n  \
          --version          print the version\n  \
@@ -555,6 +560,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut property = proptest::Settings::default();
     let mut no_run = false;
     let mut no_cache = false;
+    let mut debug_file = false;
     let mut env_allow: Vec<String> = Vec::new();
     let mut env_log = false;
     let mut wasm_threads = wasm_threads::ThreadsMode::Auto;
@@ -679,7 +685,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     }
                     None => {
                         return Err(format!(
-                            "unknown build level '{}' (allowed: dev, dev-fast, release-safe, release-fast)",
+                            "unknown build level '{}' (allowed: dev, dev-fast, release-safe, release-small, release-fast)",
                             v
                         ))
                     }
@@ -766,6 +772,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             _ if property.parse_flag(a)? => test_mode |= a == "--test-contracts",
             "--no-run" => no_run = true,
             "--no-cache" => no_cache = true,
+            "--debug-file" => debug_file = true,
             _ if a.starts_with("--format=") => {
                 let v = &a["--format=".len()..];
                 match testrun::Format::from_str(v) {
@@ -865,11 +872,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     if property.contracts && optcfg.level == opt::Level::ReleaseFast {
         return Err("'--test-contracts' needs run-time checks, 'release-fast' has none".to_string());
     }
+    let no_program = emit != Emit::Exe || only_object || shared || test_mode;
+    let no_elf = target::windows() || target::macos() || target::active().is_wasm();
+    if debug_file && (no_program || no_elf) {
+        return Err("'--debug-file' needs a program for an ELF target (Linux): no -c, --shared, --test, --emit".to_string());
+    }
     proptest::request(test_mode, property.contracts);
     modules::select_test_twins(test_mode);
     // The list of functions a contract test skips is printed while compiling,
     // so such a build must not come out of the cache.
-    let no_cache = no_cache || property.contracts || (test_mode && target::windows());
+    // A cached object carries no text, and the debug file is cut out of the text.
+    let no_cache = no_cache || debug_file || property.contracts || (test_mode && target::windows());
     Ok(Options {
         env_allow,
         env_log,
@@ -898,6 +911,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         property,
         no_run,
         no_cache,
+        debug_file,
     })
 }
 
@@ -1748,6 +1762,10 @@ fn finish(
     // ELF OBJECT FILE. No `ld`, no `_start`, no libc contact — linking
     // happens later at the kernel build with its own linker script.
     let object_out = opts.only_object || link.kernel;
+    if object_out && opts.debug_file {
+        driver_error!("--debug-file: a kernel build has no program to link");
+        return 2;
+    }
     let asm_path = out.with_extension("s");
     if object_out {
         if opts.shared {
@@ -1796,14 +1814,24 @@ fn finish(
         return code;
     }
     // A cached object comes from an `as` build and is linked like one.
-    let linked = if asm_intern::pe_direct() && object.is_none() {
+    let linked = if opts.debug_file {
+        let job = debugfile::Job {
+            asm: asm.unwrap_or(""),
+            staged: &staged_out,
+            program: &out,
+            link,
+            assemble: &assemble_text,
+            link_with: &link_executable,
+        };
+        debugfile::build(&job)
+    } else if asm_intern::pe_direct() && object.is_none() {
         let kind = pe_image::ImageKind::Program { window: win::subsystem() == "windows" };
         write_pe(asm.unwrap_or(""), &kind, &asm_path, &staged_out, opts.keep_asm)
     } else {
         match make_object(asm, &mut object, &asm_path, &obj_path, slot, opts.keep_asm, tm) {
             Ok(()) => {
                 let mut stage = timings::StageClock::new();
-                let linked = link_executable(&obj_path, &staged_out, link);
+                let linked = link_executable(&obj_path, &staged_out, link, &strip_args(opts));
                 stage.mark("ld");
                 linked
             }
@@ -2135,7 +2163,28 @@ fn check_link(link: &buildcache::LinkInfo) -> Result<(), i32> {
     Ok(())
 }
 
-fn link_executable(obj: &Path, out: &Path, link: &buildcache::LinkInfo) -> Result<(), i32> {
+/// The size level ships no symbols and no DWARF (`--debug-file` keeps them).
+fn strip_args(opts: &Options) -> Vec<String> {
+    let strips = opts.optcfg.level == opt::Level::ReleaseSmall && !target::windows() && !target::macos();
+    if strips { vec!["-s".to_string()] } else { Vec::new() }
+}
+
+/// Assembles a text that exists nowhere on disk yet into `obj`.
+fn assemble_text(text: &str, obj: &Path) -> Result<(), i32> {
+    if asm_intern::get() {
+        return assemble_intern(text, obj);
+    }
+    let path = obj.with_extension("s");
+    if let Err(e) = std::fs::write(&path, text) {
+        driver_error!("cannot write '{}': {}", path.display(), e);
+        return Err(2);
+    }
+    let assembled = assemble(&path, obj);
+    let _ = std::fs::remove_file(&path);
+    assembled
+}
+
+fn link_executable(obj: &Path, out: &Path, link: &buildcache::LinkInfo, extra: &[String]) -> Result<(), i32> {
     let t = target::active();
     if target::macos() {
         return darwin::tools::link(obj, out);
@@ -2169,7 +2218,7 @@ fn link_executable(obj: &Path, out: &Path, link: &buildcache::LinkInfo) -> Resul
     } else if !link.statics {
         cmd.arg("-n");
     }
-    cmd.arg("-o").arg(out).arg(obj);
+    cmd.args(extra).arg("-o").arg(out).arg(obj);
     if !target::windows() && t == target::Target::X86_64 {
         for l in &link.libs {
             cmd.arg(extfn::link_lib_arg(l));

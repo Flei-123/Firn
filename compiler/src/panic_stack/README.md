@@ -12,6 +12,7 @@ runs outside the panic path.
 - firnc1 writes the same format in `lib/firnc1/panicstack.fi`.
 - Library panics call `rt.panic_trace()` (`lib/std/rt.fi`), an empty function the compiler redirects to
   `.Lpanic_trace`.
+- `--debug-file` (`../debugfile/`) moves the table out of the program; the unwinder stays the same.
 - Tests: `tests/7690_*` to `tests/7699_*`, probes `tools/langprobe/debugging.probe`, `tools/panicstack/run.sh`.
 
 ## Table format

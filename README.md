@@ -302,7 +302,8 @@ Plans: [ROADMAP.md](ROADMAP.md).
 | `x86_64-android`, `aarch64-android` | shared library for an APK (`tools/android/build.sh`) | Android (NativeActivity, no Java) |
 | `wasm32-browser` | `.wasm` module plus a small JS host | browsers, Node |
 
-Options that apply everywhere: `--opt-level=dev|dev-fast|release-safe|release-fast`,
+Options that apply everywhere: `--opt-level=dev|dev-fast|release-safe|release-small|release-fast`
+([docs/SMALL-PROGRAMS.md](docs/SMALL-PROGRAMS.md)),
 `--pic`, `--cpu=avx`, `--test` (built-in test runner), `--lsp` (language
 server). `firnc --help` lists all of them. `--win-subsystem=windows` builds a
 Windows GUI program without a console window.

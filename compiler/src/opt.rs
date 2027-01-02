@@ -102,6 +102,8 @@ pub enum Level {
     DevFast,
     /// all passes (checks stay on as soon as there are any)
     ReleaseSafe,
+    /// checks like `ReleaseSafe`, passes that trade size for speed left out
+    ReleaseSmall,
     /// all passes
     ReleaseFast,
 }
@@ -112,13 +114,14 @@ impl Level {
             "dev" => Some(Level::Dev),
             "dev-fast" => Some(Level::DevFast),
             "release-safe" => Some(Level::ReleaseSafe),
+            "release-small" => Some(Level::ReleaseSmall),
             "release-fast" => Some(Level::ReleaseFast),
             _ => None,
         }
     }
     /// Does non-debug-preserving work run at this level too?
     fn allows_all(self) -> bool {
-        matches!(self, Level::ReleaseSafe | Level::ReleaseFast)
+        matches!(self, Level::ReleaseSafe | Level::ReleaseSmall | Level::ReleaseFast)
     }
 }
 
@@ -291,6 +294,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "fully unroll short loops with a trip count known at compile time (round TEMPO 14)",
     },
     PassInfo {
+        name: "unroll-runtime",
+        scope: Scope::Func,
+        debug_preserving: true,
+        what: "unroll counting loops whose trip count is only known at run time; late pass",
+    },
+    PassInfo {
         name: "bce",
         scope: Scope::Func,
         debug_preserving: true,
@@ -446,6 +455,9 @@ impl OptConfig {
         if self.disabled.iter().any(|d| d == name) {
             return false;
         }
+        if self.level == Level::ReleaseSmall && crate::size_level::grows_code(name) {
+            return false;
+        }
         match PASSES.iter().find(|p| p.name == name) {
             Some(p) => p.debug_preserving || self.level.allows_all(),
             // An unknown name cannot occur (internal callers only), but it is
@@ -477,7 +489,7 @@ pub fn passes_text() -> String {
         ));
     }
     out.push_str(
-        "\nBuild levels: --opt-level=dev | dev-fast | release-safe | release-fast\n'dev-fast' runs only the debug-preserving passes.\nDisable individually: --no-pass=<name> (may be repeated).\n",
+        "\nBuild levels: --opt-level=dev | dev-fast | release-safe | release-small | release-fast\n'dev-fast' runs only the debug-preserving passes.\nDisable individually: --no-pass=<name> (may be repeated).\n",
     );
     out
 }

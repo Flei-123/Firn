@@ -98,6 +98,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `lib/diagnostics/` (diagnostic codes `codes.tsv`, `firn explain` pages, `firn fix`, `firn mcp`; gate `tools/diagcodes/run.sh`, docs/errors)
 - Test: `firnc --test`, `lib/test/runner.fi`, `tools/testrunner/`; gate `bash test.sh --stage N` (tools/teststages/README.md)
 - Property tests with shrinking: `#[test]` with parameters and `--test-contracts` (docs/PROPERTY-TESTS.md); compiler `compiler/src/proptest/`, runtime `std/prop/`; gate `tools/proptest/run.sh`
+- Small programs: `--opt-level=release-small`, `--debug-file` (docs/SMALL-PROGRAMS.md, gate `tools/smallprog/run.sh`)
 - Coverage `tools/coverage/firncov` (docs/COVERAGE.md); lint `tools/lint/run.sh`; format `tools/fmt/premerge.sh`; LSP `firnc --lsp` (tools/lsp); debugger docs/DEBUGGER.md, VS Code debug adapter `tools/dap/dap_server.py` (`bash tools/dap/run.sh`)
 - Language: generics state `docs/GENERICS.md`, async plan `docs/design/async-await.md`, `docs/FIR.md`, interfaces `docs/ROUND46.md`, tuples `docs/TUPLES.md`, aliases `docs/TYPE_ALIASES.md`, errors `docs/ERROR_UNIONS.md`, closures `docs/CLOSURES.md`
 

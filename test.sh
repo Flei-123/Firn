@@ -1187,6 +1187,14 @@ else
     sed 's/^/   /' "$WORK/panicstack_size.log"
 fi
 
+echo "== 44c. small programs: size of a window, separate debug file (tools/smallprog/run.sh) =="
+if bash tools/smallprog/run.sh > "$WORK/smallprog.log" 2>&1; then
+    ok
+else
+    bad "tools/smallprog/run.sh failed (see .test-work/smallprog.log)"
+    grep -E '  FAIL|^smallprog' "$WORK/smallprog.log" | head -12 | sed 's/^/   /' || true
+fi
+
 echo "== 45. the first five minutes with the language (tools/firstrun/run.sh, ROUND 88) =="
 # Every other section here proves that something DIFFICULT works. This one
 # proves that the EASY thing works: the programs anybody writes first. Round
