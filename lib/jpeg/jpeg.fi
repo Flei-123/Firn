@@ -31,14 +31,14 @@
 // octets per 64 pixels and component).
 
 import std.rt
-import jpeg.jpeg_color
+import jpeg.jpeg_exif
 import jpeg.jpeg_huff
-import jpeg.jpeg_idct
-import jpeg.jpeg_upsample
+import jpeg.jpeg_output
 
 export {
     JpegImage, JpegError,
     jpeg_image_new, jpeg_image_free, jpeg_decode, jpeg_decode_limited, jpeg_info,
+    JpegFrame, jpeg_probe, jpeg_decode_rows,
     JPEG_MAX_PIXELS,
 }
 
@@ -90,7 +90,8 @@ struct Comp {
     bh: u32,
     bw_real: u32, // blocks that hold image data (ceil(width / 8))
     bh_real: u32,
-    coefs: u64, // bw * bh * 64 i16
+    held: u32, // block rows in `coefs`: all, or one MCU row while streaming
+    coefs: u64, // bw * held * 64 i16
     dc_tab: u32,
     ac_tab: u32,
     pred: i32,
@@ -119,6 +120,18 @@ struct Dec {
     jfif: bool,
     orientation: u32,
     frame_seen: bool,
+    // output: a single interleaved sequential scan is emitted while it is read
+    streaming: bool,
+    out: jpeg_output.Output,
+}
+
+// What the headers say, before anything is decoded. `w` and `h` are as stored, that is
+// before the EXIF orientation.
+struct JpegFrame {
+    w: u32,
+    h: u32,
+    orientation: u32,
+    progressive: bool,
 }
 
 // ------------------------------------------------------------ Octets
@@ -169,7 +182,7 @@ fn restart(d: *mut Dec) {
 
 fn coef_ptr(c: *mut Comp, bx: u32, by: u32) -> u64 {
     unsafe {
-        return (*c).coefs + ((by * (*c).bw + bx) as u64) * 128
+        return (*c).coefs + (((by % (*c).held) * (*c).bw + bx) as u64) * 128
     }
 }
 
@@ -402,6 +415,9 @@ fn scan(d: *mut Dec, ns: u32, sel: *mut [u32; 4], ss: u32, se: u32, ah: u32, al:
                     }
                     bx = bx + 1
                 }
+                if (*d).streaming && !(*d).s.bad {
+                    stream_row(d, by)
+                }
                 by = by + 1
             }
             return
@@ -439,6 +455,9 @@ fn scan(d: *mut Dec, ns: u32, sel: *mut [u32; 4], ss: u32, se: u32, ah: u32, al:
                     k = k + 1
                 }
                 mx = mx + 1
+            }
+            if (*d).streaming && !(*d).s.bad {
+                stream_row(d, my)
             }
             my = my + 1
         }
@@ -513,49 +532,6 @@ fn read_dht(d: *mut Dec, at: usize, len: usize) -> bool {
     }
 }
 
-// EXIF: the orientation tag (0x0112) of IFD0
-fn read_exif(d: *mut Dec, at: usize, len: usize) {
-    unsafe {
-        if len < 14 || u8at(d, at) != 69 || u8at(d, at + 1) != 120 || u8at(d, at + 2) != 105 || u8at(d, at + 3) != 102 {
-            return
-        }
-        let t: usize = at + 6 // the TIFF header
-        let tl: usize = len - 6
-        let le: bool = u8at(d, t) == 73 // "II"
-        let ifd: usize = rd32x(d, t + 4, le) as usize
-        if ifd + 2 > tl {
-            return
-        }
-        let count: usize = rd16x(d, t + ifd, le) as usize
-        var k: usize = 0
-        while k < count && ifd + 2 + (k + 1) * 12 <= tl {
-            let e: usize = t + ifd + 2 + k * 12
-            if rd16x(d, e, le) == 274 {
-                let o: u32 = rd16x(d, e + 8, le)
-                if o >= 1 && o <= 8 {
-                    (*d).orientation = o
-                }
-                return
-            }
-            k = k + 1
-        }
-    }
-}
-
-fn rd16x(d: *mut Dec, i: usize, le: bool) -> u32 {
-    if le {
-        return u8at(d, i) | (u8at(d, i + 1) << 8)
-    }
-    return (u8at(d, i) << 8) | u8at(d, i + 1)
-}
-
-fn rd32x(d: *mut Dec, i: usize, le: bool) -> u32 {
-    if le {
-        return rd16x(d, i, true) | (rd16x(d, i + 2, true) << 16)
-    }
-    return (rd16x(d, i, false) << 16) | rd16x(d, i + 2, false)
-}
-
 fn read_sof(d: *mut Dec, at: usize, len: usize, max_pixels: u64) -> u32 {
     unsafe {
         // 0 fine, 1 corrupt, 2 unsupported, 3 too large, 4 memory
@@ -604,145 +580,9 @@ fn read_sof(d: *mut Dec, at: usize, len: usize, max_pixels: u64) -> u32 {
             (*c).bh = (*d).mcuy * (*c).v
             (*c).bw_real = (((*d).w * (*c).h + (*d).hmax - 1) / (*d).hmax + 7) / 8
             (*c).bh_real = (((*d).h * (*c).v + (*d).vmax - 1) / (*d).vmax + 7) / 8
-            let bytes: usize = ((*c).bw * (*c).bh) as usize * 128
-            (*c).coefs = rt.heap_alloc(bytes) // zeroed
-            if (*c).coefs == 0 {
-                return 4 as u32
-            }
             i = i + 1
         }
         return 0 as u32
-    }
-}
-
-fn free_coefs(d: *mut Dec) {
-    unsafe {
-        var i: u32 = 0
-        while i < 4 {
-            let c: *mut Comp = &(*d).comps[i as usize]
-            if (*c).coefs != 0 {
-                rt.heap_free((*c).coefs, ((*c).bw * (*c).bh) as usize * 128)
-                (*c).coefs = 0
-            }
-            i = i + 1
-        }
-    }
-}
-
-fn read_sos(d: *mut Dec, at: usize, len: usize) -> bool {
-    unsafe {
-        if !(*d).frame_seen || len < 1 {
-            return false
-        }
-        let ns: u32 = u8at(d, at)
-        if ns < 1 || ns > 4 || len != 4 + ns as usize * 2 {
-            return false
-        }
-        var sel: [u32; 4] = [0 as u32; 4]
-        var k: u32 = 0
-        while k < ns {
-            let cid: u32 = u8at(d, at + 1 + (k * 2) as usize)
-            let tabs: u32 = u8at(d, at + 2 + (k * 2) as usize)
-            var found: i64 = -1
-            var i: u32 = 0
-            while i < (*d).ncomp {
-                if (*d).comps[i as usize].id == cid {
-                    found = i as i64
-                }
-                i = i + 1
-            }
-            if found < 0 {
-                return false
-            }
-            let c: *mut Comp = &(*d).comps[found as usize]
-            (*c).dc_tab = tabs >> 4
-            (*c).ac_tab = tabs & 15
-            if (*c).dc_tab > 3 || (*c).ac_tab > 3 {
-                return false
-            }
-            sel[k as usize] = found as u32
-            k = k + 1
-        }
-        let o: usize = at + 1 + (ns * 2) as usize
-        let ss: u32 = u8at(d, o)
-        let se: u32 = u8at(d, o + 1)
-        let ah: u32 = u8at(d, o + 2) >> 4
-        let al: u32 = u8at(d, o + 2) & 15
-        if (*d).progressive {
-            if ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && ns != 1) || al > 13 {
-                return false
-            }
-        }
-        // the tables the scan needs must be there
-        k = 0
-        while k < ns {
-            let c: *mut Comp = &(*d).comps[sel[k as usize] as usize]
-            let need_dc: bool = !(*d).progressive || ss == 0
-            let need_ac: bool = !(*d).progressive || ss > 0
-            if need_dc && ah == 0 && !(*d).dc[(*c).dc_tab as usize].ok {
-                return false
-            }
-            if need_ac && !(*d).ac[(*c).ac_tab as usize].ok {
-                return false
-            }
-            k = k + 1
-        }
-        (*d).s.pos = at + len
-        scan(d, ns, &sel, ss, se, ah, al)
-        if (*d).s.bad {
-            return false
-        }
-        // continue after the entropy-coded data: at the marker it ended with
-        if (*d).s.marker != 0 {
-            // pos points at the 0xFF of that marker
-            return true
-        }
-        // find the next marker
-        while (*d).s.pos + 1 < (*d).s.n && !(rt.ld8((*d).s.p, (*d).s.pos) == 255 as u8 && rt.ld8((*d).s.p, (*d).s.pos + 1) != 0 as u8 && (rt.ld8((*d).s.p, (*d).s.pos + 1) < 208 as u8 || rt.ld8((*d).s.p, (*d).s.pos + 1) > 215 as u8)) {
-            (*d).s.pos = (*d).s.pos + 1
-        }
-        return true
-    }
-}
-
-// ------------------------------------------------------------ Output
-
-// the component planes, one sample per pixel of the component
-fn planes(d: *mut Dec, out: *mut [u64; 4]) -> bool {
-    unsafe {
-        var i: u32 = 0
-        while i < (*d).ncomp {
-            let c: *mut Comp = &(*d).comps[i as usize]
-            let stride: usize = ((*c).bw * 8) as usize
-            let size: usize = stride * ((*c).bh * 8) as usize
-            let pl: u64 = rt.heap_alloc(size)
-            if pl == 0 {
-                return false
-            }
-            (*out)[i as usize] = pl
-            let q: u32 = (*c).tq * 64
-            var by: u32 = 0
-            while by < (*c).bh {
-                var bx: u32 = 0
-                while bx < (*c).bw {
-                    jpeg_idct.idct(coef_ptr(c, bx, by), &(*d).qt[q as usize], pl + (by as usize * 8 * stride + bx as usize * 8) as u64, stride)
-                    bx = bx + 1
-                }
-                by = by + 1
-            }
-            i = i + 1
-        }
-        return true
-    }
-}
-
-fn upsample_component(d: *mut Dec, c: *mut Comp, plane: u64, full: u64) {
-    unsafe {
-        let shape: jpeg_upsample.Shape = jpeg_upsample.Shape {
-            w: (*d).w, h: (*d).h, stride: (*c).bw * 8,
-            h_samp: (*c).h, v_samp: (*c).v, h_max: (*d).hmax, v_max: (*d).vmax,
-        }
-        jpeg_upsample.upsample(&shape, plane, full)
     }
 }
 
@@ -760,99 +600,207 @@ fn stored_rgb(d: *mut Dec) -> bool {
     }
 }
 
-fn to_rgba(d: *mut Dec, full: *mut [u64; 4], im: *mut JpegImage) -> bool {
+fn coefs_size(c: *mut Comp) -> usize {
     unsafe {
-        let n: usize = (*d).w as usize * (*d).h as usize
-        rt.buf_clear(&(*im).px)
-        rt.buf_reserve(&(*im).px, n * 4)
-        if (*im).px.cap < n * 4 {
-            return false
+        return ((*c).bw * (*c).held) as usize * 128
+    }
+}
+
+fn colour_space(d: *mut Dec) -> u32 {
+    unsafe {
+        if (*d).ncomp == 4 {
+            if (*d).adobe == 2 {
+                return jpeg_output.YCCK
+            }
+            return jpeg_output.CMYK
         }
-        rt.buf_set_len(&(*im).px, n * 4)
-        let out: u64 = rt.buf_ptr(&(*im).px)
-        let nc: u32 = (*d).ncomp
-        if nc == 3 && stored_rgb(d) {
-            jpeg_color.rgb_to_rgba((*full)[0], (*full)[1], (*full)[2], out, n)
-        } else if nc == 3 {
-            jpeg_color.ycc_to_rgba((*full)[0], (*full)[1], (*full)[2], out, n)
-        } else if nc == 4 {
-            jpeg_color.cmyk_to_rgba(full, (*d).adobe == 2, out, n)
-        } else {
-            // grey; two components are grey plus something, the first is shown
-            jpeg_color.grey_to_rgba((*full)[0], out, n)
+        if (*d).ncomp == 3 {
+            if stored_rgb(d) {
+                return jpeg_output.RGB
+            }
+            return jpeg_output.YCC
         }
-        (*im).w = (*d).w
-        (*im).h = (*d).h
+        // grey; two components are grey plus something, the first is shown
+        return jpeg_output.GREY
+    }
+}
+
+fn quant_ready(d: *mut Dec) -> bool {
+    unsafe {
+        var i: u32 = 0
+        while i < (*d).ncomp {
+            if !(*d).qt_ok[(*d).comps[i as usize].tq as usize] {
+                return false
+            }
+            i = i + 1
+        }
         return true
     }
 }
 
-// EXIF orientation 2..8 applied to the RGBA pixels
-fn orient(im: *mut JpegImage, o: u32) -> bool {
+// Coefficient buffers and the output stage; 4 = out of memory.
+fn prepare(d: *mut Dec) -> u32 {
     unsafe {
-        if o <= 1 || o > 8 {
-            return true
-        }
-        let w: u32 = (*im).w
-        let h: u32 = (*im).h
-        var nw: u32 = w
-        var nh: u32 = h
-        if o >= 5 {
-            nw = h
-            nh = w
-        }
-        var dst: rt.Buf = rt.buf_new()
-        let n: usize = w as usize * h as usize * 4
-        rt.buf_reserve(&dst, n)
-        if dst.cap < n {
-            return false
-        }
-        rt.buf_set_len(&dst, n)
-        let s: u64 = rt.buf_ptr(&(*im).px)
-        let t: u64 = rt.buf_ptr(&dst)
-        var y: u32 = 0
-        while y < nh {
-            var x: u32 = 0
-            while x < nw {
-                // the source pixel of target (x, y)
-                var sx: u32 = x
-                var sy: u32 = y
-                if o == 2 { sx = w - 1 - x }
-                if o == 3 { sx = w - 1 - x
-                    sy = h - 1 - y }
-                if o == 4 { sy = h - 1 - y }
-                if o == 5 { sx = y
-                    sy = x }
-                if o == 6 { sx = y
-                    sy = h - 1 - x }
-                if o == 7 { sx = w - 1 - y
-                    sy = h - 1 - x }
-                if o == 8 { sx = w - 1 - y
-                    sy = x }
-                rt.st32(t, (y * nw + x) as usize, rt.ld32(s, (sy * w + sx) as usize))
-                x = x + 1
+        (*d).out.w = (*d).w
+        (*d).out.h = (*d).h
+        (*d).out.hmax = (*d).hmax
+        (*d).out.vmax = (*d).vmax
+        (*d).out.mcuy = (*d).mcuy
+        (*d).out.ncomp = (*d).ncomp
+        var i: u32 = 0
+        while i < (*d).ncomp {
+            let c: *mut Comp = &(*d).comps[i as usize]
+            (*c).held = (*c).bh
+            if (*d).streaming {
+                (*c).held = (*c).v
             }
-            y = y + 1
+            (*c).coefs = rt.heap_alloc(coefs_size(c)) // zeroed
+            if (*c).coefs == 0 {
+                return 4 as u32
+            }
+            let q: *mut [u16; 256] = &(*d).qt
+            (*d).out.planes[i as usize] = jpeg_output.Plane { h: (*c).h, v: (*c).v, bw: (*c).bw, held: (*c).held,
+                coefs: (*c).coefs, quant: &(*q)[((*c).tq * 64) as usize], samples: 0, line: 0 }
+            i = i + 1
         }
-        rt.buf_free(&(*im).px)
-        (*im).px = dst
-        (*im).w = nw
-        (*im).h = nh
-        (*im).orientation = o
-        return true
+        if !jpeg_output.output_begin(&(*d).out) {
+            return 4 as u32
+        }
+        return 0 as u32
     }
 }
+
+// Sends one finished MCU row out and empties the coefficient window for the next.
+fn stream_row(d: *mut Dec, m: u32) {
+    unsafe {
+        (*d).out.colour = colour_space(d)
+        jpeg_output.output_mcu_row(&(*d).out, m)
+        var i: u32 = 0
+        while i < (*d).ncomp {
+            let c: *mut Comp = &(*d).comps[i as usize]
+            rt.mem_set((*c).coefs, 0 as u8, coefs_size(c))
+            i = i + 1
+        }
+    }
+}
+
+fn free_coefs(d: *mut Dec) {
+    unsafe {
+        var i: u32 = 0
+        while i < 4 {
+            let c: *mut Comp = &(*d).comps[i as usize]
+            if (*c).coefs != 0 {
+                rt.heap_free((*c).coefs, coefs_size(c))
+                (*c).coefs = 0
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn read_sos(d: *mut Dec, at: usize, len: usize) -> u32 {
+    unsafe {
+        if !(*d).frame_seen || len < 1 {
+            return 1 as u32
+        }
+        let ns: u32 = u8at(d, at)
+        if ns < 1 || ns > 4 || len != 4 + ns as usize * 2 {
+            return 1 as u32
+        }
+        var sel: [u32; 4] = [0 as u32; 4]
+        var k: u32 = 0
+        while k < ns {
+            let cid: u32 = u8at(d, at + 1 + (k * 2) as usize)
+            let tabs: u32 = u8at(d, at + 2 + (k * 2) as usize)
+            var found: i64 = -1
+            var i: u32 = 0
+            while i < (*d).ncomp {
+                if (*d).comps[i as usize].id == cid {
+                    found = i as i64
+                }
+                i = i + 1
+            }
+            if found < 0 {
+                return 1 as u32
+            }
+            let c: *mut Comp = &(*d).comps[found as usize]
+            (*c).dc_tab = tabs >> 4
+            (*c).ac_tab = tabs & 15
+            if (*c).dc_tab > 3 || (*c).ac_tab > 3 {
+                return 1 as u32
+            }
+            sel[k as usize] = found as u32
+            k = k + 1
+        }
+        let o: usize = at + 1 + (ns * 2) as usize
+        let ss: u32 = u8at(d, o)
+        let se: u32 = u8at(d, o + 1)
+        let ah: u32 = u8at(d, o + 2) >> 4
+        let al: u32 = u8at(d, o + 2) & 15
+        if (*d).progressive {
+            if ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && ns != 1) || al > 13 {
+                return 1 as u32
+            }
+        }
+        // the tables the scan needs must be there
+        k = 0
+        while k < ns {
+            let c: *mut Comp = &(*d).comps[sel[k as usize] as usize]
+            let need_dc: bool = !(*d).progressive || ss == 0
+            let need_ac: bool = !(*d).progressive || ss > 0
+            if need_dc && ah == 0 && !(*d).dc[(*c).dc_tab as usize].ok {
+                return 1 as u32
+            }
+            if need_ac && !(*d).ac[(*c).ac_tab as usize].ok {
+                return 1 as u32
+            }
+            k = k + 1
+        }
+        (*d).s.pos = at + len
+        if (*d).out.ready {
+            // a further scan cannot follow rows that have already been emitted
+            if (*d).streaming {
+                return 1 as u32
+            }
+        } else {
+            (*d).streaming = !(*d).progressive && ns == (*d).ncomp && ((*d).ncomp > 1 || ((*d).hmax == 1 && (*d).vmax == 1))
+            if (*d).streaming && !quant_ready(d) {
+                return 1 as u32
+            }
+            let err: u32 = prepare(d)
+            if err != 0 {
+                return err
+            }
+        }
+        scan(d, ns, &sel, ss, se, ah, al)
+        if (*d).s.bad {
+            return 1 as u32
+        }
+        // continue after the entropy-coded data: at the marker it ended with
+        if (*d).s.marker != 0 {
+            // pos points at the 0xFF of that marker
+            return 0 as u32
+        }
+        // find the next marker
+        while (*d).s.pos + 1 < (*d).s.n && !(rt.ld8((*d).s.p, (*d).s.pos) == 255 as u8 && rt.ld8((*d).s.p, (*d).s.pos + 1) != 0 as u8 && (rt.ld8((*d).s.p, (*d).s.pos + 1) < 208 as u8 || rt.ld8((*d).s.p, (*d).s.pos + 1) > 215 as u8)) {
+            (*d).s.pos = (*d).s.pos + 1
+        }
+        return 0 as u32
+    }
+}
+
+// ------------------------------------------------------------ Output
 
 // ------------------------------------------------------------ Entry
 
 fn dec_new(p: u64, n: usize) -> Dec {
-    let c: Comp = Comp { id: 0, h: 1, v: 1, tq: 0, bw: 0, bh: 0, bw_real: 0, bh_real: 0, coefs: 0, dc_tab: 0, ac_tab: 0, pred: 0 }
+    let c: Comp = Comp { id: 0, h: 1, v: 1, tq: 0, bw: 0, bh: 0, bw_real: 0, bh_real: 0, held: 0, coefs: 0, dc_tab: 0, ac_tab: 0, pred: 0 }
     let hf: jpeg_huff.Huff = jpeg_huff.huff_new()
     let s: jpeg_huff.Stream = jpeg_huff.Stream { p: p, n: n, pos: 2, bits: 0, nbits: 0, marker: 0, bad: false }
     return Dec { s: s, w: 0, h: 0, ncomp: 0, comps: [c, c, c, c], hmax: 1, vmax: 1, mcux: 0, mcuy: 0,
         progressive: false, qt: [0 as u16; 256], qt_ok: [false; 4], dc: [hf, hf, hf, hf], ac: [hf, hf, hf, hf],
         restart: 0, eobrun: 0, adobe: -1, jfif: false, orientation: 1,
-        frame_seen: false }
+        frame_seen: false, streaming: false, out: jpeg_output.output_new() }
 }
 
 // Width and height from the frame header, without decoding.
@@ -883,34 +831,29 @@ fn jpeg_info(p: u64, n: usize, w: *mut u32, h: *mut u32) -> bool {
     }
 }
 
-fn jpeg_decode(p: u64, n: usize, im: *mut JpegImage) -> JpegError!bool {
-    return try jpeg_decode_limited(p, n, JPEG_MAX_PIXELS, im)
-}
-
-// Decodes to RGBA in `im` (its buffer is reused). At most `max_pixels`.
-fn jpeg_decode_limited(p: u64, n: usize, max_pixels: u64, im: *mut JpegImage) -> JpegError!bool {
+// Reads the segments and decodes the scans; `probe` stops before the first scan.
+// 0 fine, 1 corrupt, 2 unsupported, 3 too large, 4 memory.
+fn read_segments(d: *mut Dec, max_pixels: u64, probe: bool) -> u32 {
     unsafe {
-        if n < 4 || rt.ld8(p, 0) != 255 as u8 || rt.ld8(p, 1) != 216 as u8 {
-            return JpegError::NotJpeg
-        }
-        var d: Dec = dec_new(p, n)
+        let p: u64 = (*d).s.p
+        let n: usize = (*d).s.n
+        var scans: u32 = 0
         var err: u32 = 0 // 1 corrupt, 2 unsupported, 3 too large, 4 memory
         var done: bool = false
-        var scans: u32 = 0
         while !done && err == 0 {
             // the next marker
-            while d.s.pos < n && rt.ld8(p, d.s.pos) != 255 as u8 {
-                d.s.pos = d.s.pos + 1 // garbage between segments: skip, as libjpeg does
+            while (*d).s.pos < n && rt.ld8(p, (*d).s.pos) != 255 as u8 {
+                (*d).s.pos = (*d).s.pos + 1 // garbage between segments: skip, as libjpeg does
             }
-            while d.s.pos < n && rt.ld8(p, d.s.pos) == 255 as u8 {
-                d.s.pos = d.s.pos + 1
+            while (*d).s.pos < n && rt.ld8(p, (*d).s.pos) == 255 as u8 {
+                (*d).s.pos = (*d).s.pos + 1
             }
-            if d.s.pos >= n {
+            if (*d).s.pos >= n {
                 // no EOI: take what was decoded (a truncated file shows grey)
                 break
             }
-            let m: u32 = rt.ld8(p, d.s.pos) as u32
-            d.s.pos = d.s.pos + 1
+            let m: u32 = rt.ld8(p, (*d).s.pos) as u32
+            (*d).s.pos = (*d).s.pos + 1
             if m == 217 { // EOI
                 done = true
                 break
@@ -918,105 +861,160 @@ fn jpeg_decode_limited(p: u64, n: usize, max_pixels: u64, im: *mut JpegImage) ->
             if m >= 208 && m <= 215 {
                 continue // a stray RST
             }
-            if d.s.pos + 2 > n {
+            if (*d).s.pos + 2 > n {
                 err = 1
                 break
             }
-            let len: usize = (rt.ld8(p, d.s.pos) as usize << 8) | rt.ld8(p, d.s.pos + 1) as usize
-            if len < 2 || d.s.pos + len > n {
+            let len: usize = (rt.ld8(p, (*d).s.pos) as usize << 8) | rt.ld8(p, (*d).s.pos + 1) as usize
+            if len < 2 || (*d).s.pos + len > n {
                 err = 1
                 break
             }
-            let at: usize = d.s.pos + 2
+            let at: usize = (*d).s.pos + 2
             let body: usize = len - 2
-            d.s.pos = d.s.pos + len
+            (*d).s.pos = (*d).s.pos + len
             if m == 192 || m == 193 || m == 194 { // SOF0, SOF1, SOF2
-                d.progressive = m == 194
-                err = read_sof(&d, at, body, max_pixels)
+                (*d).progressive = m == 194
+                err = read_sof(d, at, body, max_pixels)
             } else if m >= 195 && m <= 207 && m != 196 && m != 200 && m != 204 {
                 err = 2 // lossless, hierarchical, arithmetic
             } else if m == 204 {
                 err = 2 // DAC: arithmetic coding
             } else if m == 196 { // DHT
-                if !read_dht(&d, at, body) { err = 1 }
+                if !read_dht(d, at, body) { err = 1 }
             } else if m == 219 { // DQT
-                if !read_dqt(&d, at, body) { err = 1 }
+                if !read_dqt(d, at, body) { err = 1 }
             } else if m == 221 { // DRI
-                if body < 2 { err = 1 } else { d.restart = (rt.ld8(p, at) as u32 << 8) | rt.ld8(p, at + 1) as u32 }
+                if body < 2 { err = 1 } else { (*d).restart = (rt.ld8(p, at) as u32 << 8) | rt.ld8(p, at + 1) as u32 }
             } else if m == 218 { // SOS
-                if !read_sos(&d, at, body) {
-                    err = 1
+                if probe {
+                    done = true
+                } else {
+                    err = read_sos(d, at, body)
+                    scans = scans + 1
                 }
-                scans = scans + 1
             } else if m == 224 { // APP0: JFIF
                 if body >= 5 && rt.ld8(p, at) == 74 as u8 && rt.ld8(p, at + 1) == 70 as u8 && rt.ld8(p, at + 2) == 73 as u8 && rt.ld8(p, at + 3) == 70 as u8 {
-                    d.jfif = true
+                    (*d).jfif = true
                 }
             } else if m == 225 { // APP1: Exif
-                read_exif(&d, at, body)
+                (*d).orientation = jpeg_exif.read_orientation(p, at, body)
             } else if m == 238 { // APP14: Adobe
                 if body >= 12 && rt.ld8(p, at) == 65 as u8 && rt.ld8(p, at + 1) == 100 as u8 {
-                    d.adobe = rt.ld8(p, at + 11) as i32
+                    (*d).adobe = rt.ld8(p, at + 11) as i32
                 }
             }
             // everything else (APPn, COM, ...) is skipped
         }
-        if err == 0 && (!d.frame_seen || scans == 0) {
+        if err == 0 && (!(*d).frame_seen || (scans == 0 && !probe)) {
             err = 1
         }
-        if err == 0 {
-            var q: u32 = 0
-            while q < d.ncomp {
-                if !d.qt_ok[d.comps[q as usize].tq as usize] {
-                    err = 1
-                }
-                q = q + 1
-            }
+        return err
+    }
+}
+
+// Coefficients that had to be kept whole are turned into rows after the last scan.
+fn emit_held_rows(d: *mut Dec) -> u32 {
+    unsafe {
+        if !quant_ready(d) {
+            return 1 as u32
         }
-        if err != 0 {
-            free_coefs(&d)
-            if err == 2 { return JpegError::Unsupported }
-            if err == 3 { return JpegError::TooLarge }
-            if err == 4 { return JpegError::OutOfMemory }
-            return JpegError::Corrupt
+        (*d).out.colour = colour_space(d)
+        var m: u32 = 0
+        while m < (*d).mcuy {
+            jpeg_output.output_mcu_row(&(*d).out, m)
+            m = m + 1
         }
-        // inverse DCT into planes, upsample, colour
-        var pl: [u64; 4] = [0; 4]
-        var full: [u64; 4] = [0; 4]
-        var ok: bool = planes(&d, &pl)
-        let npx: usize = d.w as usize * d.h as usize
-        var i: u32 = 0
-        while ok && i < d.ncomp {
-            full[i as usize] = rt.heap_alloc(npx)
-            if full[i as usize] == 0 {
-                ok = false
-            } else {
-                upsample_component(&d, &d.comps[i as usize], pl[i as usize], full[i as usize])
-            }
-            i = i + 1
+        return 0 as u32
+    }
+}
+
+fn has_magic(p: u64, n: usize) -> bool {
+    return n >= 4 && rt.ld8(p, 0) == 255 as u8 && rt.ld8(p, 1) == 216 as u8
+}
+
+fn jpeg_probe(p: u64, n: usize, f: *mut JpegFrame) -> bool {
+    unsafe {
+        if !has_magic(p, n) {
+            return false
         }
-        if ok {
-            ok = to_rgba(&d, &full, im)
+        var d: Dec = dec_new(p, n)
+        if read_segments(&d, 0xFFFFFFFF as u64 * 2, true) != 0 {
+            return false
         }
-        i = 0
-        while i < 4 {
-            let c: *mut Comp = &d.comps[i as usize]
-            if pl[i as usize] != 0 {
-                rt.heap_free(pl[i as usize], ((*c).bw * 8 * (*c).bh * 8) as usize)
-            }
-            if full[i as usize] != 0 {
-                rt.heap_free(full[i as usize], npx)
-            }
-            i = i + 1
+        (*f).w = d.w
+        (*f).h = d.h
+        (*f).orientation = d.orientation
+        (*f).progressive = d.progressive
+        return true
+    }
+}
+
+// Decodes to RGBA rows in stored orientation, without holding the picture: a sequential
+// (baseline) file needs a few rows of memory, a progressive one its coefficients. On an
+// error `sink` may already have received rows.
+fn jpeg_decode_rows(p: u64, n: usize, max_pixels: u64, sink: jpeg_output.RowSink, ctx: u64) -> JpegError!bool {
+    unsafe {
+        if !has_magic(p, n) {
+            return JpegError::NotJpeg
         }
+        var d: Dec = dec_new(p, n)
+        d.out.sink = sink
+        d.out.ctx = ctx
+        var err: u32 = read_segments(&d, max_pixels, false)
+        if err == 0 && !d.streaming {
+            err = emit_held_rows(&d)
+        }
+        jpeg_output.output_free(&d.out)
         free_coefs(&d)
-        (*im).orientation = 1
-        if ok {
-            ok = orient(im, d.orientation)
+        if err == 2 { return JpegError::Unsupported }
+        if err == 3 { return JpegError::TooLarge }
+        if err == 4 { return JpegError::OutOfMemory }
+        if err != 0 { return JpegError::Corrupt }
+        return true
+    }
+}
+
+struct Target {
+    base: u64,
+    w: u32,
+}
+
+fn store_row(ctx: u64, y: u32, row: u64) {
+    unsafe {
+        let t: *mut Target = ctx as *mut Target
+        let bytes: usize = (*t).w as usize * 4
+        rt.mem_copy((*t).base + (y as usize * bytes) as u64, row, bytes)
+    }
+}
+
+fn jpeg_decode(p: u64, n: usize, im: *mut JpegImage) -> JpegError!bool {
+    return try jpeg_decode_limited(p, n, JPEG_MAX_PIXELS, im)
+}
+
+// Decodes to RGBA in `im` (its buffer is reused). At most `max_pixels`.
+fn jpeg_decode_limited(p: u64, n: usize, max_pixels: u64, im: *mut JpegImage) -> JpegError!bool {
+    unsafe {
+        var f: JpegFrame = JpegFrame { w: 0, h: 0, orientation: 1, progressive: false }
+        let known: bool = jpeg_probe(p, n, &f)
+        var t: Target = Target { base: 0, w: f.w }
+        let bytes: u64 = f.w as u64 * f.h as u64 * 4
+        if known && bytes / 4 <= max_pixels {
+            rt.buf_clear(&(*im).px)
+            rt.buf_reserve(&(*im).px, bytes as usize)
+            if (*im).px.cap < bytes as usize {
+                return JpegError::OutOfMemory
+            }
+            rt.buf_set_len(&(*im).px, bytes as usize)
+            t.base = rt.buf_ptr(&(*im).px)
         }
-        if !ok {
+        let _all: bool = try jpeg_decode_rows(p, n, max_pixels, store_row, (&t) as u64)
+        (*im).w = f.w
+        (*im).h = f.h
+        if !jpeg_exif.orient(&(*im).px, &(*im).w, &(*im).h, f.orientation) {
             return JpegError::OutOfMemory
         }
+        (*im).orientation = f.orientation
         return true
     }
 }
