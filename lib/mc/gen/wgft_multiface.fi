@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/wgft_multiface.fi -- the multiface_growth feature (vanilla MultifaceGrowthFeature): a glow lichen or sculk
+// vein patch clings to a wall near the origin and may spread by one face. Loader: wgft_ldmultiface.
+import mc.gen.mg_random
+import mc.gen.wgsr_def
+import mc.gen.wgft_def
+import mc.gen.wgft_ctx
+import mc.gen.wgft_region
+import mc.gen.wgft_sculk_vein
+import mc.gen.structure.st_contents
+
+export { place }
+
+// Directions as in wgft_sculk_vein: down, up, north, south, west, east.
+const DOWN: i32 = 0
+const UP: i32 = 1
+const NOT_LICHEN: i32 = 0 - 1
+
+struct Dirs {
+    n: i32,
+    d: [i32; 6],
+}
+
+fn push(list: *mut Dirs, d: i32, skip: i32) {
+    unsafe {
+        if d == skip { return }
+        (*list).d[(*list).n as usize] = d
+        (*list).n = (*list).n + 1
+    }
+}
+
+// Util.shuffle.
+fn shuffle(rng: *mut mg_random.Rng, list: *mut Dirs) {
+    unsafe {
+        var i: i32 = (*list).n
+        while i > 1 {
+            let j: i32 = mg_random.rng_next_int_bound(rng, i)
+            let last: i32 = (*list).d[(i - 1) as usize]
+            (*list).d[(i - 1) as usize] = (*list).d[j as usize]
+            (*list).d[j as usize] = last
+            i = i - 1
+        }
+    }
+}
+
+// The configured directions in vanilla's order (ceiling, floor, then north, east, south, west), shuffled.
+fn valid_dirs(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, skip: i32) -> Dirs {
+    unsafe {
+        var list: Dirs = Dirs { n: 0, d: [0, 0, 0, 0, 0, 0] }
+        if (*f).p[1] != 0 { push(&list, UP, skip) }
+        if (*f).p[2] != 0 { push(&list, DOWN, skip) }
+        if (*f).p[3] != 0 {
+            push(&list, 2, skip)
+            push(&list, 5, skip)
+            push(&list, 3, skip)
+            push(&list, 4, skip)
+        }
+        shuffle((*c).rng, &list)
+        return list
+    }
+}
+
+// Face bits of a glow lichen state, NOT_LICHEN for any other block.
+fn lichen_faces(r: *wgft_region.Region, code: u16) -> i32 {
+    unsafe {
+        var state: usize = 0
+        while state < 128 {
+            if (*(*r).ft).lichen[state] == code { return (state & 63) as i32 }
+            state = state + 1
+        }
+        return NOT_LICHEN
+    }
+}
+
+fn grown_faces(r: *wgft_region.Region, f: *wgft_def.Feat, code: u16) -> i32 {
+    unsafe {
+        if (*f).p[5] == 0 { return lichen_faces(r, code) }
+        if wgft_sculk_vein.is_vein(r, code) { return wgft_sculk_vein.faces_of(r, code) }
+        return NOT_LICHEN
+    }
+}
+
+// getStateForPlacement and setBlock; false if the face has nothing to cling to or is taken.
+fn grow(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32, face: i32) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*c).r
+        let code: u16 = wgft_region.block_at(r, x, y, z)
+        var faces: i32 = grown_faces(r, f, code)
+        if faces != NOT_LICHEN && ((faces >> face) & 1) != 0 { return false }
+        if !wgft_sculk_vein.attaches(r, x, y, z, face) || !wgft_region.can_write(r, x, z) { return false }
+        if faces == NOT_LICHEN { faces = 0 }
+        var state: usize = (faces | (1 << face)) as usize
+        if wgft_sculk_vein.is_water(r, code) { state = state | 64 }
+        var next: u16 = (*(*r).ft).lichen[state]
+        if (*f).p[5] != 0 { next = (*(*r).ft).sculk.vein[state] }
+        wgft_region.set_block(r, x, y, z, next)
+        st_contents.add_mark(wgft_ctx.reported(c, x, z), x, y, z, false)
+        return true
+    }
+}
+
+// Glow lichen takes the default spreader: into air, water or more lichen.
+fn lichen_spread_toward(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32, face: i32, to: i32) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*c).r
+        var kind: i32 = 0
+        while kind < wgft_sculk_vein.ALL_KINDS {
+            let aim: wgft_sculk_vein.SpreadAim = wgft_sculk_vein.spread_aim(kind, x, y, z, face, to)
+            let code: u16 = wgft_region.block_at(r, aim.x, aim.y, aim.z)
+            let open: bool = (*(*r).ft).air[code as usize] || wgft_sculk_vein.is_water_block(r, code) || lichen_faces(r, code) != NOT_LICHEN
+            if open && grow(c, f, aim.x, aim.y, aim.z, aim.face) { return true }
+            kind = kind + 1
+        }
+        return false
+    }
+}
+
+// spreadFromFaceTowardRandomDirection.
+fn spread(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32, face: i32) {
+    unsafe {
+        var all: Dirs = Dirs { n: 6, d: [0, 1, 2, 3, 4, 5] }
+        shuffle((*c).rng, &all)
+        let faces: i32 = grown_faces((*c).r, f, wgft_region.block_at((*c).r, x, y, z))
+        var i: usize = 0
+        while i < 6 {
+            let to: i32 = all.d[i]
+            i = i + 1
+            if to / 2 != face / 2 && ((faces >> to) & 1) == 0 {
+                if (*f).p[5] != 0 {
+                    if wgft_sculk_vein.spread_toward((*c).r, x, y, z, face, to, wgft_sculk_vein.ALL_KINDS) { return }
+                } else if lichen_spread_toward(c, f, x, y, z, face, to) { return }
+            }
+        }
+    }
+}
+
+// placeGrowthIfPossible: the first listed neighbour it may grow on decides.
+fn grow_here(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32, dirs: *Dirs) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*c).r
+        let on: *[bool; wgsr_def.CODE_SPACE] = &(*(*r).ft).masks[(*f).p[0] as usize]
+        var i: usize = 0
+        while i < ((*dirs).n as usize) {
+            let d: i32 = (*dirs).d[i]
+            let next: u16 = wgft_region.block_at(r, x + wgft_sculk_vein.dir_x(d), y + wgft_sculk_vein.dir_y(d), z + wgft_sculk_vein.dir_z(d))
+            if (*on)[next as usize] {
+                if !grow(c, f, x, y, z, d) { return false }
+                if mg_random.rng_next_float((*c).rng) < (*f).discard { spread(c, f, x, y, z, d) }
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn open_cell(r: *wgft_region.Region, code: u16) -> bool {
+    unsafe { return (*(*r).ft).air[code as usize] || wgft_sculk_vein.is_water_block(r, code) }
+}
+
+fn place(c: *wgft_ctx.PlaceCtx, f: *wgft_def.Feat, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let r: *mut wgft_region.Region = (*c).r
+        if !open_cell(r, wgft_region.block_at(r, x, y, z)) { return false }
+        let dirs: Dirs = valid_dirs(c, f, NOT_LICHEN)
+        if grow_here(c, f, x, y, z, &dirs) { return true }
+        var i: usize = 0
+        while i < (dirs.n as usize) {
+            let d: i32 = dirs.d[i]
+            i = i + 1
+            let rest: Dirs = valid_dirs(c, f, wgft_sculk_vein.opposite(d))
+            // Vanilla offsets from the origin every time, so the search never gets further than one block.
+            let nx: i32 = x + wgft_sculk_vein.dir_x(d)
+            let ny: i32 = y + wgft_sculk_vein.dir_y(d)
+            let nz: i32 = z + wgft_sculk_vein.dir_z(d)
+            let code: u16 = wgft_region.block_at(r, nx, ny, nz)
+            if (open_cell(r, code) || grown_faces(r, f, code) != NOT_LICHEN) && (*f).p[4] > 0 {
+                if grow_here(c, f, nx, ny, nz, &rest) { return true }
+            }
+        }
+        return false
+    }
+}
