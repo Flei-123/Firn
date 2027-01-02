@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/warden/hearing.fi -- what a felt vibration does (vanilla Warden.VibrationUser).
+
+import mc.server.ent.common.ent_extra
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_fx
+import mc.server.mob.mob_rec
+import mc.server.mob.warden.anger
+import mc.server.mob.warden.brain_rec
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vibration.vibration_kinds as vib
+
+export { hears, arrive, disturb }
+
+const STATUS_TENDRILS: i32 = 61
+const VIBRATION_COOLDOWN: i32 = 40
+const RECENT_PROJECTILE: i32 = 100
+const PROJECTILE_ANGER: i32 = 10
+const DEFAULT_ANGER: i32 = 35
+const THROWER_RANGE_SQ: f64 = 900.0
+const DISTURBANCE_TICKS: i32 = 100
+const SNIFF_AFTER_DISTURBANCE: i32 = 100
+
+// Vanilla canReceiveVibration, then the selector keeps one signal travelling at a time.
+fn hears(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut vib.Vibration, travel: i32) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        if ent_extra.extra_has((*e).extra, ent_extra.NO_AI) || (*mob_rec.mob_of(e)).health <= 0.0f { return }
+        if (*b).vibration_wait > 0 || (*b).travel > 0 || (*b).emerge_ticks > 0 || (*b).dig_ticks > 0 { return }
+        let source: *mut ent_table.Entity = sense.entity_by_eid(srv, v.source)
+        if source as u64 != 0 as u64 && (sense.is_player(srv, source) || mob_rec.is_mob(source)) && !anger.targetable(srv, source) { return }
+        (*b).coming = *v
+        (*b).travel = travel + 1
+    }
+}
+
+// A place to look at, unless it already knows whom it is after.
+fn disturb(e: *mut ent_table.Entity, x: f64, y: f64, z: f64) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        (*mob_rec.mob_of(e)).timer = anger.DIG_COOLDOWN
+        (*b).sniff_wait = SNIFF_AFTER_DISTURBANCE
+        (*b).disturbance = DISTURBANCE_TICKS
+        (*b).disturbance_x = x
+        (*b).disturbance_y = y
+        (*b).disturbance_z = z
+        (*b).sniff_ticks = 0
+    }
+}
+
+// The anger a projectile or a direct act earns; returns where to look.
+fn provoked(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut vib.Vibration, x: *mut f64, y: *mut f64, z: *mut f64) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        if v.owner == 0 {
+            anger.raise(srv, e, sense.entity_by_eid(srv, v.source), DEFAULT_ANGER)
+            return
+        }
+        let thrower: *mut ent_table.Entity = sense.entity_by_eid(srv, v.owner)
+        if thrower as u64 != 0 as u64 {
+            let dx: f64 = (*thrower).x - (*e).x
+            let dy: f64 = (*thrower).y - (*e).y
+            let dz: f64 = (*thrower).z - (*e).z
+            if dx * dx + dy * dy + dz * dz < THROWER_RANGE_SQ {
+                if (*b).recent_projectile > 0 {
+                    // A second shot gives the thrower away.
+                    if anger.targetable(srv, thrower) {
+                        *x = (*thrower).x
+                        *y = (*thrower).y
+                        *z = (*thrower).z
+                    }
+                    anger.raise(srv, e, thrower, DEFAULT_ANGER)
+                } else {
+                    anger.raise(srv, e, thrower, PROJECTILE_ANGER)
+                }
+            }
+        }
+        (*b).recent_projectile = RECENT_PROJECTILE
+    }
+}
+
+// The signal got here.
+fn arrive(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        let v: *mut vib.Vibration = &(*b).coming
+        (*b).vibration_wait = VIBRATION_COOLDOWN
+        mob_fx.status(srv, e, STATUS_TENDRILS)
+        sv_effects.point_sound(srv, "entity.warden.tendril_clicks", sv_effects.SOUND_HOSTILE, (*e).x, (*e).y, (*e).z, 5.0f, 1.0f)
+        var x: f64 = v.x
+        var y: f64 = v.y
+        var z: f64 = v.z
+        provoked(srv, e, v, &x, &y, &z)
+        var level: i32 = 0
+        let suspect: i32 = anger.top(srv, e, &level)
+        if level < anger.ANGRY && (*b).attack_eid == 0 && (v.owner != 0 || suspect == 0 || suspect == v.source) { disturb(e, x, y, z) }
+    }
+}

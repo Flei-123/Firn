@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/warden/brain.fi -- picks the activity of a warden each tick: emerge, dig, roar, fight, investigate, sniff, idle.
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.warden.acts
+import mc.server.mob.warden.anger
+import mc.server.mob.warden.brain_rec
+import mc.server.mob.warden.fight
+import mc.server.mob.warden.hearing
+import mc.server.sv_state
+
+export { brain_goal, clocks, POSE_STANDING, pose_of }
+
+// Vanilla Pose ordinals.
+const POSE_STANDING: i32 = 0
+const POSE_ROARING: i32 = 11
+const POSE_SNIFFING: i32 = 12
+const POSE_EMERGING: i32 = 13
+const POSE_DIGGING: i32 = 14
+const ANGER_EVERY: i32 = 20
+const INVESTIGATE_SPEED: f64 = 0.7
+const STROLL_SPEED: f64 = 0.5
+const STROLL_ODDS: i32 = 90
+const STROLL_REACH: i32 = 10
+
+fn pose_of(e: *mut ent_table.Entity) -> i32 {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        if (*b).emerge_ticks > 0 { return POSE_EMERGING }
+        if (*b).dig_ticks > 0 { return POSE_DIGGING }
+        if (*b).roar_ticks > 0 { return POSE_ROARING }
+        if (*b).sniff_ticks > 0 { return POSE_SNIFFING }
+    }
+    return POSE_STANDING
+}
+
+fn down(n: *mut i32) {
+    unsafe { if *n > 0 { *n = *n - 1 } }
+}
+
+// Everything that runs whether or not the mob thinks: memories expire, signals arrive, anger cools.
+fn clocks(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        down(&(*b).vibration_wait)
+        down(&(*b).recent_projectile)
+        down(&(*b).disturbance)
+        down(&(*b).sniff_wait)
+        down(&(*b).boom_wait)
+        down(&(*mob_rec.mob_of(e)).timer)
+        if (*b).travel > 0 {
+            (*b).travel = (*b).travel - 1
+            if (*b).travel == 0 { hearing.arrive(srv, e) }
+        }
+        if (*e).age % ANGER_EVERY == 0 { anger.decay(srv, e) }
+        // A named or leashed warden never digs away.
+        if (*mob_rec.mob_of(e)).persistent { (*mob_rec.mob_of(e)).timer = anger.DIG_COOLDOWN }
+        let pose: i32 = pose_of(e)
+        let level: i32 = anger.of_suspect(srv, e)
+        if pose != (*b).shown_pose || ((*e).age % ANGER_EVERY == 0 && level != (*b).shown_anger) {
+            (*b).shown_pose = pose
+            (*b).shown_anger = level
+            (*e).meta_dirty = true
+        }
+    }
+}
+
+fn stroll(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    if !nav.nav_done(st.ai_of(e)) || !sense.chance(srv, STROLL_ODDS) { return }
+    unsafe {
+        let x: f64 = (*e).x + (sense.roll(srv, 2 * STROLL_REACH + 1) - STROLL_REACH) as f64
+        let z: f64 = (*e).z + (sense.roll(srv, 2 * STROLL_REACH + 1) - STROLL_REACH) as f64
+        nav.nav_to(srv, e, x, (*e).y, z, 0, STROLL_SPEED)
+    }
+}
+
+// INVESTIGATE, SNIFF and IDLE all jump to a roar as soon as somebody is worth it.
+fn calm(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    if acts.start_roar(srv, e) { return }
+    unsafe {
+        if (*b).disturbance > 0 {
+            nav.nav_to(srv, e, (*b).disturbance_x, (*b).disturbance_y, (*b).disturbance_z, 2, INVESTIGATE_SPEED)
+        } else if (*b).sniff_ticks > 0 {
+            acts.sniff_tick(srv, e)
+        } else if !acts.try_sniff(srv, e) {
+            stroll(srv, e)
+        }
+    }
+}
+
+fn think(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        if (*b).emerge_ticks > 0 { acts.emerge_tick(e) }
+        else if (*b).dig_ticks > 0 { acts.dig_tick(e) }
+        else if (*mob_rec.mob_of(e)).timer == 0 && (*b).roar_ticks == 0 && (*b).attack_eid == 0 && (*e).on_ground { acts.start_dig(srv, e) }
+        else if (*b).roar_ticks > 0 { acts.roar_tick(srv, e) }
+        else if (*b).attack_eid != 0 { fight.fight(srv, e) }
+        else { calm(srv, e) }
+    }
+}
+
+fn always(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return true }
+
+fn brain_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE | st.FLAG_LOOK, always)
+    g.tick = think
+    g.every_tick = true
+    return g
+}

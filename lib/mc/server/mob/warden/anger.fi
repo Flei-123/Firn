@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/warden/anger.fi -- whom a warden suspects and how much (vanilla AngerManagement).
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_world
+import mc.server.mob.warden.brain_rec
+import mc.server.sv_state
+
+export { ANGRY, DIG_COOLDOWN, is_warden, targetable, raise, forget, top, of_suspect, decay }
+
+const ANGRY: i32 = 80
+const MAX_ANGER: i32 = 150
+const DIG_COOLDOWN: i32 = 1200
+
+fn is_warden(srv: *mut sv_state.Server, t: *mut ent_table.Entity) -> bool {
+    if !mob_rec.is_mob(t) { return false }
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe { return (*t).kind == mob_world.kind_of_species(mob_world.species_find(w, "warden") as usize) }
+}
+
+// Survival and adventure players, and living mobs that are neither wardens nor armor stands.
+fn targetable(srv: *mut sv_state.Server, t: *mut ent_table.Entity) -> bool {
+    if t as u64 == 0 as u64 { return false }
+    unsafe {
+        if (*t).dead { return false }
+        if sense.is_player(srv, t) { return sense.is_prey(srv, t) }
+        if !mob_rec.is_mob(t) || (*mob_rec.mob_of(t)).health <= 0.0f || (*t).invulnerable { return false }
+        return !is_warden(srv, t)
+    }
+}
+
+fn slot_of(b: *mut brain_rec.Brain, eid: i32) -> i32 {
+    unsafe {
+        for i in 0..brain_rec.SUSPECTS {
+            if (*b).anger_eid[i] == eid && (*b).anger[i] > 0 { return i as i32 }
+        }
+    }
+    return 0 - 1
+}
+
+// A free slot, else the calmest one.
+fn spare(b: *mut brain_rec.Brain) -> usize {
+    var least: usize = 0
+    unsafe {
+        for i in 1..brain_rec.SUSPECTS {
+            if (*b).anger[i] < (*b).anger[least] { least = i }
+        }
+    }
+    return least
+}
+
+// Any provocation keeps the warden above ground; returns the anger at `t` afterwards.
+fn raise(srv: *mut sv_state.Server, e: *mut ent_table.Entity, t: *mut ent_table.Entity, by: i32) -> i32 {
+    if !targetable(srv, t) { return 0 }
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        (*mob_rec.mob_of(e)).timer = DIG_COOLDOWN
+        var i: i32 = slot_of(b, (*t).eid)
+        if i < 0 {
+            i = spare(b) as i32
+            (*b).anger_eid[i as usize] = (*t).eid
+            (*b).anger[i as usize] = 0
+        }
+        var now: i32 = (*b).anger[i as usize] + by
+        if now > MAX_ANGER { now = MAX_ANGER }
+        (*b).anger[i as usize] = now
+        return now
+    }
+}
+
+fn forget(e: *mut ent_table.Entity, eid: i32) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    let i: i32 = slot_of(b, eid)
+    if i >= 0 { unsafe { (*b).anger[i as usize] = 0 } }
+}
+
+// Vanilla sorter: the angry before the calm, players before mobs, then the angriest.
+fn rank(srv: *mut sv_state.Server, t: *mut ent_table.Entity, anger: i32) -> i32 {
+    var r: i32 = anger
+    if anger >= ANGRY { r = r + 1000 }
+    if sense.is_player(srv, t) { r = r + 500 }
+    return r
+}
+
+// The prime suspect and the anger at him; eid 0 when there is none.
+fn top(srv: *mut sv_state.Server, e: *mut ent_table.Entity, level: *mut i32) -> i32 {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    var best: i32 = 0
+    var best_rank: i32 = 0 - 1
+    unsafe {
+        *level = 0
+        for i in 0..brain_rec.SUSPECTS {
+            if (*b).anger[i] <= 0 { } else {
+                let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*b).anger_eid[i])
+                if targetable(srv, t) && rank(srv, t, (*b).anger[i]) > best_rank {
+                    best_rank = rank(srv, t, (*b).anger[i])
+                    best = (*b).anger_eid[i]
+                    *level = (*b).anger[i]
+                }
+            }
+        }
+    }
+    return best
+}
+
+// The anger at the victim while fighting, else at the prime suspect.
+fn of_suspect(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> i32 {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    var level: i32 = 0
+    unsafe {
+        if (*b).attack_eid != 0 {
+            let i: i32 = slot_of(b, (*b).attack_eid)
+            if i >= 0 { return (*b).anger[i as usize] }
+            return 0
+        }
+    }
+    top(srv, e, &level)
+    return level
+}
+
+// Once a second: everyone cools down by one; who is gone or untouchable is forgotten.
+fn decay(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let b: *mut brain_rec.Brain = brain_rec.brain_of(e)
+    unsafe {
+        for i in 0..brain_rec.SUSPECTS {
+            if (*b).anger[i] > 0 {
+                let t: *mut ent_table.Entity = sense.entity_by_eid(srv, (*b).anger_eid[i])
+                if (*b).anger[i] > 1 && targetable(srv, t) { (*b).anger[i] = (*b).anger[i] - 1 } else { (*b).anger[i] = 0 }
+            }
+        }
+    }
+}

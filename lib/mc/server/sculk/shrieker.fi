@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sculk/shrieker.fi -- the sculk shrieker (vanilla SculkShriekerBlock and WardenSpawnTracker): a player's step makes it
+// shriek, and the fourth warning of a natural shrieker lets a warden emerge.
+
+import mc.server.block.bk_query
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.mob.warden.anger
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_world
+import mc.server.mob.spawn.spawn_place
+import mc.server.mob.warden.acts
+import mc.server.rs.rs_core
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.vitals.effects.effect_fx
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effects
+import mc.server.vitals.gamerules
+
+export { SHRIEK_OVER, shrieker_bind, stepped, respond }
+
+// A private id on the redstone event channel, outside vanilla's level events.
+const SHRIEK_OVER: i32 = 0 - 3007
+const SHRIEK_EVENT: i32 = 3007
+const SHRIEK_TICKS: i32 = 90
+const WARN_PAUSE: i64 = 200
+const WARN_FORGOTTEN: i64 = 12000
+const TOP_LEVEL: i32 = 4
+const SHARE_RANGE_SQ: f64 = 256.0
+const DARK_RANGE_SQ: f64 = 1600.0
+const DARK_TICKS: i32 = 260
+const NEARBY_WARDEN: f64 = 24.0
+const ATTEMPTS: i32 = 20
+const REACH_XZ: i32 = 5
+const REACH_Y: i32 = 6
+const FLAGS_SEND: i32 = 2
+const FLAGS_ALL: i32 = 3
+
+fn is_shrieker(srv: *mut sv_state.Server, state: i32) -> bool {
+    unsafe { return bk_query.is_named(&(*srv).rs, state, "sculk_shrieker") }
+}
+
+fn can_respond(srv: *mut sv_state.Server, state: i32) -> bool {
+    unsafe {
+        let root: *mut sv_state.Server = sv_state.srv_root(srv)
+        return bk_query.flag_of(&(*srv).rs, state, "can_summon") && (*root).cfg.difficulty != 0 && gamerules.on(&(*root).rules, gamerules.DO_WARDEN_SPAWNING)
+    }
+}
+
+fn near(s: *mut sv_state.Session, x: i32, y: i32, z: i32, range_sq: f64) -> bool {
+    unsafe {
+        let dx: f64 = (*s).x - (x as f64 + 0.5)
+        let dy: f64 = (*s).y - (y as f64 + 0.5)
+        let dz: f64 = (*s).z - (z as f64 + 0.5)
+        return dx * dx + dy * dy + dz * dz < range_sq
+    }
+}
+
+fn listener(srv: *mut sv_state.Server, i: usize) -> *mut sv_state.Session {
+    let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+    if s as u64 == 0 as u64 || !sv_state.session_in(srv, s) { return 0 as *mut sv_state.Session }
+    unsafe { if (*s).gamemode == sv_ver.GM_SPECTATOR { return 0 as *mut sv_state.Session } }
+    return s
+}
+
+fn warden_about(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, x as f64 - NEARBY_WARDEN, z as f64 - NEARBY_WARDEN, x as f64 + NEARBY_WARDEN, z as f64 + NEARBY_WARDEN)
+        var e: *mut ent_table.Entity = ent_index.query_next(&q)
+        while e as u64 != 0 as u64 {
+            if !(*e).dead && anger.is_warden(srv, e) { return true }
+            e = ent_index.query_next(&q)
+        }
+    }
+    return false
+}
+
+// The level after the warnings that have worn off.
+fn level_of(s: *mut sv_state.Session, now: i64) -> i32 {
+    unsafe {
+        let worn: i64 = (now - (*s).vit.warned_at) / WARN_FORGOTTEN
+        if (*s).vit.warning as i64 <= worn { return 0 }
+        return (*s).vit.warning - worn as i32
+    }
+}
+
+// Raises the shared level of everyone within 16 blocks; false when a warden is about or they were warned just now.
+fn warn(srv: *mut sv_state.Server, by: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
+    if warden_about(srv, x, y, z) { return false }
+    var level: i32 = 0
+    unsafe {
+        let now: i64 = (*srv).game_time
+        for i in 0..sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = listener(srv, i)
+            if s as u64 != 0 as u64 && (s == by || near(s, x, y, z, SHARE_RANGE_SQ)) {
+                if (*s).vit.warning > 0 && now - (*s).vit.warned_at < WARN_PAUSE { return false }
+                if level_of(s, now) > level { level = level_of(s, now) }
+            }
+        }
+        if level < TOP_LEVEL { level = level + 1 }
+        for i in 0..sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = listener(srv, i)
+            if s as u64 != 0 as u64 && (s == by || near(s, x, y, z, SHARE_RANGE_SQ)) {
+                (*s).vit.warning = level
+                (*s).vit.warned_at = now
+            }
+        }
+    }
+    return true
+}
+
+// A player's foot on the block.
+fn stepped(srv: *mut sv_state.Server, s: *mut sv_state.Session, x: i32, y: i32, z: i32) {
+    unsafe {
+        if !(*srv).rs.enabled || (*s).gamemode == sv_ver.GM_SPECTATOR { return }
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let state: i32 = rs_core.rs_get(rs, x, y, z)
+        if !is_shrieker(srv, state) || bk_query.flag_of(rs, state, "shrieking") { return }
+        if can_respond(srv, state) && !warn(srv, s, x, y, z) { return }
+        let loud: i32 = bk_query.with_flag(rs, state, "shrieking", true)
+        rs_core.rs_set(rs, x, y, z, loud, FLAGS_SEND)
+        rs_core.rs_schedule(rs, x, y, z, rs_core.rs_kind_of_state(rs, loud), SHRIEK_TICKS, rs_core.PRIO_NORMAL)
+        sv_effects.effect_event(srv, SHRIEK_EVENT, x, y, z, 0)
+    }
+}
+
+fn quiet(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if !bk_query.flag_of(rs, state, "shrieking") { return }
+    rs_core.rs_set(rs, x, y, z, bk_query.with_flag(rs, state, "shrieking", false), FLAGS_ALL)
+    unsafe { (*rs).event((*rs).ctx, SHRIEK_OVER, x, y, z, 0) }
+}
+
+fn shrieker_bind(rs: *mut rs_core.Rs) {
+    var comp: rs_core.Comp = rs_core.comp_default(0)
+    comp.tick = quiet
+    rs_core.rs_register(rs, "sculk_shrieker", comp)
+}
+
+fn warning_near(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    var level: i32 = 0
+    unsafe {
+        for i in 0..sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = listener(srv, i)
+            if s as u64 != 0 as u64 && near(s, x, y, z, SHARE_RANGE_SQ) && level_of(s, (*srv).game_time) > level { level = level_of(s, (*srv).game_time) }
+        }
+    }
+    return level
+}
+
+// A block with a top to stand on and the warden's room above it, searched from above.
+fn summon_at(srv: *mut sv_state.Server, species: i32, x: i32, y: i32, z: i32) -> bool {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        var up: i32 = y + REACH_Y
+        while up >= y - REACH_Y {
+            if bk_query.is_solid(rs, rs_core.rs_get(rs, x, up - 1, z)) {
+                let fx: f64 = x as f64 + 0.5
+                let fz: f64 = z as f64 + 0.5
+                if spawn_place.has_room(srv, spawn_place.species_box(srv, species, fx, up as f64, fz)) {
+                    let e: *mut ent_table.Entity = mob_spawn.mob_new(srv, species as usize, fx, up as f64, fz, 0.0f)
+                    if e as u64 == 0 as u64 { return false }
+                    acts.emerge(srv, e)
+                    return true
+                }
+            }
+            up = up - 1
+        }
+    }
+    return false
+}
+
+fn summon_warden(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    mob_registry.mobs_ensure(srv)
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    if w as u64 == 0 as u64 { return }
+    let species: i32 = mob_world.species_find(w, "warden")
+    for i in 0..ATTEMPTS {
+        let dx: i32 = spawn_place.rand_range(srv, 0 - REACH_XZ, REACH_XZ)
+        let dz: i32 = spawn_place.rand_range(srv, 0 - REACH_XZ, REACH_XZ)
+        if summon_at(srv, species, x + dx, y, z + dz) { return }
+    }
+}
+
+fn darken(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    unsafe {
+        for i in 0..sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = listener(srv, i)
+            if s as u64 != 0 as u64 && ((*s).gamemode == sv_ver.GM_SURVIVAL || (*s).gamemode == sv_ver.GM_ADVENTURE) && near(s, x, y, z, DARK_RANGE_SQ) {
+                effects.apply(srv, s, effect_state.DARKNESS, DARK_TICKS, 0, effect_fx.FLAGS_SHOWN)
+            }
+        }
+    }
+}
+
+// The shriek has ended.
+fn respond(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    unsafe {
+        let state: i32 = rs_core.rs_get(&(*srv).rs, x, y, z)
+        if !is_shrieker(srv, state) || !can_respond(srv, state) { return }
+        let level: i32 = warning_near(srv, x, y, z)
+        if level <= 0 { return }
+        if level >= TOP_LEVEL { summon_warden(srv, x, y, z) }
+        darken(srv, x, y, z)
+    }
+}
