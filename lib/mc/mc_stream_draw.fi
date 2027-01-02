@@ -6,6 +6,9 @@
 // EVERY record; when the camera moves or turns, only the `off` flags of the sections that entered or left the view
 // change. The small translucent list (back to front) holds the visible sections only and is rewritten: hidden items in
 // it would break its page stretches into many draw calls. A standing camera costs nothing here.
+//
+// A back end that culls on the card (`ds_set_gpu`) gets the opaque list with every record and nothing `off`; a view
+// change then only tests the few sections that hold translucent meshes.
 
 import std.rt
 import std.vec
@@ -14,7 +17,7 @@ import mc.mc_cull
 import mc.mc_cull_graph
 import mc.mc_drawlist
 
-export { Rec, DrawSet, ds_new, ds_free, ds_stale, ds_begin, ds_add, ds_update, ds_drawn, ds_drawn_trans, ds_visible }
+export { Rec, DrawSet, ds_set_gpu, ds_new, ds_free, ds_stale, ds_begin, ds_add, ds_update, ds_drawn, ds_drawn_trans, ds_visible }
 
 struct Rec {
     key: u64, // mc_cull.cull_pack
@@ -36,6 +39,7 @@ struct DrawSet {
     mesh_rev: u64,
     view_rev: u64,
     fresh: bool, // recs are new: the lists must be written even if no visibility bit differs
+    trans_at: vec.Vec[u32], // records with a translucent mesh, front to back
     visible: u32, // records inside the frustum
     drawn: u32, // visible sections with an opaque mesh
     drawn_trans: u32
@@ -44,13 +48,14 @@ struct DrawSet {
 fn ds_new() -> DrawSet {
     return DrawSet { recs: vec.vec_new[Rec](), seen: vec.vec_new[u8](), opaque: mc_drawlist.dl_new(0 as u32, false),
         trans: mc_drawlist.dl_new(1 as u32, true), graph_rev: 0 as u64, mesh_rev: 0 as u64, view_rev: 0 as u64, fresh: true, visible: 0 as u32,
-        drawn: 0 as u32, drawn_trans: 0 as u32 }
+        drawn: 0 as u32, drawn_trans: 0 as u32, trans_at: vec.vec_new[u32]() }
 }
 
 fn ds_free(d: *mut DrawSet) {
     unsafe {
         vec.vec_free[Rec](&(*d).recs)
         vec.vec_free[u8](&(*d).seen)
+        vec.vec_free[u32](&(*d).trans_at)
         mc_drawlist.dl_free(&(*d).opaque)
         mc_drawlist.dl_free(&(*d).trans)
     }
@@ -66,6 +71,7 @@ fn ds_begin(d: *mut DrawSet, graph_rev: u64, mesh_rev: u64) {
     unsafe {
         vec.vec_clear[Rec](&(*d).recs)
         vec.vec_clear[u8](&(*d).seen)
+        vec.vec_clear[u32](&(*d).trans_at)
         (*d).graph_rev = graph_rev
         (*d).mesh_rev = mesh_rev
         (*d).fresh = true
@@ -76,6 +82,44 @@ fn ds_add(d: *mut DrawSet, r: Rec) {
     unsafe {
         vec.vec_push[Rec](&(*d).recs, r)
         vec.vec_push[u8](&(*d).seen, 0 as u8)
+        if r.trans != 0 as u32 || r.trans_model != 0 as u32 {
+            vec.vec_push[u32](&(*d).trans_at, (vec.vec_len[Rec](&(*d).recs) - 1) as u32)
+        }
+    }
+}
+
+// Who culls the opaque list; a change writes both lists again.
+fn ds_set_gpu(d: *mut DrawSet, gpu: bool) {
+    unsafe {
+        if (*d).opaque.gpu == gpu { return }
+        (*d).opaque.gpu = gpu
+        (*d).fresh = true
+    }
+}
+
+// Tests record `i` against the view; true when its state changed.
+fn test_rec(d: *mut DrawSet, cull: *mut mc_cull.Cull, cam: *mut mc_camera.Camera, i: usize) -> bool {
+    unsafe {
+        let r: *mut Rec = vec.vec_elem_ptr[Rec](&(*d).recs, i)
+        let v: u8 = if mc_cull_graph.cull_view_test(cull, cam, (*r).key) { 1 as u8 } else { 0 as u8 }
+        if v == vec.vec_at[u8](&(*d).seen, i) { return false }
+        vec.vec_set[u8](&(*d).seen, i, v)
+        return true
+    }
+}
+
+// The card culls the opaque list, so only the translucent sections are tested here.
+fn update_gpu(d: *mut DrawSet, cull: *mut mc_cull.Cull, cam: *mut mc_camera.Camera) {
+    unsafe {
+        var changed: bool = (*d).fresh
+        var k: usize = 0
+        while k < vec.vec_len[u32](&(*d).trans_at) {
+            if test_rec(d, cull, cam, vec.vec_at[u32](&(*d).trans_at, k) as usize) { changed = true }
+            k = k + 1
+        }
+        if (*d).fresh { write_opaque_all(d) }
+        if changed { write_trans(d) }
+        (*d).fresh = false
     }
 }
 
@@ -84,15 +128,16 @@ fn ds_update(d: *mut DrawSet, cull: *mut mc_cull.Cull, cam: *mut mc_camera.Camer
     unsafe {
         if !(*d).fresh && (*d).view_rev == view_rev { return }
         (*d).view_rev = view_rev
+        if (*d).opaque.gpu {
+            update_gpu(d, cull, cam)
+            return
+        }
         var changed: bool = false
         let n: usize = vec.vec_len[Rec](&(*d).recs)
         var i: usize = 0
         while i < n {
-            let r: *mut Rec = vec.vec_elem_ptr[Rec](&(*d).recs, i)
-            let v: u8 = if mc_cull_graph.cull_view_test(cull, cam, (*r).key) { 1 as u8 } else { 0 as u8 }
-            if v != vec.vec_at[u8](&(*d).seen, i) {
-                vec.vec_set[u8](&(*d).seen, i, v)
-                if !(*d).fresh { show(d, r, v != 0 as u8) }
+            if test_rec(d, cull, cam, i) {
+                if !(*d).fresh { show(d, vec.vec_elem_ptr[Rec](&(*d).recs, i), vec.vec_at[u8](&(*d).seen, i) != 0 as u8) }
                 changed = true
             }
             i = i + 1
@@ -153,13 +198,30 @@ fn write_opaque(d: *mut DrawSet) {
     }
 }
 
+// Every record, nothing off; the counters then name all of them, not what the card lets through.
+fn write_opaque_all(d: *mut DrawSet) {
+    unsafe {
+        mc_drawlist.dl_clear(&(*d).opaque)
+        (*d).drawn = 0 as u32
+        (*d).visible = 0 as u32
+        var i: usize = 0
+        while i < vec.vec_len[Rec](&(*d).recs) {
+            let r: *mut Rec = vec.vec_elem_ptr[Rec](&(*d).recs, i)
+            add_opaque(d, r)
+            count(d, r, true)
+            i = i + 1
+        }
+    }
+}
+
 fn write_trans(d: *mut DrawSet) {
     unsafe {
         mc_drawlist.dl_clear(&(*d).trans)
         (*d).drawn_trans = 0 as u32
-        var i: usize = vec.vec_len[Rec](&(*d).recs)
-        while i > 0 {
-            i = i - 1
+        var k: usize = vec.vec_len[u32](&(*d).trans_at)
+        while k > 0 {
+            k = k - 1
+            let i: usize = vec.vec_at[u32](&(*d).trans_at, k) as usize
             if vec.vec_at[u8](&(*d).seen, i) != 0 as u8 { add_trans(d, vec.vec_elem_ptr[Rec](&(*d).recs, i)) }
         }
     }

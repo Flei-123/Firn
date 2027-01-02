@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/draw/draw_section.fi -- the indirect command of one section mesh, and the record a compute shader needs to
+// write that command itself (lib/gpu/gl_mc_cull.glsl).
+
+import std.vec
+import mc.draw.draw_faces
+
+export { Cmd, SecRec, SEC_WORDS, GPU_VOXEL_CMDS, push_cmd, push_buckets, push_section, set_run, sec_record }
+
+// Layout of glMultiDrawElementsIndirect and of VkDrawIndexedIndirectCommand (they are identical).
+struct Cmd { count: u32, instances: u32, first: u32, base_vertex: u32, base_instance: u32 }
+
+// Seven face buckets never make more than four separate visible stretches (two opposite faces of one axis cannot both
+// be hidden), so a fixed number of command slots per section is enough.
+const GPU_VOXEL_CMDS: u32 = 4
+
+const SEC_WORDS: usize = 13
+
+const FACE_BUCKETS: usize = 7
+
+// Mirrors `struct Sec` of the shader: only u32 words, so std430 packs it without padding.
+struct SecRec {
+    slot: u32, // mesh slot: index of the section origin
+    run: u32, // index of the run in the list
+    bucketed: u32, // 1 = `ends` holds face bucket ends
+    first: u32, base: u32, count: u32,
+    ends: [u32; 7]
+}
+
+fn push_cmd(cmds: *mut vec.Vec[Cmd], count: u32, first: u32, base: u32) {
+    vec.vec_push[Cmd](cmds, Cmd { count: count, instances: 1 as u32, first: first, base_vertex: base, base_instance: 0 as u32 })
+}
+
+fn sec_record(slot: u32, first: u32, base: u32, count: u32) -> SecRec {
+    return SecRec { slot: slot, run: 0 as u32, bucketed: 0 as u32, first: first, base: base, count: count,
+        ends: [0 as u32; 7] }
+}
+
+// One command per stretch of face buckets that can be seen from a camera at -(rx, ry, rz) relative to the section.
+// The compute shader repeats this; both must pick the same stretches for the pictures to match.
+fn push_buckets(cmds: *mut vec.Vec[Cmd], first: u32, base: u32, ends: *[u32; 7], rx: f64, ry: f64, rz: f64) {
+    unsafe {
+        var start: usize = 0 // the open range [start, end) of visible buckets
+        var end: usize = 0
+        var prev: usize = 0
+        var k: usize = 0
+        while k <= FACE_BUCKETS {
+            var be: usize = prev
+            var vis: bool = false
+            if k < FACE_BUCKETS {
+                be = (*ends)[k] as usize
+                vis = be > prev && draw_faces.face_visible(k, rx, ry, rz)
+            }
+            if vis && end == prev && end > start {
+                end = be
+            } else if vis || k == FACE_BUCKETS {
+                if end > start { push_cmd(cmds, (end - start) as u32, first + start as u32, base) }
+                if vis {
+                    start = prev
+                    end = be
+                }
+            }
+            prev = be
+            k = k + 1
+        }
+    }
+}
+
+// Reserves the command slots of a section the card culls (the most it can ever draw) and keeps its record.
+fn push_section(cmds: *mut vec.Vec[Cmd], secs: *mut vec.Vec[SecRec], rec: SecRec) {
+    let n: u32 = if rec.bucketed != 0 as u32 { GPU_VOXEL_CMDS } else { 1 as u32 }
+    var k: u32 = 0 as u32
+    while k < n {
+        push_cmd(cmds, 0 as u32, rec.first, rec.base)
+        k = k + 1 as u32
+    }
+    vec.vec_push[SecRec](secs, rec)
+}
+
+// Tells the last record which run its slots went into.
+fn set_run(secs: *mut vec.Vec[SecRec], run: u32) {
+    unsafe {
+        let r: *mut SecRec = vec.vec_elem_ptr[SecRec](secs, vec.vec_len[SecRec](secs) - 1)
+        (*r).run = run
+    }
+}

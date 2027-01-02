@@ -7,6 +7,7 @@ import mc.mc_drawlist
 import mc.draw.draw_cmds
 import gpu.gl33
 import gpu.gl_mc
+import gpu.gl_mc_cull
 import gpu.gl_mc_draw
 import gpu.gl_mc_list
 import gpu.gl_mc_model
@@ -36,23 +37,17 @@ fn sort_pass(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList) {
     }
 }
 
-// A run without a command the CPU left visible stays empty after culling too (it only takes away). Culled runs would
-// otherwise be bound and submitted twice per frame for nothing.
-fn run_empty(c: *mut gl_mc_list.GlCmdList, run: usize) -> bool {
-    unsafe { return (*vec.vec_elem_ptr[gl_mc_list.Packed](&(*c).packed, run)).count == 0 as u32 }
-}
-
-// `ind` != 0: the commands come from this buffer (occlusion culling wrote them), whatever the draw mode.
-fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize, ind: u32) {
+// A list the card culls draws what gl_mc_cull wrote, whatever the draw mode.
+fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize) {
     unsafe {
         let g: *mut gl33.Gl = &(*gb).g
-        // only MODE_MULTI keeps the per run ranges that tell an empty run
-        if ind != 0 as u32 && (*gb).mode != gl_mc.MODE_INDIRECT && run_empty(c, run) { return }
         let p: usize = (*r).page as usize
         gl_mc_draw.bind_vao(gb, gl_mc_pool.pw(gb, p, gl_mc.P_VAO) as u32)
         gl33.gl_bind_tex_target(g, 1 as u32, gl33.GL_TEXTURE_BUFFER, gl_mc_pool.pw(gb, p, gl_mc.P_GTEX) as u32)
-        if ind != 0 as u32 || (*gb).mode == gl_mc.MODE_INDIRECT {
-            gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, if ind != 0 as u32 { ind } else { (*c).ind_buf })
+        if (*c).core.gpu {
+            gl_mc_cull.cull_draw(gb, run)
+        } else if (*gb).mode == gl_mc.MODE_INDIRECT {
+            gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*c).ind_buf)
             gl33.gl_multi_draw_indirect(g, gl33.GL_TRIANGLES, gl33.GL_UNSIGNED_INT, (*r).first as usize * draw_cmds.CMD_BYTES, (*r).count as i32, 0)
         } else {
             let packed: *mut gl_mc_list.Packed = vec.vec_elem_ptr[gl_mc_list.Packed](&(*c).packed, run)
@@ -67,18 +62,17 @@ fn multi_draw(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut dr
     }
 }
 
-fn draw_run(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize, ind: u32,
-    singles: bool) {
+fn draw_run(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw_cmds.Run, run: usize, singles: bool) {
     unsafe {
         if (*r).kind == draw_cmds.RUN_VOXEL {
             gl_mc_model.model_run_end(gb)
-            multi_draw(gb, c, r, run, ind)
+            multi_draw(gb, c, r, run)
             return
         }
         gl_mc_model.model_run_begin(gb)
         if (*r).kind == draw_cmds.RUN_MODEL {
             gl_mc_model.model_pool_on(gb)
-            multi_draw(gb, c, r, run, ind)
+            multi_draw(gb, c, r, run)
             return
         }
         if !singles { return }
@@ -88,7 +82,7 @@ fn draw_run(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, r: *mut draw
 }
 
 // All runs in order. Meshes drawn on their own (RUN_SINGLE) have no command to cull: only the `singles` pass.
-fn draw_runs(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, ind: u32, singles: bool) {
+fn draw_runs(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, singles: bool) {
     unsafe {
         let keep_a: i32 = (*gb).fade_a
         let keep_inv: i32 = (*gb).fade_inv
@@ -103,7 +97,7 @@ fn draw_runs(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, ind: u32, s
                 inv = mc_drawlist.fade_inv((*r).fade)
             }
             gl_mc_draw.switch_fade(gb, a, inv)
-            draw_run(gb, c, r, i, ind, singles)
+            draw_run(gb, c, r, i, singles)
             i = i + 1
         }
         gl_mc_model.model_run_end(gb)
@@ -111,27 +105,32 @@ fn draw_runs(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, ind: u32, s
     }
 }
 
-// `occluders` is the list of `c` when its sections may hide each other (the opaque one), else null.
-fn draw_culled(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, occluders: *mut mc_drawlist.DrawList) {
+// The card's passes: everything in view, or with occlusion culling last frame's sections first and then what the
+// depth of those leaves visible.
+fn draw_culled(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, occlude: bool) {
     unsafe {
-        if occluders as u64 != 0 as u64 && gl_mc_occ.occ_active(gb, &(*c).core) {
-            let first: u32 = gl_mc_occ.occ_first(gb, &(*c).core, occluders)
-            if first != 0 as u32 {
-                draw_runs(gb, c, first, true)
-                draw_runs(gb, c, gl_mc_occ.occ_second(gb), false)
-                return
-            }
+        let two: bool = occlude && gl_mc_occ.occ_active(gb) && gl_mc_occ.occ_begin(gb, (*gb).org.cap)
+        let mode: i32 = if two { gl_mc_cull.MODE_LAST_SEEN } else { gl_mc_cull.MODE_ALL }
+        // false = no section, only meshes drawn on their own
+        if !gl_mc_cull.cull_run(gb, &(*c).core, mode) {
+            draw_runs(gb, c, true)
+            return
         }
-        draw_runs(gb, c, 0 as u32, true)
+        draw_runs(gb, c, true)
+        if !two { return }
+        gl_mc_occ.occ_pyramid(gb)
+        gl_mc_cull.cull_run(gb, &(*c).core, gl_mc_cull.MODE_UNHIDDEN)
+        draw_runs(gb, c, false)
     }
 }
 
-fn replay(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, occluders: *mut mc_drawlist.DrawList) {
+// `occlude`: the sections of `c` may hide each other (the opaque list).
+fn replay(gb: *mut gl_mc.GlBackend, c: *mut gl_mc_list.GlCmdList, occlude: bool) {
     unsafe {
         sort_pass(gb, c)
         (*gb).frame_list_bytes = (*gb).frame_list_bytes + gl_mc_origin.org_flush(&(*gb).org, &(*gb).g)
         gl33.gl_bind_tex_target(&(*gb).g, 2 as u32, gl33.GL_TEXTURE_BUFFER, (*gb).org.tex)
-        draw_culled(gb, c, occluders)
+        if (*c).core.gpu { draw_culled(gb, c, occlude) } else { draw_runs(gb, c, true) }
         (*gb).tris_sub = (*gb).tris_sub + (*c).core.submitted
     }
 }

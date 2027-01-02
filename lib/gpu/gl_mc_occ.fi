@@ -1,81 +1,56 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/gpu/gl_mc_occ.fi -- gpu.gl_mc_occ: occlusion culling of the opaque section list on the GPU, in two passes within
-// one frame, so that nothing pops in when the camera moves or turns:
-//   occ_first   commands of the sections that were visible last frame -> the caller draws them
-//   occ_second  max-depth pyramid of that picture, every section tested against it, commands of the sections that are
-//               visible now and were not drawn yet -> the caller draws those too
-// Needs GL 4.3 (compute) and no multisampling; otherwise `occ_active` is false and the list is drawn as it is.
+// lib/gpu/gl_mc_occ.fi -- gpu.gl_mc_occ: what occlusion culling needs besides the cull shader (gl_mc_cull): the
+// max-depth pyramid of the frame and the memory of which section was visible. Two passes within one frame, so that
+// nothing pops in when the camera moves or turns:
+//   MODE_LAST_SEEN  the sections that were visible last frame are drawn
+//   MODE_UNHIDDEN   every section is tested against the pyramid of that picture, the newly visible ones are drawn
+// Only for lists the card culls, and not with multisampling.
 
-import std.io
 import std.rt
-import std.vec
-import mc.mc_drawlist
-import mc.draw.draw_cmds
 import gpu.gl33
 import gpu.gl_ext
 import gpu.gl_fbo
 import gpu.gl_mc
 import gpu.gl_mc_target
 
-export { Occ, occ_new, occ_free, occ_active, occ_first, occ_second, occ_set_enabled, occ_drawn, occ_print_log }
+export { Occ, occ_new, occ_free, occ_active, occ_begin, occ_pyramid, occ_bind, occ_set_enabled }
 
 const PYRAMID_SRC: str = __include_str("gl_mc_occ_pyramid.glsl")
-const CULL_SRC: str = __include_str("gl_mc_occ_cull.glsl")
 
 const GL_SHADER_STORAGE_BUFFER: u32 = 0x90D2
-const BARRIERS: u32 = 0x2040 // shader storage | indirect command
+const BARRIERS: u32 = 0x2000 // shader storage
 const DEPTH_BIT: u32 = 0x100
 const DEPTH_UNIT: u32 = 7 // the voxel pass uses units 0..5
-const TEST_GROUP: u32 = 64 // local_size_x of the cull shader
 const MAX_LEVELS: i32 = 12
-
-const B_PYRAMID: usize = 0
-const B_SLOTS: usize = 1
-const B_SOURCE: usize = 2
-const B_FIRST: usize = 3
-const B_SECOND: usize = 4
-const B_SEEN: usize = 5
-const B_COUNT: usize = 6
 
 struct Occ {
     enabled: bool,
-    tried: bool, // programs were built (or failed to)
+    tried: bool, // the program was built (or failed to)
     pyramid_prog: u32,
-    cull_prog: u32,
     depth: gl_fbo.Target, // copy of the frame's depth as a texture
-    bufs: [u32; 6],
+    pyramid: u32,
+    seen: u32, // per mesh slot: last frame it was visible
     levels: i32,
-    seen_cap: usize, // mesh slots the `seen` buffer holds
-    cmd_ver: u64, // CmdList.ver of the uploaded commands
-    ncmd: usize,
-    cmd_cap: usize, // commands the four command buffers hold
+    seen_cap: usize,
     frame: u32,
     // uniform locations: asking the driver every frame would sync its worker thread
-    l_rv: i32, l_rel: i32, l_screen: i32, l_pass: i32, l_depth: i32, l_dst: i32, l_src: i32,
-    slot_of: vec.Vec[u32]
+    l_depth: i32, l_dst: i32, l_src: i32
 }
 
 fn occ_new() -> Occ {
-    return Occ { enabled: false, tried: false, pyramid_prog: 0 as u32, cull_prog: 0 as u32,
+    return Occ { enabled: false, tried: false, pyramid_prog: 0 as u32,
         depth: gl_fbo.Target { ok: false, w: 0, h: 0, n_color: 1, depth_mode: gl_fbo.DEPTH_TEXTURE, samples: 0, fbo: 0 as u32,
             rfbo: 0 as u32, color: [0 as u32; 4], msrb: [0 as u32; 4], depth_tex: 0 as u32, depth_rb: 0 as u32 },
-        bufs: [0 as u32; 6], levels: 0, seen_cap: 0, cmd_ver: 0 as u64, ncmd: 0, cmd_cap: 0, frame: 1 as u32, l_rv: 0 - 1, l_rel: 0 - 1,
-        l_screen: 0 - 1, l_pass: 0 - 1, l_depth: 0 - 1, l_dst: 0 - 1, l_src: 0 - 1, slot_of: vec.vec_new[u32]() }
+        pyramid: 0 as u32, seen: 0 as u32, levels: 0, seen_cap: 0, frame: 1 as u32, l_depth: 0 - 1, l_dst: 0 - 1, l_src: 0 - 1 }
 }
 
 fn occ_free(gb: *mut gl_mc.GlBackend) {
     unsafe {
         let o: *mut Occ = &(*gb).occ
-        var i: usize = 0
-        while i < B_COUNT {
-            if (*o).bufs[i] != 0 as u32 { gl33.gl_delete_buffer(&(*gb).g, (*o).bufs[i]) }
-            (*o).bufs[i] = 0 as u32
-            i = i + 1
-        }
+        if (*o).pyramid != 0 as u32 { gl33.gl_delete_buffer(&(*gb).g, (*o).pyramid) }
+        if (*o).seen != 0 as u32 { gl33.gl_delete_buffer(&(*gb).g, (*o).seen) }
         if (*o).depth.ok { gl_fbo.target_free(&(*gb).x, &(*o).depth) }
         if (*o).pyramid_prog != 0 as u32 { gl33.gl_delete_program(&(*gb).g, (*o).pyramid_prog) }
-        if (*o).cull_prog != 0 as u32 { gl33.gl_delete_program(&(*gb).g, (*o).cull_prog) }
-        vec.vec_free[u32](&(*o).slot_of)
         *o = occ_new()
     }
 }
@@ -95,114 +70,25 @@ fn build(gb: *mut gl_mc.GlBackend) -> bool {
             (*o).tried = true
             if (*gb).xok && gl_ext.glx_has_compute(&(*gb).x) {
                 (*o).pyramid_prog = gl33.gl_compute_program(&(*gb).g, PYRAMID_SRC.p as u64, PYRAMID_SRC.n, (&(*gb).log[0]) as u64, 512)
-                (*o).cull_prog = gl33.gl_compute_program(&(*gb).g, CULL_SRC.p as u64, CULL_SRC.n, (&(*gb).log[0]) as u64, 512)
             }
         }
-        if (*o).pyramid_prog == 0 as u32 || (*o).cull_prog == 0 as u32 { return false }
-        find_uniforms(gb)
+        if (*o).pyramid_prog == 0 as u32 { return false }
+        (*o).l_depth = gl33.gl_uniform_loc(&(*gb).g, (*o).pyramid_prog, "u_depth")
+        (*o).l_dst = gl33.gl_uniform_loc(&(*gb).g, (*o).pyramid_prog, "u_dst")
+        (*o).l_src = gl33.gl_uniform_loc(&(*gb).g, (*o).pyramid_prog, "u_src")
         return true
     }
 }
 
-fn find_uniforms(gb: *mut gl_mc.GlBackend) {
-    unsafe {
-        let o: *mut Occ = &(*gb).occ
-        let g: *mut gl33.Gl = &(*gb).g
-        (*o).l_rv = gl33.gl_uniform_loc(g, (*o).cull_prog, "u_rv")
-        (*o).l_rel = gl33.gl_uniform_loc(g, (*o).cull_prog, "u_rel")
-        (*o).l_screen = gl33.gl_uniform_loc(g, (*o).cull_prog, "u_screen")
-        (*o).l_pass = gl33.gl_uniform_loc(g, (*o).cull_prog, "u_pass")
-        (*o).l_depth = gl33.gl_uniform_loc(g, (*o).pyramid_prog, "u_depth")
-        (*o).l_dst = gl33.gl_uniform_loc(g, (*o).pyramid_prog, "u_dst")
-        (*o).l_src = gl33.gl_uniform_loc(g, (*o).pyramid_prog, "u_src")
-    }
+fn occ_active(gb: *mut gl_mc.GlBackend) -> bool {
+    unsafe { return (*gb).occ.enabled && (*gb).msaa == 0 }
 }
 
-// Why culling is unavailable: the GL version and the compile log of a compute shader ("" when GL < 4.3).
-fn occ_print_log(gb: *mut gl_mc.GlBackend) {
+fn buffer(gb: *mut gl_mc.GlBackend, buf: *mut u32, bytes: usize, data: u64) {
     unsafe {
-        var f = io.fmt_text(io.fmt_new(), "mcplay: occlusion culling unavailable, GL ".p as u64, 42)
-        f = io.fmt_number(f, (*gb).g.major as i64)
-        f = io.fmt_text(f, ".".p as u64, 1)
-        f = io.fmt_number(f, (*gb).g.minor as i64)
-        f = io.fmt_text(f, " ".p as u64, 1)
-        io.fmt_print(f)
-        var n: usize = 0
-        while n < 511 && (*gb).log[n] != 0 as u8 { n = n + 1 }
-        io.print_bytes((&(*gb).log[0]) as u64, n)
-        io.print("\n")
-    }
-}
-
-fn occ_active(gb: *mut gl_mc.GlBackend, c: *mut draw_cmds.CmdList) -> bool {
-    unsafe { return (*gb).occ.enabled && (*gb).msaa == 0 && vec.vec_len[draw_cmds.Cmd](&(*c).cmds) > 0 }
-}
-
-fn buffer(gb: *mut gl_mc.GlBackend, which: usize, bytes: usize, data: u64) {
-    unsafe {
-        let o: *mut Occ = &(*gb).occ
-        if (*o).bufs[which] == 0 as u32 { (*o).bufs[which] = gl33.gl_gen_buffer(&(*gb).g) }
-        gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, (*o).bufs[which])
+        if *buf == 0 as u32 { *buf = gl33.gl_gen_buffer(&(*gb).g) }
+        gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, *buf)
         gl33.gl_buffer_data(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, data, bytes, gl33.GL_DYNAMIC_DRAW)
-    }
-}
-
-// Which mesh slot each command draws: the span of a list item names its commands, the item handle the slot.
-fn map_slots(o: *mut Occ, c: *mut draw_cmds.CmdList, l: *mut mc_drawlist.DrawList) {
-    unsafe {
-        var i: usize = 0
-        while i < vec.vec_len[draw_cmds.Span](&(*c).spans) {
-            let s: *mut draw_cmds.Span = vec.vec_elem_ptr[draw_cmds.Span](&(*c).spans, i)
-            var k: usize = (*s).first as usize
-            while k < ((*s).first + (*s).n) as usize {
-                vec.vec_set[u32](&(*o).slot_of, k, (*mc_drawlist.dl_at(l, i)).handle - 1 as u32)
-                k = k + 1
-            }
-            i = i + 1
-        }
-    }
-}
-
-// Room for `n` commands. The buffers grow in steps and are then only rewritten: reallocating them in every frame
-// of a turning camera costs the driver more than the copy.
-fn cmd_reserve(gb: *mut gl_mc.GlBackend, n: usize) {
-    unsafe {
-        let o: *mut Occ = &(*gb).occ
-        if n <= (*o).cmd_cap { return }
-        (*o).cmd_cap = n + n / 2 + 1024
-        buffer(gb, B_SLOTS, (*o).cmd_cap * 4, 0)
-        buffer(gb, B_SOURCE, (*o).cmd_cap * draw_cmds.CMD_BYTES, 0)
-        buffer(gb, B_FIRST, (*o).cmd_cap * draw_cmds.CMD_BYTES, 0)
-        buffer(gb, B_SECOND, (*o).cmd_cap * draw_cmds.CMD_BYTES, 0)
-    }
-}
-
-fn rewrite(gb: *mut gl_mc.GlBackend, which: usize, bytes: usize, data: u64) {
-    unsafe {
-        gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, (*gb).occ.bufs[which])
-        gl33.gl_buffer_sub_data(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, 0, bytes, data)
-    }
-}
-
-// New or patched commands: copy them (and the command -> slot table) to the GPU.
-fn upload(gb: *mut gl_mc.GlBackend, c: *mut draw_cmds.CmdList, l: *mut mc_drawlist.DrawList) {
-    unsafe {
-        let o: *mut Occ = &(*gb).occ
-        let n: usize = vec.vec_len[draw_cmds.Cmd](&(*c).cmds)
-        if (*o).cmd_ver == (*c).ver && (*o).ncmd == n { return }
-        (*o).cmd_ver = (*c).ver
-        (*o).ncmd = n
-        vec.vec_clear[u32](&(*o).slot_of)
-        var i: usize = 0
-        while i < n {
-            vec.vec_push[u32](&(*o).slot_of, 0 as u32)
-            i = i + 1
-        }
-        map_slots(o, c, l)
-        cmd_reserve(gb, n)
-        rewrite(gb, B_SLOTS, n * 4, vec.vec_ptr[u32](&(*o).slot_of))
-        rewrite(gb, B_SOURCE, n * draw_cmds.CMD_BYTES, vec.vec_ptr[draw_cmds.Cmd](&(*c).cmds))
-        (*gb).frame_list_bytes = (*gb).frame_list_bytes + (n * (draw_cmds.CMD_BYTES + 4)) as u64
     }
 }
 
@@ -213,7 +99,7 @@ fn seen_reserve(gb: *mut gl_mc.GlBackend, slots: usize) {
         if (*o).seen_cap >= slots { return }
         let zero: u64 = rt.heap_alloc(slots * 4)
         rt.mem_set(zero, 0 as u8, slots * 4)
-        buffer(gb, B_SEEN, slots * 4, zero)
+        buffer(gb, &(*o).seen, slots * 4, zero)
         rt.heap_free(zero, slots * 4)
         (*o).seen_cap = slots
     }
@@ -243,41 +129,8 @@ fn fit_frame(gb: *mut gl_mc.GlBackend) -> bool {
         if (*o).depth.ok { gl_fbo.target_free(&(*gb).x, &(*o).depth) }
         (*o).depth = gl_fbo.target_new(&(*gb).x, (*gb).w, (*gb).h, 1, gl_fbo.DEPTH_TEXTURE, 0)
         let n: usize = pyramid_texels((*gb).w, (*gb).h, &(*o).levels)
-        buffer(gb, B_PYRAMID, n * 4, 0)
+        buffer(gb, &(*o).pyramid, n * 4, 0)
         return (*o).depth.ok
-    }
-}
-
-fn bind_storage(gb: *mut gl_mc.GlBackend) {
-    unsafe {
-        let o: *mut Occ = &(*gb).occ
-        let x: *mut gl_ext.GlX = &(*gb).x
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 0 as u32, (*o).bufs[B_PYRAMID])
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 1 as u32, (*gb).org.buf)
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 2 as u32, (*o).bufs[B_SLOTS])
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 3 as u32, (*o).bufs[B_SOURCE])
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 4 as u32, (*o).bufs[B_FIRST])
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 5 as u32, (*o).bufs[B_SECOND])
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 6 as u32, (*o).bufs[B_SEEN])
-    }
-}
-
-fn run_cull(gb: *mut gl_mc.GlBackend, mode: i32) {
-    unsafe {
-        let o: *mut Occ = &(*gb).occ
-        let g: *mut gl33.Gl = &(*gb).g
-        let x: *mut gl_ext.GlX = &(*gb).x
-        let p: u32 = (*o).cull_prog
-        gl33.gl_use(g, p)
-        bind_storage(gb)
-        gl33.gl_uniform_mat4(g, (*o).l_rv, (&(*gb).rv[0]) as u64)
-        gl33.gl_u3f(g, (*o).l_rel, (*gb).org.at.x - (*gb).cx, (*gb).org.at.y - (*gb).cy,
-            (*gb).org.at.z - (*gb).cz)
-        gl_ext.glx_u4i(x, (*o).l_screen, (*gb).w, (*gb).h, (*o).levels, (*o).ncmd as i32)
-        gl_ext.glx_u4i(x, (*o).l_pass, mode, (*o).frame as i32, 0, 0)
-        gl_ext.glx_dispatch(x, ((*o).ncmd as u32 + TEST_GROUP - 1 as u32) / TEST_GROUP, 1 as u32)
-        gl_ext.glx_barrier(x, BARRIERS)
-        gl33.gl_use(g, (*gb).prog)
     }
 }
 
@@ -290,7 +143,7 @@ fn build_pyramid(gb: *mut gl_mc.GlBackend) {
         gl33.gl_use(g, p)
         gl33.gl_bind_tex_target(g, DEPTH_UNIT, gl33.GL_TEXTURE_2D, (*o).depth.depth_tex)
         gl33.gl_u1i(g, (*o).l_depth, DEPTH_UNIT as i32)
-        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 0 as u32, (*o).bufs[B_PYRAMID])
+        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 0 as u32, (*o).pyramid)
         var sw: i32 = (*gb).w
         var sh: i32 = (*gb).h
         var src_at: i32 = 0
@@ -312,51 +165,28 @@ fn build_pyramid(gb: *mut gl_mc.GlBackend) {
     }
 }
 
-// Commands of pass 0; returns the buffer to draw them from, 0 = occlusion culling is not possible this frame.
-// `l` is the list `c` was compiled from.
-fn occ_first(gb: *mut gl_mc.GlBackend, c: *mut draw_cmds.CmdList, l: *mut mc_drawlist.DrawList) -> u32 {
+// Starts the two passes of a frame; false when the depth copy cannot be made. `slots` = size of the origin table.
+fn occ_begin(gb: *mut gl_mc.GlBackend, slots: usize) -> bool {
     unsafe {
-        if !fit_frame(gb) { return 0 as u32 }
-        upload(gb, c, l)
-        seen_reserve(gb, (*gb).org.cap)
+        if !fit_frame(gb) { return false }
+        seen_reserve(gb, slots)
         (*gb).occ.frame = (*gb).occ.frame + 1 as u32
-        run_cull(gb, 0)
-        return (*gb).occ.bufs[B_FIRST]
+        return true
     }
 }
 
-// Call after pass 0 is drawn; returns the buffer with the commands of pass 1.
-fn occ_second(gb: *mut gl_mc.GlBackend) -> u32 {
+// After pass one is drawn: the pyramid of that picture.
+fn occ_pyramid(gb: *mut gl_mc.GlBackend) {
     unsafe {
-        let o: *mut Occ = &(*gb).occ
-        gl_fbo.blit_fbo(&(*gb).x, (*gb).fbo.fbo, (*o).depth.fbo, (*gb).w, (*gb).h, DEPTH_BIT)
+        gl_fbo.blit_fbo(&(*gb).x, (*gb).fbo.fbo, (*gb).occ.depth.fbo, (*gb).w, (*gb).h, DEPTH_BIT)
         gl_mc_target.glbe_bind_draw(gb)
         build_pyramid(gb)
-        run_cull(gb, 1)
-        return (*o).bufs[B_SECOND]
     }
 }
 
-// For gates: commands with an instance in the two passes of the last frame (reads the GPU buffers back, slow).
-fn occ_drawn(gb: *mut gl_mc.GlBackend) -> u64 {
+fn occ_bind(gb: *mut gl_mc.GlBackend, pyramid_at: u32, seen_at: u32) {
     unsafe {
-        let o: *mut Occ = &(*gb).occ
-        if (*o).ncmd == 0 { return 0 as u64 }
-        let bytes: usize = (*o).ncmd * draw_cmds.CMD_BYTES
-        let mem: u64 = rt.heap_alloc(bytes)
-        var drawn: u64 = 0 as u64
-        var pass: usize = B_FIRST
-        while pass <= B_SECOND {
-            gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, (*o).bufs[pass])
-            gl_ext.glx_get_buffer(&(*gb).x, gl33.GL_COPY_WRITE_BUFFER, 0, bytes, mem)
-            var i: usize = 0
-            while i < (*o).ncmd {
-                if rt.ld32(mem, i * 5 + 1) != 0 as u32 { drawn = drawn + 1 as u64 }
-                i = i + 1
-            }
-            pass = pass + 1
-        }
-        rt.heap_free(mem, bytes)
-        return drawn
+        gl_ext.glx_buf_base(&(*gb).x, GL_SHADER_STORAGE_BUFFER, pyramid_at, (*gb).occ.pyramid)
+        gl_ext.glx_buf_base(&(*gb).x, GL_SHADER_STORAGE_BUFFER, seen_at, (*gb).occ.seen)
     }
 }
