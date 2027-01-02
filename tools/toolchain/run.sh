@@ -22,7 +22,9 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; }
 expect() { local what=$1; shift; if "$@" >"$D/out" 2>&1; then ok "$what"; else bad "$what"; sed 's/^/     /' "$D/out" | head -5; fi; }
 expect_fail() { local what=$1; shift; if "$@" >"$D/out" 2>&1; then bad "$what (succeeded)"; else ok "$what"; fi; }
 has() { grep -q -- "$2" "$D/out" && ok "$1" || { bad "$1"; sed 's/^/     /' "$D/out" | head -5; }; }
-publish() { bash tools/release/publish.sh --out "$PUB" --channel stable --gate-stamp "$D/stamp" --firnc "${2:-$FIRNC}" --lib-dirs "std rt rc" --version "$1" ${3:-} >"$D/pub.log" 2>&1 || { cat "$D/pub.log"; return 1; }; }
+# The smallest library a published toolchain compiles with; std.env and std.process import lib/plat.
+LIBS="std rt rc plat"
+publish() { bash tools/release/publish.sh --out "$PUB" --channel stable --gate-stamp "$D/stamp" --firnc "${2:-$FIRNC}" --lib-dirs "$LIBS" --version "$1" ${3:-} >"$D/pub.log" 2>&1 || { cat "$D/pub.log"; return 1; }; }
 current() { readlink "$FIRN_HOME/current" | sed 's#.*/##'; }
 printf 'commit=%s\nresult=green\n' "$(git rev-parse HEAD)" > "$D/stamp"
 F=$FIRN_HOME/bin/firn
@@ -119,7 +121,7 @@ cp "$PUB/stable/manifest-0.1.2.json" "$PUB/stable/manifest.json"
 expect_fail "replayed old manifest below floor refused" "$F" install; has "floor refusal" "older than the trusted floor"
 
 if [ -n "${WIN_FIRNC:-}" ]; then
-    expect "publish 0.1.7 with a windows archive" bash tools/release/publish.sh --out "$PUB" --channel stable --gate-stamp "$D/stamp" --firnc "$FIRNC" --lib-dirs "std rt rc" --version 0.1.7 --firnc-for windows-x86_64="$WIN_FIRNC" --extras-cache "$D/extras"
+    expect "publish 0.1.7 with a windows archive" bash tools/release/publish.sh --out "$PUB" --channel stable --gate-stamp "$D/stamp" --firnc "$FIRNC" --lib-dirs "$LIBS" --version 0.1.7 --firnc-for windows-x86_64="$WIN_FIRNC" --extras-cache "$D/extras"
     expect "windows archive carries the tool, compiler, binutils and installer" python3 -I - "$PUB/stable/firn-0.1.7-windows-x86_64.zip" <<'PY'
 import sys, zipfile
 names = zipfile.ZipFile(sys.argv[1]).namelist()

@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/varfont/gvar.fi -- the `gvar` deltas of an instance applied to the
+// points of a glyph. Everything lives on the caller's scratch or frame, so any
+// number of threads may draw from one font.
+
+import font.outline_cells
+import font.varfont.infer
+import font.varfont.tuples
+import font.varfont.varmath
+
+export {
+    Source, gvar_work_bytes, gvar_vary_simple, gvar_point_delta,
+}
+
+const PHANTOM_POINTS: usize = 4
+const WORK_PER_POINT: usize = 36 // four i64 sums and one i32 mark
+
+// Where the deltas come from: the font octets, the `gvar` table and the instance.
+struct Source {
+    data: *mut u8,
+    len: usize,
+    gvar: usize,
+    coords: *mut i64,
+}
+
+#[no_gc]
+fn gvar_work_bytes(npts: usize) -> usize {
+    return npts * WORK_PER_POINT
+}
+
+#[no_gc]
+fn get64(at: u64, i: usize) -> i64 {
+    unsafe {
+        return *((at + (i * 8) as u64) as *mut i64)
+    }
+}
+
+#[no_gc]
+fn set64(at: u64, i: usize, v: i64) {
+    unsafe {
+        *((at + (i * 8) as u64) as *mut i64) = v
+    }
+}
+
+// The scratch of one simple glyph.
+struct Work {
+    ends: u64, // i32 contour ends
+    points: u64, // i32 triples x, y, flag
+    sum_x: u64, // 16.16 sums over all tuples
+    sum_y: u64,
+    one_x: u64, // 16.16 deltas of the tuple at hand
+    one_y: u64,
+    named: u64,
+    ncont: usize,
+    npts: usize,
+}
+
+// A tuple that names every point adds straight to the sums.
+#[no_gc]
+fn add_all(src: *mut Source, w: *mut Work, t: *mut tuples.Tuple) {
+    unsafe {
+        var i: usize = 0
+        while i < (*w).npts {
+            let dx: i64 = tuples.deltas_next((*src).data, (*src).len, &(*t).x)
+            let dy: i64 = tuples.deltas_next((*src).data, (*src).len, &(*t).y)
+            set64((*w).sum_x, i, get64((*w).sum_x, i) + dx * (*t).scalar)
+            set64((*w).sum_y, i, get64((*w).sum_y, i) + dy * (*t).scalar)
+            i = i + 1
+        }
+    }
+}
+
+// The deltas a tuple names, into `one_x`/`one_y`.
+#[no_gc]
+fn read_named(src: *mut Source, w: *mut Work, t: *mut tuples.Tuple) {
+    unsafe {
+        var i: usize = 0
+        while i < (*w).npts {
+            set64((*w).one_x, i, 0)
+            set64((*w).one_y, i, 0)
+            outline_cells.sc_seti((*w).named, i, 0)
+            i = i + 1
+        }
+        var k: usize = 0
+        while k < (*t).points.count {
+            let p: usize = tuples.points_next((*src).data, (*src).len, &(*t).points) as usize
+            let dx: i64 = tuples.deltas_next((*src).data, (*src).len, &(*t).x)
+            let dy: i64 = tuples.deltas_next((*src).data, (*src).len, &(*t).y)
+            // the phantom points behind npts are no part of any contour
+            if p < (*w).npts {
+                outline_cells.sc_seti((*w).named, p, 1)
+                set64((*w).one_x, p, dx * (*t).scalar)
+                set64((*w).one_y, p, dy * (*t).scalar)
+            }
+            k = k + 1
+        }
+    }
+}
+
+// A tuple that names some points: the others of each contour are inferred.
+#[no_gc]
+fn add_named(src: *mut Source, w: *mut Work, t: *mut tuples.Tuple) {
+    read_named(src, w, t)
+    unsafe {
+        var x: infer.Axis = infer.Axis { points: (*w).points, axis: 0, deltas: (*w).one_x, named: (*w).named }
+        var y: infer.Axis = infer.Axis { points: (*w).points, axis: 1, deltas: (*w).one_y, named: (*w).named }
+        var first: usize = 0
+        var c: usize = 0
+        while c < (*w).ncont {
+            let last: usize = outline_cells.sc_geti((*w).ends, c) as usize
+            if last >= first && last < (*w).npts {
+                infer.infer_contour(&x, first, last)
+                infer.infer_contour(&y, first, last)
+            }
+            first = last + 1
+            c = c + 1
+        }
+        var i: usize = 0
+        while i < (*w).npts {
+            set64((*w).sum_x, i, get64((*w).sum_x, i) + get64((*w).one_x, i))
+            set64((*w).sum_y, i, get64((*w).sum_y, i) + get64((*w).one_y, i))
+            i = i + 1
+        }
+    }
+}
+
+#[no_gc]
+fn work_of(base: u64, ncont: usize, npts: usize, scratch: u64) -> Work {
+    let at: u64 = (scratch + 7 as u64) & (0 as u64 -% 8 as u64)
+    let column: u64 = (npts * 8) as u64
+    return Work { ends: base, points: base + (ncont * 4) as u64, sum_x: at, sum_y: at + column,
+        one_x: at + column * 2 as u64, one_y: at + column * 3 as u64, named: at + column * 4 as u64,
+        ncont: ncont, npts: npts }
+}
+
+// Moves the decoded points of simple glyph `gid` at `base` (font.ttfglyf
+// layout). `scratch` holds `gvar_work_bytes(npts)` octets plus 7 for alignment.
+#[no_gc]
+fn gvar_vary_simple(src: *mut Source, gid: u32, base: u64, ncont: usize, npts: usize, scratch: u64) {
+    var w: Work = work_of(base, ncont, npts, scratch)
+    var i: usize = 0
+    while i < npts {
+        set64(w.sum_x, i, 0)
+        set64(w.sum_y, i, 0)
+        i = i + 1
+    }
+    unsafe {
+        var list: tuples.Tuples = tuples.tuples_open((*src).data, (*src).len, (*src).gvar, gid)
+        var t: tuples.Tuple = empty_tuple()
+        while tuples.tuples_next((*src).data, (*src).len, &list, (*src).coords, npts + PHANTOM_POINTS, &t) {
+            if t.points.all {
+                add_all(src, &w, &t)
+            } else {
+                add_named(src, &w, &t)
+            }
+        }
+    }
+    i = 0
+    while i < npts {
+        let x: i64 = outline_cells.sc_geti(w.points, i * 3) as i64
+        let y: i64 = outline_cells.sc_geti(w.points, i * 3 + 1) as i64
+        outline_cells.sc_seti(w.points, i * 3, (x + varmath.round16(get64(w.sum_x, i))) as i32)
+        outline_cells.sc_seti(w.points, i * 3 + 1, (y + varmath.round16(get64(w.sum_y, i))) as i32)
+        i = i + 1
+    }
+}
+
+#[no_gc]
+fn empty_tuple() -> tuples.Tuple {
+    var none: tuples.Points = tuples.Points { at: 0, count: 0, run: 0, words: false, last: 0, all: true }
+    var d: tuples.Deltas = tuples.Deltas { at: 0, run: 0, kind: 0 }
+    return tuples.Tuple { scalar: 0, points: none, x: d, y: d }
+}
+
+// The rounded delta of one point of `gid` that no contour infers: a component
+// offset of a composite glyph or a phantom point. `npts` is the glyph's point
+// (or component) count without the phantom points.
+#[no_gc]
+fn gvar_point_delta(src: *mut Source, gid: u32, point: usize, npts: usize, dx: *mut i32, dy: *mut i32) {
+    var sum_x: i64 = 0
+    var sum_y: i64 = 0
+    unsafe {
+        var list: tuples.Tuples = tuples.tuples_open((*src).data, (*src).len, (*src).gvar, gid)
+        var t: tuples.Tuple = empty_tuple()
+        while tuples.tuples_next((*src).data, (*src).len, &list, (*src).coords, npts + PHANTOM_POINTS, &t) {
+            var k: usize = 0
+            while k < t.points.count {
+                var p: usize = k
+                if !t.points.all {
+                    p = tuples.points_next((*src).data, (*src).len, &t.points) as usize
+                }
+                let x: i64 = tuples.deltas_next((*src).data, (*src).len, &t.x)
+                let y: i64 = tuples.deltas_next((*src).data, (*src).len, &t.y)
+                if p == point {
+                    sum_x = sum_x + x * t.scalar
+                    sum_y = sum_y + y * t.scalar
+                }
+                k = k + 1
+            }
+        }
+        *dx = varmath.round16(sum_x) as i32
+        *dy = varmath.round16(sum_y) as i32
+    }
+}

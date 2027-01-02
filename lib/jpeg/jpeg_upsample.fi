@@ -7,7 +7,7 @@
 import jpeg_upsample_simd
 import std.rt
 
-export { Shape, upsample }
+export { Shape, upsample, upsample_row }
 
 // Sizes of the image and of one component: sampling factors `h_samp` of `h_max`.
 struct Shape {
@@ -18,6 +18,7 @@ struct Shape {
     v_samp: u32,
     h_max: u32,
     v_max: u32,
+    ring: u32, // rows the plane holds; row r lives at r % ring
 }
 
 // The input row that is nearer to output row `y` than its own (edge rows repeated).
@@ -107,32 +108,41 @@ fn replicate_row(src: u64, dst: u64, s: &Shape) {
     }
 }
 
-// `plane` has `s.stride` octets per row, `full` receives w x h samples.
-fn upsample(s: &Shape, plane: u64, full: u64) {
+fn row_at(s: &Shape, plane: u64, row: u32) -> u64 {
+    return plane + ((row % s.ring) * s.stride) as u64
+}
+
+// Output row `y` of the image (s.w samples) into `dst`. The plane must hold the component
+// rows around `y`: the nearest one and its neighbour above or below.
+fn upsample_row(s: &Shape, plane: u64, y: u32, dst: u64) {
     let hx: u32 = s.h_max / s.h_samp
     let vx: u32 = s.v_max / s.v_samp
     let dw: u32 = (s.w * s.h_samp + s.h_max - 1) / s.h_max // downsampled size
     let dh: u32 = (s.h * s.v_samp + s.v_max - 1) / s.v_max
     let exact: bool = hx * s.h_samp == s.h_max && vx * s.v_samp == s.v_max
     let fancy_h: bool = exact && hx == 2 && dw > 2
+    if exact && hx == 1 && vx == 1 {
+        rt.mem_copy(dst, row_at(s, plane, y), s.w as usize)
+    } else if fancy_h && vx == 1 {
+        h2v1_row(row_at(s, plane, y), dst, dw, s.w)
+    } else if fancy_h && vx == 2 {
+        h2v2_row(row_at(s, plane, y / 2), row_at(s, plane, neighbour_row(y, dh)), dst, dw, s.w)
+    } else if exact && hx == 1 && vx == 2 {
+        var bias: i32 = 1
+        if y % 2 != 0 {
+            bias = 2
+        }
+        h1v2_row(row_at(s, plane, y / 2), row_at(s, plane, neighbour_row(y, dh)), dst, bias, s.w)
+    } else {
+        replicate_row(row_at(s, plane, y * s.v_samp / s.v_max), dst, s)
+    }
+}
+
+// `full` receives w x h samples from a plane that holds all rows.
+fn upsample(s: &Shape, plane: u64, full: u64) {
     var y: u32 = 0
     while y < s.h {
-        let dst: u64 = full + (y * s.w) as u64
-        if exact && hx == 1 && vx == 1 {
-            rt.mem_copy(dst, plane + (y * s.stride) as u64, s.w as usize)
-        } else if fancy_h && vx == 1 {
-            h2v1_row(plane + (y * s.stride) as u64, dst, dw, s.w)
-        } else if fancy_h && vx == 2 {
-            h2v2_row(plane + (y / 2 * s.stride) as u64, plane + (neighbour_row(y, dh) * s.stride) as u64, dst, dw, s.w)
-        } else if exact && hx == 1 && vx == 2 {
-            var bias: i32 = 1
-            if y % 2 != 0 {
-                bias = 2
-            }
-            h1v2_row(plane + (y / 2 * s.stride) as u64, plane + (neighbour_row(y, dh) * s.stride) as u64, dst, bias, s.w)
-        } else {
-            replicate_row(plane + (y * s.v_samp / s.v_max * s.stride) as u64, dst, s)
-        }
+        upsample_row(s, plane, y, full + (y * s.w) as u64)
         y = y + 1
     }
 }

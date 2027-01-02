@@ -5,7 +5,12 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 
 | module | what it does |
 |---|---|
-| ttf, ttfcff | TrueType tables, cmap, kerning, glyph outlines into the rasteriser; `OTTO` outlines through `ttfcff` |
+| ttf | the reader's public face: `Font`, opening, metrics, cmap, advances, kerning, variable instances, outlines |
+| ttfglyf, ttfcontour, ttfoutline | `glyf` octets; one contour into the rasteriser; simple and composite glyphs with variation and synthetic bold (leaves below ttf) |
+| ttfpos, ttfkern | `kern` table and GPOS pair/single with variation deltas; the kerning memo |
+| ttfcff | `OTTO` outlines, including a `FontMatrix` that disagrees with `head` |
+| gsubsets | the GSUB lookups a `Font` answers by itself: ligatures, `ccmp` sequences, `rvrn` of the instance |
+| varfont/ | variable fonts (`fvar`, `avar`, `gvar`, `HVAR`, `MVAR`, GDEF variation store), see its README |
 | sfnt/ | bounds checked readers and cmap formats 4 / 12, shared with Certus |
 | faceinfo | face facts from OS/2 and head, through the readers of ttf only (Certus shares it) |
 | embolden | synthetic bold: grows a decoded outline |
@@ -32,7 +37,8 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | colorface | colour face questions of text layout: is it colour, bitmap advance (Certus) |
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
-Tests: `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
+Tests: `tools/font/run.sh` (kernel build, CFF and variable fonts against
+fontTools), `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
 window, clean-up of the next one), `tools/docview/run_cff.sh` (CFF/CFF2 glyphs
 against fontTools), `tools/docview/run_faceinfo.sh` (faceinfo and cmap
 against fontTools), `tools/docview/run_colorface.sh` (every colour glyph

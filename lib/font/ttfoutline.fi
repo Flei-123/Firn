@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/ttfoutline.fi -- one `glyf` glyph into the rasteriser: simple and
+// composite glyphs, the deltas of a variable instance and synthetic bold. A
+// leaf below font.ttf (it takes the tables, not a `Font`), freestanding.
+
+import font.embolden
+import font.outline_cells
+import font.raster
+import font.ttfcontour
+import font.ttfglyf
+import font.varfont.gvar
+import font.varfont.instance
+import font.sfnt.sfntface
+import font.sfnt.sfntread
+
+export {
+    Glyphs, Target, outline_draw, outline_range, outline_points, outline_scratch_needed,
+}
+
+const MAX_DEPTH: i32 = 6
+
+// The glyph tables of one font. `fit` may move the decoded points of a simple
+// glyph (hinting); `fit_ctx` is handed back to it.
+#[allow_fp]
+struct Glyphs {
+    face: *mut sfntface.SfntFace,
+    inst: *mut instance.Instance,
+    loca_off: usize,
+    loca_len: usize,
+    glyf_off: usize,
+    fit: fn(u64, u64, usize, f64),
+    fit_ctx: u64,
+}
+
+// Where a glyph goes: pen and scale in device pixels, the scratch for points.
+#[allow_fp]
+struct Target {
+    r: *mut raster.Raster,
+    ox: f64,
+    oy: f64,
+    scale: f64,
+    sc: *mut u8,
+    cap: usize,
+    bold: bool,
+}
+
+// 4 octets per contour end plus 12 per point.
+#[no_gc]
+fn outline_scratch_needed(points: usize, contours: usize) -> usize {
+    return contours * 4 + points * 12
+}
+
+// The glyph data of `gid`; false for an empty glyph (or a font without `glyf`).
+#[no_gc]
+fn outline_range(g: *mut Glyphs, gid: u32, off: *mut usize, len: *mut usize) -> bool {
+    unsafe {
+        if gid >= (*(*g).face).num_glyphs || (*g).loca_len == 0 {
+            return false
+        }
+        return ttfglyf.glyf_range((*(*g).face).data, (*(*g).face).len, (*g).loca_off, (*(*g).face).loca_long != 0,
+            (*g).glyf_off, gid, off, len)
+    }
+}
+
+// The points of `gid` as `gvar` counts them: components for a composite glyph.
+#[no_gc]
+fn outline_points(g: *mut Glyphs, gid: u32) -> usize {
+    var o: usize = 0
+    var l: usize = 0
+    if !outline_range(g, gid, &o, &l) {
+        return 0
+    }
+    unsafe {
+        let nc: i32 = sfntread.rds16((*(*g).face).data, (*(*g).face).len, o)
+        if nc > 0 {
+            return ttfglyf.glyf_point_count((*(*g).face).data, (*(*g).face).len, o, nc as usize)
+        }
+        if nc < 0 {
+            return component_count(g, o + 10)
+        }
+    }
+    return 0
+}
+
+// The `gvar` deltas apply: a non default instance of a font that has them.
+#[no_gc]
+fn varies(g: *mut Glyphs) -> bool {
+    unsafe {
+        return (*(*g).inst).active != 0 as u32 && (*(*g).inst).gvar != 0
+    }
+}
+
+#[no_gc]
+fn gvar_source(g: *mut Glyphs) -> gvar.Source {
+    unsafe {
+        return gvar.Source { data: (*(*g).face).data, len: (*(*g).face).len, gvar: (*(*g).inst).gvar,
+            coords: &(*(*g).inst).coords[0] }
+    }
+}
+
+// Draws glyph `gid` under the transform `at` (font units). true for an empty
+// glyph, false when it cannot be decoded.
+#[no_gc]
+#[allow_fp]
+fn outline_draw(g: *mut Glyphs, gid: u32, out: *mut Target, at: *mut embolden.Affine, depth: i32) -> bool {
+    if depth > MAX_DEPTH {
+        return false
+    }
+    var o: usize = 0
+    var l: usize = 0
+    if !outline_range(g, gid, &o, &l) {
+        return true // no outline: a space
+    }
+    unsafe {
+        let nc: i32 = sfntread.rds16((*(*g).face).data, (*(*g).face).len, o)
+        if nc < 0 {
+            return composite(g, gid, o + 10, out, at, depth)
+        }
+        return simple(g, gid, o, nc as usize, out, at)
+    }
+}
+
+// Decodes the simple glyph at `o` into the scratch and applies the instance.
+#[no_gc]
+fn load_points(g: *mut Glyphs, gid: u32, o: usize, ncont: usize, npts: usize, out: *mut Target) -> bool {
+    var need: usize = outline_scratch_needed(npts, ncont)
+    let vary: bool = varies(g)
+    if vary {
+        need = need + 7 + gvar.gvar_work_bytes(npts)
+    }
+    unsafe {
+        if need > (*out).cap {
+            return false
+        }
+        let base: u64 = (*out).sc as u64
+        ttfglyf.glyf_decode((*(*g).face).data, (*(*g).face).len, o, ncont, npts, base)
+        if vary {
+            var src: gvar.Source = gvar_source(g)
+            gvar.gvar_vary_simple(&src, gid, base, ncont, npts, base + outline_scratch_needed(npts, ncont) as u64)
+        }
+    }
+    return true
+}
+
+#[no_gc]
+#[allow_fp]
+fn simple(g: *mut Glyphs, gid: u32, o: usize, ncont: usize, out: *mut Target, at: *mut embolden.Affine) -> bool {
+    if ncont == 0 {
+        return true
+    }
+    unsafe {
+        let npts: usize = ttfglyf.glyf_point_count((*(*g).face).data, (*(*g).face).len, o, ncont)
+        if !load_points(g, gid, o, ncont, npts, out) {
+            return false
+        }
+        let base: u64 = (*out).sc as u64
+        let pbase: u64 = base + (ncont * 4) as u64
+        let fit: fn(u64, u64, usize, f64) = (*g).fit
+        fit((*g).fit_ctx, pbase, npts, (*out).scale)
+        var place: embolden.Affine = *at
+        var unit: f64 = (*out).scale
+        if (*out).bold {
+            embolden.embolden_glyph(base, pbase, ncont, (*(*g).face).upem as f64, (*out).scale, place)
+            place = embolden.affine_identity()
+            unit = (*out).scale / embolden.fixed_one()
+        }
+        var c: usize = 0
+        var start: usize = 0
+        while c < ncont {
+            let last: usize = outline_cells.sc_geti(base, c) as usize
+            if last >= start && last < npts {
+                ttfcontour.emit_contour((*out).r, pbase, start, last, (*out).ox, (*out).oy, unit, &place)
+            }
+            start = last + 1
+            c = c + 1
+        }
+    }
+    return true
+}
+
+#[no_gc]
+fn no_component() -> ttfglyf.Component {
+    return ttfglyf.Component { flags: ttfglyf.COMP_MORE, gid: 0, arg1: 0, arg2: 0, s00: 0, s01: 0, s10: 0,
+        s11: 0, next: 0 }
+}
+
+#[no_gc]
+fn component_count(g: *mut Glyphs, first: usize) -> usize {
+    var c: ttfglyf.Component = no_component()
+    c.next = first
+    var n: usize = 0
+    while (c.flags & ttfglyf.COMP_MORE) != 0 as u32 {
+        unsafe { ttfglyf.glyf_component((*(*g).face).data, (*(*g).face).len, c.next, &c) }
+        n = n + 1
+    }
+    return n
+}
+
+// `gvar` moves a component's offset as if it were point `index` of the glyph.
+#[no_gc]
+fn vary_offset(g: *mut Glyphs, gid: u32, index: usize, components: usize, c: *mut ttfglyf.Component) {
+    var src: gvar.Source = gvar_source(g)
+    var dx: i32 = 0
+    var dy: i32 = 0
+    gvar.gvar_point_delta(&src, gid, index, components, &dx, &dy)
+    unsafe {
+        (*c).arg1 = (*c).arg1 + dx
+        (*c).arg2 = (*c).arg2 + dy
+    }
+}
+
+// A COMPOSITE GLYPH. `e` is `e`, and `acute` is `acute`, and `eacute` is the
+// two of them with an offset -- that is how a font with 3000 glyphs fits into
+// 300 kB. Every component may bring a 2x2 transform of its own, which is
+// multiplied onto the one already in force.
+#[no_gc]
+#[allow_fp]
+fn composite(g: *mut Glyphs, gid: u32, first: usize, out: *mut Target, at: *mut embolden.Affine,
+    depth: i32) -> bool {
+    var c: ttfglyf.Component = no_component()
+    c.next = first
+    var components: usize = 0
+    if varies(g) {
+        components = component_count(g, first)
+    }
+    var okall: bool = true
+    var index: usize = 0
+    while (c.flags & ttfglyf.COMP_MORE) != 0 as u32 {
+        unsafe { ttfglyf.glyf_component((*(*g).face).data, (*(*g).face).len, c.next, &c) }
+        if components != 0 && (c.flags & ttfglyf.COMP_XY_VALUES) != 0 as u32 {
+            vary_offset(g, gid, index, components, &c)
+        }
+        index = index + 1
+        var child: embolden.Affine = component_affine(&c, at)
+        if !outline_draw(g, c.gid, out, &child, depth + 1) {
+            okall = false
+        }
+    }
+    return okall
+}
+
+// The transform of a component: its own matrix and offset under `at`.
+#[no_gc]
+#[allow_fp]
+fn component_affine(c: *mut ttfglyf.Component, at: *mut embolden.Affine) -> embolden.Affine {
+    unsafe {
+        let s00: f64 = ((*c).s00 as f64) / 16384.0
+        let s01: f64 = ((*c).s01 as f64) / 16384.0
+        let s10: f64 = ((*c).s10 as f64) / 16384.0
+        let s11: f64 = ((*c).s11 as f64) / 16384.0
+        // Without COMP_XY_VALUES the arguments are two point numbers to be matched
+        // up: rare and not done, so such a component is placed without an offset,
+        // which is visibly wrong rather than invisibly wrong.
+        var dx: f64 = 0.0
+        var dy: f64 = 0.0
+        if ((*c).flags & ttfglyf.COMP_XY_VALUES) != 0 as u32 {
+            dx = (*c).arg1 as f64
+            dy = (*c).arg2 as f64
+        }
+        return embolden.Affine {
+            m00: s00 * (*at).m00 + s01 * (*at).m10,
+            m01: s00 * (*at).m01 + s01 * (*at).m11,
+            m10: s10 * (*at).m00 + s11 * (*at).m10,
+            m11: s10 * (*at).m01 + s11 * (*at).m11,
+            tdx: (*at).tdx + dx * (*at).m00 + dy * (*at).m10,
+            tdy: (*at).tdy + dx * (*at).m01 + dy * (*at).m11,
+        }
+    }
+}
