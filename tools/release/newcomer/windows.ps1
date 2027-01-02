@@ -9,6 +9,8 @@ $here = $PSScriptRoot
 . "$here\user_environment.ps1"
 $script:passed = 0
 $script:failed = 0
+# What every Windows terminal has on its Path, no matter what is installed.
+$SystemPath = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
 
 function Test-Step($name, [scriptblock]$body) {
     try {
@@ -34,7 +36,7 @@ function Enter-EmptyHome($sandbox) {
     $env:TEMP = "$sandbox\temp"
     $env:TMP = "$sandbox\temp"
     Remove-Item Env:FIRN_HOME, Env:FIRNLIB -ErrorAction SilentlyContinue
-    $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+    $env:Path = $SystemPath
 }
 
 function Install-AsStranger {
@@ -107,7 +109,7 @@ try {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Test-Step "install with the README command" { Install-AsStranger }
     $added = Get-AddedPathEntries $userPath
-    $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;" + ($added -join ";")
+    $env:Path = "$SystemPath;" + ($added -join ";")
     foreach ($row in (Get-Content (Join-Path $here "steps.tsv"))) {
         $name, $folder, $command = $row -split "`t"
         Test-Step $name { Invoke-Terminal $folder $command.Replace("{exe}", ".exe") }
