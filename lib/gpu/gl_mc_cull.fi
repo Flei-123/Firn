@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/gpu/gl_mc_cull.fi -- gpu.gl_mc_cull: frustum and face culling of the opaque section list on the card. The list
-// is compiled once with every section; each frame a compute shader writes its indirect commands, so the CPU neither
-// walks the list nor uploads commands when the camera moves. Needs GL 4.3; other contexts keep the CPU path.
+// lib/gpu/gl_mc_cull.fi -- gpu.gl_mc_cull: the opaque section list culled and drawn by the card. The list is compiled
+// once with every section; each frame a compute shader writes the indirect commands of what can be seen (view, face
+// directions, and with gl_mc_occ what is not hidden), so the CPU neither walks the list nor uploads commands when the
+// camera moves. Needs compute shaders and indirect draw counts (GL 4.6); other contexts keep the CPU path.
+//
+// A workgroup of the shader covers GROUP records of one run and owns a fixed stretch of the command buffer, so a run is
+// drawn with one indirect count draw per group. Command and counter buffers hold two halves, one per pass of the
+// occlusion culling; without it only the first half is used.
 
 import std.rt
 import std.vec
@@ -10,30 +15,45 @@ import mc.draw.draw_section
 import gpu.gl33
 import gpu.gl_ext
 import gpu.gl_mc
+import gpu.gl_mc_occ
 
-export { Cull, cull_new, cull_free, cull_set_enabled, cull_ready, cull_run, cull_drawn }
+export { Cull, cull_new, cull_free, cull_set_enabled, cull_ready, cull_run, cull_draw, cull_drawn, MODE_ALL, MODE_LAST_SEEN,
+    MODE_UNHIDDEN }
 
 const CULL_SRC: str = __include_str("gl_mc_cull.glsl")
 
 const GL_SHADER_STORAGE_BUFFER: u32 = 0x90D2
-const BARRIERS: u32 = 0x2040 // shader storage | indirect command
-const GROUP: u32 = 64 // local_size_x of the shader
+const GL_PARAMETER_BUFFER: u32 = 0x80EE
+const BARRIERS: u32 = 0x2040 // shader storage | indirect command (covers the draw count)
+const GROUP: usize = 256 // local_size_x of the shader
+const GROUP_CMDS: usize = 1024 // GROUP * draw_section.GPU_VOXEL_CMDS
+const PADDING: u32 = 2 // SecRec.bucketed of a record that only fills a group
+
+const MODE_ALL: i32 = 0
+const MODE_LAST_SEEN: i32 = 1
+const MODE_UNHIDDEN: i32 = 2
 
 struct Cull {
     enabled: bool,
     tried: bool, // the program was built (or failed to)
     prog: u32,
-    l_rv: i32, l_rel: i32, l_count: i32,
+    l_rv: i32, l_rel: i32, l_screen: i32, l_pass: i32,
     sec_buf: u32,
     cmd_buf: u32,
-    sec_cap: usize, // records / commands the buffers hold
-    cmd_cap: usize,
-    ver: u64 // CmdList.ver of the uploaded records
+    count_buf: u32,
+    group_cap: usize, // workgroups one half of the buffers holds
+    ngroups: usize,
+    ver: u64, // CmdList.ver of the uploaded records
+    half: usize, // which half the last dispatch wrote
+    zeros: vec.Vec[u32], // `group_cap` zeros, to reset a half
+    padded: vec.Vec[draw_section.SecRec], // the records as uploaded
+    first_group: vec.Vec[u32] // per run, plus the end: its workgroups
 }
 
 fn cull_new() -> Cull {
-    return Cull { enabled: false, tried: false, prog: 0 as u32, l_rv: 0 - 1, l_rel: 0 - 1, l_count: 0 - 1,
-        sec_buf: 0 as u32, cmd_buf: 0 as u32, sec_cap: 0, cmd_cap: 0, ver: 0 as u64 }
+    return Cull { enabled: false, tried: false, prog: 0 as u32, l_rv: 0 - 1, l_rel: 0 - 1, l_screen: 0 - 1, l_pass: 0 - 1,
+        sec_buf: 0 as u32, cmd_buf: 0 as u32, count_buf: 0 as u32, group_cap: 0, ngroups: 0, ver: 0 as u64, half: 0,
+        zeros: vec.vec_new[u32](), padded: vec.vec_new[draw_section.SecRec](), first_group: vec.vec_new[u32]() }
 }
 
 fn cull_free(gb: *mut gl_mc.GlBackend) {
@@ -42,6 +62,10 @@ fn cull_free(gb: *mut gl_mc.GlBackend) {
         if (*c).prog != 0 as u32 { gl33.gl_delete_program(&(*gb).g, (*c).prog) }
         if (*c).sec_buf != 0 as u32 { gl33.gl_delete_buffer(&(*gb).g, (*c).sec_buf) }
         if (*c).cmd_buf != 0 as u32 { gl33.gl_delete_buffer(&(*gb).g, (*c).cmd_buf) }
+        if (*c).count_buf != 0 as u32 { gl33.gl_delete_buffer(&(*gb).g, (*c).count_buf) }
+        vec.vec_free[u32](&(*c).zeros)
+        vec.vec_free[draw_section.SecRec](&(*c).padded)
+        vec.vec_free[u32](&(*c).first_group)
         *c = cull_new()
     }
 }
@@ -51,14 +75,15 @@ fn build(gb: *mut gl_mc.GlBackend) -> bool {
         let c: *mut Cull = &(*gb).cull_gpu
         if !(*c).tried {
             (*c).tried = true
-            if (*gb).xok && gl_ext.glx_has_compute(&(*gb).x) {
+            if (*gb).xok && gl_ext.glx_has_compute(&(*gb).x) && gl_ext.glx_has_indirect_count(&(*gb).x) {
                 (*c).prog = gl33.gl_compute_program(&(*gb).g, CULL_SRC.p as u64, CULL_SRC.n, (&(*gb).log[0]) as u64, 512)
             }
         }
         if (*c).prog == 0 as u32 { return false }
         (*c).l_rv = gl33.gl_uniform_loc(&(*gb).g, (*c).prog, "u_rv")
         (*c).l_rel = gl33.gl_uniform_loc(&(*gb).g, (*c).prog, "u_rel")
-        (*c).l_count = gl33.gl_uniform_loc(&(*gb).g, (*c).prog, "u_count")
+        (*c).l_screen = gl33.gl_uniform_loc(&(*gb).g, (*c).prog, "u_screen")
+        (*c).l_pass = gl33.gl_uniform_loc(&(*gb).g, (*c).prog, "u_pass")
         return true
     }
 }
@@ -85,7 +110,54 @@ fn store(gb: *mut gl_mc.GlBackend, buf: u32, bytes: usize, data: u64) {
     }
 }
 
-// New records after a compile; the command buffer only grows.
+// The output buffers only grow.
+fn reserve(gb: *mut gl_mc.GlBackend, groups: usize) {
+    unsafe {
+        let c: *mut Cull = &(*gb).cull_gpu
+        if groups <= (*c).group_cap { return }
+        (*c).group_cap = groups + groups / 2 + 16
+        while vec.vec_len[u32](&(*c).zeros) < (*c).group_cap { vec.vec_push[u32](&(*c).zeros, 0 as u32) }
+        store(gb, (*c).cmd_buf, (*c).group_cap * GROUP_CMDS * 2 * draw_cmds.CMD_BYTES, 0)
+        store(gb, (*c).count_buf, (*c).group_cap * 2 * 4, 0)
+        clear_counts(gb, 0)
+        clear_counts(gb, 1)
+    }
+}
+
+fn pad_group(c: *mut Cull) {
+    unsafe {
+        var empty: draw_section.SecRec = draw_section.sec_record(0 as u32, 0 as u32, 0 as u32, 0 as u32)
+        empty.bucketed = PADDING
+        while vec.vec_len[draw_section.SecRec](&(*c).padded) % GROUP != 0 {
+            vec.vec_push[draw_section.SecRec](&(*c).padded, empty)
+        }
+    }
+}
+
+// Copies the records (already ordered by run) so that every run starts a new group, and notes the groups of each run.
+fn pad_runs(c: *mut Cull, l: *mut draw_cmds.CmdList) {
+    unsafe {
+        vec.vec_clear[draw_section.SecRec](&(*c).padded)
+        vec.vec_clear[u32](&(*c).first_group)
+        let n: usize = vec.vec_len[draw_section.SecRec](&(*l).sections)
+        var i: usize = 0
+        var run: usize = 0
+        while run < vec.vec_len[draw_cmds.Run](&(*l).runs) {
+            pad_group(c)
+            vec.vec_push[u32](&(*c).first_group, (vec.vec_len[draw_section.SecRec](&(*c).padded) / GROUP) as u32)
+            while i < n && (*vec.vec_elem_ptr[draw_section.SecRec](&(*l).sections, i)).run == run as u32 {
+                vec.vec_push[draw_section.SecRec](&(*c).padded, *vec.vec_elem_ptr[draw_section.SecRec](&(*l).sections, i))
+                i = i + 1
+            }
+            run = run + 1
+        }
+        pad_group(c)
+        (*c).ngroups = vec.vec_len[draw_section.SecRec](&(*c).padded) / GROUP
+        vec.vec_push[u32](&(*c).first_group, (*c).ngroups as u32)
+    }
+}
+
+// New records after a compile.
 fn upload(gb: *mut gl_mc.GlBackend, l: *mut draw_cmds.CmdList) {
     unsafe {
         let c: *mut Cull = &(*gb).cull_gpu
@@ -94,25 +166,28 @@ fn upload(gb: *mut gl_mc.GlBackend, l: *mut draw_cmds.CmdList) {
         if (*c).sec_buf == 0 as u32 {
             (*c).sec_buf = gl33.gl_gen_buffer(&(*gb).g)
             (*c).cmd_buf = gl33.gl_gen_buffer(&(*gb).g)
+            (*c).count_buf = gl33.gl_gen_buffer(&(*gb).g)
         }
-        let bytes: usize = vec.vec_len[draw_section.SecRec](&(*l).sections) * draw_section.SEC_WORDS * 4
-        if bytes == 0 { return }
-        store(gb, (*c).sec_buf, bytes, vec.vec_ptr[draw_section.SecRec](&(*l).sections))
+        pad_runs(c, l)
+        if (*c).ngroups == 0 { return }
+        let bytes: usize = (*c).ngroups * GROUP * draw_section.SEC_WORDS * 4
+        store(gb, (*c).sec_buf, bytes, vec.vec_ptr[draw_section.SecRec](&(*c).padded))
         (*gb).frame_list_bytes = (*gb).frame_list_bytes + bytes as u64
-        let n: usize = vec.vec_len[draw_section.Cmd](&(*l).cmds)
-        if n <= (*c).cmd_cap { return }
-        (*c).cmd_cap = n + n / 2 + 1024
-        store(gb, (*c).cmd_buf, (*c).cmd_cap * draw_cmds.CMD_BYTES, 0)
+        reserve(gb, (*c).ngroups)
     }
 }
 
-// Writes the commands for the current camera; returns the buffer to draw them from (0 = nothing to draw).
-// The origin table must have been flushed before.
-fn cull_run(gb: *mut gl_mc.GlBackend, l: *mut draw_cmds.CmdList) -> u32 {
+fn clear_counts(gb: *mut gl_mc.GlBackend, half: usize) {
     unsafe {
-        upload(gb, l)
-        let n: u32 = vec.vec_len[draw_section.SecRec](&(*l).sections) as u32
-        if n == 0 as u32 { return 0 as u32 }
+        let c: *mut Cull = &(*gb).cull_gpu
+        gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, (*c).count_buf)
+        gl33.gl_buffer_sub_data(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, half * (*c).group_cap * 4, (*c).group_cap * 4,
+            vec.vec_ptr[u32](&(*c).zeros))
+    }
+}
+
+fn dispatch(gb: *mut gl_mc.GlBackend, mode: i32, half: usize) {
+    unsafe {
         let c: *mut Cull = &(*gb).cull_gpu
         let g: *mut gl33.Gl = &(*gb).g
         let x: *mut gl_ext.GlX = &(*gb).x
@@ -120,32 +195,72 @@ fn cull_run(gb: *mut gl_mc.GlBackend, l: *mut draw_cmds.CmdList) -> u32 {
         gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 0 as u32, (*c).sec_buf)
         gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 1 as u32, (*gb).org.buf)
         gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 2 as u32, (*c).cmd_buf)
+        gl_ext.glx_buf_base(x, GL_SHADER_STORAGE_BUFFER, 3 as u32, (*c).count_buf)
+        var levels: i32 = 0
+        if mode != MODE_ALL {
+            gl_mc_occ.occ_bind(gb, 4 as u32, 5 as u32)
+            levels = (*gb).occ.levels
+        }
         gl33.gl_uniform_mat4(g, (*c).l_rv, (&(*gb).rv[0]) as u64)
         gl33.gl_u3f(g, (*c).l_rel, (*gb).org.at.x - (*gb).cx, (*gb).org.at.y - (*gb).cy, (*gb).org.at.z - (*gb).cz)
-        gl33.gl_u1i(g, (*c).l_count, n as i32)
-        gl_ext.glx_dispatch(x, (n + GROUP - 1 as u32) / GROUP, 1 as u32)
+        gl_ext.glx_u4i(x, (*c).l_screen, (*gb).w, (*gb).h, levels, 0)
+        gl_ext.glx_u4i(x, (*c).l_pass, mode, (*gb).occ.frame as i32, (half * (*c).group_cap * GROUP_CMDS) as i32,
+            (half * (*c).group_cap) as i32)
+        gl_ext.glx_dispatch(x, (*c).ngroups as u32, 1 as u32)
         gl_ext.glx_barrier(x, BARRIERS)
         gl33.gl_use(g, (*gb).prog)
-        return (*c).cmd_buf
     }
 }
 
-// For gates: commands with an instance in the last frame (reads the buffer back, slow).
-fn cull_drawn(gb: *mut gl_mc.GlBackend, l: *mut draw_cmds.CmdList) -> u64 {
+// Writes the commands of one pass for the current camera; false when the list has no section. The origin table must
+// have been flushed before.
+fn cull_run(gb: *mut gl_mc.GlBackend, l: *mut draw_cmds.CmdList, mode: i32) -> bool {
     unsafe {
-        let n: usize = vec.vec_len[draw_section.Cmd](&(*l).cmds)
-        if n == 0 || (*gb).cull_gpu.cmd_buf == 0 as u32 { return 0 as u64 }
-        let bytes: usize = n * draw_cmds.CMD_BYTES
-        let mem: u64 = rt.heap_alloc(bytes)
-        gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, (*gb).cull_gpu.cmd_buf)
-        gl_ext.glx_get_buffer(&(*gb).x, gl33.GL_COPY_WRITE_BUFFER, 0, bytes, mem)
+        upload(gb, l)
+        if (*gb).cull_gpu.ngroups == 0 { return false }
+        let half: usize = if mode == MODE_UNHIDDEN { 1 as usize } else { 0 as usize }
+        (*gb).cull_gpu.half = half
+        clear_counts(gb, half)
+        if mode == MODE_ALL { clear_counts(gb, 1) }
+        dispatch(gb, mode, half)
+        return true
+    }
+}
+
+// Draws what the last dispatch wrote for run `run`; vertex array and textures are the caller's.
+fn cull_draw(gb: *mut gl_mc.GlBackend, run: usize) {
+    unsafe {
+        let c: *mut Cull = &(*gb).cull_gpu
+        let g: *mut gl33.Gl = &(*gb).g
+        gl33.gl_bind_buffer(g, gl33.GL_DRAW_INDIRECT_BUFFER, (*c).cmd_buf)
+        gl33.gl_bind_buffer(g, GL_PARAMETER_BUFFER, (*c).count_buf)
+        var k: usize = vec.vec_at[u32](&(*c).first_group, run) as usize
+        let end: usize = vec.vec_at[u32](&(*c).first_group, run + 1) as usize
+        while k < end {
+            gl_ext.glx_multi_draw_indirect_count(&(*gb).x, gl33.GL_TRIANGLES, gl33.GL_UNSIGNED_INT,
+                ((*c).half * (*c).group_cap + k) * GROUP_CMDS * draw_cmds.CMD_BYTES, ((*c).half * (*c).group_cap + k) * 4,
+                GROUP_CMDS as i32)
+            k = k + 1
+        }
+    }
+}
+
+// For gates: commands drawn by the passes of the last frame (reads the counters back, slow).
+fn cull_drawn(gb: *mut gl_mc.GlBackend) -> u64 {
+    unsafe {
+        let c: *mut Cull = &(*gb).cull_gpu
+        if (*c).group_cap == 0 { return 0 as u64 }
+        let words: usize = (*c).group_cap * 2
+        let mem: u64 = rt.heap_alloc(words * 4)
+        gl33.gl_bind_buffer(&(*gb).g, gl33.GL_COPY_WRITE_BUFFER, (*c).count_buf)
+        gl_ext.glx_get_buffer(&(*gb).x, gl33.GL_COPY_WRITE_BUFFER, 0, words * 4, mem)
         var drawn: u64 = 0 as u64
         var i: usize = 0
-        while i < n {
-            if rt.ld32(mem, i * 5 + 1) != 0 as u32 { drawn = drawn + 1 as u64 }
+        while i < words {
+            drawn = drawn + rt.ld32(mem, i) as u64
             i = i + 1
         }
-        rt.heap_free(mem, bytes)
+        rt.heap_free(mem, words * 4)
         return drawn
     }
 }

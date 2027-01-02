@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // tools/gpu/gpu_cull_gate.fi -- gate of the card culled opaque list (lib/gpu/gl_mc_cull.fi). The same GL back end draws
 // every pose from the CPU's commands and from the card's:
-//   * the pictures are byte identical, with and without occlusion culling on top
-//   * the card leaves out commands
+//   * the pictures are byte identical, with and without occlusion culling, also in the first frame after a fast turn
+//   * the card leaves out commands, and occlusion culling leaves out more
 //   * turning the camera neither compiles nor uploads the opaque list again
 // GPU_CULL_GATE_BREAK=1 never switches the card path on (negative control, must fail). Run: bash tools/gpu/gpu_cull_gate.sh
 
@@ -26,7 +26,7 @@ import list_scene
 
 const BYTES: usize = 230400 // 320 x 180 x 4
 
-struct Totals { slots: u64, drawn: u64 }
+struct Totals { slots: u64, drawn: u64, unhidden: u64 }
 
 #[allow_escape]
 fn shot(side: *mut list_scene.Side, cam: *mut mc_camera.Camera, out: u64) {
@@ -62,15 +62,20 @@ fn pose_set(side: *mut list_scene.Side, g: *mut gl_mc.GlBackend, cam: *mut mc_ca
     list_scene.check(same(plain, other), "picture from the card's commands differs")
     unsafe {
         (*t).slots = (*t).slots + vec.vec_len[draw_section.Cmd](&(*g).cmd_opaque.core.cmds) as u64
-        (*t).drawn = (*t).drawn + gl_mc_cull.cull_drawn(g, &(*g).cmd_opaque.core)
+        (*t).drawn = (*t).drawn + gl_mc_cull.cull_drawn(g)
     }
     list_scene.check(gl_mc_occ.occ_set_enabled(g, true), "no compute shaders: culling unavailable")
+    // the visibility memory then belongs to the opposite view
+    list_scene.pose(cam, x, y, yaw + 180.0, pitch)
+    list_scene.frame(side, cam)
+    list_scene.pose(cam, x, y, yaw, pitch)
     var i: i32 = 0
-    while i < 3 {
+    while i < 3 { // first frame after the turn, then the settled ones
         shot(side, cam, other)
         list_scene.check(same(plain, other), "picture with card and occlusion culling differs")
         i = i + 1
     }
+    unsafe { (*t).unhidden = (*t).unhidden + gl_mc_cull.cull_drawn(g) }
 }
 
 // A full turn on the spot: the opaque commands are the card's business.
@@ -108,7 +113,7 @@ fn main() -> i32 {
 
     let plain: u64 = rt.heap_alloc(BYTES)
     let other: u64 = rt.heap_alloc(BYTES)
-    var t: Totals = Totals { slots: 0 as u64, drawn: 0 as u64 }
+    var t: Totals = Totals { slots: 0 as u64, drawn: 0 as u64, unhidden: 0 as u64 }
     var yaw: i32 = 0
     while yaw < 360 {
         pose_set(&gpu, &g, &cam, 8.0, 52.0, yaw as f64, 5.0, broken, &t, plain, other) // in the hills
@@ -118,8 +123,9 @@ fn main() -> i32 {
     }
     pose_set(&gpu, &g, &cam, 8.0, 420.0, 30.0, 89.0, broken, &t, plain, other) // anchor moved
     turn(&gpu, &g, &cam, broken)
-    io.fmt_print_line(f"  command slots {t.slots}, drawn by the card {t.drawn}")
+    io.fmt_print_line(f"  command slots {t.slots}, drawn by the card {t.drawn}, with occlusion {t.unhidden}")
     list_scene.check(t.drawn > 0 as u64 && t.drawn < t.slots, "card drew nothing or everything")
+    if !broken { list_scene.check(t.unhidden < t.drawn, "occlusion culling left out nothing") }
     gl_mc_close.glbe_close(&g)
     io.fmt_print_line(f"ok")
     return 0

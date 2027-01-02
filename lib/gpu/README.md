@@ -15,8 +15,8 @@ Shaders: `*.glsl`; Vulkan versions in `vk_glsl/`, compiled SPIR-V in `spv/` (`ba
 | `gl_mc_frame.fi` | frame begin, pass and fade state |
 | `gl_mc_target.fi` | render target, MSAA resolve and camera read-outs |
 | `gl_mc_draw.fi` | draw calls, frame end and the back end table |
-| `gl_mc_occ.fi` | occlusion culling of the opaque list on the GPU, two passes per frame (`gl_mc_occ_{pyramid,cull}.glsl`; gate `tools/gpu/occ_gate.sh`; on by default, `MCPLAY_OCCLUSION=0` switches it off; on Windows needs the 4.3 context of `wgl.windows.fi`) |
-| `gl_mc_cull.fi` | the opaque list culled on the card (frustum, face directions): compiled once with every section, `gl_mc_cull.glsl` writes the commands each frame; `MCPLAY_GPU_TERRAIN=0` switches it off (gate `tools/gpu/gpu_cull_gate.sh`) |
+| `gl_mc_occ.fi` | occlusion culling of the card culled list: depth pyramid (`gl_mc_occ_pyramid.glsl`) and visibility memory, two passes per frame; on by default, `MCPLAY_OCCLUSION=0` switches it off |
+| `gl_mc_cull.fi` | the opaque list culled on the card (view, face directions, occlusion): compiled once with every section, `gl_mc_cull.glsl` writes the packed commands each frame; needs compute and indirect counts (GL 4.6), `MCPLAY_GPU_TERRAIN=0` switches it off (gate `tools/gpu/gpu_cull_gate.sh`) |
 | `gl_mc_place.fi` | finds room for a mesh in a pool page (face buckets, model pages) |
 | `gl_mc_upload.fi` | mesh upload and release, trailing empty pages are freed |
 | `gl_mc_pool.fi` | vertex / index pages, slots, uploads (`glpool.fi` = the free list) |
