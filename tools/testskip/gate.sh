@@ -8,6 +8,8 @@ REPO=$PWD
 FIRNC=${FIRNC:-$REPO/compiler/target/release/firnc}
 unset TESTSKIP TESTSKIP_ALL TESTSKIP_ACTIVE TESTSKIP_STATS TESTSKIP_SAY_FD
 command -v strace >/dev/null || { echo "testskip gate: strace is missing, nothing can be skipped"; exit 0; }
+[ -r "${TESTSKIP_HOME:-/root/jarvis/tools/testskip}/skip.sh" ] ||
+    { echo "testskip gate: the shared skipper is not on this machine, nothing is skipped"; exit 0; }
 
 D=$(mktemp -d)
 trap 'rm -rf "${D:?}"' EXIT

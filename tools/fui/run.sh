@@ -37,8 +37,26 @@ if [ -z "${W:-}" ]; then
 fi
 mkdir -p "$W"
 
-build() {
+# Checks that are unchanged since their last green run anywhere on this machine are not run again
+# (tools/testskip/README.md). TESTSKIP=off or TESTSKIP_ALL=1 run everything.
+TS=${TESTSKIP_HOME:-/root/jarvis/tools/testskip}/testskip
+[ -x "$TS" ] || TS=
+
+# The name stays callable as "$W/name": behind it the shared skipper decides by the bytes of the
+# program and of every file it reads. The recorded output is replayed, callers redirect and grep it.
+share_result() {
+    mv "$1" "$1.bin"
+    printf '#!/bin/sh\nWORK="%s" TESTSKIP_REPLAY=1 TESTSKIP_SAY_FD=2 exec "%s" "$0.bin" "$@"\n' "$W" "$TS" > "$1"
+    chmod +x "$1"
+}
+
+# build_binary: for a program that another script starts and watches (it needs the real process).
+build_binary() {
     "$FIRNC" --opt-level=dev -o "$W/$1" "tools/fui/$1_main.fi"
+}
+build() {
+    build_binary "$1"
+    [ -z "$TS" ] || share_result "$W/$1"
 }
 
 # A gate that needs something the machine may lack (emulator, Wine, private D-Bus):
@@ -46,7 +64,7 @@ build() {
 gate_or_skip() {
     gate_rc=0
     gate_log="$W/$(basename "$1" .sh).log"
-    FIRNC="$FIRNC" bash "$1" >"$gate_log" 2>&1 || gate_rc=$?
+    FIRNC="$FIRNC" $TS bash "$1" >"$gate_log" 2>&1 || gate_rc=$?
     tail -n 4 "$gate_log"
     if [ "$gate_rc" != 0 ] && [ "$gate_rc" != 77 ]; then echo "$1 FAILED ($gate_rc)"; exit 1; fi
 }
@@ -801,7 +819,7 @@ echo "== 18o2b. TOUCH FROM X11 AND WIN32 (r112) =="
 # (xinput_main: XInput 2.2 present, XIGetSelectedEvents shows the touch
 # selection). No finger is played in -- the build machine has no uinput.
 # win32.fi must build for the Windows target.
-build xinput
+build_binary xinput
 XINPUT_BIN="$W/xinput" FIRNC="$FIRNC" W="$W" bash tools/fui/xinput.sh
 "$FIRNC" --target=x86_64-windows -o "$W/x11demo.exe" demos/x11demo/main.fi \
     && echo "  OK      the window layer builds for Windows (win32.fi)" \
@@ -2239,7 +2257,7 @@ build appwin
 build appwrap
 "$W/appwrap"
 if command -v Xvfb >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
-    build appwin_live
+    build_binary appwin_live
     python3 -I tools/fui/appwin_live.py "$W/appwin_live"
 else
     echo "  SKIP: no Xvfb/xdotool -- no live second window in this run"
