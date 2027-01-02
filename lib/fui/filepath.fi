@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/filepath.fi -- absolute paths of the file dialog and the file models: "/..." and, for the
+// Windows drives, "X:/...". Text only, nothing is looked up on disk.
+//
+// Test: tools/fui/filepath_main.fi. Callers: fui.filemodel, fui.filedlg.*, examples/fui_apps/fm.
+import std.rt
+
+export {
+    NONE, root_len, is_abs, is_root, last_slash, parent_len, split, join, normalize, resolve,
+}
+
+const NONE: usize = 18446744073709551615
+
+const SLASH: u8 = 47
+const BACKSLASH: u8 = 92
+const COLON: u8 = 58
+const DOT: u8 = 46
+const TILDE: u8 = 126
+
+fn at(s: str, i: usize) -> u8 {
+    unsafe { return rt.ld8(s.p as u64, i) }
+}
+
+fn sub(s: str, from: usize, n: usize) -> str {
+    unsafe { return str { p: ((s.p as u64) + from as u64) as *mut u8, n: n } }
+}
+
+// "X:" followed by nothing or a separator.
+fn has_drive(s: str) -> bool {
+    if s.n < 2 || at(s, 1) != COLON { return false }
+    let c: u8 = at(s, 0) | (32 as u8)
+    if c < (97 as u8) || c > (122 as u8) { return false }
+    return s.n == 2 || at(s, 2) == SLASH || at(s, 2) == BACKSLASH
+}
+
+// The bytes of `p` that ".." can never remove: 1 for "/...", 3 for "X:/...".
+fn root_len(p: str) -> usize {
+    if has_drive(p) { return 3 }
+    return 1
+}
+
+fn is_abs(s: str) -> bool {
+    return has_drive(s) || (s.n > 0 && at(s, 0) == SLASH)
+}
+
+fn is_root(p: str) -> bool {
+    return p.n <= root_len(p)
+}
+
+// The index of the last "/" in `s`, NONE when there is none.
+fn last_slash(s: str) -> usize {
+    var i: usize = s.n
+    while i > 0 {
+        if at(s, i - 1) == SLASH { return i - 1 }
+        i = i - 1
+    }
+    return NONE
+}
+
+// The length of the parent of the canonical path `p` ("/a/b" -> "/a", "C:/a" -> "C:/"; a root is
+// its own parent).
+fn parent_len(p: str) -> usize {
+    let s: usize = last_slash(p)
+    let root: usize = root_len(p)
+    if s == NONE || s < root {
+        return root
+    }
+    return s
+}
+
+// The k-th part below the root of a canonical path: its start and end offsets in `p`
+// ("/usr/lib" -> 0: "usr", 1: "lib"). false past the last part.
+fn split(p: str, k: usize, start: *mut usize, end: *mut usize) -> bool {
+    unsafe {
+        var i: usize = root_len(p)
+        var idx: usize = 0
+        while i < p.n {
+            var j: usize = i
+            while j < p.n && at(p, j) != SLASH {
+                j = j + 1
+            }
+            if idx == k {
+                *start = i
+                *end = j
+                return true
+            }
+            idx = idx + 1
+            i = j + 1
+        }
+        return false
+    }
+}
+
+// `dir` "/" `name`, appended to `out`.
+fn join(dir: str, name: str, out: *mut rt.Buf) {
+    unsafe {
+        rt.buf_push_bytes(out, dir.p as u64, dir.n)
+        if dir.n == 0 || at(dir, dir.n - 1) != SLASH {
+            rt.buf_push(out, SLASH)
+        }
+        rt.buf_push_bytes(out, name.p as u64, name.n)
+    }
+}
+
+// Backslashes separate only in drive paths: elsewhere they are legal in a file name.
+fn is_sep(c: u8, drive: bool) -> bool {
+    return c == SLASH || (drive && c == BACKSLASH)
+}
+
+// Removes the last part written after `floor` (what ".." does).
+fn drop_part(out: *mut rt.Buf, floor: usize) {
+    unsafe {
+        var n: usize = rt.buf_len(out)
+        while n > floor {
+            n = n - 1
+            if rt.ld8(rt.buf_ptr(out), n) == SLASH { break }
+        }
+        rt.buf_set_len(out, n)
+    }
+}
+
+fn push_part(out: *mut rt.Buf, floor: usize, part: str) {
+    unsafe {
+        if part.n == 1 && at(part, 0) == DOT { return }
+        if part.n == 2 && at(part, 0) == DOT && at(part, 1) == DOT {
+            drop_part(out, floor)
+            return
+        }
+        rt.buf_push(out, SLASH)
+        rt.buf_push_bytes(out, part.p as u64, part.n)
+    }
+}
+
+// The absolute path `inp` made canonical: "//" -> "/", "." dropped, ".." folded away (lexically,
+// symbolic links are not looked at), no trailing "/" except on a root. Appends to `out`.
+fn normalize(inp: str, out: *mut rt.Buf) {
+    let drive: bool = has_drive(inp)
+    var i: usize = 0
+    if drive {
+        rt.buf_push(out, at(inp, 0) & (223 as u8))
+        rt.buf_push(out, COLON)
+        i = 2
+    }
+    let floor: usize = rt.buf_len(out)
+    while i < inp.n {
+        var j: usize = i
+        while j < inp.n && !is_sep(at(inp, j), drive) {
+            j = j + 1
+        }
+        if j > i {
+            push_part(out, floor, sub(inp, i, j - i))
+        }
+        i = j + 1
+    }
+    if rt.buf_len(out) == floor {
+        rt.buf_push(out, SLASH)
+    }
+}
+
+// What a user typed -> the absolute canonical path: "~" and "~/x" are the home directory, an
+// absolute path stays, anything else is relative to `cwd`.
+fn resolve(cwd: str, home: str, inp: str, out: *mut rt.Buf) {
+    unsafe {
+        var tmp: rt.Buf = rt.buf_new()
+        if inp.n > 0 && at(inp, 0) == TILDE && (inp.n == 1 || at(inp, 1) == SLASH) {
+            join(home, sub(inp, 1, inp.n - 1), &tmp)
+        } else if is_abs(inp) {
+            rt.buf_push_bytes(&tmp, inp.p as u64, inp.n)
+        } else {
+            join(cwd, inp, &tmp)
+        }
+        normalize(str { p: rt.buf_data(&tmp), n: rt.buf_len(&tmp) }, out)
+        rt.buf_free(&tmp)
+    }
+}
