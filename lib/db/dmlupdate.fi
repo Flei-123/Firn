@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dmlupdate.fi -- UPDATE, and replacing one row (also what the upsert clause does).
+
+import std.rt
+import db.dberr
+import db.record as rc
+import db.arena as ar
+import db.value as vl
+import db.dbcore as dc
+import db.btree as bx
+import db.sqlast as ax
+import db.expr as ex
+import db.rowset as rs
+import db.select as sl
+import db.returning as rg
+import db.dmlrow as dmr
+import db.dmlscan as dms
+
+export { update_existing, update_run, set_target, assign }
+
+// Replaces the row `own` (old values `ov`) by the values `nv` (rowid `new_rowid`):
+// validation, uniqueness against the other rows, the indexes, the table row.
+fn update_existing(e: *mut dmr.Dml, own: i64, ov: *mut rc.Val, nv: *mut rc.Val, new_rowid: i64) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = dmr.table_of(e)
+        let vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        var j: usize = 0
+        while j < (*t).ncols {
+            *(vals + j) = *(nv + j)
+            j = j + 1
+        }
+        if (*t).rowid_col >= 0 {
+            *(vals + ((*t).rowid_col as usize)) = rc.val_int(new_rowid)
+        }
+        try dmr.validate_row(e, new_rowid)
+        var hit: i64 = 0
+        var hit_index: u64 = 0
+        let u: i32 = try dmr.check_unique(e, new_rowid, own, (*e).mode, -1, &hit, &hit_index)
+        if u != 0 {
+            return false
+        }
+        // index entries: remove the old, add the new where they differ
+        var i: usize = 0
+        while i < (*e).nidx {
+            let ix: *mut dc.Index = dc.index_at(&(*db).schema, (*e).idx[i] as usize)
+            i = i + 1
+            var same: bool = new_rowid == own
+            var c: usize = 0
+            while same && c < (*ix).ncols {
+                let col: i32 = (*ix).cols[c]
+                if col >= 0 {
+                    var a: rc.Val = *(ov + (col as usize))
+                    var b: rc.Val = *(nv + (col as usize))
+                    if rc.val_compare(&a, &b) != 0 {
+                        same = false
+                    }
+                }
+                c = c + 1
+            }
+            if !same {
+                try dmr.index_remove(e, ix, ov, own)
+                try dmr.index_add(e, ix, vals, new_rowid)
+            }
+        }
+        if new_rowid != own {
+            try bx.bt_table_delete(&(*db).bt, (*t).root, own)
+        }
+        try dmr.write_row(e, new_rowid, false)
+        return true
+    }
+}
+
+// the column a SET item assigns
+fn set_target(t: *mut dc.Table, sn: *mut ax.Node) -> DbError!i32 {
+    unsafe {
+        let ci: i64 = dc.find_column(t, (*sn).sp, (*sn).sn)
+        if ci == -1 {
+            return dberr.fail(DbError::NoSuchColumn, dmr.text_msg2("no such column: ", (*sn).sp, (*sn).sn, "", 0, 0))
+        }
+        if ci != -2 {
+            return ci as i32
+        }
+        if (*t).rowid_col < 0 {
+            return dberr.fail(DbError::Unsupported, "UPDATE of the hidden rowid is not supported")
+        }
+        return (*t).rowid_col
+    }
+}
+
+// Once per plan: the table, SET, WHERE and RETURNING.
+fn compile(e: *mut dmr.Dml, st: *mut dc.Stmt) -> DbError!bool {
+    unsafe {
+        let ast: *mut ax.Ast = &(*st).ast
+        let un: *mut ax.Node = ax.ast_n(ast, (*st).root)
+        try dmr.dml_start(e, (*un).sp, (*un).sn, false)
+        let t: *mut dc.Table = dmr.table_of(e)
+        try rg.returning_compile(&(*e).ret, st, (*un).e, &(*e).scope, t)
+        (*e).mode = (*un).op
+        var s: i32 = (*un).a
+        while s >= 0 {
+            let sn: *mut ax.Node = ax.ast_n(ast, s)
+            if (*e).ntargets >= 64 {
+                return dberr.fail(DbError::TooBig, "too many columns in SET")
+            }
+            (*e).targets[(*e).ntargets] = try set_target(t, sn)
+            (*e).ntargets = (*e).ntargets + 1
+            try sl.resolve_stmt((*e).db, st, &(*e).scope, (*sn).a, false)
+            s = (*sn).next
+        }
+        try dms.scan_compile(e, (*un).b)
+        rt.buf_reserve(&(*e).oldrow, ((*t).ncols + 2) * 40)
+        rt.buf_reserve(&(*e).newrow, ((*t).ncols + 2) * 40)
+        return true
+    }
+}
+
+// The SET list at `head` (targets in e.targets): the new values into `nv`, computed
+// against the row the context reads (the OLD one).
+fn assign(e: *mut dmr.Dml, st: *mut dc.Stmt, head: i32, nv: *mut rc.Val) -> DbError!bool {
+    unsafe {
+        let ast: *mut ax.Ast = &(*st).ast
+        let t: *mut dc.Table = dmr.table_of(e)
+        var sn: i32 = head
+        var k: usize = 0
+        while sn >= 0 {
+            let item: *mut ax.Node = ax.ast_n(ast, sn)
+            var v: rc.Val = try ex.eval(&(*e).cx, (*item).a)
+            if v.t == 3 || v.t == 4 {
+                v.p = ar.arena_copy(&(*e).arena, v.p, v.n)
+            }
+            let ci: usize = (*e).targets[k] as usize
+            let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + ci
+            vl.apply_affinity(&v, (*col).aff, &(*e).arena)
+            *(nv + ci) = v
+            k = k + 1
+            sn = (*item).next
+        }
+        return true
+    }
+}
+
+// the rowid the new values give the row that had `rowid`
+fn new_rowid_of(e: *mut dmr.Dml, nv: *mut rc.Val, rowid: i64) -> DbError!i64 {
+    unsafe {
+        let t: *mut dc.Table = dmr.table_of(e)
+        if (*t).rowid_col < 0 {
+            return rowid
+        }
+        let v: rc.Val = *(nv + ((*t).rowid_col as usize))
+        if v.t == 0 {
+            return dberr.fail(DbError::Constraint, dmr.qual_col_msg("NOT NULL constraint failed: ", t, (*t).rowid_col as usize))
+        }
+        if v.t != 1 {
+            return dberr.fail(DbError::Sql, "datatype mismatch")
+        }
+        return v.i
+    }
+}
+
+// row `k` of the scan: true if it was changed
+fn update_row(e: *mut dmr.Dml, st: *mut dc.Stmt, k: usize) -> DbError!bool {
+    unsafe {
+        let t: *mut dc.Table = dmr.table_of(e)
+        let ov: *mut rc.Val = rt.buf_ptr(&(*e).oldrow) as *mut rc.Val
+        let nv: *mut rc.Val = rt.buf_ptr(&(*e).newrow) as *mut rc.Val
+        let rowid: i64 = rt.ld64(rt.buf_ptr(&(*e).ids), k) as i64
+        ar.arena_reset(&(*e).arena)
+        var j: usize = try rs.rs_get(&(*e).olds, k, ov, (*t).ncols)
+        while j < (*t).ncols {
+            *(ov + j) = rc.val_null()
+            j = j + 1
+        }
+        j = 0
+        while j < (*t).ncols {
+            *(nv + j) = *(ov + j)
+            j = j + 1
+        }
+        (*e).rr[0].vals = rt.buf_ptr(&(*e).oldrow)
+        (*e).rr[0].rowid = rowid
+        (*e).rr[0].valid = true
+        try assign(e, st, (*ax.ast_n(&(*st).ast, (*st).root)).a, nv)
+        let new_rowid: i64 = try new_rowid_of(e, nv, rowid)
+        (*e).rr[0].vals = (*e).vals
+        if !(try update_existing(e, rowid, ov, nv, new_rowid)) {
+            return false
+        }
+        try dmr.emit_row(e, (*e).vals, new_rowid)
+        return true
+    }
+}
+
+fn update_run(e: *mut dmr.Dml, st: *mut dc.Stmt) -> DbError!bool {
+    unsafe {
+        if !(*e).ready {
+            try compile(e, st)
+        }
+        try rg.returning_begin(&(*e).ret, st, dmr.table_of(e))
+        let n: usize = try dms.scan_collect(e)
+        var changes: i64 = 0
+        var k: usize = 0
+        while k < n {
+            if try update_row(e, st, k) {
+                changes = changes + 1
+            }
+            k = k + 1
+        }
+        let db: *mut dc.Db = (*e).db
+        (*db).changes = changes
+        (*db).total_changes = (*db).total_changes + changes
+        return true
+    }
+}

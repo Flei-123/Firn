@@ -466,27 +466,24 @@ fn write_dirty(pg: *mut Pager) -> DbError!bool {
     unsafe {
         let c: *mut pc.PageCache = &(*pg).cache
         let ps: usize = (*pg).page_size
-        var i: usize = 0
-        while i < pc.cache_used(c) {
-            if pc.cache_is_dirty(c, i) {
-                let off: u64 = ((pc.cache_pgno(c, i) - 1) as u64) * (ps as u64)
-                var n: usize = ps
-                let dying: bool = cp.crash_due(&(*pg).crash)
-                if dying {
-                    n = ps / 2
-                }
-                let r: i64 = vfsos.os_write((*pg).fd, off, pc.cache_data(c, i), n)
-                if dying {
-                    cp.crash_die()
-                }
-                if r < 0 {
-                    return lk.os_fail(r, "cannot write the database file")
-                }
-                (*pg).n_writes = (*pg).n_writes + 1
-                pc.cache_mark_clean(c, i)
-                (*pg).db_touched = true
+        while pc.cache_dirty_count(c) > 0 {
+            let i: usize = pc.cache_dirty_at(c, pc.cache_dirty_count(c) - 1)
+            let off: u64 = ((pc.cache_pgno(c, i) - 1) as u64) * (ps as u64)
+            var n: usize = ps
+            let dying: bool = cp.crash_due(&(*pg).crash)
+            if dying {
+                n = ps / 2
             }
-            i = i + 1
+            let r: i64 = vfsos.os_write((*pg).fd, off, pc.cache_data(c, i), n)
+            if dying {
+                cp.crash_die()
+            }
+            if r < 0 {
+                return lk.os_fail(r, "cannot write the database file")
+            }
+            (*pg).n_writes = (*pg).n_writes + 1
+            pc.cache_mark_clean(c, i)
+            (*pg).db_touched = true
         }
         return true
     }
@@ -498,20 +495,15 @@ fn log_dirty(pg: *mut Pager, commit: bool) -> DbError!bool {
         let c: *mut pc.PageCache = &(*pg).cache
         let w: *mut ws.Wal = &(*pg).wal
         try wal.wal_start_append(w, (*pg).busy_ms, (*pg).sync_mode, &(*pg).n_syncs)
-        var left: usize = pc.cache_dirty_count(c)
-        var i: usize = 0
-        while left > 0 && i < pc.cache_used(c) {
-            if pc.cache_is_dirty(c, i) {
-                left = left - 1
-                var size: u32 = 0
-                if commit && left == 0 {
-                    size = (*pg).db_pages
-                }
-                try wal.wal_put(w, pc.cache_pgno(c, i), pc.cache_data(c, i), size, &(*pg).crash)
-                (*pg).n_writes = (*pg).n_writes + 1
-                pc.cache_mark_clean(c, i)
+        while pc.cache_dirty_count(c) > 0 {
+            let i: usize = pc.cache_dirty_at(c, pc.cache_dirty_count(c) - 1)
+            var size: u32 = 0
+            if commit && pc.cache_dirty_count(c) == 1 {
+                size = (*pg).db_pages
             }
-            i = i + 1
+            try wal.wal_put(w, pc.cache_pgno(c, i), pc.cache_data(c, i), size, &(*pg).crash)
+            (*pg).n_writes = (*pg).n_writes + 1
+            pc.cache_mark_clean(c, i)
         }
         var pages: u32 = 0
         if commit {

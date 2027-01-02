@@ -1300,8 +1300,10 @@ fn bt_index_seek(bt: *mut Bt, cur: *mut Cursor, key: *mut record.UKey, mode: i64
             while lo < hi {
                 let mid: usize = (lo + hi) / 2
                 let o: usize = try cell_off(bt, &info, mid)
-                try cell_parse(bt, &info, o, &ci)
-                try payload_get(bt, &info, &ci, &pl)
+                if !index_payload_fast(bt, &info, o, &pl) {
+                    try cell_parse(bt, &info, o, &ci)
+                    try payload_get(bt, &info, &ci, &pl)
+                }
                 let r: i64 = try record.rec_compare_key(pl.p, pl.n, key)
                 var before: bool = r < 0
                 if mode == SEEK_GT {
@@ -2053,6 +2055,35 @@ fn delete_at_leaf(bt: *mut Bt, cur: *mut Cursor, info: *mut PageInfo) -> DbError
     }
 }
 
+// A new row of the same cell size as the old one, both without overflow pages, is
+// written over it: nothing moves, so nothing has to be defragmented or balanced.
+fn overwrite_in_place(bt: *mut Bt, info: *mut PageInfo, idx: usize, rowid: i64, data: u64, n: usize) -> DbError!bool {
+    unsafe {
+        var ovfl: bool = false
+        local_size(13, usable_of(bt), n as u64, &ovfl)
+        if ovfl {
+            return false
+        }
+        let off: usize = try cell_off(bt, info, idx)
+        var old: CellInfo = cinfo_new()
+        try cell_parse(bt, info, off, &old)
+        if old.ovfl != 0 {
+            return false
+        }
+        try build_cell(bt, true, rowid, data, n, &(*bt).cellbuf)
+        var size: usize = rt.buf_len(&(*bt).cellbuf)
+        if size < 4 {
+            size = 4
+        }
+        if size != old.size {
+            return false
+        }
+        let page: u64 = try pager.pager_write((*bt).pg, (*info).pgno)
+        util.move_bytes(page + off as u64, rt.buf_ptr(&(*bt).cellbuf), rt.buf_len(&(*bt).cellbuf))
+        return true
+    }
+}
+
 // Inserts (or replaces) the row `rowid` with the record at (data, n).
 fn bt_table_insert(bt: *mut Bt, root: u32, rowid: i64, data: u64, n: usize) -> DbError!bool {
     unsafe {
@@ -2064,6 +2095,9 @@ fn bt_table_insert(bt: *mut Bt, root: u32, rowid: i64, data: u64, n: usize) -> D
         var found: bool = false
         try descend_table(bt, &cur, rowid, &info, &found)
         if found {
+            if try overwrite_in_place(bt, &info, cur.idx[cur.depth] as usize, rowid, data, n) {
+                return true
+            }
             // replace: delete the old cell, then insert (the leaf may need a split)
             let idx: usize = cur.idx[cur.depth] as usize
             let o: usize = try cell_off(bt, &info, idx)

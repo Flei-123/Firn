@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dmldelete.fi -- DELETE. Without WHERE (and RETURNING) the trees are cleared at once.
+
+import std.rt
+import db.dberr
+import db.record as rc
+import db.arena as ar
+import db.dbcore as dc
+import db.btree as bx
+import db.sqlast as ax
+import db.rowset as rs
+import db.returning as rg
+import db.dmlrow as dmr
+import db.dmlscan as dms
+
+export { delete_run }
+
+// Once per plan: the table, WHERE and RETURNING.
+fn compile(e: *mut dmr.Dml, st: *mut dc.Stmt) -> DbError!bool {
+    unsafe {
+        let dn: *mut ax.Node = ax.ast_n(&(*st).ast, (*st).root)
+        try dmr.dml_start(e, (*dn).sp, (*dn).sn, false)
+        let t: *mut dc.Table = dmr.table_of(e)
+        try rg.returning_compile(&(*e).ret, st, (*dn).e, &(*e).scope, t)
+        try dms.scan_compile(e, (*dn).a)
+        rt.buf_reserve(&(*e).oldrow, ((*t).ncols + 2) * 40)
+        return true
+    }
+}
+
+// empties the table tree and every index; answers the number of rows it had
+fn clear_all(e: *mut dmr.Dml) -> DbError!i64 {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = dmr.table_of(e)
+        let n: i64 = try bx.bt_count(&(*db).bt, (*t).root, false)
+        try bx.bt_clear(&(*db).bt, (*t).root)
+        var i: usize = 0
+        while i < (*e).nidx {
+            let ix: *mut dc.Index = dc.index_at(&(*db).schema, (*e).idx[i] as usize)
+            try bx.bt_clear(&(*db).bt, (*ix).root)
+            i = i + 1
+        }
+        return n
+    }
+}
+
+// row `k` of the scan: true if it was removed
+fn delete_row(e: *mut dmr.Dml, k: usize) -> DbError!bool {
+    unsafe {
+        let t: *mut dc.Table = dmr.table_of(e)
+        let old: *mut rc.Val = rt.buf_ptr(&(*e).oldrow) as *mut rc.Val
+        let rowid: i64 = rt.ld64(rt.buf_ptr(&(*e).ids), k) as i64
+        ar.arena_reset(&(*e).arena)
+        var j: usize = try rs.rs_get(&(*e).olds, k, old, (*t).ncols)
+        while j < (*t).ncols {
+            *(old + j) = rc.val_null()
+            j = j + 1
+        }
+        if !(try dmr.delete_row_vals(e, rowid, old)) {
+            return false
+        }
+        try dmr.emit_row(e, old as u64, rowid)
+        return true
+    }
+}
+
+fn delete_matching(e: *mut dmr.Dml) -> DbError!i64 {
+    unsafe {
+        let n: usize = try dms.scan_collect(e)
+        var changes: i64 = 0
+        var k: usize = 0
+        while k < n {
+            if try delete_row(e, k) {
+                changes = changes + 1
+            }
+            k = k + 1
+        }
+        return changes
+    }
+}
+
+fn delete_run(e: *mut dmr.Dml, st: *mut dc.Stmt) -> DbError!bool {
+    unsafe {
+        if !(*e).ready {
+            try compile(e, st)
+        }
+        try rg.returning_begin(&(*e).ret, st, dmr.table_of(e))
+        var changes: i64 = 0
+        if (*ax.ast_n(&(*st).ast, (*st).root)).a < 0 && (*e).ret.head < 0 {
+            changes = try clear_all(e)
+        } else {
+            changes = try delete_matching(e)
+        }
+        let db: *mut dc.Db = (*e).db
+        (*db).changes = changes
+        (*db).total_changes = (*db).total_changes + changes
+        return true
+    }
+}

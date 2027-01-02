@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dmlupsert.fi -- ON CONFLICT DO NOTHING / DO UPDATE. The SET and WHERE expressions
+// see the table row (source 0) and the row that was to be inserted (source 1, "excluded").
+
+import std.rt
+import db.dberr
+import db.record as rc
+import db.arena as ar
+import db.dbcore as dc
+import db.sqlast as ax
+import db.expr as ex
+import db.plan as pl
+import db.select as sl
+import db.dmlrow as dmr
+import db.dmlupdate as dmu
+
+export { prepare_upsert, do_upsert }
+
+// Resolves the clause and notes the columns SET assigns.
+fn prepare_upsert(e: *mut dmr.Dml, upsert: i32) -> DbError!bool {
+    unsafe {
+        let st: *mut dc.Stmt = (*e).st
+        let ast: *mut ax.Ast = &(*st).ast
+        let un: *mut ax.Node = ax.ast_n(ast, upsert)
+        (*e).ntargets = 0
+        var s: i32 = (*un).b
+        while s >= 0 {
+            let sn: *mut ax.Node = ax.ast_n(ast, s)
+            if (*e).ntargets >= 64 {
+                return dberr.fail(DbError::TooBig, "too many columns in SET")
+            }
+            (*e).targets[(*e).ntargets] = try dmu.set_target(dmr.table_of(e), sn)
+            (*e).ntargets = (*e).ntargets + 1
+            try sl.resolve_stmt((*e).db, st, &(*e).scope, (*sn).a, false)
+            s = (*sn).next
+        }
+        try sl.resolve_stmt((*e).db, st, &(*e).scope, (*un).c, false)
+        return true
+    }
+}
+
+// Is the constraint that failed (`ix`, 0: the rowid) the one the clause names?
+fn names_constraint(e: *mut dmr.Dml, target: i32, ix: *mut dc.Index) -> bool {
+    unsafe {
+        if target < 0 {
+            return true
+        }
+        let ast: *mut ax.Ast = &(*(*e).st).ast
+        let t: *mut dc.Table = dmr.table_of(e)
+        var cols: [i32; 8] = [-1; 8]
+        var count: usize = 0
+        var n: i32 = target
+        while n >= 0 && count < 8 {
+            let nn: *mut ax.Node = ax.ast_n(ast, n)
+            let ci: i64 = dc.find_column(t, (*nn).sp, (*nn).sn)
+            if ci != -2 {
+                cols[count] = ci as i32
+            }
+            count = count + 1
+            n = (*nn).next
+        }
+        if (ix as u64) == 0 {
+            // the rowid / primary key alias
+            return count == 1 && (cols[0] == (*t).rowid_col || cols[0] == -1)
+        }
+        if count != (*ix).ncols {
+            return false
+        }
+        var k: usize = 0
+        while k < count {
+            if cols[k] != (*ix).cols[k] {
+                return false
+            }
+            k = k + 1
+        }
+        return true
+    }
+}
+
+// The row in the way becomes the old row (`ov`) and the starting point of the new one.
+fn load_row(e: *mut dmr.Dml, rowid: i64, ov: *mut rc.Val) -> DbError!bool {
+    unsafe {
+        let t: *mut dc.Table = dmr.table_of(e)
+        var s: pl.Source = pl.source_new()
+        defer pl.src_free(&s)
+        s.tbl = (*e).tidx
+        s.ncols_table = (*t).ncols
+        pl.mark_all_used(&s, (*t).ncols)
+        if !(try pl.src_load_row(&(*e).cx, &s, rowid)) {
+            return dberr.fail(DbError::Corrupt, "conflicting row vanished")
+        }
+        var j: usize = 0
+        while j < (*t).ncols {
+            var v: rc.Val = *((s.vals as *mut rc.Val) + j)
+            if v.t == 3 || v.t == 4 {
+                v.p = ar.arena_copy(&(*e).arena, v.p, v.n)
+            }
+            *(ov + j) = v
+            j = j + 1
+        }
+        return true
+    }
+}
+
+// the values of the row that was to be inserted become `excluded`
+fn keep_excluded(e: *mut dmr.Dml) {
+    unsafe {
+        let vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        let exc: *mut rc.Val = (*e).exc as *mut rc.Val
+        var i: usize = 0
+        while i < (*dmr.table_of(e)).ncols {
+            *(exc + i) = *(vals + i)
+            i = i + 1
+        }
+        (*e).rr[1].rowid = (*e).rr[0].rowid
+        (*e).rr[1].valid = true
+    }
+}
+
+// DO UPDATE on the row `other`: CONFLICT_UPDATED, or CONFLICT_SKIP if WHERE said no.
+fn update_conflicting(e: *mut dmr.Dml, un: *mut ax.Node, other: i64, ov: *mut rc.Val, nv: *mut rc.Val) -> DbError!i32 {
+    unsafe {
+        let t: *mut dc.Table = dmr.table_of(e)
+        try load_row(e, other, ov)
+        var j: usize = 0
+        while j < (*t).ncols {
+            *(nv + j) = *(ov + j)
+            j = j + 1
+        }
+        (*e).rr[0].vals = ov as u64
+        (*e).rr[0].rowid = other
+        (*e).rr[0].valid = true
+        if (*un).c >= 0 && (try ex.eval_truth(&(*e).cx, (*un).c)) != 1 {
+            (*e).rr[0].vals = (*e).vals
+            return dmr.CONFLICT_SKIP
+        }
+        try dmu.assign(e, (*e).st, (*un).b, nv)
+        (*e).rr[0].vals = (*e).vals
+        var new_rowid: i64 = other
+        if (*t).rowid_col >= 0 {
+            let v: rc.Val = *(nv + ((*t).rowid_col as usize))
+            if v.t != 1 {
+                return dberr.fail(DbError::Sql, "datatype mismatch")
+            }
+            new_rowid = v.i
+        }
+        if !(try dmu.update_existing(e, other, ov, nv, new_rowid)) {
+            return dmr.CONFLICT_SKIP
+        }
+        try dmr.emit_row(e, (*e).vals, new_rowid)
+        return dmr.CONFLICT_UPDATED
+    }
+}
+
+// The new row (e.vals) collides with row `other` on `ix`: what the clause says.
+fn do_upsert(e: *mut dmr.Dml, upsert: i32, other: i64, ix: *mut dc.Index) -> DbError!i32 {
+    unsafe {
+        let un: *mut ax.Node = ax.ast_n(&(*(*e).st).ast, upsert)
+        if !names_constraint(e, (*un).a, ix) {
+            // another constraint: this is an ordinary conflict
+            return try dmr.on_conflict(e, ix, other, ax.CF_ABORT)
+        }
+        if (*un).flag == 1 {
+            return dmr.CONFLICT_SKIP
+        }
+        keep_excluded(e)
+        let bytes: usize = ((*dmr.table_of(e)).ncols + 2) * 40
+        rt.buf_reserve(&(*e).oldrow, bytes)
+        rt.buf_reserve(&(*e).newrow, bytes)
+        return try update_conflicting(e, un, other, rt.buf_ptr(&(*e).oldrow) as *mut rc.Val,
+            rt.buf_ptr(&(*e).newrow) as *mut rc.Val)
+    }
+}

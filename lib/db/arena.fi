@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/db/arena.fi -- a bump allocator that never moves what it handed out.
 //
-// Blocks of 64 KiB (or bigger, for one big request) come from the operating
-// system; `arena_alloc` cuts pieces off the current block. `arena_reset`
+// Blocks come from the heap: 4 KiB first, then doubling up to 64 KiB (bigger for one
+// big request). Small to start with because freeing wipes the whole block, and most
+// arenas hold one row. `arena_alloc` cuts pieces off the current block. `arena_reset`
 // keeps the first block and gives the others back; `arena_free` gives all
 // back. Memory is NOT zeroed after a reset (a fresh block is zero).
 
@@ -11,6 +12,7 @@ import std.rt
 export { Arena, arena_new, arena_alloc, arena_reset, arena_free, arena_copy, arena_bytes }
 
 const ARENA_BLOCK: usize = 65536
+const FIRST_BLOCK: usize = 4096
 
 struct Arena {
     cur: u64,
@@ -63,13 +65,17 @@ fn arena_alloc(a: *mut Arena, n0: usize) -> u64 {
                 (*a).end = saved_end
                 return p
             }
-            if !add_block(a, ARENA_BLOCK) {
+            var size: usize = FIRST_BLOCK
+            while size < ARENA_BLOCK && (size <= (*a).total || size < n) {
+                size = size * 2
+            }
+            if !add_block(a, size) {
                 return 0
             }
             let at2: usize = rt.buf_len(&(*a).blocks) - 16
             let p2: u64 = rt.ld64(rt.buf_ptr(&(*a).blocks) + (at2 as u64), 0)
             (*a).cur = p2
-            (*a).end = p2 + (ARENA_BLOCK as u64)
+            (*a).end = p2 + (size as u64)
         }
         let r: u64 = (*a).cur
         (*a).cur = r + (n as u64)
@@ -114,15 +120,15 @@ fn arena_reset(a: *mut Arena) {
             rt.heap_free(rt.ld64(base + ((i * 16) as u64), 0), rt.ld64(base + ((i * 16) as u64), 1) as usize)
             i = i + 1
         }
-        // the first block: only if it is the standard block, else free it too
+        // the first block: kept unless it was made for one big request
         let first: u64 = rt.ld64(base, 0)
         let fsize: usize = rt.ld64(base, 1) as usize
-        if fsize == ARENA_BLOCK {
+        if fsize <= ARENA_BLOCK {
             rt.buf_set_len(&(*a).blocks, 16)
             (*a).nblocks = 1
-            (*a).total = ARENA_BLOCK
+            (*a).total = fsize
             (*a).cur = first
-            (*a).end = first + (ARENA_BLOCK as u64)
+            (*a).end = first + (fsize as u64)
         } else {
             rt.heap_free(first, fsize)
             rt.buf_clear(&(*a).blocks)

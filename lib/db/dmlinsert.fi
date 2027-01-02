@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dmlinsert.fi -- INSERT: the new row from VALUES / SELECT / DEFAULT, the automatic
+// rowid (with sqlite_sequence) and the upsert clause.
+//
+// HONEST NOTE M3: the automatic rowid is max(rowid) + 1; with AUTOINCREMENT the larger of
+// that and the value in sqlite_sequence plus one. A table whose largest rowid is 2^63-1
+// answers Full.
+
+import std.rt
+import db.dberr
+import db.util as ut
+import db.record as rc
+import db.arena as ar
+import db.value as vl
+import db.dbcore as dc
+import db.btree as bx
+import db.sqlast as ax
+import db.expr as ex
+import db.rowset as rs
+import db.plan as pl
+import db.select as sl
+import db.returning as rg
+import db.dmlrow as dmr
+import db.dmlupsert as dmup
+
+export { insert_inner }
+
+// ---------------------------------------------------------------- sequences
+fn seq_find(db: *mut dc.Db, tp: u64, tn: usize, rowid: *mut i64, seq: *mut i64) -> DbError!bool {
+    unsafe {
+        let sc: *mut dc.Schema = &(*db).schema
+        let ti: i64 = dc.find_table(sc, "sqlite_sequence".p as u64, 15)
+        if ti < 0 {
+            return false
+        }
+        let st: *mut dc.Table = dc.table_at(sc, ti as usize)
+        var cur: bx.Cursor = bx.cur_new((*st).root, false)
+        var ok: bool = try bx.bt_first(&(*db).bt, &cur)
+        while ok {
+            let pay: bx.Payload = try bx.bt_payload(&(*db).bt, &cur)
+            var v: [rc.Val; 2] = [rc.val_null(), rc.val_null()]
+            try rc.rec_decode(pay.p, pay.n, &v[0], 2)
+            if v[0].t == 3 && dc.name_eq(v[0].p, v[0].n, tp, tn) {
+                *rowid = try bx.bt_rowid(&(*db).bt, &cur)
+                if v[1].t == 1 {
+                    *seq = v[1].i
+                } else {
+                    *seq = 0
+                }
+                return true
+            }
+            ok = try bx.bt_next(&(*db).bt, &cur)
+        }
+        return false
+    }
+}
+
+fn seq_store(db: *mut dc.Db, tp: u64, tn: usize, value: i64) -> DbError!bool {
+    unsafe {
+        let sc: *mut dc.Schema = &(*db).schema
+        let ti: i64 = dc.find_table(sc, "sqlite_sequence".p as u64, 15)
+        if ti < 0 {
+            return dberr.fail(DbError::Corrupt, "sqlite_sequence is missing")
+        }
+        let st: *mut dc.Table = dc.table_at(sc, ti as usize)
+        var rowid: i64 = 0
+        var old: i64 = 0
+        let found: bool = try seq_find(db, tp, tn, &rowid, &old)
+        var vals: [rc.Val; 2] = [rc.val_text(tp, tn), rc.val_int(value)]
+        var rec: rt.Buf = rt.buf_new()
+        rc.rec_encode(&vals[0], 2, &rec)
+        var rid: i64 = rowid
+        if !found {
+            rid = (try bx.bt_max_rowid(&(*db).bt, (*st).root)) + 1
+        }
+        let r: DbError!bool = bx.bt_table_insert(&(*db).bt, (*st).root, rid, rt.buf_ptr(&rec), rt.buf_len(&rec))
+        rt.buf_free(&rec)
+        try r
+        return true
+    }
+}
+
+// ------------------------------------------------------------------ INSERT
+
+// "table t has 3 columns but 2 values were supplied" / "2 values for 3 columns"
+fn count_msg(t: *mut dc.Table, explicit: bool, expected: usize, got: usize) -> str {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        if explicit {
+            rt.buf_push_dec_u64(&b, got as u64)
+            ut.put_text(&b, " values for ")
+            rt.buf_push_dec_u64(&b, expected as u64)
+            ut.put_text(&b, " columns")
+        } else {
+            ut.put_text(&b, "table ")
+            rt.buf_push_bytes(&b, (*t).name_p, (*t).name_n)
+            ut.put_text(&b, " has ")
+            rt.buf_push_dec_u64(&b, expected as u64)
+            ut.put_text(&b, " columns but ")
+            rt.buf_push_dec_u64(&b, got as u64)
+            ut.put_text(&b, " values were supplied")
+        }
+        let s: str = __str_copy(str { p: rt.buf_data(&b), n: rt.buf_len(&b) })
+        rt.buf_free(&b)
+        return s
+    }
+}
+
+fn column_map(e: *mut dmr.Dml, ins: *mut ax.Node, map: *mut i32, nmapped: *mut usize) -> DbError!bool {
+    unsafe {
+        let t: *mut dc.Table = dmr.table_of(e)
+        let ast: *mut ax.Ast = &(*(*e).st).ast
+        var i: usize = 0
+        while i < (*t).ncols {
+            *(map + i) = -1
+            i = i + 1
+        }
+        *nmapped = 0
+        if (*ins).a < 0 {
+            var k: usize = 0
+            while k < (*t).ncols {
+                *(map + k) = k as i32
+                k = k + 1
+            }
+            *nmapped = (*t).ncols
+            return true
+        }
+        var n: i32 = (*ins).a
+        var pos: i32 = 0
+        while n >= 0 {
+            let nn: *mut ax.Node = ax.ast_n(ast, n)
+            let ci: i64 = dc.find_column(t, (*nn).sp, (*nn).sn)
+            if ci == -2 {
+                if (*t).rowid_col < 0 {
+                    // the hidden rowid: not a column we can map
+                    return dberr.fail(DbError::Unsupported, "INSERT into the hidden rowid column is not supported")
+                }
+                *(map + ((*t).rowid_col as usize)) = pos
+            } else if ci < 0 {
+                return dberr.fail(DbError::NoSuchColumn, dmr.text_msg2("table ", (*t).name_p, (*t).name_n, " has no column named ", (*nn).sp, (*nn).sn))
+            } else {
+                *(map + (ci as usize)) = pos
+            }
+            pos = pos + 1
+            *nmapped = *nmapped + 1
+            n = (*nn).next
+        }
+        return true
+    }
+}
+
+// Fills e.vals from the source values `src` (positions per `map`), the defaults for the
+// rest; applies affinity; works out the rowid. Returns the rowid.
+fn build_new_row(e: *mut dmr.Dml, map: *mut i32, src: *mut rc.Val, nsrc: usize, explicit_rowid: *mut bool) -> DbError!i64 {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = dmr.table_of(e)
+        let vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        var i: usize = 0
+        while i < (*t).ncols {
+            let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + i
+            let m: i32 = *(map + i)
+            var v: rc.Val = rc.val_null()
+            if m >= 0 && (m as usize) < nsrc {
+                v = *(src + (m as usize))
+            } else if (*col).dflt >= 0 {
+                try dmr.resolve_schema_expr(e, (*col).dflt)
+                v = try ex.eval(&(*e).cxc, (*col).dflt)
+            }
+            if v.t == 3 || v.t == 4 {
+                // own the text: the source may be a transient value
+                v.p = ar.arena_copy(&(*e).arena, v.p, v.n)
+            }
+            vl.apply_affinity(&v, (*col).aff, &(*e).arena)
+            *(vals + i) = v
+            i = i + 1
+        }
+        *explicit_rowid = false
+        var rowid: i64 = 0
+        if (*t).rowid_col >= 0 {
+            let rcol: usize = (*t).rowid_col as usize
+            let rv: *mut rc.Val = vals + rcol
+            if (*rv).t == 0 {
+                // automatic
+                rowid = try next_rowid(e)
+                *rv = rc.val_int(rowid)
+            } else if (*rv).t == 1 {
+                rowid = (*rv).i
+                *explicit_rowid = true
+            } else {
+                return dberr.fail(DbError::Sql, "datatype mismatch")
+            }
+        } else {
+            rowid = try next_rowid(e)
+        }
+        return rowid
+    }
+}
+
+fn next_rowid(e: *mut dmr.Dml) -> DbError!i64 {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = dmr.table_of(e)
+        var mx: i64 = try bx.bt_max_rowid(&(*db).bt, (*t).root)
+        if (*t).autoinc {
+            var rid: i64 = 0
+            var seq: i64 = 0
+            let found: bool = try seq_find(db, (*t).name_p, (*t).name_n, &rid, &seq)
+            if found && seq > mx {
+                mx = seq
+            }
+        }
+        if mx == 9223372036854775807 {
+            return dberr.fail(DbError::Full, "database or disk is full (rowid space exhausted)")
+        }
+        return mx + 1
+    }
+}
+
+fn insert_inner(e: *mut dmr.Dml, st: *mut dc.Stmt, fresh: bool) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let ast: *mut ax.Ast = &(*st).ast
+        let ins: *mut ax.Node = ax.ast_n(ast, (*st).root)
+        let upsert: i32 = (*ins).d
+        if fresh {
+            try dmr.dml_start(e, (*ins).sp, (*ins).sn, upsert >= 0)
+            try rg.returning_compile(&(*e).ret, st, (*ins).e, &(*e).scope, dmr.table_of(e))
+        }
+        let t: *mut dc.Table = dmr.table_of(e)
+        try rg.returning_begin(&(*e).ret, st, t)
+        (*e).mode = (*ins).op
+        var mapbuf: rt.Buf = rt.buf_new()
+        rt.buf_reserve(&mapbuf, ((*t).ncols + 4) * 4)
+        var nmapped: usize = 0
+        let cm: DbError!bool = column_map(e, ins, (rt.buf_ptr(&mapbuf)) as *mut i32, &nmapped)
+        if dberr.failed_bool(cm) {
+            rt.buf_free(&mapbuf)
+            try cm
+        }
+        let ir: DbError!bool = insert_rows(e, st, ins, (rt.buf_ptr(&mapbuf)) as *mut i32, nmapped, upsert)
+        rt.buf_free(&mapbuf)
+        try ir
+        return true
+    }
+}
+
+#[allow_escape]
+fn insert_rows(e: *mut dmr.Dml, st: *mut dc.Stmt, ins: *mut ax.Node, map: *mut i32, nmapped: usize,
+    upsert: i32) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let ast: *mut ax.Ast = &(*st).ast
+        let t: *mut dc.Table = dmr.table_of(e)
+        let mut_vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        var es: ex.Scope = ex.scope_new()
+        var srcbuf: rt.Buf = rt.buf_new()
+        rt.buf_reserve(&srcbuf, ((*t).ncols + 8) * 40)
+        defer rt.buf_free(&srcbuf)
+        let src: *mut rc.Val = (rt.buf_ptr(&srcbuf)) as *mut rc.Val
+        var changes: i64 = 0
+        var last: i64 = (*db).last_rowid
+        if upsert >= 0 {
+            try dmup.prepare_upsert(e, upsert)
+        }
+        if (*ins).flag == 1 {
+            // DEFAULT VALUES
+            var explicit: bool = false
+            let rowid: i64 = try build_new_row(e, map, src, 0, &explicit)
+            count_row(try store_new_row(e, rowid, upsert, !explicit), rowid, &changes, &last)
+        } else if (*ins).b >= 0 {
+            var row: i32 = (*ins).b
+            while row >= 0 {
+                let rn: *mut ax.Node = ax.ast_n(ast, row)
+                // the expression list of the row
+                ar.arena_reset(&(*e).arena)
+                var cnt: usize = 0
+                var x: i32 = (*rn).a
+                while x >= 0 {
+                    try sl.resolve_stmt(db, st, &es, x, false)
+                    x = (*ax.ast_n(ast, x)).next
+                }
+                x = (*rn).a
+                while x >= 0 {
+                    if cnt >= (*t).ncols + 8 {
+                        return dberr.fail(DbError::Sql, count_msg(t, (*ins).a >= 0, nmapped, cnt + 1))
+                    }
+                    // VALUES expressions see no row
+                    (*e).rr[0].valid = false
+                    *(src + cnt) = try ex.eval(&(*e).cx, x)
+                    (*e).rr[0].valid = true
+                    cnt = cnt + 1
+                    x = (*ax.ast_n(ast, x)).next
+                }
+                if cnt != nmapped {
+                    return dberr.fail(DbError::Sql, count_msg(t, (*ins).a >= 0, nmapped, cnt))
+                }
+                var explicit2: bool = false
+                let rowid: i64 = try build_new_row(e, map, src, cnt, &explicit2)
+                count_row(try store_new_row(e, rowid, upsert, !explicit2), rowid, &changes, &last)
+                row = (*rn).next
+            }
+        } else if (*ins).c >= 0 {
+            // INSERT .. SELECT: the rows are collected first
+            let child: *mut sl.SelIter = sl.sel_new(db, st, ast)
+            if (child as u64) == 0 {
+                return dberr.fail(DbError::NoMemory, "out of memory")
+            }
+            let sr: DbError!bool = sl.sel_setup(child, (*ins).c, 0 as *mut ex.Scope)
+            if dberr.failed_bool(sr) {
+                sl.sel_free(child)
+                try sr
+            }
+            var rows: rs.RowSet = rs.rs_new()
+            let dr: DbError!bool = drain_select(child, &rows)
+            let ncol: usize = sl.sel_ncols(child)
+            sl.sel_free(child)
+            if dberr.failed_bool(dr) {
+                rs.rs_free(&rows)
+                try dr
+            }
+            if ncol != nmapped {
+                rs.rs_free(&rows)
+                return dberr.fail(DbError::Sql, count_msg(t, (*ins).a >= 0, nmapped, ncol))
+            }
+            var i: usize = 0
+            while i < rs.rs_count(&rows) {
+                ar.arena_reset(&(*e).arena)
+                let got: DbError!usize = rs.rs_get(&rows, i, src, (*t).ncols + 8)
+                if dberr.failed_usize(got) {
+                    rs.rs_free(&rows)
+                    try got
+                }
+                let cnt: usize = got catch 0
+                var explicit3: bool = false
+                let rr: DbError!i64 = build_new_row(e, map, src, cnt, &explicit3)
+                if dberr.failed_i64(rr) {
+                    rs.rs_free(&rows)
+                    try rr
+                }
+                let rowid: i64 = rr catch 0
+                let sr2: DbError!i32 = store_new_row(e, rowid, upsert, !explicit3)
+                if dberr.failed_i32(sr2) {
+                    rs.rs_free(&rows)
+                    try sr2
+                }
+                count_row(sr2 catch dmr.ROW_SKIPPED, rowid, &changes, &last)
+                i = i + 1
+            }
+            rs.rs_free(&rows)
+        } else {
+            return dberr.fail(DbError::Syntax, "INSERT without values")
+        }
+        (*db).changes = changes
+        (*db).total_changes = (*db).total_changes + changes
+        (*db).last_rowid = last
+        return true
+    }
+}
+
+fn drain_select(it: *mut sl.SelIter, r: *mut rs.RowSet) -> DbError!bool {
+    unsafe {
+        try sl.sel_start(it)
+        let n: usize = sl.sel_ncols(it)
+        while true {
+            let ok: bool = try sl.sel_next(it)
+            if !ok {
+                break
+            }
+            try rs.rs_add(r, (*it).out as *mut rc.Val, n)
+        }
+        return true
+    }
+}
+
+// changes() counts inserted and upserted rows, last_insert_rowid() only inserted ones
+fn count_row(outcome: i32, rowid: i64, changes: *mut i64, last: *mut i64) {
+    unsafe {
+        if outcome == dmr.ROW_SKIPPED {
+            return
+        }
+        *changes = *changes + 1
+        if outcome == dmr.ROW_INSERTED {
+            *last = rowid
+        }
+    }
+}
+
+// Validates and writes e.vals as a new row. Returns ROW_*.
+fn store_new_row(e: *mut dmr.Dml, rowid: i64, upsert: i32, fresh_rowid: bool) -> DbError!i32 {
+    unsafe {
+        try dmr.validate_row(e, rowid)
+        var own: i64 = -1
+        if fresh_rowid {
+            own = rowid
+        }
+        var hit: i64 = 0
+        var hit_index: u64 = 0
+        var u: i32 = try dmr.check_unique(e, rowid, own, (*e).mode, upsert, &hit, &hit_index)
+        if u == dmr.CONFLICT_UPSERT {
+            u = try dmup.do_upsert(e, upsert, hit, hit_index as *mut dc.Index)
+        }
+        if u != 0 {
+            if u == dmr.CONFLICT_UPDATED {
+                return dmr.ROW_UPDATED
+            }
+            return dmr.ROW_SKIPPED
+        }
+        try dmr.write_row(e, rowid, true)
+        // AUTOINCREMENT: the sequence follows the largest rowid used
+        let t: *mut dc.Table = dmr.table_of(e)
+        if (*t).autoinc {
+            var rid: i64 = 0
+            var seq: i64 = 0
+            let found: bool = try seq_find((*e).db, (*t).name_p, (*t).name_n, &rid, &seq)
+            if !found || rowid > seq {
+                try seq_store((*e).db, (*t).name_p, (*t).name_n, rowid)
+            }
+        }
+        try dmr.emit_row(e, (*e).vals, rowid)
+        return dmr.ROW_INSERTED
+    }
+}

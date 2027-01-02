@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dmlrow.fi -- the plan of a writing statement (Dml) and everything that concerns
+// one row: constraint checks, index entries, UNIQUE conflicts, writing and deleting.
+//
+// The checks follow SQLite's order: column affinity, NOT NULL, CHECK, then UNIQUE (the
+// rowid, then each unique index). A UNIQUE conflict follows the conflict clause:
+//   ABORT (default), FAIL, ROLLBACK   the statement fails (and is undone)
+//   IGNORE                            the row is skipped
+//   REPLACE                           the old rows in the way are deleted first
+//   ON CONFLICT DO NOTHING / UPDATE   (upsert) decided by the caller (dmlinsert.fi)
+//
+// HONEST NOTES
+//   M1 A table with a trigger anywhere in the file answers Unsupported to every write
+//      (triggers would not fire); so does a table with an index this library cannot
+//      maintain (a collation other than BINARY, an expression, a partial index).
+//   M2 Foreign keys are parsed and ignored (SQLite's default is also "off").
+//   M4 CHECK constraint failures say "CHECK constraint failed" without the expression.
+
+import std.rt
+import db.dberr
+import db.util as ut
+import db.record as rc
+import db.arena as ar
+import db.dbcore as dc
+import db.btree as bx
+import db.sqlast as ax
+import db.expr as ex
+import db.plan as pl
+import db.select as sl
+import db.constraintmsg as cm
+import db.returning as rg
+import db.rowset as rs
+
+export { CONFLICT_UPSERT, Dml, ROW_SKIPPED, ROW_INSERTED, ROW_UPDATED, dml_sz_of, text_msg2, dml_new, dml_free, dml_start, emit_row, table_of, qual_col_msg, resolve_schema_expr, validate_row, index_add, index_remove, delete_row_vals, CONFLICT_SKIP, CONFLICT_UPDATED, on_conflict, check_unique, write_row }
+
+struct Dml {
+    db: *mut dc.Db,
+    st: *mut dc.Stmt,
+    tidx: i32,
+    scope: ex.Scope,
+    cx: ex.Ctx, // statement expressions (VALUES, SET, WHERE)
+    cxc: ex.Ctx, // CHECK and DEFAULT expressions of the schema
+    rr: [ex.RowRef; 2],
+    arena: ar.Arena,
+    nidx: usize,
+    idx: [i32; 16],
+    vals: u64, // new row, ncols Vals (+ spare)
+    exc: u64, // the `excluded` row of an upsert
+    rec: rt.Buf,
+    keyrec: rt.Buf,
+    kv: u64, // key values
+    vals_n: usize, // bytes allocated for vals / exc
+    dsrc: pl.Source, // reads the rows that are deleted or replaced
+    mode: u32,
+    changes: i64,
+    hook: i32,
+    gen: u64,
+    ret: rg.Returning,
+    // UPDATE / DELETE: the WHERE scan (planned once) and the rows it found
+    scan: pl.Source,
+    ids: rt.Buf,
+    olds: rs.RowSet,
+    oldrow: rt.Buf,
+    newrow: rt.Buf,
+    targets: [i32; 64], // the columns SET assigns, in order
+    ntargets: usize,
+    ready: bool, // the statement is compiled into this plan
+}
+
+// what store_new_row did
+const ROW_SKIPPED: i32 = 0
+
+const ROW_INSERTED: i32 = 1
+
+const ROW_UPDATED: i32 = 2 // by the upsert clause
+
+fn dml_sz_of[T: Any]() -> usize {
+    return size_of[T]()
+}
+
+fn text_msg2(a: str, p: u64, n: usize, b: str, p2: u64, n2: usize) -> str {
+    var buf: rt.Buf = rt.buf_new()
+    ut.put_text(&buf, a)
+    rt.buf_push_bytes(&buf, p, n)
+    ut.put_text(&buf, b)
+    rt.buf_push_bytes(&buf, p2, n2)
+    let s: str = __str_copy(str { p: rt.buf_data(&buf), n: rt.buf_len(&buf) })
+    rt.buf_free(&buf)
+    return s
+}
+
+// the indexes of table `tidx` (schema index numbers); more than 16 is an error
+fn tbl_index_list(db: *mut dc.Db, tidx: i32, out: *mut i32, count: *mut usize) -> DbError!bool {
+    unsafe {
+        *count = 0
+        let sc: *mut dc.Schema = &(*db).schema
+        let n: usize = dc.schema_index_count(sc)
+        var i: usize = 0
+        while i < n {
+            let ix: *mut dc.Index = dc.index_at(sc, i)
+            if (*ix).table == tidx {
+                if (*ix).bad {
+                    return dberr.fail(DbError::Unsupported, text_msg2("cannot maintain index ", (*ix).name_p, (*ix).name_n, ": ", (*ix).msg_p, (*ix).msg_n))
+                }
+                if *count >= 16 {
+                    return dberr.fail(DbError::Unsupported, "more than 16 indexes on a table")
+                }
+                *(out + *count) = i as i32
+                *count = *count + 1
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn dml_new(db: *mut dc.Db, st: *mut dc.Stmt) -> Dml {
+    unsafe {
+        let dv: Dml = Dml { db: db, st: st, tidx: -1, scope: ex.scope_new(), cx: ex.ctx_new(db, &(*st).ast, 0 as *mut ar.Arena),
+            cxc: ex.ctx_new(db, &(*db).schema.ast, 0 as *mut ar.Arena),
+            rr: [ex.RowRef { vals: 0, ncols: 0, rowid: 0, valid: true }, ex.RowRef { vals: 0, ncols: 0, rowid: 0, valid: true }],
+            arena: ar.arena_new(), nidx: 0, idx: [-1; 16], vals: 0, exc: 0, rec: rt.buf_new(), keyrec: rt.buf_new(),
+            kv: 0, vals_n: 0, dsrc: pl.source_new(), mode: ax.CF_ABORT, changes: 0, hook: 0, gen: (*db).schema_gen, ret: rg.returning_none(),
+            scan: pl.source_new(), ids: rt.buf_new(), olds: rs.rs_new(), oldrow: rt.buf_new(), newrow: rt.buf_new(),
+            targets: [-1; 64], ntargets: 0, ready: false }
+        return dv
+    }
+}
+
+fn dml_free(e: *mut Dml) {
+    unsafe {
+        pl.src_free(&(*e).dsrc)
+        rg.returning_free(&(*e).ret)
+        pl.src_free(&(*e).scan)
+        rt.buf_free(&(*e).ids)
+        rs.rs_free(&(*e).olds)
+        rt.buf_free(&(*e).oldrow)
+        rt.buf_free(&(*e).newrow)
+        ar.arena_free(&(*e).arena)
+        rt.buf_free(&(*e).rec)
+        rt.buf_free(&(*e).keyrec)
+        if (*e).vals != 0 {
+            rt.heap_free((*e).vals, (*e).vals_n)
+        }
+        if (*e).exc != 0 {
+            rt.heap_free((*e).exc, (*e).vals_n)
+        }
+        if (*e).kv != 0 {
+            rt.heap_free((*e).kv, 40 * 40)
+        }
+    }
+}
+
+// Common start: the table, the scope, the contexts.
+fn dml_start(e: *mut Dml, name_p: u64, name_n: usize, with_excluded: bool) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let st: *mut dc.Stmt = (*e).st
+        let sc: *mut dc.Schema = &(*db).schema
+        if (*sc).has_triggers {
+            return dberr.fail(DbError::Unsupported, "this database has triggers; writes are not supported (triggers would not fire)")
+        }
+        let ti: i64 = dc.find_table(sc, name_p, name_n)
+        if ti < 0 {
+            return dberr.fail(DbError::NoSuchTable, text_msg2("no such table: ", name_p, name_n, "", 0, 0))
+        }
+        let t: *mut dc.Table = dc.table_at(sc, ti as usize)
+        if (*t).bad {
+            return dberr.fail(DbError::Unsupported, text_msg2("table cannot be used: ", (*t).msg_p, (*t).msg_n, "", 0, 0))
+        }
+        if dc.name_eq((*t).name_p, (*t).name_n, "sqlite_master".p as u64, 13) || dc.name_eq((*t).name_p, (*t).name_n, "sqlite_schema".p as u64, 13) {
+            return dberr.fail(DbError::Sql, "table sqlite_master may not be modified")
+        }
+        (*e).tidx = ti as i32
+        try tbl_index_list(db, ti as i32, &(*e).idx[0], &(*e).nidx)
+        let info: *mut ex.SrcInfo = &(*e).scope.src[0]
+        (*info).tbl = ti as i32
+        (*info).name_p = (*t).name_p
+        (*info).name_n = (*t).name_n
+        (*info).alias_p = (*t).name_p
+        (*info).alias_n = (*t).name_n
+        (*info).ncols = (*t).ncols
+        (*info).cols = (*t).cols
+        (*info).rowid_col = (*t).rowid_col
+        (*info).hidden_rowid = true
+        (*e).scope.n = 1
+        if with_excluded {
+            let ix: *mut ex.SrcInfo = &(*e).scope.src[1]
+            (*ix).tbl = ti as i32
+            (*ix).name_p = "excluded".p as u64
+            (*ix).name_n = 8
+            (*ix).alias_p = "excluded".p as u64
+            (*ix).alias_n = 8
+            (*ix).ncols = (*t).ncols
+            (*ix).cols = (*t).cols
+            (*ix).rowid_col = (*t).rowid_col
+            (*ix).hidden_rowid = true
+            (*ix).qual_only = true
+            (*e).scope.n = 2
+        }
+        (*e).vals_n = ((*t).ncols + 4) * 40
+        (*e).vals = rt.heap_alloc((*e).vals_n)
+        if with_excluded {
+            (*e).exc = rt.heap_alloc(((*t).ncols + 4) * 40)
+        }
+        (*e).kv = rt.heap_alloc(40 * 40)
+        if (*e).vals == 0 || (*e).kv == 0 {
+            return dberr.fail(DbError::NoMemory, "out of memory")
+        }
+        (*e).rr[0] = ex.RowRef { vals: (*e).vals, ncols: (*t).ncols, rowid: 0, valid: true }
+        (*e).rr[1] = ex.RowRef { vals: (*e).exc, ncols: (*t).ncols, rowid: 0, valid: true }
+        (*e).cx.scope = &(*e).scope
+        (*e).cx.rows = ((&(*e).rr[0]) as u64)
+        (*e).cx.arena = &(*e).arena
+        (*e).cx.params = rt.buf_ptr(&(*st).params)
+        (*e).cx.nparams = (*st).nparams
+        (*e).cx.stmt = st as u64
+        (*e).cx.subq = sl.sub_hook_addr()
+        (*e).cxc.scope = &(*e).scope
+        (*e).cxc.rows = ((&(*e).rr[0]) as u64)
+        (*e).cxc.arena = &(*e).arena
+        (*e).cxc.params = rt.buf_ptr(&(*st).params)
+        (*e).cxc.nparams = (*st).nparams
+        return true
+    }
+}
+
+// A changed row (values at `vals`) goes to the RETURNING clause, if there is one.
+fn emit_row(e: *mut Dml, vals: u64, rowid: i64) -> DbError!bool {
+    unsafe {
+        if (*e).ret.head < 0 {
+            return true
+        }
+        (*e).rr[0].vals = vals
+        (*e).rr[0].rowid = rowid
+        (*e).rr[0].valid = true
+        let r: DbError!bool = rg.returning_row(&(*e).ret, &(*e).cx, table_of(e), &(*e).rr[0])
+        (*e).rr[0].vals = (*e).vals
+        try r
+        return true
+    }
+}
+
+fn table_of(e: *mut Dml) -> *mut dc.Table {
+    unsafe {
+        return dc.table_at(&(*(*e).db).schema, (*e).tidx as usize)
+    }
+}
+
+// ----------------------------------------------------------- the checks
+fn qual_col_msg(a: str, t: *mut dc.Table, ci: usize) -> str {
+    unsafe {
+        let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + ci
+        var buf: rt.Buf = rt.buf_new()
+        ut.put_text(&buf, a)
+        rt.buf_push_bytes(&buf, (*t).name_p, (*t).name_n)
+        rt.buf_push(&buf, 46 as u8)
+        rt.buf_push_bytes(&buf, (*col).name_p, (*col).name_n)
+        let s: str = __str_copy(str { p: rt.buf_data(&buf), n: rt.buf_len(&buf) })
+        rt.buf_free(&buf)
+        return s
+    }
+}
+
+fn resolve_schema_expr(e: *mut Dml, n: i32) -> DbError!bool {
+    unsafe {
+        if n < 0 {
+            return true
+        }
+        // CHECK / DEFAULT expressions live in the schema tree; resolving is idempotent
+        try ex.resolve_expr(&(*e).scope, &(*(*e).db).schema.ast, n, false, false)
+        return true
+    }
+}
+
+// NOT NULL and CHECK for the row in e.vals
+fn validate_row(e: *mut Dml, rowid: i64) -> DbError!bool {
+    unsafe {
+        let t: *mut dc.Table = table_of(e)
+        let vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        (*e).rr[0].rowid = rowid
+        var i: usize = 0
+        while i < (*t).ncols {
+            let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + i
+            if ((*col).flags & dc.CF_NOTNULL) != 0 && (*(vals + i)).t == 0 {
+                return dberr.fail(DbError::Constraint, qual_col_msg("NOT NULL constraint failed: ", t, i))
+            }
+            i = i + 1
+        }
+        // CHECK constraints of the columns and of the table
+        var c: usize = 0
+        while c < (*t).ncols {
+            let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + c
+            var ck: i32 = (*col).checks
+            while ck >= 0 {
+                try resolve_schema_expr(e, ck)
+                let tr: i64 = try ex.eval_truth(&(*e).cxc, ck)
+                if tr == 0 {
+                    return dberr.fail(DbError::Constraint, "CHECK constraint failed")
+                }
+                ck = (*ax.ast_n(&(*(*e).db).schema.ast, ck)).next
+            }
+            c = c + 1
+        }
+        var tc: i32 = (*t).tchecks
+        while tc >= 0 {
+            let tn: *mut ax.Node = ax.ast_n(&(*(*e).db).schema.ast, tc)
+            if (*tn).op == 3 {
+                try resolve_schema_expr(e, (*tn).a)
+                let tr2: i64 = try ex.eval_truth(&(*e).cxc, (*tn).a)
+                if tr2 == 0 {
+                    return dberr.fail(DbError::Constraint, "CHECK constraint failed")
+                }
+            }
+            tc = (*tn).next
+        }
+        return true
+    }
+}
+
+// ------------------------------------------------------------ index keys
+// the key record values of index `ixn` for a row: the index columns, then the rowid
+fn key_vals(e: *mut Dml, ix: *mut dc.Index, vals: *mut rc.Val, rowid: i64, out: *mut rc.Val) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*ix).ncols {
+            let c: i32 = (*ix).cols[i]
+            if c < 0 {
+                *(out + i) = rc.val_int(rowid)
+            } else {
+                *(out + i) = *(vals + (c as usize))
+            }
+            i = i + 1
+        }
+        *(out + (*ix).ncols) = rc.val_int(rowid)
+        return (*ix).ncols + 1
+    }
+}
+
+fn index_has_null(ix: *mut dc.Index, vals: *mut rc.Val) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*ix).ncols {
+            let c: i32 = (*ix).cols[i]
+            if c >= 0 && (*(vals + (c as usize))).t == 0 {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn index_add(e: *mut Dml, ix: *mut dc.Index, vals: *mut rc.Val, rowid: i64) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let kv: *mut rc.Val = (*e).kv as *mut rc.Val
+        let n: usize = key_vals(e, ix, vals, rowid, kv)
+        rt.buf_clear(&(*e).keyrec)
+        rc.rec_encode(kv, n, &(*e).keyrec)
+        var uk: rc.UKey = rc.ukey_new((*e).kv, n, (*ix).desc)
+        let added: bool = try bx.bt_index_insert(&(*db).bt, (*ix).root, &uk, rt.buf_ptr(&(*e).keyrec), rt.buf_len(&(*e).keyrec))
+        if !added {
+            return dberr.fail(DbError::Corrupt, "index entry exists already")
+        }
+        return true
+    }
+}
+
+fn index_remove(e: *mut Dml, ix: *mut dc.Index, vals: *mut rc.Val, rowid: i64) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let kv: *mut rc.Val = (*e).kv as *mut rc.Val
+        let n: usize = key_vals(e, ix, vals, rowid, kv)
+        var uk: rc.UKey = rc.ukey_new((*e).kv, n, (*ix).desc)
+        let gone: bool = try bx.bt_index_delete(&(*db).bt, (*ix).root, &uk)
+        if !gone {
+            return dberr.fail(DbError::Corrupt, "index entry missing: the index does not match its table")
+        }
+        return true
+    }
+}
+
+// The rowid of an entry of a UNIQUE index equal to the row's key over the index
+// columns (not the rowid), or -1.
+fn find_conflict(e: *mut Dml, ix: *mut dc.Index, vals: *mut rc.Val) -> DbError!i64 {
+    unsafe {
+        if index_has_null(ix, vals) {
+            return -1
+        }
+        let db: *mut dc.Db = (*e).db
+        let kv: *mut rc.Val = (*e).kv as *mut rc.Val
+        var i: usize = 0
+        while i < (*ix).ncols {
+            let c: i32 = (*ix).cols[i]
+            if c < 0 {
+                return -1
+            }
+            *(kv + i) = *(vals + (c as usize))
+            i = i + 1
+        }
+        var uk: rc.UKey = rc.ukey_new((*e).kv, (*ix).ncols, (*ix).desc)
+        var cur: bx.Cursor = bx.cur_new((*ix).root, true)
+        let ok: bool = try bx.bt_index_seek(&(*db).bt, &cur, &uk, bx.SEEK_GE)
+        if !ok {
+            return -1
+        }
+        let pay: bx.Payload = try bx.bt_payload(&(*db).bt, &cur)
+        let c0: i64 = try rc.rec_compare_key(pay.p, pay.n, &uk)
+        if c0 != 0 {
+            return -1
+        }
+        let ncol: usize = rc.rec_column_count(pay.p, pay.n)
+        let rv: rc.Val = try rc.rec_column(pay.p, pay.n, ncol - 1)
+        return rv.i
+    }
+}
+
+fn unique_msg(e: *mut Dml, ix: *mut dc.Index) -> str {
+    unsafe {
+        return cm.unique_message(table_of(e), (&(*ix).cols[0 as usize]) as *mut i32, (*ix).ncols)
+    }
+}
+
+// Deletes the row `rowid` (and its index entries); the row's values are read from the table.
+fn delete_row_by_id(e: *mut Dml, rowid: i64) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = table_of(e)
+        let s: *mut pl.Source = &(*e).dsrc
+        (*s).tbl = (*e).tidx
+        (*s).ncols_table = (*t).ncols
+        pl.mark_all_used(s, (*t).ncols)
+        let found: bool = try pl.src_load_row(&(*e).cx, s, rowid)
+        if !found {
+            return false
+        }
+        return delete_row_vals(e, rowid, ((*s).vals as *mut rc.Val))
+    }
+}
+
+fn delete_row_vals(e: *mut Dml, rowid: i64, vals: *mut rc.Val) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = table_of(e)
+        var i: usize = 0
+        while i < (*e).nidx {
+            let ix: *mut dc.Index = dc.index_at(&(*db).schema, (*e).idx[i] as usize)
+            try index_remove(e, ix, vals, rowid)
+            i = i + 1
+        }
+        try bx.bt_table_delete(&(*db).bt, (*t).root, rowid)
+        return true
+    }
+}
+
+const CONFLICT_SKIP: i32 = 1
+
+const CONFLICT_UPDATED: i32 = 2
+const CONFLICT_UPSERT: i32 = 3
+
+// What to do with a conflict. 0: go on; CONFLICT_SKIP: skip the row. `other` is the rowid in the way.
+fn on_conflict(e: *mut Dml, ix: *mut dc.Index, other: i64, mode: u32) -> DbError!i32 {
+    unsafe {
+        if mode == ax.CF_IGNORE {
+            return 1
+        }
+        if mode == ax.CF_REPLACE {
+            try delete_row_by_id(e, other)
+            return 0
+        }
+        if (ix as u64) == 0 {
+            let t: *mut dc.Table = table_of(e)
+            if (*t).rowid_col >= 0 {
+                return dberr.fail(DbError::Constraint, qual_col_msg("UNIQUE constraint failed: ", t, (*t).rowid_col as usize))
+            }
+            return dberr.fail(DbError::Constraint, text_msg2("UNIQUE constraint failed: ", (*t).name_p, (*t).name_n, ".rowid", 0, 0))
+        }
+        return dberr.fail(DbError::Constraint, unique_msg(e, ix))
+    }
+}
+
+// Checks the uniqueness of the new row (rowid and every unique index) and applies the
+// conflict mode. `own` is the rowid of the row being updated (-1 for an insert).
+// Returns 0 to go on, CONFLICT_SKIP to skip the row, CONFLICT_UPSERT when the upsert
+// clause has to decide: `hit` is the row in the way, `hit_index` its index (0: the rowid).
+fn check_unique(e: *mut Dml, rowid: i64, own: i64, mode: u32, upsert: i32, hit: *mut i64,
+    hit_index: *mut u64) -> DbError!i32 {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = table_of(e)
+        let vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        // the rowid
+        if rowid != own {
+            var pl2: bx.Payload = bx.Payload { p: 0, n: 0 }
+            let exists: bool = try bx.bt_table_find(&(*db).bt, (*t).root, rowid, &pl2)
+            if exists {
+                if upsert >= 0 {
+                    *hit = rowid
+                    *hit_index = 0
+                    return CONFLICT_UPSERT
+                }
+                let r: i32 = try on_conflict(e, 0 as *mut dc.Index, rowid, mode)
+                if r == 1 {
+                    return 1
+                }
+            }
+        }
+        var i: usize = 0
+        while i < (*e).nidx {
+            let ix: *mut dc.Index = dc.index_at(&(*db).schema, (*e).idx[i] as usize)
+            i = i + 1
+            if !(*ix).unique {
+                continue
+            }
+            let other: i64 = try find_conflict(e, ix, vals)
+            if other >= 0 && other != own {
+                if upsert >= 0 {
+                    *hit = other
+                    *hit_index = ix as u64
+                    return CONFLICT_UPSERT
+                }
+                let r: i32 = try on_conflict(e, ix, other, mode)
+                if r == 1 {
+                    return 1
+                }
+            }
+        }
+        return 0
+    }
+}
+
+// ------------------------------------------------------------- the row write
+fn row_record(e: *mut Dml, vals: *mut rc.Val) {
+    unsafe {
+        let t: *mut dc.Table = table_of(e)
+        rt.buf_clear(&(*e).rec)
+        if (*t).rowid_col >= 0 {
+            let rcol: usize = (*t).rowid_col as usize
+            let keep: rc.Val = *(vals + rcol)
+            *(vals + rcol) = rc.val_null()
+            rc.rec_encode(vals, (*t).ncols, &(*e).rec)
+            *(vals + rcol) = keep
+        } else {
+            rc.rec_encode(vals, (*t).ncols, &(*e).rec)
+        }
+    }
+}
+
+fn write_row(e: *mut Dml, rowid: i64, with_indexes: bool) -> DbError!bool {
+    unsafe {
+        let db: *mut dc.Db = (*e).db
+        let t: *mut dc.Table = table_of(e)
+        let vals: *mut rc.Val = (*e).vals as *mut rc.Val
+        row_record(e, vals)
+        try bx.bt_table_insert(&(*db).bt, (*t).root, rowid, rt.buf_ptr(&(*e).rec), rt.buf_len(&(*e).rec))
+        if with_indexes {
+            var i: usize = 0
+            while i < (*e).nidx {
+                let ix: *mut dc.Index = dc.index_at(&(*db).schema, (*e).idx[i] as usize)
+                try index_add(e, ix, vals, rowid)
+                i = i + 1
+            }
+        }
+        return true
+    }
+}

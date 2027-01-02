@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dmlscan.fi -- the WHERE of UPDATE and DELETE. The rowids and old values of all
+// matching rows are collected BEFORE anything changes, so a change cannot move the scan.
+
+import std.rt
+import db.dberr
+import db.record as rc
+import db.arena as ar
+import db.dbcore as dc
+import db.expr as ex
+import db.rowset as rs
+import db.plan as pl
+import db.select as sl
+import db.dmlrow as dmr
+
+export { scan_compile, scan_collect }
+
+// Once per plan: resolves `where_n` (-1: every row) and picks the index to use.
+fn scan_compile(e: *mut dmr.Dml, where_n: i32) -> DbError!bool {
+    unsafe {
+        let st: *mut dc.Stmt = (*e).st
+        let t: *mut dc.Table = dmr.table_of(e)
+        try sl.resolve_stmt((*e).db, st, &(*e).scope, where_n, false)
+        let s: *mut pl.Source = &(*e).scan
+        (*s).tbl = (*e).tidx
+        (*s).ncols_table = (*t).ncols
+        (*s).rowid_col = (*t).rowid_col
+        pl.mark_all_used(s, (*t).ncols)
+        var conj: [i32; 32] = [-1; 32]
+        var nconj: usize = 0
+        pl.split_and(&(*st).ast, where_n, &conj[0], &nconj, 32)
+        var k: usize = 0
+        while k < nconj && k < 24 {
+            (*s).filt[k] = conj[k]
+            k = k + 1
+        }
+        (*s).nfilt = k
+        (*e).cx.scope = &(*e).scope
+        try pl.plan_level(&(*e).cx, s, 0, &conj[0], nconj)
+        return true
+    }
+}
+
+fn row_matches(e: *mut dmr.Dml) -> DbError!bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*e).scan.nfilt {
+            if (try ex.eval_truth(&(*e).cx, (*e).scan.filt[i])) != 1 {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn remember_row(e: *mut dmr.Dml) -> DbError!bool {
+    unsafe {
+        let at: usize = rt.buf_len(&(*e).ids)
+        rt.buf_reserve(&(*e).ids, at + 8)
+        rt.st64(rt.buf_ptr(&(*e).ids) + (at as u64), 0, (*e).scan.rowid as u64)
+        rt.buf_set_len(&(*e).ids, at + 8)
+        try rs.rs_add(&(*e).olds, (*e).scan.vals as *mut rc.Val, (*dmr.table_of(e)).ncols)
+        return true
+    }
+}
+
+// Fills e.ids and e.olds; answers the number of rows.
+fn scan_collect(e: *mut dmr.Dml) -> DbError!usize {
+    unsafe {
+        rt.buf_clear(&(*e).ids)
+        rs.rs_clear(&(*e).olds)
+        pl.src_reset(&(*e).scan)
+        try pl.src_open(&(*e).cx, &(*e).scan)
+        while true {
+            ar.arena_reset(&(*e).arena)
+            if !(try pl.src_advance(&(*e).cx, &(*e).scan)) {
+                break
+            }
+            (*e).rr[0].vals = (*e).scan.vals
+            (*e).rr[0].rowid = (*e).scan.rowid
+            (*e).rr[0].valid = true
+            if try row_matches(e) {
+                try remember_row(e)
+            }
+        }
+        (*e).rr[0].vals = (*e).vals
+        return rt.buf_len(&(*e).ids) / 8
+    }
+}
