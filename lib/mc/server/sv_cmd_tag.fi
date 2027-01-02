@@ -5,6 +5,12 @@ import std.rt
 import brigadier.bmem as m
 import brigadier.text as tx
 import brigadier.exc as ex
+import brigadier.casing as cm
+import brigadier.node as nn
+import brigadier.suggest as sg
+import brigadier.argtype as at
+import mc.cmd.cmd_entity as ce
+import mc.cmd.cmd_tree as ct
 import mc.server.sv_state
 import mc.server.sv_send
 import mc.server.sv_select
@@ -14,10 +20,13 @@ import mc.server.sv_cmd_util as cu
 import mc.server.ent.ent_table
 import mc.server.ent.common.ent_tags
 
-export { tag_register }
+export { tag_register, tag_suggest }
 
 const HASH_TABLE_START: u32 = 16
 const HASH_LIMIT: i32 = 64
+
+const REMOVE_PATH: str = "tag targets remove name"
+const SUGGEST_TAGS: i32 = 1
 
 fn slot_of(ref: u64) -> *mut u64 {
     unsafe {
@@ -181,8 +190,50 @@ fn h_list(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
     return count
 }
 
+fn is_splitter(unit: u32, protocol: i32) -> bool {
+    if unit == '_' as u32 { return true }
+    return protocol >= 764 && (unit == '.' as u32 || unit == '/' as u32)
+}
+
+// SharedSuggestionProvider.matchesSubStr: the typed text starts the word or any part of it after a splitter.
+fn matches_part(word: tx.U16, typed: tx.U16, protocol: i32) -> bool {
+    if tx.u16_starts_with(word, typed) { return true }
+    for i in 0..word.n {
+        if is_splitter(tx.u16_at(word, i), protocol) && tx.u16_starts_with(tx.u16_sub(word, i + 1, word.n), typed) { return true }
+    }
+    return false
+}
+
+fn suggest_words_of(extra: u64, b: *mut sg.SuggBuilder, protocol: i32) {
+    for k in 0..ent_tags.tags_count(extra) {
+        var n: usize = 0
+        let p: u64 = ent_tags.tags_word(extra, k, &n)
+        unsafe {
+            let word: tx.U16 = tx.u16_from_str((*b).a, str { p: p as *mut u8, n: n })
+            if matches_part(cm.u16_lower((*b).a, word), (*b).remaining_lower, protocol) { sg.sb_suggest(b, word) }
+        }
+    }
+}
+
+// Completion of "/tag <targets> remove": the tags the targets have.
+fn tag_suggest(c: *mut sv_cmd_state.Cmds, ctx: u64, b: *mut sg.SuggBuilder) {
+    unsafe {
+        let v: *mut at.Value = cu.arg_of(c, ctx, "targets")
+        if v as u64 == 0 { return }
+        let sel: *mut ce.Sel = (*v).i as u64 as *mut ce.Sel
+        if !sv_select.select_allowed(&(*c).src, sel) { return }
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        sv_select.select_find((*c).srv, &(*c).src, sel, &list, &(*c).work)
+        for i in 0..m.arr_len[u64](&list) { suggest_words_of(*slot_of(*m.arr_at[u64](&list, i)), b, (*(*c).srv).ver.protocol) }
+    }
+}
+
 fn tag_register(c: *mut sv_cmd_state.Cmds) {
     cu.add(c, "tag targets add name", h_add)
     cu.add(c, "tag targets list", h_list)
-    cu.add(c, "tag targets remove name", h_remove)
+    cu.add(c, REMOVE_PATH, h_remove)
+    unsafe {
+        let node: u64 = ct.tree_find_path(&(*c).tree, REMOVE_PATH)
+        if node != 0 { (*nn.nd(node)).sugg = SUGGEST_TAGS }
+    }
 }

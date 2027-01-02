@@ -26,7 +26,7 @@ mkfifo "$W/vin" "$W/fin"; exec 3<>"$W/vin"; exec 4<>"$W/fin"
 ( cd "$W/fir" && exec "$W/fmc" nogui --protocol 777 --port "$FPORT" < "$W/fin" > "$W/fir.log" 2>&1 ) & PIDS="$PIDS $!"
 for i in $(seq 1 90); do grep -aq 'Done (' "$W/van.log" 2>/dev/null && grep -aq 'Done (' "$W/fir.log" 2>/dev/null && break; sleep 1; done
 grep -aq 'Done (' "$W/van.log" || { echo "  FAIL  vanilla did not start"; echo "RESULT cmd777: FAIL"; exit 1; }
-printf 'tp 10 70 10\ntp 10 abc 10\ntp\ngamemode creative\ngamemode foo\ngamemode\ntime set 1000\ntime set noon\ntime set abc\ntime query gametime\nsay\nfoo\n?gamemode \n?time \n?tp \n' > "$W/cmds.txt"
+printf 'tp 10 70 10\ntp 10 abc 10\ntp\ngamemode creative\ngamemode foo\ngamemode\ntime set 1000\ntime set noon\ntime set abc\ntime query gametime\nsay\nfoo\n?gamemode \n?time \n?tp \ntag @s add red_fox.den\ntag @s add blue\n?tag @s remove \n?tag @s remove fo\n?tag @s remove den\n?tag @s remove x\n?tag @s add \n' > "$W/cmds.txt"
 node $TOOLS/bot777.cjs 127.0.0.1 $VPORT Bot "$W/cmds.txt" "$W/van.json" > "$W/bv.err" 2>&1 &
 B1=$!
 node $TOOLS/bot777.cjs 127.0.0.1 $FPORT Bot "$W/cmds.txt" "$W/fir.json" > "$W/bf.err" 2>&1 &

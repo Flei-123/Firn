@@ -31,15 +31,21 @@ SUGGESTIONS = {
     ("minecraft:resource", "minecraft:entity_type"): "minecraft:summonable_entities",
 }
 
+# Arguments whose parser and name occur in other commands too: full path -> provider.
+PATH_SUGGESTIONS = {
+    ("tag", "targets", "remove", "name"): "minecraft:ask_server",
+}
 
-def mark_suggestions(node, name):
+
+def mark_suggestions(node, path):
+    name = path[-1]
     if node.get("type") == "argument":
         qualifier = node.get("properties", {}).get("registry", name)
-        provider = SUGGESTIONS.get((node.get("parser"), qualifier))
+        provider = PATH_SUGGESTIONS.get(path) or SUGGESTIONS.get((node.get("parser"), qualifier))
         if provider:
             node["suggestions"] = provider
     for key, child in node.get("children", {}).items():
-        mark_suggestions(child, key)
+        mark_suggestions(child, path + (key,))
 
 
 # Commands of which the server only knows some branches: literal -> the literals kept below it (None = all).
@@ -65,7 +71,7 @@ def subset(report_dir, names):
         root["children"][n] = commands["children"][n]
         if n in BRANCHES:
             prune(root["children"][n], BRANCHES[n])
-        mark_suggestions(root["children"][n], n)
+        mark_suggestions(root["children"][n], (n,))
     if "execute" in root["children"]:
         # The report leaves out that "run" leads back to the root.
         root["children"]["execute"]["children"]["run"]["redirect_root"] = True
