@@ -36,6 +36,8 @@ fn pixel(luma: u8, c: *Chroma) -> u32 {
 }
 
 fn yuv420_to_rgba(y: u64, u: u64, v: u64, stride_y: usize, stride_c: usize, w: usize, h: usize, matrix: i32, out: u64) {
+    var k: Lanes = lanes(matrix)
+    let wide: bool = cpu.has_cached(cpu.FEAT_SSE41)
     var row: usize = 0
     while row < h {
         let yp: u64 = y + (row * stride_y) as u64
@@ -43,6 +45,9 @@ fn yuv420_to_rgba(y: u64, u: u64, v: u64, stride_y: usize, stride_c: usize, w: u
         let vp: u64 = v + ((row / 2) * stride_c) as u64
         let op: u64 = out + (row * w * 4) as u64
         var x: usize = 0
+        if wide {
+            x = planar_row(yp, up, vp, op, w, &k)
+        }
         while x < w {
             var c: Chroma = chroma((rt.ld8(up, x / 2) as i32) - 128, (rt.ld8(vp, x / 2) as i32) - 128, matrix)
             rt.st32(op, x, pixel(rt.ld8(yp, x), &c))
@@ -78,33 +83,50 @@ fn channel(lo: v128, hi: v128, pairs: v128, bias: v128) -> v128 {
     return __v128_packus16(words, words)
 }
 
-// Same result as `pixel`, eight at a time; returns how many pixels are done (a multiple of 8).
-fn nv12_row(yp: u64, cp: u64, op: u64, w: usize, k: *Lanes) -> usize {
+// Same result as `pixel`, eight at a time. `luma` holds eight Y octets, `uv` four Cb, Cr pairs.
+fn put8(luma: u64, uv: v128, op: u64, k: *Lanes) {
     unsafe {
         let zero: v128 = __v128_zero()
         let low16: v128 = simd.splat_u32(65535)
         let centre: v128 = simd.splat_u32(128)
         let opaque: v128 = simd.splat_u32(4294967295)
-        var x: usize = 0
-        while x + 8 <= w {
-            let y: v128 = __v128_unpacklo8(__v128_from_u64(rt.ld64(yp + x as u64, 0), 0), zero)
-            let lo: v128 = __v128_add32(__v128_mullo32(__v128_unpacklo16(y, zero), (*k).luma), (*k).base)
-            let hi: v128 = __v128_add32(__v128_mullo32(__v128_unpackhi16(y, zero), (*k).luma), (*k).base)
-            let c: v128 = __v128_unpacklo8(__v128_from_u64(rt.ld64(cp + x as u64, 0), 0), zero)
-            let cu: v128 = __v128_sub32(__v128_and(c, low16), centre)
-            let cv: v128 = __v128_sub32(__v128_shr32(c, 16), centre)
-            let green: v128 = __v128_add32(__v128_mullo32(cu, (*k).cgu), __v128_mullo32(cv, (*k).cgv))
-            let r: v128 = channel(lo, hi, __v128_mullo32(cv, (*k).cr), (*k).bias)
-            let g: v128 = channel(lo, hi, __v128_sub32(zero, green), (*k).bias)
-            let b: v128 = channel(lo, hi, __v128_mullo32(cu, (*k).cb), (*k).bias)
-            let rg: v128 = __v128_unpacklo8(r, g)
-            let ba: v128 = __v128_unpacklo8(b, opaque)
-            simd.st(op + (x * 4) as u64, __v128_unpacklo16(rg, ba))
-            simd.st(op + (x * 4 + 16) as u64, __v128_unpackhi16(rg, ba))
-            x = x + 8
-        }
-        return x
+        let y: v128 = __v128_unpacklo8(__v128_from_u64(luma, 0), zero)
+        let lo: v128 = __v128_add32(__v128_mullo32(__v128_unpacklo16(y, zero), (*k).luma), (*k).base)
+        let hi: v128 = __v128_add32(__v128_mullo32(__v128_unpackhi16(y, zero), (*k).luma), (*k).base)
+        let c: v128 = __v128_unpacklo8(uv, zero)
+        let cu: v128 = __v128_sub32(__v128_and(c, low16), centre)
+        let cv: v128 = __v128_sub32(__v128_shr32(c, 16), centre)
+        let green: v128 = __v128_add32(__v128_mullo32(cu, (*k).cgu), __v128_mullo32(cv, (*k).cgv))
+        let r: v128 = channel(lo, hi, __v128_mullo32(cv, (*k).cr), (*k).bias)
+        let g: v128 = channel(lo, hi, __v128_sub32(zero, green), (*k).bias)
+        let b: v128 = channel(lo, hi, __v128_mullo32(cu, (*k).cb), (*k).bias)
+        let rg: v128 = __v128_unpacklo8(r, g)
+        let ba: v128 = __v128_unpacklo8(b, opaque)
+        simd.st(op, __v128_unpacklo16(rg, ba))
+        simd.st(op + 16, __v128_unpackhi16(rg, ba))
     }
+}
+
+// The row kernels return how many pixels they did (a multiple of 8); the scalar loop finishes the row.
+fn nv12_row(yp: u64, cp: u64, op: u64, w: usize, k: *Lanes) -> usize {
+    var x: usize = 0
+    while x + 8 <= w {
+        put8(rt.ld64(yp + x as u64, 0), __v128_from_u64(rt.ld64(cp + x as u64, 0), 0), op + (x * 4) as u64, k)
+        x = x + 8
+    }
+    return x
+}
+
+fn planar_row(yp: u64, up: u64, vp: u64, op: u64, w: usize, k: *Lanes) -> usize {
+    var x: usize = 0
+    while x + 8 <= w {
+        let half: u64 = (x / 2) as u64
+        let uv: v128 = __v128_unpacklo8(__v128_from_u64(rt.ld32(up + half, 0) as u64, 0),
+            __v128_from_u64(rt.ld32(vp + half, 0) as u64, 0))
+        put8(rt.ld64(yp + x as u64, 0), uv, op + (x * 4) as u64, k)
+        x = x + 8
+    }
+    return x
 }
 
 // NV12: one luma plane and one plane of interleaved Cb, Cr at half size, both with `stride` octets per row.
