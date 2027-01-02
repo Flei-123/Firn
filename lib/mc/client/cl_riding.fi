@@ -26,7 +26,7 @@ import mc.ride.body
 import mc.ride.mount
 import mc.entity_data.state
 
-export { RideState, ride_state_new, install, riding, drive }
+export { RideState, ride_state_new, install, riding, drive, mount_inventory_key }
 
 const MODE_PASSIVE: i32 = 0
 const MODE_BOAT: i32 = 1
@@ -37,6 +37,9 @@ const BOAT_SEAT: f64 = 0.0 - 0.1
 const FLAG_JUMP: i32 = 1
 const FLAG_SNEAK: i32 = 2
 const ACTION_HORSE_JUMP: i64 = 5
+const ACTION_OPEN_INVENTORY: i64 = 7
+const IDX_HORSE_FLAGS: i32 = 17
+const HORSE_SADDLED: i32 = 4
 const IDX_HEALTH: i32 = 9 // LivingEntity health
 
 struct RideState {
@@ -86,6 +89,31 @@ fn is(p: u64, n: usize, want: str) -> bool { return n == want.n && rt.mem_eq(p, 
 
 fn is_horse(p: u64, n: usize) -> bool {
     return is(p, n, "horse") || is(p, n, "donkey") || is(p, n, "mule") || is(p, n, "skeleton_horse") || is(p, n, "zombie_horse") || is(p, n, "camel")
+}
+
+// Mounts whose inventory the server owns (vanilla HasCustomInventoryScreen).
+fn has_inventory(p: u64, n: usize) -> bool { return is_horse(p, n) || is(p, n, "llama") || is(p, n, "trader_llama") }
+
+// The inventory key on such a mount asks the server for the mount's window; false when the player's own should open.
+fn mount_inventory_key(c: *mut cl_ctx.Ctx) -> bool {
+    unsafe {
+        if !riding(c) { return false }
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, (*c).st.ride.vehicle)
+        if e as u64 == 0 as u64 { return false }
+        var n: usize = 0
+        let p: u64 = type_name(c, e, &n)
+        if p == 0 || !has_inventory(p, n) { return false }
+        send_action(c, ACTION_OPEN_INVENTORY, 0)
+        return true
+    }
+}
+
+// An unsaddled horse or camel ignores its rider (vanilla getControllingPassenger), and so does the server.
+fn obeys(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity) -> bool {
+    unsafe {
+        if (*c).st.ride.mode != MODE_MOUNT || (*c).st.ride.mount.kind != mount.MOUNT_HORSE { return (*c).st.ride.mode != MODE_PASSIVE }
+        return (state.num(&(*e).data, IDX_HORSE_FLAGS, 0) & HORSE_SADDLED) != 0
+    }
 }
 
 // Pigs and striders obey only a rider who holds their bait.
@@ -279,7 +307,7 @@ fn drive_own(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, keys: u32) {
             send(c, mc_sem.SEM_PLAY_C2S_STEER_BOAT, &p)
         } else {
             let percent: i32 = mount.mount_charge(&(*r).mount, (keys & mc_input.K_JUMP) != 0 as u32)
-            if percent >= 0 { send_jump(c, percent) }
+            if percent >= 0 { send_action(c, ACTION_HORSE_JUMP, percent) }
             mount.mount_tick(&(*r).mount, &w, keys, (*c).pl.yaw)
             (*e).x = (*r).mount.body.x
             (*e).y = (*r).mount.body.y
@@ -290,12 +318,12 @@ fn drive_own(c: *mut cl_ctx.Ctx, e: *mut mc_entity.Entity, keys: u32) {
     }
 }
 
-fn send_jump(c: *mut cl_ctx.Ctx, percent: i32) {
+fn send_action(c: *mut cl_ctx.Ctx, action: i64, jump: i32) {
     unsafe {
         var v: rt.Buf = rt.buf_new()
         mc_encode.vals_i64(&v, "entityId", (*c).fx.own as i64)
-        mc_encode.vals_i64(&v, "actionId", ACTION_HORSE_JUMP)
-        mc_encode.vals_i64(&v, "jumpBoost", percent as i64)
+        mc_encode.vals_i64(&v, "actionId", action)
+        mc_encode.vals_i64(&v, "jumpBoost", jump as i64)
         send(c, mc_sem.SEM_PLAY_C2S_ENTITY_ACTION, &v)
     }
 }
@@ -336,7 +364,14 @@ fn drive(c: *mut cl_ctx.Ctx, ev: *mut mc_input.InputEvents) {
         (*c).pl.pz = (*c).pl.z
         (*c).pl.eye_prev = (*c).pl.eye
         send_rider(c, (*ev).keys)
-        if (*c).st.ride.mode != MODE_PASSIVE { drive_own(c, e, (*ev).keys) }
+        if obeys(c, e) {
+            drive_own(c, e, (*ev).keys)
+        } else {
+            // Keep the model where the server has the animal, so that a saddle put on now starts from there.
+            (*c).st.ride.mount.body.x = (*e).x
+            (*c).st.ride.mount.body.y = (*e).y
+            (*c).st.ride.mount.body.z = (*e).z
+        }
         seat_player(c, (*e).x, (*e).y, (*e).z)
         note_hud(c)
     }
