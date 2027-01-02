@@ -17,7 +17,11 @@ from servers import CORE_COUNTS, HEALTH_ONLY, SERVERS, Running, available
 PORT = 9200
 BASE = "http://127.0.0.1:%d" % PORT
 WORK = "/out/work/measure"
-SEED, DB = WORK + "/seed.db", WORK + "/bench.db"
+# The databases live on the container's tmpfs: a sync costs nothing there, for
+# any server, so the figure is the server's own work. DB_DIR=/out/work/measure
+# puts them on the real disk.
+DB_DIR = os.environ.get("DB_DIR", "/tmp/measure")
+SEED, DB = DB_DIR + "/seed.db", DB_DIR + "/bench.db"
 LINKS = 10000
 CONNECTIONS = 64
 SECONDS = float(os.environ.get("SECONDS_PER_RUN", "2"))
@@ -36,6 +40,9 @@ SCENARIOS = {
 
 def seed():
     os.makedirs(WORK, exist_ok=True)
+    os.makedirs(DB_DIR, exist_ok=True)
+    if os.path.exists(SEED):
+        os.remove(SEED)
     db = sqlite3.connect(SEED)
     db.execute("CREATE TABLE links(code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0)")
     db.executemany("INSERT INTO links(code, url) VALUES(?, ?)",

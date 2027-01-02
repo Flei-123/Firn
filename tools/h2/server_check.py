@@ -93,7 +93,9 @@ def request(method, path, extra=(), body=None, tls=True, settings=None):
     c.send_headers(sid, hdrs(method, path, extra), end_stream=body is None)
     s.sendall(c.data_to_send())
     sent = 0
-    done = lambda ev: sid in collect(ev) and collect(ev)[sid]["end"]
+    # Not collect(): it copies the whole body, and this runs after every read --
+    # thousands of times with a small window, past pump()'s time limit.
+    done = lambda ev: any(isinstance(x, h2.events.StreamEnded) and x.stream_id == sid for x in ev)
     evs = []
     while body is not None and sent < len(body):
         room = min(c.local_flow_control_window(sid), c.max_outbound_frame_size, len(body) - sent)

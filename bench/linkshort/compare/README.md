@@ -20,6 +20,11 @@ io_uring, which Blood uses.
 | `contract.sh` | blood-bench's 46 checks against each server |
 | `measure.py`, `servers.py` | the load runs; how each server is started |
 | `health_threads.fi` | `/health` on `http.serve_threads` |
+| `results-2027-01-02.json` | the run of 02.01.2027 on the JARVIS server (64 cores, load about 100) |
+
+The databases live on a tmpfs in the container, so the figures show each
+server's own work. `DB_DIR=/out/work/measure` measures on the real disk, where
+every commit of `lib/db` waits for its sync.
 
 **Read the CPU time per request.** Requests per second swing by a factor of two
 on a busy machine. Servers take turns within a round on the same cores.

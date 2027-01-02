@@ -47,8 +47,8 @@ fi
 # Blood uses (blood-bench's README says the same).
 contain() {
     docker run --rm --network none --user nobody --cap-drop ALL --security-opt no-new-privileges \
-        --security-opt seccomp=unconfined \
-        -e CONTRACT_TIMEOUT -e ROUNDS -e SECONDS_PER_RUN -e CORE_ONE -e CORE_FOUR -e LOAD_CORES \
+        --security-opt seccomp=unconfined --tmpfs /tmp:rw,exec,mode=1777 \
+        -e CONTRACT_TIMEOUT -e DB_DIR -e ROUNDS -e SECONDS_PER_RUN -e CORE_ONE -e CORE_FOUR -e LOAD_CORES \
         -v "$WORK/src:/src:ro" -v "$WORK/bin:/bin-under-test:ro" -v "$WORK/out:/out" \
         -v "$here:/compare:ro" -v "$(rustc --print sysroot):/rust:ro" "$IMAGE" "$@"
 }
