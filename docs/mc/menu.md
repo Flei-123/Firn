@@ -12,6 +12,7 @@
 - "Create New World" also writes `firn_world.txt` + `firn_rules.nbt`: the integrated server (`lib/mc/server/sv_host`, in the client process) generates such a world itself and stores block changes in `firn_edits.bin`, not yet in region files.
 - World types other than Superflat need the generator data (`MCPLAY_WORLDGEN` or `worldgen/1.20.1`, extracted from the user's server jar).
 - Gate: `heavy bash tools/mc/menu/run_worlds.sh`.
+- The client loads its resources before it connects (first start on a phone: about 20 s). Gate: `tools/mc/menu/run_connect_order.sh`.
 
 ## Gate
 

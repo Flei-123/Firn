@@ -27,7 +27,8 @@ for c in 'gamerule doDaylightCycle false' 'time set noon' 'setworldspawn 0 150 0
     'fill -6 149 -6 6 149 8 minecraft:gold_block' 'fill -6 150 8 6 156 8 minecraft:diamond_block' 'defaultgamemode creative' 'save-all flush' stop; do
   printf '%s\n' "$c" >&3; sleep 1
 done
-for i in $(seq 1 90); do kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
+for i in $(seq 1 300); do kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
+kill -0 "$SRV_PID" 2>/dev/null && fail "the vanilla server did not stop"
 SRV_PID=""
 cp -r "$W/srv/world" "$W/game/saves/OldVanilla" || fail "no vanilla world"
 rm -f "$W/game/saves/OldVanilla/session.lock"
@@ -52,8 +53,13 @@ erase 7; typed "vanil"; shot "$WIN" found
 click "$WIN" 268 396
 for i in $(seq 1 90); do grep -q 'session start' "$W/world.out" && break; sleep 0.5; done
 grep -q 'session start' "$W/world.out" || bad "the vanilla world did not start"
-sleep 25; shot "$WIN" world
-read -r GOLD DIAMOND <<< "$(tones world)"
+# the game window replaces the menu window, so its id is looked up for every picture
+GOLD=0; DIAMOND=0
+for i in $(seq 1 60); do
+  WIN=$(win) && shot "$WIN" world 2>/dev/null && read -r GOLD DIAMOND <<< "$(tones world)"
+  [ "$GOLD" -gt 3000 ] && [ "$DIAMOND" -gt 3000 ] && break
+  sleep 1
+done
 [ "$GOLD" -gt 3000 ] && [ "$DIAMOND" -gt 3000 ] || bad "the blocks vanilla built are not on screen (gold $GOLD, diamond $DIAMOND)"
 kill "$CL_PID" 2>/dev/null; wait "$CL_PID" 2>/dev/null; CL_PID=""
 
