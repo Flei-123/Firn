@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+// bench/linkshort/api.fi -- the link shortener of github.com/raniellimontagna/blood-bench in Firn:
+// http.server and db.sqlite, no C library.
+//
+//   api <port> <db file> [shared] [nosync]
+//
+// `shared`: several processes on one port, one per core. `nosync`: no fsync per commit
+// (survives kill -9, not a power cut).
+import std.rt
+import std.io
+import std.json
+import std.parse
+import std.str as strs
+import std.crypto.random
+import http.server as http
+import db.dberr
+import db.dbcore as dc
+import db.sqlite as sq
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS links(code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0)"
+const ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const JSON_TYPE: str = "application/json"
+const LINKS_PREFIX: str = "/links/"
+const STATS_SUFFIX: str = "/stats"
+const CODE_LENGTH: usize = 7
+const MAX_URL: usize = 2048
+const MAX_CONNECTIONS: usize = 1024
+
+struct Store {
+    db: *mut dc.Db,
+    insert: *mut dc.Stmt,
+    click: *mut dc.Stmt,
+    target: *mut dc.Stmt,
+    find: *mut dc.Stmt,
+    json: json.Json,
+    out: rt.Buf,
+}
+
+fn store(r: *mut http.Req) -> *mut Store { return http.userdata(r) as *mut Store }
+
+fn fail(r: *mut http.Req, status: u32, body: str) { http.reply(r, status, JSON_TYPE, body) }
+
+fn unknown_code(r: *mut http.Req) { fail(r, 404, "{\"error\":\"unknown code\"}") }
+
+fn database_error(r: *mut http.Req) { fail(r, 500, "{\"error\":\"database error\"}") }
+
+fn prepare(d: *mut dc.Db, sql: str) -> *mut dc.Stmt {
+    let st: *mut dc.Stmt = sq.db_prepare(d, sql) catch | e | (0 as *mut dc.Stmt)
+    if st as u64 == 0 {
+        io.eprint_line(sq.last_error_message())
+        rt.finish(1)
+    }
+    return st
+}
+
+// A URL that can stand in a Location header as it is.
+fn valid_url(u: str) -> bool {
+    if u.length() > MAX_URL || !(u.starts_with("http://") || u.starts_with("https://")) { return false }
+    var i: usize = 0
+    while i < u.length() {
+        if u[i] < 0x21 as u8 || u[i] > 0x7e as u8 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Runs `st` for one code; true = a row is ready.
+fn row_for(st: *mut dc.Stmt, code: str) -> DbError!bool {
+    sq.stmt_reset(st)
+    try sq.stmt_bind_text(st, 1, code)
+    return sq.stmt_step(st)
+}
+
+fn key(w: *mut json.JsonWriter, name: str) { json.jw_key(w, name.p as u64, name.n) }
+
+fn write_link(out: *mut rt.Buf, code: str, url: str) -> json.JsonWriter {
+    rt.buf_clear(out)
+    var w: json.JsonWriter = json.jw_new(out, false)
+    json.jw_begin_object(&w)
+    key(&w, "code")
+    json.jw_string(&w, code.p as u64, code.n)
+    key(&w, "url")
+    json.jw_string(&w, url.p as u64, url.n)
+    return w
+}
+
+fn send_link(r: *mut http.Req, status: u32, w: *mut json.JsonWriter) {
+    json.jw_end(w)
+    json.jw_free(w)
+    unsafe {
+        let out: *mut rt.Buf = &(*store(r)).out
+        http.reply(r, status, JSON_TYPE, str { p: (*out).ptr as *mut u8, n: (*out).len })
+    }
+}
+
+fn create(r: *mut http.Req) {
+    unsafe {
+        let s: *mut Store = store(r)
+        let body: str = http.body(r)
+        let parsed: bool = json.json_parse(&(*s).json, body.p as u64, body.n) catch false
+        let field: u32 = json.json_get(&(*s).json, json.json_root(&(*s).json), "url".p as u64, 3)
+        if !parsed || field == json.JSON_NONE || json.json_kind(&(*s).json, field) != json.JSON_STRING {
+            fail(r, 400, "{\"error\":\"invalid json\"}")
+            return
+        }
+        let text: strs.Span = json.json_string(&(*s).json, field)
+        let url: str = str { p: text.p, n: text.n }
+        if !valid_url(url) {
+            fail(r, 400, "{\"error\":\"invalid url\"}")
+            return
+        }
+        var raw: [u8; 7] = [0; 7]
+        if !random.random_bytes((&raw[0]) as u64, CODE_LENGTH) {
+            database_error(r)
+            return
+        }
+        var i: usize = 0
+        while i < CODE_LENGTH {
+            raw[i] = ALPHABET[(raw[i] % 62 as u8) as usize]
+            i = i + 1
+        }
+        let code: str = str { p: (&raw[0]) as *mut u8, n: CODE_LENGTH }
+        if !save(s, code, url) {
+            database_error(r)
+            return
+        }
+        var w: json.JsonWriter = write_link(&(*s).out, code, url)
+        send_link(r, 201, &w)
+    }
+}
+
+fn save(s: *mut Store, code: str, url: str) -> bool {
+    unsafe {
+        sq.stmt_reset((*s).insert)
+        sq.stmt_bind_text((*s).insert, 1, code) catch { return false }
+        sq.stmt_bind_text((*s).insert, 2, url) catch { return false }
+        sq.stmt_step((*s).insert) catch { return false }
+        return true
+    }
+}
+
+fn stats(r: *mut http.Req, code: str) {
+    unsafe {
+        let s: *mut Store = store(r)
+        let st: *mut dc.Stmt = (*s).find
+        let found: bool = row_for(st, code) catch {
+            database_error(r)
+            return
+        }
+        if found {
+            var w: json.JsonWriter = write_link(&(*s).out, sq.stmt_column_text(st, 0), sq.stmt_column_text(st, 1))
+            key(&w, "clicks")
+            json.jw_int(&w, sq.stmt_column_int(st, 2))
+            send_link(r, 200, &w)
+        } else {
+            unknown_code(r)
+        }
+        sq.stmt_reset(st)
+    }
+}
+
+// lib/db has no RETURNING: count first, then read the target. The URL of a code never changes.
+fn follow(r: *mut http.Req, code: str) {
+    unsafe {
+        let s: *mut Store = store(r)
+        row_for((*s).click, code) catch {
+            database_error(r)
+            return
+        }
+        if sq.db_changes((*s).db) == 0 {
+            unknown_code(r)
+            return
+        }
+        let found: bool = row_for((*s).target, code) catch false
+        if !found {
+            database_error(r)
+            return
+        }
+        let url: str = sq.stmt_column_text((*s).target, 0)
+        let out: *mut rt.Buf = &(*s).out
+        rt.buf_clear(out)
+        rt.buf_push_bytes(out, "Location: ".p as u64, 10)
+        rt.buf_push_bytes(out, url.p as u64, url.n)
+        rt.buf_push_bytes(out, "\r\n".p as u64, 2)
+        http.reply_ex(r, 302, "", str { p: (*out).ptr as *mut u8, n: (*out).len }, "")
+        sq.stmt_reset((*s).target)
+    }
+}
+
+fn health(r: *mut http.Req) {
+    if http.method(r) == "GET" { http.reply(r, 200, "text/plain", "ok") } else { fail(r, 405, "{\"error\":\"wrong method\"}") }
+}
+
+fn route(r: *mut http.Req) {
+    let path: str = http.path(r)
+    if http.method(r) == "POST" && path == "/links" {
+        create(r)
+    } else if http.method(r) != "GET" {
+        fail(r, 405, "{\"error\":\"wrong method\"}")
+    } else if path.starts_with(LINKS_PREFIX) && path.ends_with(STATS_SUFFIX) && path.n > LINKS_PREFIX.n + STATS_SUFFIX.n {
+        stats(r, path[LINKS_PREFIX.n..path.n - STATS_SUFFIX.n])
+    } else {
+        follow(r, path[1..path.n])
+    }
+}
+
+fn open_store(path: str, sync: bool) -> Store {
+    let d: *mut dc.Db = sq.db_open(path, sq.OPEN_CREATE) catch | e | (0 as *mut dc.Db)
+    if d as u64 == 0 {
+        io.eprint_line(sq.last_error_message())
+        rt.finish(1)
+    }
+    sq.db_set_busy_timeout(d, 5000)
+    if !sync { sq.db_set_synchronous(d, 0) }
+    let ready: bool = sq.db_exec(d, SCHEMA) catch false
+    if !ready {
+        io.eprint_line(sq.last_error_message())
+        rt.finish(1)
+    }
+    return Store { db: d,
+        insert: prepare(d, "INSERT INTO links(code, url) VALUES(?1, ?2)"),
+        click: prepare(d, "UPDATE links SET clicks = clicks + 1 WHERE code = ?1"),
+        target: prepare(d, "SELECT url FROM links WHERE code = ?1"),
+        find: prepare(d, "SELECT code, url, clicks FROM links WHERE code = ?1"),
+        json: json.json_new(), out: rt.buf_new() }
+}
+
+fn argument(start: u64, i: usize) -> str {
+    let p: u64 = rt.arg_ptr(start, i)
+    unsafe { return str { p: p as *mut u8, n: rt.c_length(p) } }
+}
+
+fn has_flag(start: u64, name: str) -> bool {
+    var i: usize = 3
+    while i < rt.arg_count(start) {
+        if argument(start, i) == name { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 3 {
+        io.eprint_line("usage: api <port> <db file> [shared] [nosync]")
+        return 2
+    }
+    var s: Store = open_store(argument(start, 2), !has_flag(start, "nosync"))
+    let port: i64 = parse.to_i64(argument(start, 1)) catch 0
+    var app: http.App = http.app(port as u16)
+    http.set_quiet(&app, true)
+    http.set_limits(&app, 1048576, 1048576, MAX_CONNECTIONS)
+    http.set_shared_port(&app, has_flag(start, "shared"))
+    http.set_userdata(&app, (&s) as u64)
+    http.route(&app, "/health", health)
+    http.route_fallback(&app, route)
+    return http.serve(&app)
+}
