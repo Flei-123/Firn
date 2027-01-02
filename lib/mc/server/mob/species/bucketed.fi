@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/bucketed.fi -- mobs that travel in a water bucket (vanilla 1.20.1 Bucketable): every species with
+// SP_BUCKETABLE turns a water bucket into `<species>_bucket` and comes back out of it.
+
+import std.bytes
+import std.nbt
+import std.rt
+import mc.mc_nbt
+import mc.server.ent.ent_table
+import mc.server.inv.sv_inv
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.mob.mob_items
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.use.use_hand
+
+export { catch_mob, bucket_species, release }
+
+const SUFFIX: str = "_bucket"
+const NEUTRAL: i32 = 6
+const HEALTH: str = "Health"
+const VARIANT: str = "BucketVariantTag"
+const AGE: str = "Age"
+
+fn tags_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity, into: stack.Stack) -> stack.Stack {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        var extra: bytes.Bytes = bytes.bytes_new()
+        nbt.nbt_float(&extra, HEALTH.p as u64, HEALTH.n, (*m).health)
+        nbt.nbt_int(&extra, VARIANT.p as u64, VARIANT.n, (*m).variant)
+        nbt.nbt_int(&extra, AGE.p as u64, AGE.n, (*m).grow_age)
+        let out: stack.Stack = tag_edit.rewrite(srv, into, "", &extra)
+        bytes.bytes_free(&extra)
+        return out
+    }
+}
+
+// True when the click filled the bucket; the mob is gone then.
+fn catch_mob(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, slot: i32) -> bool {
+    unsafe {
+        let water: i32 = equip.item_named(srv, "water_bucket")
+        if water <= 0 || sv_inv.slot_item(s, slot) != water || (*mob_rec.mob_of(e)).health <= 0.0f { return false }
+        var name: rt.Buf = rt.buf_new()
+        let species: str = (*mob_world.species_of(e)).name
+        rt.buf_push_bytes(&name, species.p as u64, species.n)
+        rt.buf_push_bytes(&name, SUFFIX.p as u64, SUFFIX.n)
+        let item: i32 = equip.item_named_at(srv, name.ptr, name.len)
+        rt.buf_free(&name)
+        if item <= 0 { return false }
+        use_hand.hand_swap(srv, s, slot, tags_of(srv, e, stack.of(item, 1)))
+        var sound: str = "minecraft:item.bucket.fill_fish"
+        if species == "axolotl" { sound = "minecraft:item.bucket.fill_axolotl" }
+        if species == "tadpole" { sound = "minecraft:item.bucket.fill_tadpole" }
+        sv_effects.point_sound(srv, sound, NEUTRAL, (*e).x, (*e).y, (*e).z, 1.0f, 1.0f)
+        (*e).dead = true
+        return true
+    }
+}
+
+// The species a mob bucket holds, -1 for every other item.
+fn bucket_species(srv: *mut sv_state.Server, item: i32) -> i32 {
+    let name: str = mob_items.item_name(srv, item)
+    if name.n <= SUFFIX.n { return 0 - 1 }
+    let head: usize = name.n - SUFFIX.n
+    unsafe {
+        if !rt.mem_eq(name.p as u64 + head as u64, SUFFIX.p as u64, SUFFIX.n) { return 0 - 1 }
+    }
+    mob_registry.mobs_ensure(srv)
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    let i: i32 = mob_world.species_find(w, str { p: name.p, n: head })
+    if i < 0 { return 0 - 1 }
+    unsafe {
+        if ((*mob_world.species_at(w, i as usize)).flags & mob_species.SP_BUCKETABLE) == 0 as u32 { return 0 - 1 }
+    }
+    return i
+}
+
+fn restore(srv: *mut sv_state.Server, e: *mut ent_table.Entity, from: stack.Stack) {
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if tag_edit.open_tag(srv, from, &d) {
+            let root: u32 = mc_nbt.doc_root(&d)
+            let health: u32 = mc_nbt.nbt_get(&d, root, HEALTH.p as u64, HEALTH.n)
+            if health != 0 as u32 {
+                var bits: u32 = mc_nbt.nbt_f32(&d, health)
+                (*m).health = *((&bits) as *mut u32 as u64 as *mut f32)
+            }
+            if mc_nbt.nbt_get(&d, root, VARIANT.p as u64, VARIANT.n) != 0 as u32 { (*m).variant = tag_edit.int_of(srv, from, VARIANT) }
+        }
+    }
+    mc_nbt.doc_free(&d)
+    let age: i32 = tag_edit.int_of(srv, from, AGE)
+    if age != 0 { mob_spawn.set_age(e, age) }
+}
+
+// The mob of a poured bucket stands in the water block and never despawns.
+fn release(srv: *mut sv_state.Server, species: i32, from: stack.Stack, x: i32, y: i32, z: i32) {
+    let e: *mut ent_table.Entity = mob_spawn.mob_new(srv, species as usize, x as f64 + 0.5, y as f64, z as f64 + 0.5, 0.0f)
+    if e as u64 == 0 as u64 { return }
+    restore(srv, e, from)
+    unsafe {
+        (*mob_rec.mob_of(e)).persistent = true
+        (*e).meta_dirty = true
+    }
+}
