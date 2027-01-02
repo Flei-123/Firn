@@ -23,7 +23,7 @@ vanilla's scheduled ticks. Put new support rules there instead of into a `shape`
 | `bk_skylight.fi` | light of the sky at a block, without a light engine |
 | `bk_wall_mounted.fi`, `bk_standing.fi` | torches, ladders, signs, banners, heads, lanterns, bells |
 | `bk_stack.fi` | slabs, candles, snow layers and other blocks that stack in one cell |
-| `bk_connect.fi`, `bk_wall.fi`, `bk_stairs.fi` | shapes that follow the neighbours |
+| `bk_connect.fi`, `bk_wall.fi`, `bk_stairs.fi` | shapes that follow the neighbours; the rules live in `mc/blockrules`, shared with the world generator |
 | `bk_door.fi`, `bk_tall.fi`, `bk_chest.fi` | two-part blocks |
 | `bk_open.fi` | opening doors, trapdoors and gates, by hand or redstone |
 | `random/`, `tool/`, `use/`, `piston/` | random ticks; tools and bone meal; cake and cauldrons; pistons |
