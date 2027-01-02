@@ -13,9 +13,14 @@ import mc.server.sv_state
 import mc.server.sv_send
 import mc.server.sv_select
 import mc.server.sv_cmd_state
+import mc.server.sv_cmd_source as cs
+import mc.server.sv_target as tg
+import mc.server.sv_ops
 
-export { add, reply_text, reply_buf, push_name, push_fixed6, arg_of, fail, in_bounds, resolve_targets, path_of, session_of }
+export { add, push_decimal6, reply_text, reply_buf, answer_text, answer_buf, push_source_name, world_of, self_entity, self_player, push_name, push_fixed6, arg_of, fail, in_bounds, resolve_targets, path_of, session_of }
 
+const MSG_NEEDS_ENTITY: str = "An entity is required to run this command here"
+const MSG_NEEDS_PLAYER: str = "A player is required to run this command here"
 const XZ_LIMIT: f64 = 30000000.0
 const Y_LIMIT: f64 = 20000000.0
 
@@ -23,12 +28,91 @@ fn add(c: *mut sv_cmd_state.Cmds, path: str, run: fn(u64, u64, *mut ex.Exc) -> i
     unsafe { m.arr_push[sv_cmd_state.Handler](&(*c).a, &(*c).handlers, sv_cmd_state.Handler { path: path, run: run }) }
 }
 
+// Feedback to whoever typed the command; the console reads it in the log.
+fn answer_text(c: *mut sv_cmd_state.Cmds, p: u64, n: usize) {
+    unsafe {
+        if (*c).src.caller as u64 == 0 as u64 { (*(*c).srv).on_console(p, n) } else { sv_send.send_system_chat((*c).srv, (*c).src.caller, p, n) }
+    }
+}
+
+// Vanilla's broadcastToAdmins: every other operator reads what was changed, in grey italics.
+fn tell_admins(c: *mut sv_cmd_state.Cmds, p: u64, n: usize) {
+    unsafe {
+        var line: rt.Buf = rt.buf_new()
+        rt.buf_push(&line, 91 as u8)
+        push_source_name(c, &line)
+        sv_send.push_str(&line, ": ")
+        rt.buf_push_bytes(&line, p, n)
+        rt.buf_push(&line, 93 as u8)
+        var json: rt.Buf = rt.buf_new()
+        sv_send.push_str(&json, "{\"text\":\"")
+        sv_send.push_json_escaped(&json, rt.buf_ptr(&line), rt.buf_len(&line))
+        sv_send.push_str(&json, "\",\"color\":\"gray\",\"italic\":true}")
+        var i: usize = 0
+        while i < sv_state.session_slots((*c).srv) {
+            let o: *mut sv_state.Session = sv_state.session_at((*c).srv, i)
+            i = i + 1
+            if !(*o).used || !(*o).joined || (*o).closing || o as u64 == (*c).src.caller as u64 { continue }
+            if sv_ops.op_level((*c).srv, o) > 0 { sv_send.send_chat_json((*c).srv, o, rt.buf_ptr(&json), rt.buf_len(&json)) }
+        }
+        if (*c).src.caller as u64 != 0 as u64 { (*(*c).srv).on_console(rt.buf_ptr(&line), rt.buf_len(&line)) }
+        rt.buf_free(&json)
+        rt.buf_free(&line)
+    }
+}
+
+// The success message of a command that changed something.
 fn reply_text(c: *mut sv_cmd_state.Cmds, p: u64, n: usize) {
-    unsafe { sv_send.send_system_chat((*c).srv, (*c).cur, p, n) }
+    answer_text(c, p, n)
+    tell_admins(c, p, n)
 }
 
 fn reply_buf(c: *mut sv_cmd_state.Cmds, b: *mut rt.Buf) {
     reply_text(c, rt.buf_ptr(b), rt.buf_len(b))
+}
+
+// A reply to a question: only the caller reads it.
+fn answer_buf(c: *mut sv_cmd_state.Cmds, b: *mut rt.Buf) {
+    answer_text(c, rt.buf_ptr(b), rt.buf_len(b))
+}
+
+// The name the command speaks as.
+fn push_source_name(c: *mut sv_cmd_state.Cmds, b: *mut rt.Buf) {
+    unsafe {
+        if (*c).src.actor == 0 as u64 {
+            sv_send.push_str(b, "Server")
+            return
+        }
+        tg.push_target_name(b, sv_state.srv_dim_at((*c).srv, (*c).src.dim), (*c).src.actor)
+    }
+}
+
+// The world the command acts in.
+fn world_of(c: *mut sv_cmd_state.Cmds) -> *mut sv_state.Server {
+    unsafe { return sv_state.srv_dim_at((*c).srv, (*c).src.dim) }
+}
+
+// The acting player or entity as a one element target list, for the forms without a target argument.
+fn self_entity(c: *mut sv_cmd_state.Cmds, out: *mut m.Arr[u64], err: *mut ex.Exc) -> bool {
+    unsafe {
+        if (*c).src.actor == 0 as u64 {
+            fail(c, err, MSG_NEEDS_ENTITY)
+            return false
+        }
+        m.arr_push[u64](&(*c).work, out, (*c).src.actor)
+        return true
+    }
+}
+
+fn self_player(c: *mut sv_cmd_state.Cmds, out: *mut m.Arr[u64], err: *mut ex.Exc) -> bool {
+    unsafe {
+        if cs.player_of(&(*c).src) as u64 == 0 as u64 {
+            fail(c, err, MSG_NEEDS_PLAYER)
+            return false
+        }
+        m.arr_push[u64](&(*c).work, out, (*c).src.actor)
+        return true
+    }
 }
 
 fn push_name(b: *mut rt.Buf, s: *mut sv_state.Session) {
@@ -61,6 +145,23 @@ fn push_fixed6(b: *mut rt.Buf, v: f64) {
     }
     while div > 0 as u64 {
         rt.buf_push(b, (48 + (frac / div) % 10 as u64) as u8)
+        div = div / 10 as u64
+    }
+}
+
+// Java's String.format("%f"): always six decimals.
+fn push_decimal6(b: *mut rt.Buf, v: f64) {
+    var x: f64 = v
+    if x < 0.0 {
+        rt.buf_push(b, 45 as u8)
+        x = 0.0 - x
+    }
+    let total: u64 = (x * 1000000.0 + 0.5) as u64
+    rt.buf_push_dec_u64(b, total / 1000000 as u64)
+    rt.buf_push(b, 46 as u8)
+    var div: u64 = 100000 as u64
+    while div > 0 as u64 {
+        rt.buf_push(b, (48 + (total / div) % 10 as u64) as u8)
         div = div / 10 as u64
     }
 }
@@ -104,11 +205,11 @@ fn resolve_targets(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str, none_message:
     unsafe {
         let v: *mut at.Value = arg_of(c, ctx, name)
         let sel: *mut ce.Sel = (*v).i as u64 as *mut ce.Sel
-        if !sv_select.select_allowed((*c).srv, (*c).cur, sel) {
+        if !sv_select.select_allowed(&(*c).src, sel) {
             fail(c, err, sv_select.MSG_SELECTOR_DENIED)
             return false
         }
-        sv_select.select_find((*c).srv, (*c).cur, sel, out, &(*c).work)
+        sv_select.select_find((*c).srv, &(*c).src, sel, out, &(*c).work)
         if m.arr_len[u64](out) == 0 {
             fail(c, err, none_message)
             return false
