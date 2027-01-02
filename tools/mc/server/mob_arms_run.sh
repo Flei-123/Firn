@@ -2,6 +2,7 @@
 # tools/mc/server/mob_arms_run.sh -- projectiles and the armed species vs vanilla 1.20.1 on a flat world: the same bot runs on both
 #   servers at once and check_mob_arms.cjs judges the measurements. About four minutes.
 #   MOB_KEEP=<dir> keeps the recordings, MOB_SRV=<binary> takes a built server.
+#   PAIR_BOT, PAIR_CHECK, PAIR_FALSIFIED run another scenario on the same two servers (ranged_run.sh).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -9,6 +10,9 @@ REPO=$(pwd)
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
+BOT="$TOOLS/${PAIR_BOT:-bot_mob_arms.cjs}"
+CHECK="$TOOLS/${PAIR_CHECK:-check_mob_arms.cjs}"
+FALSIFIED_LINE=${PAIR_FALSIFIED:-FAIL  firn: creeper blast breaks blocks}
 W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
@@ -45,19 +49,19 @@ printf 'gamerule doMobSpawning false\nkill @e[type=!player]\n' >&3
 "$W/mcsrv" --port "$FPORT" --spawning 2 --mode 1 --ticks 40000 > "$W/f.out" 2>&1 &
 FPID=$!
 sleep 2
-node "$TOOLS/bot_mob_arms.cjs" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err" &
+node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err" &
 VBOT=$!
 # Op only once the player is known, else vanilla ops a differently spelled offline id.
 for i in $(seq 1 360); do grep -q 'MobBot joined' "$W/vanilla/server.out" && break; sleep 0.5; done
 echo "op MobBot" >&3
-node "$TOOLS/bot_mob_arms.cjs" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
+node "$BOT" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
 wait $VBOT
 [ -n "${MOB_KEEP:-}" ] && mkdir -p "$MOB_KEEP" && cp "$W"/*.json "$W"/*.err "$W"/f.out "$W"/vanilla/server.out "$MOB_KEEP"/ 2>/dev/null
-node "$TOOLS/check_mob_arms.cjs" "$W/vanilla.json" "$W/firn.json" || ERR=1
-echo "negative control (a blast without a crater must fail):"
+node "$CHECK" "$W/vanilla.json" "$W/firn.json" || ERR=1
+echo "negative control (a falsified value must fail):"
 # A crashing checker also exits non-zero, so the complaint itself has to be there.
-FALSIFIED=$(node "$TOOLS/check_mob_arms.cjs" "$W/vanilla.json" "$W/firn.json" --falsify)
-if grep -q "FAIL  firn: creeper blast breaks blocks" <<< "$FALSIFIED"; then echo "  ok    falsified value detected"
+FALSIFIED=$(node "$CHECK" "$W/vanilla.json" "$W/firn.json" --falsify)
+if grep -q "$FALSIFIED_LINE" <<< "$FALSIFIED"; then echo "  ok    falsified value detected"
 else echo "  FAIL  falsified value not detected"; ERR=1; fi
 # A loaded vanilla server can hang in its shutdown; the exit trap kills it.
 echo stop >&3

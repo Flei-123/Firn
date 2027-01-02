@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_trident.fi -- the thrown trident (vanilla 1.20.1 ThrownTrident): one hit, then it drops; impaling,
+// channeling and the way home with loyalty. The item with its enchantments travels in `Entity.stack`.
+
+import std.math
+import mc.server.enchant.effects
+import mc.server.enchant.levels
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_item
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.item.stack
+import mc.server.mob.combat.mob_class
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_ground
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.vitals.damage_kind
+import mc.server.vitals.world.lightning
+
+export { trident_kind, throw_trident, arm }
+
+const SIZE: f64 = 0.5
+const RANGE_CHUNKS: i32 = 4
+const INTERVAL: i32 = 20
+const GRAVITY: f64 = 0.05
+const WATER_DRAG: f64 = 0.99
+const DAMAGE: f64 = 8.0
+const DESPAWN_TICKS: i32 = 1200
+const SHAKE_TICKS: i32 = 7
+// Lying this long it no longer hurts and may start for home.
+const SPENT_AFTER: i32 = 4
+const HOME_PULL: f64 = 0.05
+const HOME_DRAG: f64 = 0.95
+const HOME_LIFT: f64 = 0.015
+const EYE_HEIGHT: f64 = 1.62
+const SPECTATOR: i32 = 3
+// Metadata slots of ThrownTrident.
+const META_LOYALTY: i32 = 10
+const META_FOIL: i32 = 11
+
+// What the shot takes from its item; also used when a saved trident comes back.
+fn arm(srv: *mut sv_state.Server, shot: *mut proj_rec.Shot, item: stack.Stack) {
+    unsafe {
+        (*shot).loyalty = levels.of(srv, item, "loyalty")
+        (*shot).foil = item.tag != 0
+        (*shot).described = (*sv_ver.adapter_of(srv)).items.tag_is_nbt
+    }
+}
+
+// `pickup` is false for a creative thrower and for mobs.
+fn throw_trident(srv: *mut sv_state.Server, owner_eid: i32, from: [f64; 3], dir: [f64; 3], speed: f64, inaccuracy: f64,
+    item: stack.Stack, pickup: bool) -> bool {
+    var shot: proj_rec.Shot = proj_rec.shot_new(owner_eid, DAMAGE)
+    shot.pickup = pickup
+    arm(srv, &shot, item)
+    let e: *mut ent_table.Entity = proj_launch.launch(srv, proj_rec.KIND_TRIDENT, from, dir, speed, inaccuracy, shot)
+    if e as u64 == 0 as u64 { return false }
+    unsafe { (*e).stack = stack.with_count(item, 1) }
+    return true
+}
+
+fn trident_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        if !(*shot).described { return }
+        if (*shot).loyalty > 0 { ent_meta.meta_byte(m, META_LOYALTY, (*shot).loyalty) }
+        if (*shot).foil { ent_meta.meta_bool(m, META_FOIL, true) }
+    }
+}
+
+fn call_lightning(srv: *mut sv_state.Server, item: stack.Stack, victim: *mut ent_table.Entity) {
+    if levels.of(srv, item, "channeling") <= 0 { return }
+    unsafe {
+        let x: i32 = math.floor((*victim).x) as i32
+        let y: i32 = math.floor((*victim).y) as i32
+        let z: i32 = math.floor((*victim).z) as i32
+        if !lightning.thunderstorm_over(srv, x, y, z) { return }
+        lightning.strike_at(srv, x as f64 + 0.5, y as f64, z as f64 + 0.5)
+    }
+}
+
+fn strike(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        let bonus: f64 = effects.impaling_bonus(levels.of(srv, (*e).stack, "impaling"), mob_class.class_of(victim))
+        var source: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*shot).owner_eid)
+        if source as u64 == 0 as u64 { source = e }
+        (*shot).dealt = true
+        ent_hurt.hurt_entity(srv, victim, damage_kind.TRIDENT, ((*shot).damage + bonus) as f32, source)
+        (*e).vx = (*e).vx * (0.0 - 0.01)
+        (*e).vy = (*e).vy * (0.0 - 0.1)
+        (*e).vz = (*e).vz * (0.0 - 0.01)
+        (*e).impulse = true
+        call_lightning(srv, (*e).stack, victim)
+    }
+}
+
+fn owner_session(srv: *mut sv_state.Server, eid: i32) -> *mut sv_state.Session {
+    var j: usize = 0
+    while j < sv_state.session_slots(srv) {
+        let s: *mut sv_state.Session = sv_state.session_at(srv, j)
+        j = j + 1
+        unsafe { if sv_state.session_in(srv, s) && (*s).eid == eid { return s } }
+    }
+    return 0 as *mut sv_state.Session
+}
+
+// Without anybody to return to the trident falls out of the air as an item.
+fn give_up(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        if (*proj_rec.shot_of(e)).pickup { ent_item.item_spawn(srv, (*e).x, (*e).y + 0.1, (*e).z, (*e).stack) }
+        (*e).dead = true
+    }
+}
+
+// Flies through blocks towards the eyes of the thrower.
+fn fly_home(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        let s: *mut sv_state.Session = owner_session(srv, (*shot).owner_eid)
+        if s as u64 == 0 as u64 || (*s).health <= 0.0f || (*s).gamemode == SPECTATOR {
+            give_up(srv, e)
+            return
+        }
+        (*shot).stuck = false
+        (*e).on_ground = false
+        let dx: f64 = (*s).x - (*e).x
+        let dy: f64 = (*s).y + EYE_HEIGHT - (*e).y
+        let dz: f64 = (*s).z - (*e).z
+        let len: f64 = math.fmax(math.sqrt(dx * dx + dy * dy + dz * dz), 0.000001)
+        let pull: f64 = HOME_PULL * (*shot).loyalty as f64 / len
+        (*e).y = (*e).y + dy * HOME_LIFT * (*shot).loyalty as f64
+        (*e).vx = (*e).vx * HOME_DRAG + dx * pull
+        (*e).vy = (*e).vy * HOME_DRAG + dy * pull
+        (*e).vz = (*e).vz * HOME_DRAG + dz * pull
+        (*e).x = (*e).x + (*e).vx
+        (*e).y = (*e).y + (*e).vy
+        (*e).z = (*e).z + (*e).vz
+        (*e).impulse = true
+        proj_launch.face_motion(e)
+        if !(*shot).pickup && proj_ground.near(s, e) { (*e).dead = true } else if proj_ground.near(s, e) {
+            proj_ground.pick_up(srv, e, (*e).stack)
+        }
+    }
+}
+
+fn lie(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        (*shot).stuck_ticks = (*shot).stuck_ticks + 1
+        if (*shot).stuck_ticks > SPENT_AFTER { (*shot).dealt = true }
+        if !proj_ground.still_held(srv, e) {
+            (*shot).stuck = false
+            (*e).on_ground = false
+            return
+        }
+        if (*shot).pickup && (*shot).stuck_ticks > SHAKE_TICKS { proj_ground.pick_up(srv, e, (*e).stack) }
+        // A loyal trident of a player never despawns.
+        if (*shot).stuck_ticks >= DESPAWN_TICKS && (!(*shot).pickup || (*shot).loyalty <= 0) { (*e).dead = true }
+    }
+}
+
+fn fly(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    if hit.kind == proj_flight.HIT_ENTITY {
+        strike(srv, e, hit.victim)
+    } else if hit.kind == proj_flight.HIT_BLOCK {
+        proj_ground.stick(e, hit.t)
+    } else {
+        proj_flight.advance(srv, e, GRAVITY, WATER_DRAG)
+        unsafe { if !(*proj_rec.shot_of(e)).pickup && proj_flight.strayed(srv, e) { (*e).dead = true } }
+    }
+}
+
+fn trident_tick(ctx: u64, e: *mut ent_table.Entity) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    unsafe {
+        (*e).age = (*e).age + 1
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        if (*shot).loyalty > 0 && (*shot).dealt {
+            fly_home(srv, e)
+        } else if (*shot).stuck {
+            lie(srv, e)
+        } else {
+            fly(srv, e)
+        }
+    }
+}
+
+fn trident_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, SIZE, SIZE)
+    k.range_chunks = RANGE_CHUNKS
+    k.interval = INTERVAL
+    k.persist = false
+    k.blocks_building = false
+    k.tick = trident_tick
+    k.meta = trident_meta
+    k.released = proj_rec.shot_released
+    return k
+}

@@ -1,4 +1,5 @@
-"""Builds a miniature Mojang mirror in argv[1], served at argv[2]: one fake jar, two kept sounds, the two font files, one music track."""
+"""Builds a miniature Mojang mirror in argv[1], served at argv[2]: one fake client jar, a server jar (argv[3], else fake),
+two kept sounds, the two font files, one music track."""
 import hashlib
 import json
 import pathlib
@@ -28,7 +29,9 @@ for name in ["minecraft/sounds.json", "minecraft/sounds/dig/stone1.ogg", "minecr
 
 index = entry("5.json", json.dumps({"objects": objects}).encode())
 index["id"] = "5"
-version = {"assetIndex": index, "downloads": {"client": entry("client.jar", b"not a real jar" * 5000)}}
+server = pathlib.Path(sys.argv[3]).read_bytes() if len(sys.argv) > 3 else b"not a real server" * 5000
+version = {"assetIndex": index, "downloads": {"client": entry("client.jar", b"not a real jar" * 5000),
+                                             "server": entry("server.jar", server)}}
 info = entry("1.20.1.json", json.dumps(version).encode())
 info["id"] = "1.20.1"
 put("manifest.json", json.dumps({"versions": [info]}).encode())

@@ -7,22 +7,20 @@ import mc.server.enchant.hits
 import mc.server.item.equip
 import std.math
 import mc.server.ent.ent_hurt
-import mc.server.ent.ent_inv
 import mc.server.ent.ent_kind
 import mc.server.ent.ent_meta
 import mc.server.potion.potion_apply
 import mc.server.ent.ent_table
 import mc.server.ent.hanging.hanging_rec
-import mc.server.ent.ent_track
 import mc.server.item.stack
 import mc.server.mob.mob_items
 import mc.server.proj.proj_flight
+import mc.server.proj.proj_ground
 import mc.server.proj.proj_rec
 import mc.server.sv_state
 import mc.server.vitals.damage_kind
 import mc.server.vitals.effects.effect_fx
 import mc.server.vitals.effects.living_effects
-import mc.server.world.ray
 
 export { arrow_kind }
 
@@ -33,40 +31,33 @@ const GRAVITY: f64 = 0.05
 const WATER_DRAG: f64 = 0.6
 const STUCK_TICKS: i32 = 1200
 const SHAKE_TICKS: i32 = 7
-// A stuck arrow sits this far before the surface.
-const BACK_OFF: f64 = 0.05
-const PICKUP_REACH: f64 = 1.3
-const PLAYER_HEIGHT: f64 = 1.8
-const SPECTATOR: i32 = 3
 
-// Metadata slot of Arrow.ID_EFFECT_COLOR.
+// Metadata slots of AbstractArrow (flags, pierce level) and Arrow.ID_EFFECT_COLOR.
+const META_FLAGS: i32 = 8
+const META_PIERCE: i32 = 9
+const FLAG_CRIT: i32 = 1
+const FLAG_CROSSBOW: i32 = 4
 const META_COLOR: i32 = 10
 const TIP_DIVISOR: i32 = 8
-
-fn speed_of(e: *mut ent_table.Entity) -> f64 {
-    unsafe { return math.sqrt((*e).vx * (*e).vx + (*e).vy * (*e).vy + (*e).vz * (*e).vz) }
-}
 
 fn damage_of(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> f32 {
     unsafe {
         let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
-        var dealt: i32 = math.ceil(speed_of(e) * (*shot).damage) as i32
+        var dealt: i32 = math.ceil(proj_ground.speed_of(e) * (*shot).damage) as i32
         if (*shot).critical { dealt = dealt + (ent_table.rng_next(&(*srv).ents) % ((dealt / 2 + 2) as u64)) as i32 }
         return dealt as f32
     }
 }
 
-// What lies in the inventory again: the arrow that was shot.
-fn picked_up(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> stack.Stack {
-    unsafe {
-        if stack.is_none((*e).stack) { return stack.of(equip.item_named(srv, "arrow"), 1) }
-        return (*e).stack
-    }
-}
-
 fn arrow_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
     unsafe {
-        let color: i32 = (*proj_rec.shot_of(e)).color
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        var flags: i32 = 0
+        if (*shot).critical { flags = flags | FLAG_CRIT }
+        if (*shot).crossbow { flags = flags | FLAG_CROSSBOW }
+        if flags != 0 { ent_meta.meta_byte(m, META_FLAGS, flags) }
+        if (*shot).pierce > 0 { ent_meta.meta_byte(m, META_PIERCE, (*shot).pierce) }
+        let color: i32 = (*shot).color
         if color >= 0 { ent_meta.meta_int(m, META_COLOR, color) }
     }
 }
@@ -87,75 +78,34 @@ fn afflict(srv: *mut sv_state.Server, shot: *mut proj_rec.Shot, victim: *mut ent
     }
 }
 
-// A hit ends the arrow; one that could not hurt bounces off and falls.
-fn strike(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) {
+// False when the arrow stops here: it is gone or bounced off. A piercing one flies on through what it could hurt.
+fn strike(srv: *mut sv_state.Server, e: *mut ent_table.Entity, victim: *mut ent_table.Entity) -> bool {
     unsafe {
-        let owner: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*proj_rec.shot_of(e)).owner_eid)
-        var source: *mut ent_table.Entity = owner
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        if (*shot).pierce > 0 {
+            if (*shot).hit_count > (*shot).pierce {
+                (*e).dead = true
+                return false
+            }
+            (*shot).hits[(*shot).hit_count as usize] = (*victim).eid
+            (*shot).hit_count = (*shot).hit_count + 1
+        }
+        var source: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*shot).owner_eid)
         if source as u64 == 0 as u64 { source = e }
         if ent_hurt.hurt_entity(srv, victim, damage_kind.ARROW, damage_of(srv, e), source) {
             if !hanging_rec.is_hanging((*victim).kind) {
-                afflict(srv, proj_rec.shot_of(e), victim)
+                afflict(srv, shot, victim)
                 dip(srv, e, victim)
             }
-            hits.arrow_struck(e, victim, (*proj_rec.shot_of(e)).punch, (*proj_rec.shot_of(e)).flame)
-            (*e).dead = true
-            return
+            hits.arrow_struck(e, victim, (*shot).punch, (*shot).flame)
+            (*e).dead = (*shot).pierce <= 0
+            return !(*e).dead
         }
         (*e).vx = (*e).vx * (0.0 - 0.1)
         (*e).vy = (*e).vy * (0.0 - 0.1)
         (*e).vz = (*e).vz * (0.0 - 0.1)
         (*e).impulse = true
-    }
-}
-
-fn stick(e: *mut ent_table.Entity, t: f64) {
-    let speed: f64 = speed_of(e)
-    var at: f64 = t
-    if speed > 0.000001 { at = math.fmax(0.0, t - BACK_OFF / speed) }
-    unsafe {
-        (*e).x = (*e).x + (*e).vx * at
-        (*e).y = (*e).y + (*e).vy * at
-        (*e).z = (*e).z + (*e).vz * at
-        (*e).vx = 0.0
-        (*e).vy = 0.0
-        (*e).vz = 0.0
-        (*e).on_ground = true
-        (*e).impulse = true
-        (*proj_rec.shot_of(e)).stuck = true
-        (*proj_rec.shot_of(e)).critical = false
-        (*proj_rec.shot_of(e)).stuck_ticks = 0
-    }
-}
-
-fn near(s: *mut sv_state.Session, e: *mut ent_table.Entity) -> bool {
-    unsafe {
-        return math.fabs((*s).x - (*e).x) < PICKUP_REACH && math.fabs((*s).z - (*e).z) < PICKUP_REACH
-        && (*e).y < (*s).y + PLAYER_HEIGHT + 0.5 && (*e).y > (*s).y - 0.5
-    }
-}
-
-fn pick_up(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
-    var j: usize = 0
-    while j < sv_state.session_slots(srv) {
-        let s: *mut sv_state.Session = sv_state.session_at(srv, j)
-        j = j + 1
-        unsafe {
-            if !sv_state.session_in(srv, s) || (*s).gamemode == SPECTATOR || (*s).health <= 0.0f || !near(s, e) { continue }
-            if ent_inv.inv_add(srv, s, picked_up(srv, e)) == 0 { continue }
-        }
-        ent_track.track_collect(srv, e, s, 1)
-        unsafe { (*e).dead = true }
-        return
-    }
-}
-
-// Whether the block the arrow stuck in is still there: a short probe along where it points.
-fn still_held(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
-    unsafe {
-        let at: [f64; 3] = [(*e).x, (*e).y, (*e).z]
-        let dir: [f64; 3] = ray.ray_look(0.0f - (*e).yaw, 0.0f - (*e).pitch)
-        return ray.ray_clip_solid(&(*srv).rs, at, dir, BACK_OFF * 2.0).hit
+        return false
     }
 }
 
@@ -163,12 +113,16 @@ fn stuck_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     unsafe {
         let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
         (*shot).stuck_ticks = (*shot).stuck_ticks + 1
-        if !still_held(srv, e) {
+        if !proj_ground.still_held(srv, e) {
             (*shot).stuck = false
             (*e).on_ground = false
             return
         }
-        if (*shot).pickup && (*shot).stuck_ticks > SHAKE_TICKS { pick_up(srv, e) }
+        if (*shot).pickup && (*shot).stuck_ticks > SHAKE_TICKS {
+            var back: stack.Stack = (*e).stack
+            if stack.is_none(back) { back = stack.of(equip.item_named(srv, "arrow"), 1) }
+            proj_ground.pick_up(srv, e, back)
+        }
         if (*shot).stuck_ticks >= STUCK_TICKS { (*e).dead = true }
     }
 }
@@ -182,11 +136,13 @@ fn arrow_tick(ctx: u64, e: *mut ent_table.Entity) {
             return
         }
     }
-    let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
-    if hit.kind == proj_flight.HIT_ENTITY {
-        strike(srv, e, hit.victim)
-    } else if hit.kind == proj_flight.HIT_BLOCK {
-        stick(e, hit.t)
+    var hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+    while hit.kind == proj_flight.HIT_ENTITY {
+        if !strike(srv, e, hit.victim) { return }
+        hit = proj_flight.next_hit(srv, e)
+    }
+    if hit.kind == proj_flight.HIT_BLOCK {
+        proj_ground.stick(e, hit.t)
     } else {
         proj_flight.advance(srv, e, ent_extra.gravity_of((*e).extra, GRAVITY), WATER_DRAG)
         unsafe { if proj_flight.strayed(srv, e) { (*e).dead = true } }
