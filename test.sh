@@ -1180,6 +1180,12 @@ else
     bad "tools/panicstack/run.sh failed (see .test-work/panicstack.log)"
     grep -E '  FAIL|^panicstack' "$WORK/panicstack.log" | head -12 | sed 's/^/   /' || true
 fi
+if bash tools/panicstack/size.sh > "$WORK/panicstack_size.log" 2>&1; then
+    sed 's/^/   /' "$WORK/panicstack_size.log"
+else
+    bad "tools/panicstack/size.sh failed (see .test-work/panicstack_size.log)"
+    sed 's/^/   /' "$WORK/panicstack_size.log"
+fi
 
 echo "== 45. the first five minutes with the language (tools/firstrun/run.sh, ROUND 88) =="
 # Every other section here proves that something DIFFICULT works. This one

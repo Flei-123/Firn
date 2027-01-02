@@ -2,14 +2,18 @@
 //! The stack table in `.rodata`. The format is shared with firnc1 and is read
 //! by `lib/firnc1/panicstack_x86.s and unwind_a64.s`; `compiler/src/panic_stack/README.md` defines it.
 
+use super::contexts::{Context, Contexts};
 use super::sites::Pos;
 use crate::fir::InlinedAt;
 use crate::fx::HashMap;
 use std::fmt::Write as _;
 
 const NEW_FUNCTION: u64 = 1;
-const INLINED: u64 = 2;
-const NEW_FILE: u64 = 4;
+// Inlined site: either the context the last one named, or a reference to another.
+const SAME_CONTEXT: u64 = 2;
+const CONTEXT_REFERENCE: u64 = 4;
+const NEW_FILE: u64 = 8;
+const LINE_SHIFT: u32 = 4;
 
 /// Strings of the table. They go into the pool of the panic messages, after
 /// the fixed words, so `id` = `base` + position.
@@ -34,23 +38,15 @@ impl Strings {
     }
 }
 
-/// One inlined level: where the call stood and in which function.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Context {
-    line: u32,
-    name: u64,
-    file: u64,
-    parent: u64,
-}
-
 pub(super) struct Table<'a> {
     pub(super) strings: Strings,
     files: &'a [String],
     /// String id per entry of `files`, once a site named it.
     file_ids: Vec<Option<u64>>,
     records: String,
-    contexts: Vec<Context>,
-    context_ids: HashMap<Context, u64>,
+    contexts: Contexts,
+    /// The context id the last inlined site named.
+    last_context: u64,
     previous: String,
     line: u32,
     file: u64,
@@ -70,8 +66,8 @@ impl<'a> Table<'a> {
             files,
             file_ids: vec![None; files.len()],
             records: String::new(),
-            contexts: Vec::new(),
-            context_ids: HashMap::default(),
+            contexts: Contexts::default(),
+            last_context: 0,
             previous: anchor.to_string(),
             line: 0,
             file: 0,
@@ -90,18 +86,18 @@ impl<'a> Table<'a> {
             tag |= NEW_FILE;
         }
         if context != 0 {
-            tag |= INLINED;
+            tag |= if context == self.last_context { SAME_CONTEXT } else { CONTEXT_REFERENCE };
         }
-        let delta = i64::from(pos.line) - i64::from(self.line);
-        tag |= (((delta << 1) ^ (delta >> 63)) as u64) << 3;
+        tag |= zigzag(i64::from(pos.line) - i64::from(self.line)) << LINE_SHIFT;
         let _ = writeln!(self.records, "    .uleb128 {} - {}\n    .uleb128 {}", label, self.previous, tag);
         if first_of_function {
             self.header(owner, file);
         } else if tag & NEW_FILE != 0 {
             self.uleb(file);
         }
-        if context != 0 {
-            self.uleb(context);
+        if tag & CONTEXT_REFERENCE != 0 {
+            self.uleb(zigzag(context as i64 - self.last_context as i64));
+            self.last_context = context;
         }
         (self.line, self.file, self.previous) = (pos.line, file, label.to_string());
     }
@@ -124,7 +120,7 @@ impl<'a> Table<'a> {
         *self.file_ids[k].get_or_insert_with(|| self.strings.id(&self.files[k]))
     }
 
-    /// The table index (1-based) of the chain `inl` of `owner`.
+    /// The context id of the chain `inl` of `owner`, 0 = not inlined.
     fn context(&mut self, owner: &Owner, inl: u32) -> u64 {
         let Some(site) = (inl as usize).checked_sub(1).and_then(|k| owner.inlined.get(k)) else {
             return 0;
@@ -137,22 +133,23 @@ impl<'a> Table<'a> {
             file: self.file_id(call_file),
             parent,
         };
-        let next = self.contexts.len() as u64 + 1;
-        let id = *self.context_ids.entry(ctx.clone()).or_insert(next);
-        if id == next {
-            self.contexts.push(ctx);
-        }
-        id
+        self.contexts.id(ctx)
     }
 
     pub(super) fn asm(&self) -> String {
         let mut s = format!("{}\n.Lstk_table:\n{}    .byte 0\n.Lstk_ctx:\n", crate::target::rodata(), self.records);
-        for c in &self.contexts {
-            let _ = writeln!(s, "    .long {}, {}, {}, {}", c.line, c.name, c.file, c.parent);
+        for chunk in self.contexts.bytes.chunks(16) {
+            let list: Vec<String> = chunk.iter().map(u8::to_string).collect();
+            let _ = writeln!(s, "    .byte {}", list.join(", "));
         }
         s.push_str(".text\n");
         s
     }
+}
+
+/// Small magnitudes of either sign become small ulebs.
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
 }
 
 /// A specialization (`apply#0#quotient`) is named like the function it copies.
@@ -175,15 +172,14 @@ mod tests {
         let at = |line, inl| Loc { file: 0, line, col: 1, inl };
         let mut inlined: Vec<InlinedAt> =
             (1..=COUNT).map(|line| InlinedAt { func: "g".to_string(), call: at(line, 0) }).collect();
-        // one level deeper than the last of them: its parent id needs 17 bits, as in Certus
+        // one level deeper than the last of them, as in Certus
         inlined.push(InlinedAt { func: "h".to_string(), call: at(9, COUNT) });
         let owner = Owner { name: "f", frame: 0, inlined: &inlined };
         let mut t = Table::new(".La", &files, 8);
         for inl in 1..=COUNT + 1 {
             t.add(".L1", Pos { file: 1, line: 3, inl }, &owner, inl == 1);
         }
-        let s = t.asm();
-        assert!(s.contains(&format!(".long 9, 10, 8, {}\n", COUNT)), "{}", &s[s.len() - 200..]);
+        assert!(t.last_context > u64::from(u16::MAX), "{}", t.last_context);
     }
 
     #[test]
@@ -197,9 +193,9 @@ mod tests {
         t.add(".L2", Pos { file: 1, line: 2, inl: 1 }, &owner, false);
         let s = t.asm();
         assert_eq!(s.matches(".ascii \"f\"").count(), 1, "{}", s);
-        assert_eq!(t.contexts.len(), 1);
+        assert_eq!(t.contexts.bytes, [9, 9, 8, 0]);
         assert_eq!(t.strings.list, ["a.fi", "g"]);
-        // line 2 after line 3: zigzag(-1) = 1, plus the INLINED bit
-        assert!(s.contains(".uleb128 .L2 - .L1\n    .uleb128 10\n"), "{}", s);
+        // line 2 after line 3: zigzag(-1) = 1, and the context of the site before
+        assert!(s.contains(".uleb128 .L2 - .L1\n    .uleb128 18\n"), "{}", s);
     }
 }
