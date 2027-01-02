@@ -55,3 +55,6 @@ in tools/fui/run.sh). Partial repaint against full repaint, pixel for pixel:
 tools/fui/scenerepaint_main.fi.
 How much of the window each kind of frame touches (hover, press, animation, wheel): tools/fui/repaintarea_gate_main.fi;
 in a real window on X11 / Wine / browser / Android: tools/fui/repaintarea_main.fi (counters: lib/fui/framearea.fi).
+On the GPU painter the same rectangles are painted: its canvas target keeps the last frame (gpu_take_blank says when it cannot).
+`FUI_TEST_GPU=1` runs both pixel gates on Vulkan, tools/fui/repaintarea_live.sh checks the window host's GPU path, and
+tools/fui/repaintarea_bench_main.fi times whole against damage frames on a window's OpenGL.
