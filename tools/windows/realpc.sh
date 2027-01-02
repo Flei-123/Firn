@@ -48,6 +48,7 @@ cat out/env.txt 2>/dev/null || { echo "no result came back" >&2; exit 1; }
 for kit in "${KITS[@]}"; do
     echo "== $kit"
     cat "out/$kit.txt" 2>/dev/null || echo "FAIL no output"
-    grep -qx 0 "out/$kit.exit" 2>/dev/null || { echo "== $kit FAILED"; status=1; }
+    # cmd.exe ends the line with CRLF.
+    [ "$(tr -d '\r ' 2>/dev/null < "out/$kit.exit")" = 0 ] || { echo "== $kit FAILED"; status=1; }
 done
 exit $status

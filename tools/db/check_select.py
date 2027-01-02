@@ -5,11 +5,27 @@
 # aggregates, GROUP BY / HAVING, DISTINCT, ORDER BY / LIMIT / OFFSET, sub-selects
 # (IN, EXISTS, scalar, correlated, FROM), compound selects, CASE, functions.
 # A line starting with '!' compares the rows IN ORDER, others as a multiset.
-import os, random, shutil, sqlite3, struct, subprocess, sys, tempfile
+import math, os, random, shutil, sqlite3, struct, subprocess, sys, tempfile
 
 probe = sys.argv[1]
 RUNNER = os.environ.get("RUNNER", "").split()
 random.seed(20261004)
+
+# SUM() of floats is compensated from SQLite 3.43 on and not before: the last bits depend on the version.
+SUM_ULPS = 4
+
+def same_field(mine, ref):
+    if mine == ref:
+        return True
+    if not (mine.startswith("R:") and ref.startswith("R:")):
+        return False
+    x, y = (struct.unpack(">d", bytes.fromhex(s[2:]))[0] for s in (mine, ref))
+    return abs(x - y) <= SUM_ULPS * math.ulp(max(abs(x), abs(y)))
+
+def same_rows(mine, ref):
+    return len(mine) == len(ref) and all(
+        len(m.split("|")) == len(r.split("|")) and all(map(same_field, m.split("|"), r.split("|")))
+        for m, r in zip(mine, ref))
 
 def enc(v):
     if v is None:
@@ -241,7 +257,7 @@ with tempfile.TemporaryDirectory() as d:
             continue
         a = rows if exact else sorted(rows)
         b = ref_rows if exact else sorted(ref_rows)
-        if a != b:
+        if not same_rows(a, b):
             fails += 1
             print(f"ROWS DIFF {sql!r}: mine {len(a)} rows, sqlite {len(b)} rows")
             for x, y in zip(a, b):
