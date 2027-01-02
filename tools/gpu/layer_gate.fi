@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/gpu/layer_gate.fi -- gate of the retained quad layer of the GL back end (b.draw_layer, clouds). At every step of
+// the drift the retained quads, only moved, must give the picture of the quads emitted anew for that moment.
+// LAYER_GATE_BREAK=1 leaves the layer where it was built (negative control, must fail "picture differs").
+// Run: bash tools/gpu/layer_gate.sh
+
+import std.env
+import std.io
+import std.rt
+import mc.mc_backend
+import mc.mc_camera
+import mc.quad.quad_list
+import mc.clouds.cloud_shell
+import gpu.gl_mc
+import gpu.gl_mc_close
+import gpu.gl_mc_draw
+import gpu.gl_mc_open
+import gpu.gl_scene
+
+const W: i32 = 320
+const H: i32 = 180
+const BYTES: usize = 230400 // W x H x 4
+const SHEET: i32 = 16
+const SKY: u32 = 0xFF3C2814 as u32
+const STEPS: i32 = 12
+const TICKS_PER_STEP: f64 = 25.0 // 0.75 blocks of drift: several steps inside one 12 block cell, then a new cell
+const ROUNDING: i32 = 2 // f32 of the offset against f32 of the sum: edge pixels may differ
+const MAX_ODD: usize = 60
+
+struct Gate { sc: gl_scene.Scene, b: mc_backend.Backend, cam: mc_camera.Camera, mask: cloud_shell.CloudMask }
+
+fn fail(what: str) {
+    io.fmt_print_line(f"FAIL {what}")
+    rt.finish(1 as i64)
+}
+
+#[allow_escape]
+fn picture(g: *mut Gate, out: u64, recs: *mut quad_list.QuadList, at: *mut [f64; 3], version: u64) {
+    unsafe {
+        let b: *mut mc_backend.Backend = &(*g).b
+        (*b).begin((*b).obj, (&(*g).cam) as u64, SKY)
+        let n: usize = quad_list.list_count(recs)
+        if version == 0 as u64 {
+            let _ = (*b).draw_quads((*b).ent_obj, quad_list.list_ptr(recs), n, mc_backend.QUADS_SHELL)
+        } else {
+            let _ = (*b).draw_layer((*b).ent_obj, quad_list.list_ptr(recs), n, version, (&(*at)[0]) as u64)
+        }
+        (*b).end((*b).obj)
+        rt.mem_copy(out, (*b).present((*b).obj), BYTES)
+    }
+}
+
+fn odd_pixels(a: u64, b: u64) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < BYTES {
+        let d: i32 = rt.ld8(a, i) as i32 - rt.ld8(b, i) as i32
+        if d > ROUNDING || d < 0 - ROUNDING {
+            n = n + 1
+            i = (i / 4) * 4 + 4
+        } else {
+            i = i + 1
+        }
+    }
+    return n
+}
+
+fn checker_mask(m: *mut cloud_shell.CloudMask) {
+    var z: i32 = 0
+    while z < cloud_shell.MASK_SIDE {
+        var x: i32 = 0
+        while x < cloud_shell.MASK_SIDE {
+            if ((x / 2) + (z / 3)) % 2 == 0 { cloud_shell.mask_set(m, x, z) }
+            x = x + 1
+        }
+        z = z + 1
+    }
+}
+
+#[allow_escape]
+fn run(g: *mut Gate, broken: bool) {
+    unsafe {
+        var fresh: quad_list.QuadList = quad_list.list_new(16384)
+        var kept: quad_list.QuadList = quad_list.list_new(16384)
+        let plain: u64 = rt.heap_alloc(BYTES)
+        let layered: u64 = rt.heap_alloc(BYTES)
+        let paint: cloud_shell.Paint = cloud_shell.Paint { u: 8.0, v: 8.0, r: 240, g: 240, b: 250 }
+        var built: cloud_shell.ShellKey = cloud_shell.ShellKey { cx: 0, cz: 0, level: 0 - 1, fancy: false, r: 0, g: 0, b: 0 }
+        var at: [f64; 3] = [0.0; 3]
+        var version: u64 = 0 as u64
+        var step: i32 = 0
+        while step < STEPS {
+            let view: cloud_shell.CloudView = cloud_shell.CloudView { x: 1000.0, y: 120.0, z: -340.0,
+                ticks: (step as f64) * TICKS_PER_STEP, fancy: true }
+            mc_camera.camera_set_pos(&(*g).cam, view.x, view.y, view.z)
+            mc_camera.camera_set_angles(&(*g).cam, (step * 30) as f64, -35.0)
+            mc_camera.camera_update(&(*g).cam)
+            quad_list.list_clear(&fresh)
+            cloud_shell.shell_emit(&fresh, &(*g).mask, &view, &paint)
+            let key: cloud_shell.ShellKey = cloud_shell.shell_key(&view, &paint)
+            let moved: bool = !cloud_shell.shell_same(&key, &built)
+            if moved {
+                quad_list.list_clear(&kept)
+                cloud_shell.shell_emit_local(&kept, &(*g).mask, &view, &paint)
+                built = key
+                version = version + 1 as u64
+            }
+            if moved || !broken {
+                let o: cloud_shell.LocalAt = cloud_shell.shell_origin(&view)
+                at[0] = o.x
+                at[2] = o.z
+            }
+            picture(g, plain, &fresh, &at, 0 as u64)
+            picture(g, layered, &kept, &at, version)
+            if quad_list.list_count(&fresh) == 0 { fail("no cloud quads in view") }
+            if odd_pixels(plain, layered) > MAX_ODD { fail("picture differs") }
+            step = step + 1
+        }
+        io.fmt_print_line(f"  {STEPS} steps, layer built {version} times")
+        if version >= STEPS as u64 { fail("layer rebuilt at every step") }
+    }
+}
+
+#[allow_escape]
+fn main() -> i32 {
+    var gb: gl_mc.GlBackend = gl_mc_open.glbe_open(W, H)
+    if !gb.ok { fail("no GL context") }
+    var g: Gate = Gate { sc: gl_scene.scene_open(&gb), b: gl_mc_draw.glbe_backend(&gb), cam: mc_camera.camera_new(W, H),
+        mask: cloud_shell.mask_new() }
+    if !g.sc.ok { fail("no scene") }
+    gl_scene.scene_attach(&g.sc, &g.b)
+    mc_camera.camera_set_lens(&g.cam, 70.0, 0.05, 900.0)
+    let white: u64 = rt.heap_alloc((SHEET * SHEET * 4) as usize)
+    rt.mem_set(white, 255 as u8, (SHEET * SHEET * 4) as usize)
+    g.b.upload_sheet(g.b.ent_obj, white, SHEET, SHEET)
+    checker_mask(&g.mask)
+    run(&g, env.has("LAYER_GATE_BREAK"))
+    gl_scene.scene_close(&g.sc)
+    gl_mc_close.glbe_close(&gb)
+    io.fmt_print_line(f"ok")
+    return 0
+}

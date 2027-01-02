@@ -15,7 +15,7 @@ Shaders: `*.glsl`; Vulkan versions in `vk_glsl/`, compiled SPIR-V in `spv/` (`ba
 | `gl_mc_frame.fi` | frame begin, pass and fade state |
 | `gl_mc_target.fi` | render target, MSAA resolve and camera read-outs |
 | `gl_mc_draw.fi` | draw calls, frame end and the back end table |
-| `gl_mc_occ.fi` | occlusion culling of the opaque list on the GPU, two passes per frame (`gl_mc_occ_{pyramid,cull}.glsl`; gate `tools/gpu/occ_gate.sh`; off by default, `MCPLAY_OCCLUSION=1` switches it on; on Windows needs the 4.3 context of `wgl.windows.fi`) |
+| `gl_mc_occ.fi` | occlusion culling of the opaque list on the GPU, two passes per frame (`gl_mc_occ_{pyramid,cull}.glsl`; gate `tools/gpu/occ_gate.sh`; on by default, `MCPLAY_OCCLUSION=0` switches it off; on Windows needs the 4.3 context of `wgl.windows.fi`) |
 | `gl_mc_place.fi` | finds room for a mesh in a pool page (face buckets, model pages) |
 | `gl_mc_upload.fi` | mesh upload and release, trailing empty pages are freed |
 | `gl_mc_pool.fi` | vertex / index pages, slots, uploads (`glpool.fi` = the free list) |

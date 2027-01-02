@@ -15,21 +15,29 @@ public class W32 {
 [W32]::SetProcessDPIAware() | Out-Null
 Add-Type -AssemblyName System.Drawing
 
-# The game must run as the logged-in user, not as SYSTEM, else it gets no desktop.
+# The game runs as the logged-in user, else it gets no desktop. With nobody logged in (sign-in screen) it is started in
+# the caller's session: frame rates are then comparable only with runs made the same way, and screen captures are black.
 function Start-ClientTask([string]$cmdFile, [string]$processName) {
   $user = (Get-CimInstance Win32_ComputerSystem).UserName
+  if (-not $user) {
+    Start-Process cmd.exe -ArgumentList '/c', $cmdFile -WindowStyle Hidden
+    return Wait-Process-Start $processName (Get-Date)
+  }
   $act = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $cmdFile"
   $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
   $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -Priority 4
   Register-ScheduledTask -TaskName 'mc_view16' -Action $act -Principal $principal -Settings $set -Force | Out-Null
   $t0 = Get-Date; Start-ScheduledTask -TaskName 'mc_view16'
+  return Wait-Process-Start $processName $t0
+}
+function Wait-Process-Start([string]$processName, [datetime]$t0) {
   for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Milliseconds 500
     $p = Get-Process $processName -ErrorAction SilentlyContinue | ? { $_.StartTime -ge $t0.AddSeconds(-2) } | Select-Object -First 1
     if ($p) { return $p }
   }
 }
-function Stop-ClientTask { Unregister-ScheduledTask -TaskName 'mc_view16' -Confirm:$false }
+function Stop-ClientTask { Get-ScheduledTask -TaskName 'mc_view16' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false }
 
 function Show-ClientWindow($proc) {
   $proc.Refresh(); $hwnd = $proc.MainWindowHandle

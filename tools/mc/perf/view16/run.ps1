@@ -49,7 +49,7 @@ foreach ($spot in (Get-Content "$PSScriptRoot\$Spots")) {
   $pm.WaitForExit(20000) | Out-Null
   $vis = ($seen | % { $_.vis } | Measure-Object -Average).Average
   $tris = ($seen | % { $_.tris } | Measure-Object -Average).Average
-  L ("SPOT $sn vis={0:N0} tris={1:N0} ws_mb={2} gpu={3}" -f $vis, $tris, [int]((Get-Process -Id $proc.Id).WorkingSet64 / 1MB), ((nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader) -join ' '))
+  L ("SPOT $sn vis={0:N0} tris={1:N0} ws_mb={2} gpu={3}" -f $vis, $tris, [int]((Get-Process -Id $proc.Id).WorkingSet64 / 1MB), ((nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader) -join ' '))
 }
 Set-Content $quit 'q'
 if (-not $proc.WaitForExit(15000)) { Stop-Process -Id $proc.Id -Force }
