@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/proj/proj_firework.fi -- firework rockets (vanilla 1.20.1 FireworkRocketEntity): the climbing rocket, the one
+// shot by a crossbow or dispenser, and the one that boosts a gliding player. Shot.target_eid is the boosted player.
+
+import std.math
+import mc.mc_encode
+import mc.mc_sem
+import mc.server.ent.ent_index
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_physics
+import mc.server.ent.ent_spawn
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.item.stack
+import mc.server.mob.mob_rec
+import mc.server.proj.firework_item
+import mc.server.proj.proj_flight
+import mc.server.proj.proj_launch
+import mc.server.proj.proj_rec
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.damage_kind
+import mc.server.vitals.explosion.exposure
+import std.rt
+
+export { rocket_kind, rocket_place, rocket_boost, rocket_shoot }
+
+const SIZE: f64 = 0.25
+const RANGE_CHUNKS: i32 = 4
+const INTERVAL: i32 = 10
+const META_ITEM: i32 = 8
+const META_BOOSTED: i32 = 9
+const META_ANGLED: i32 = 10
+const EVENT_EXPLODE: i32 = 17
+const TICKS_PER_FLIGHT: i32 = 10
+const SIDE_NOISE: f64 = 0.002297
+const LIFT: f64 = 0.05
+const CLIMB: f64 = 0.04
+const SPEED_UP: f64 = 1.15
+const BLAST_RADIUS: f64 = 5.0
+const BLAST_BASE: i32 = 5
+const BLAST_PER_STAR: i32 = 2
+// Vanilla checks the line of sight to the feet and to the middle of the victim.
+const SIGHT_HEIGHT: f64 = 0.5
+
+fn spawn(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, it: stack.Stack, owner_eid: i32) -> *mut ent_table.Entity {
+    let e: *mut ent_table.Entity = ent_spawn.spawn_entity(srv, proj_rec.KIND_FIREWORK, x, y, z, 0.0f)
+    if e as u64 == 0 as u64 { return e }
+    let flights: i32 = 1 + firework_item.flight_of(srv, it)
+    var shot: proj_rec.Shot = proj_rec.shot_new(owner_eid, 0.0)
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        shot.lifetime = TICKS_PER_FLIGHT * flights + (ent_table.rng_unit(t) * 6.0) as i32 + (ent_table.rng_unit(t) * 7.0) as i32
+        // Vanilla keeps the stack it was given, count and all; clients see it in the metadata.
+        (*e).stack = it
+        if owner_eid >= 0 { (*e).object_data = owner_eid }
+        (*e).vx = (ent_table.rng_unit(t) - ent_table.rng_unit(t)) * SIDE_NOISE
+        (*e).vy = LIFT
+        (*e).vz = (ent_table.rng_unit(t) - ent_table.rng_unit(t)) * SIDE_NOISE
+        (*e).impulse = true
+    }
+    proj_rec.shot_attach(e, shot)
+    sv_effects.point_sound(srv, "minecraft:entity.firework_rocket.launch", sv_effects.SOUND_NEUTRAL, x, y, z, 3.0f, 1.0f)
+    return e
+}
+
+// Placed on a block: it climbs and speeds up.
+fn rocket_place(srv: *mut sv_state.Server, x: f64, y: f64, z: f64, it: stack.Stack, owner_eid: i32) {
+    spawn(srv, x, y, z, it, owner_eid)
+}
+
+// Used while gliding: it stays with the player, whose client does the pushing.
+fn rocket_boost(srv: *mut sv_state.Server, s: *mut sv_state.Session, it: stack.Stack) {
+    unsafe {
+        let e: *mut ent_table.Entity = spawn(srv, (*s).x, (*s).y, (*s).z, it, (*s).eid)
+        if e as u64 != 0 as u64 { (*proj_rec.shot_of(e)).target_eid = (*s).eid }
+    }
+}
+
+// Crossbow and dispenser: straight on, without climbing.
+fn rocket_shoot(srv: *mut sv_state.Server, from: [f64; 3], dir: [f64; 3], speed: f64, inaccuracy: f64, it: stack.Stack, owner_eid: i32) {
+    let e: *mut ent_table.Entity = spawn(srv, from[0], from[1], from[2], it, owner_eid)
+    if e as u64 == 0 as u64 { return }
+    proj_launch.aim(srv, e, dir, speed, inaccuracy)
+    unsafe { (*proj_rec.shot_of(e)).angled = true }
+}
+
+fn hurt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut ent_table.Entity, amount: f32) {
+    unsafe {
+        let owner: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*proj_rec.shot_of(e)).owner_eid)
+        let harm: fn(u64, *mut ent_table.Entity, i32, f32, *mut ent_table.Entity) -> bool = (*ent_kind.kind_of(&(*srv).ents, v)).hurt
+        harm(srv as u64, v, damage_kind.FIREWORKS, amount, owner)
+    }
+}
+
+fn in_sight(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let from: [f64; 3] = [(*e).x, (*e).y, (*e).z]
+        return exposure.visible(srv, from, [(*v).x, (*v).y, (*v).z])
+            || exposure.visible(srv, from, [(*v).x, (*v).y + (*v).height * SIGHT_HEIGHT, (*v).z])
+    }
+}
+
+// Living entities around, less the farther away; the boosted player was hurt in full already.
+fn blast_around(srv: *mut sv_state.Server, e: *mut ent_table.Entity, full: f32) {
+    unsafe {
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, (*e).x - BLAST_RADIUS, (*e).z - BLAST_RADIUS,
+            (*e).x + BLAST_RADIUS, (*e).z + BLAST_RADIUS)
+        while true {
+            let v: *mut ent_table.Entity = ent_index.query_next(&q)
+            if v as u64 == 0 as u64 { return }
+            let living: bool = (*v).kind == ent_table.KIND_PLAYER || mob_rec.is_mob(v)
+            if v as u64 == e as u64 || (*v).dead || !living || (*v).eid == (*proj_rec.shot_of(e)).target_eid { continue }
+            let dx: f64 = (*v).x - (*e).x
+            let dy: f64 = (*v).y - (*e).y
+            let dz: f64 = (*v).z - (*e).z
+            let far: f64 = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if far > BLAST_RADIUS || !in_sight(srv, e, v) { continue }
+            hurt(srv, e, v, full * math.sqrt((BLAST_RADIUS - far) / BLAST_RADIUS) as f32)
+        }
+    }
+}
+
+fn explode(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { mc_encode.vals_i64(&v, "entityId", (*e).eid as i64) }
+    mc_encode.vals_i64(&v, "entityStatus", EVENT_EXPLODE as i64)
+    ent_track.track_send(srv, e, mc_sem.SEM_PLAY_S2C_ENTITY_STATUS, &v)
+    rt.buf_free(&v)
+    unsafe {
+        (*e).dead = true
+        let stars: i32 = firework_item.blasts_of(srv, (*e).stack)
+        if stars == 0 { return }
+        let full: f32 = (BLAST_BASE + stars * BLAST_PER_STAR) as f32
+        let boosted: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*proj_rec.shot_of(e)).target_eid)
+        if (*proj_rec.shot_of(e)).target_eid != 0 && boosted as u64 != 0 as u64 { hurt(srv, e, boosted, full) }
+        blast_around(srv, e, full)
+    }
+}
+
+fn follow(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let p: *mut ent_table.Entity = ent_table.table_find_eid(&(*srv).ents, (*proj_rec.shot_of(e)).target_eid)
+        if p as u64 == 0 as u64 { return }
+        (*e).x = (*p).x
+        (*e).y = (*p).y
+        (*e).z = (*p).z
+        (*e).vx = (*p).vx
+        (*e).vy = (*p).vy
+        (*e).vz = (*p).vz
+    }
+}
+
+// One step of a free rocket. Shot.stuck remembers that a wall stopped it, which ends the speeding up (vanilla horizontalCollision).
+fn travel(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        if !(*shot).angled {
+            var gain: f64 = SPEED_UP
+            if (*shot).stuck { gain = 1.0 }
+            (*e).vx = (*e).vx * gain
+            (*e).vz = (*e).vz * gain
+            (*e).vy = (*e).vy + CLIMB
+        }
+        let motion: [f64; 3] = [(*e).vx, (*e).vy, (*e).vz]
+        let from: [f64; 2] = [(*e).x, (*e).z]
+        ent_physics.entity_move(srv, e, 0.0)
+        (*shot).stuck = math.fabs((*e).x - from[0] - motion[0]) > 0.00001 || math.fabs((*e).z - from[1] - motion[2]) > 0.00001
+        (*e).vx = motion[0]
+        (*e).vy = motion[1]
+        (*e).vz = motion[2]
+        proj_launch.face_motion(e)
+    }
+}
+
+fn rocket_tick(ctx: u64, e: *mut ent_table.Entity) {
+    unsafe {
+        let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        let boosting: bool = (*shot).target_eid != 0
+        if boosting { follow(srv, e) } else { travel(srv, e) }
+        let hit: proj_flight.Hit = proj_flight.next_hit(srv, e)
+        // A boosting rocket shares its player's place and must not run into that player.
+        if hit.kind == proj_flight.HIT_ENTITY && !boosting {
+            explode(srv, e)
+            return
+        }
+        if hit.kind == proj_flight.HIT_BLOCK && firework_item.blasts_of(srv, (*e).stack) > 0 {
+            explode(srv, e)
+            return
+        }
+        (*e).age = (*e).age + 1
+        if (*e).age > (*shot).lifetime { explode(srv, e) }
+    }
+}
+
+fn rocket_meta(e: *mut ent_table.Entity, m: *mut ent_meta.MetaList) {
+    unsafe {
+        let shot: *mut proj_rec.Shot = proj_rec.shot_of(e)
+        if (*e).stack.tag != 0 { ent_meta.meta_item(m, META_ITEM, (*e).stack) }
+        if (*shot).target_eid != 0 { ent_meta.meta_opt_entity(m, META_BOOSTED, (*shot).target_eid) }
+        if (*shot).angled { ent_meta.meta_bool(m, META_ANGLED, true) }
+    }
+}
+
+fn rocket_kind(type_id: i32) -> ent_kind.EntKind {
+    var k: ent_kind.EntKind = ent_kind.kind_default(type_id, SIZE, SIZE)
+    k.blocks_building = false
+    k.range_chunks = RANGE_CHUNKS
+    k.interval = INTERVAL
+    k.sends_velocity = true
+    k.persist = false
+    k.tick = rocket_tick
+    k.meta = rocket_meta
+    k.released = proj_rec.shot_released
+    return k
+}

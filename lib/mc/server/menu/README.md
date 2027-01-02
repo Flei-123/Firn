@@ -8,7 +8,7 @@ type (vanilla `AbstractContainerMenu`). A menu is rebuilt for every packet, so i
   table, anvil, enchanting table, loom). `types/combiner.fi` is the shift-click rule of the windows laid out as inputs + result.
   A type may set `button` (window button packet) and `data` (window properties).
 - `work_input.fi`: the button and rename packets.
-- `clicks.fi`, `drag.fi`, `move.fi`, `ops.fi`, `rules.fi`: what a mouse action does. `craft.fi`: crafting grids.
+- `clicks.fi`, `drag.fi`, `move.fi`, `ops.fi`, `rules.fi`: what a mouse action does. `craft.fi`: crafting grids, `special/` the recipes that read item tags.
 - `input.fi` (client packets), `open.fi`, `use_block.fi`, `watch.fi` (per tick: still valid, resend, progress), `sync.fi`.
 - `menu_wire.fi`: the packets of a protocol, filled by `v763/sv_menu_v763.fi` and `v777/sv_menu_v777.fi`.
 

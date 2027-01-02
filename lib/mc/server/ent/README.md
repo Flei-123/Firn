@@ -6,7 +6,7 @@ Entities of one dimension.
 - `ent_move.fi`: box against block shapes incl. step height; `ent_world.fi` feeds it the blocks; `ent_physics.fi` moves an entity; `ent_fluid.fi`: depth and current.
 - `ent_piston.fi`: pistons carry entities; `ent_moving.fi`: the boxes of blocks on the move (also seen by `ent_world.fi`). Gate: `tools/mc/server/rs_run.sh piston`.
 - `ent_persist.fi`: the entity file of a generated world (claimed chunks, crystals, records of mobs and arrows), words coded by `ent_codec.fi`.
-- `ent_record.fi`: what can be put away as a record. `ent_store.fi`: entities of unloaded chunks wait there until a player sees them again.
+- `ent_record.fi`: what can be put away as a record (`ent_item_persist.fi`: dropped items; `common/pose_persist.fi`: name, position and motion words). `ent_store.fi`: entities of unloaded chunks wait there until a player sees them again.
 - `ent_index.fi`: who is near, by 4x4 block column, and which search predicates match anything; rebuilt every tick. Searches go through it, not through the whole table.
 - `ent_item.fi`, `ent_falling.fi`, `ent_crystal.fi`: kinds; `hanging/`: item frames and paintings; `armor_stand/`; `leash/`: leads and fence knots. `ent_equipment.fi`: the worn-items packet. `ent_item_nbt.fi`: /summon item tags. `ent_player.fi`: the player behind an attack. `ent_meta.fi`: synced data as a list, written by the adapters.
 Who sees an entity is `Entity.track`, a `session/slot_set`. `/summon` NBT: `../sv_summon_nbt.fi` (gate `tools/mc/server/summon_run.sh`). Many players: `tools/mc/server/crowd_run.sh`.
