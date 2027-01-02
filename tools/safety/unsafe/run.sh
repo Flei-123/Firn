@@ -113,5 +113,7 @@ for variant in "" --gc-runtime=certus --gc-cards --ownership=strict; do
     check "gc runtime marked ${variant:-default}" 0 \
         "$(FIRNLIB="$ROOT/lib" build $variant --unsafe=error --unsafe-scope=lib/gc/ "$ROOT/tests/842_gcmap_basic.fi")"
 done
+check "std modules have no unmarked site" 0 "$(FIRNC="$FIRNC" bash "$D/std_audit.sh" >"$WORK/log"; echo $?)"
+[ -s "$WORK/log" ] && head -20 "$WORK/log"
 [ "$fail" -eq 0 ] || { echo "$fail failed"; exit 1; }
 echo "all ok"
