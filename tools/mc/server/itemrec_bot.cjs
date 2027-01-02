@@ -1,67 +1,19 @@
 'use strict'
 // Enchanted, named items in entities across a restart: `write` fills a chest cart, a chest boat, an armour stand, a frame and an
 // allay and leaves a thrown trident; `read` prints one fact line per holder. usage: itemrec_bot.cjs <host> <port> write|read
-const k = require('./vehicle_kit.cjs')
+const kit = require('./record_kit.cjs')
 
+const { k, tagFor, describe } = kit
 const [host, port, phase] = process.argv.slice(2)
 const Y = 150
 const CHEST_SLOTS = 27
 // First hotbar slot in the window of a single chest.
 const CHEST_HOTBAR = 54
-// Player inventory: first hotbar slot.
-const HOTBAR = 36
 const AT = { chest_minecart: 2.5, chest_boat: 6.5, armor_stand: 10.5, item_frame: 14.5, allay: 18.5, trident: 24.5 }
 
-const bot = k.connect(host, port, 'Boater')
+const { bot, serverTicks, command, hold, beside, settle, leave } = kit.connect(host, port, 'Boater', Y)
 const equipment = new Map()
-let inventory = []
 bot.c.on('entity_equipment', (d) => { for (const q of d.equipments) equipment.set(d.entityId + ':' + q.slot, q.item) })
-bot.c.on('window_items', (d) => { if (d.windowId === 0) inventory = d.items })
-bot.c.on('set_slot', (d) => { if (d.windowId === 0) inventory[d.slot] = d.item })
-
-let age = 0n
-bot.c.on('update_time', (d) => { age = BigInt.asIntN(64, (BigInt(d.age[0]) << 32n) | BigInt(d.age[1] >>> 0)) })
-const serverTicks = async (n) => { const end = age + BigInt(n); await k.until(() => age >= end, 60000) }
-
-const command = async (text, wait = 250) => { bot.c.chat(text); await k.sleep(wait) }
-const short = (value) => ({ type: 'short', value })
-const text = (value) => ({ type: 'string', value })
-const compound = (value) => ({ type: 'compound', value })
-const tagFor = (name, enchantment, level) => ({
-  type: 'compound',
-  name: '',
-  value: {
-    Enchantments: { type: 'list', value: { type: 'compound', value: [{ id: text('minecraft:' + enchantment), lvl: short(level) }] } },
-    display: compound({ Name: text(JSON.stringify({ text: name })) })
-  }
-})
-
-// Sorted and reduced to what the item carries, so that the key order of a server does not matter.
-const plain = (node) => {
-  if (node === null || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map(plain)
-  if ('type' in node && 'value' in node) return plain(node.value)
-  return Object.fromEntries(Object.keys(node).sort().filter((key) => key !== 'RepairCost' && key !== 'Damage').map((key) => [key, plain(node[key])]))
-}
-const describe = (item) => item && item.present ? k.itemName(item) + ':' + JSON.stringify(item.nbtData ? plain(item.nbtData) : {}) : 'empty'
-
-async function hold (itemName, tag) {
-  await command('/gamemode creative Boater')
-  bot.c.write('held_item_slot', { slotId: 0 })
-  bot.c.write('set_creative_slot', { slot: HOTBAR, item: { present: true, itemId: k.data.itemsByName[itemName].id, itemCount: 1, nbtData: tag } })
-  await k.sleep(300)
-}
-
-// Waits for the teleport itself: on a loaded server a command answers seconds later, and before the op it does nothing.
-const beside = async (x, z = -1.5) => {
-  const there = () => Math.abs(bot.pos.x - x) < 0.1 && Math.abs(bot.pos.z - z) < 0.1 && Math.abs(bot.pos.y - Y) < 1.5
-  for (let i = 0; i < 6 && !there(); i++) {
-    await command(`/tp Boater ${x} ${Y} ${z}`, 100)
-    await k.until(there, 10000)
-  }
-  await k.sleep(500)
-  k.look(bot, 0, 30)
-}
 
 async function find (type) {
   await beside(AT[type])
@@ -158,20 +110,12 @@ async function read () {
   say('allay', allay ? describe(equipment.get(allay.eid + ':0')) : 'gone')
   await command('/gamemode survival Boater')
   await beside(AT.trident)
-  await k.until(() => inventory.some((i) => i && i.present && k.data.items[i.itemId].name === 'trident'), 20000)
-  say('trident', describe(inventory.find((i) => i && i.present && k.data.items[i.itemId].name === 'trident')))
+  await k.until(() => bot.inventory.some((i) => i && i.present && k.data.items[i.itemId].name === 'trident'), 20000)
+  say('trident', describe(bot.inventory.find((i) => i && i.present && k.data.items[i.itemId].name === 'trident')))
 }
 
-async function main () {
-  await k.until(() => bot.pos, 30000)
-  // The console ops the bot only after it joined.
-  await k.sleep(4000)
-  await command('/gamemode creative Boater')
-  await beside(AT.chest_minecart)
-  await serverTicks(40)
+kit.run(async () => {
+  await settle(AT.chest_minecart)
   await (phase === 'write' ? write() : read())
-  bot.leaving = true
-  process.exit(0)
-}
-
-main().catch((err) => { console.log('crash ' + err.stack); process.exit(1) })
+  leave()
+})
