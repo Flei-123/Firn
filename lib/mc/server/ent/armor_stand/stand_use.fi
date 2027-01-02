@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/armor_stand/stand_use.fi -- right click on a stand: dress it, undress it, swap (vanilla interactAt).
+
+import std.rt
+import mc.mc_sem
+import mc.server.ent.armor_stand.stand_rec
+import mc.server.ent.ent_equipment
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.inv.sv_inv
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.use.use_hand
+
+export { stand_use }
+
+const MAIN: i32 = 0
+const OFF: i32 = 1
+const FEET: i32 = 2
+const LEGS: i32 = 3
+const CHEST: i32 = 4
+const HEAD: i32 = 5
+
+// The wire slot an item belongs to, the main hand for anything that is not worn.
+fn slot_for(srv: *mut sv_state.Server, item: i32) -> i32 {
+    let where_: i32 = equip.equip_slot(srv, item)
+    if where_ == equip.EQ_HEAD { return HEAD }
+    if where_ == equip.EQ_CHEST { return CHEST }
+    if where_ == equip.EQ_LEGS { return LEGS }
+    if where_ == equip.EQ_FEET { return FEET }
+    if where_ == equip.EQ_OFFHAND { return OFF }
+    return MAIN
+}
+
+// Vanilla EquipmentSlot.getFilterFlag.
+fn filter_bit(slot: i32) -> i32 {
+    if slot == MAIN { return 0 }
+    if slot == OFF { return 5 }
+    return slot - 1
+}
+
+fn worn(s: *mut stand_rec.Stand, slot: i32) -> bool { unsafe { return !stack.is_none((*s).gear[slot as usize]) } }
+
+fn disabled(s: *mut stand_rec.Stand, slot: i32) -> bool {
+    unsafe {
+        if ((*s).disabled & (1 << filter_bit(slot))) != 0 { return true }
+        return (slot == MAIN || slot == OFF) && ((*s).flags & stand_rec.FLAG_ARMS) == 0
+    }
+}
+
+// Which piece an empty hand takes: decided by the height of the click.
+fn clicked_slot(s: *mut stand_rec.Stand, height: f64) -> i32 {
+    unsafe {
+        let small: bool = ((*s).flags & stand_rec.FLAG_SMALL) != 0
+        var h: f64 = height
+        var boots: f64 = 0.45
+        var chest_low: f64 = 0.0
+        var chest_span: f64 = 0.7
+        var legs_span: f64 = 0.8
+        if small {
+            h = height * 2.0
+            boots = 0.8
+            chest_low = 0.3
+            chest_span = 1.0
+            legs_span = 1.0
+        }
+        if h >= 0.1 && h < 0.1 + boots && worn(s, FEET) { return FEET }
+        if h >= 0.9 + chest_low && h < 0.9 + chest_span && worn(s, CHEST) { return CHEST }
+        if h >= 0.4 && h < 0.4 + legs_span && worn(s, LEGS) { return LEGS }
+        if h >= 1.6 && worn(s, HEAD) { return HEAD }
+        if !worn(s, MAIN) && worn(s, OFF) { return OFF }
+        return MAIN
+    }
+}
+
+fn put_on(srv: *mut sv_state.Server, e: *mut ent_table.Entity, slot: i32, it: stack.Stack) {
+    let s: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    unsafe {
+        (*s).gear[slot as usize] = it
+        (*srv).ent_dirty = true
+        var v: rt.Buf = rt.buf_new()
+        if ent_equipment.equipment_packet(srv, e, &(*s).gear[0], false, &v) { ent_track.track_send(srv, e, mc_sem.SEM_PLAY_S2C_ENTITY_EQUIPMENT, &v) }
+        rt.buf_free(&v)
+    }
+}
+
+// Exchanges the stand's piece with the held stack; a pile gives one and only onto an empty place.
+fn swap(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity, slot: i32, hand: i32) {
+    let st: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    let inv: i32 = use_hand.hand_slot(s, hand)
+    let held: stack.Stack = sv_inv.slot_get(s, inv)
+    unsafe {
+        let there: stack.Stack = (*st).gear[slot as usize]
+        // DisabledSlots: 8 bits up forbids taking, 16 bits up forbids putting.
+        if !stack.is_none(there) && ((*st).disabled & (1 << (filter_bit(slot) + 8))) != 0 { return }
+        if stack.is_none(there) && ((*st).disabled & (1 << (filter_bit(slot) + 16))) != 0 { return }
+        if use_hand.hand_is_creative(s) && stack.is_none(there) && !stack.is_none(held) {
+            put_on(srv, e, slot, stack.with_count(held, 1))
+        } else if stack.is_none(held) || held.count <= 1 {
+            put_on(srv, e, slot, held)
+            sv_inv.slot_put(s, inv, there)
+            use_hand.hand_push(srv, s, inv)
+        } else if stack.is_none(there) {
+            put_on(srv, e, slot, stack.with_count(held, 1))
+            use_hand.hand_consume(srv, s, inv, 1)
+        }
+    }
+}
+
+// `height` is where on the stand the click landed, measured from its feet.
+fn stand_use(ctx: u64, viewer: u64, e: *mut ent_table.Entity, hand: i32, height: f64) {
+    let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+    let s: *mut sv_state.Session = viewer as *mut sv_state.Session
+    let st: *mut stand_rec.Stand = stand_rec.stand_of(e)
+    let held: stack.Stack = sv_inv.slot_get(s, use_hand.hand_slot(s, hand))
+    unsafe {
+        if (*e).dead || (*s).gamemode == sv_ver.GM_SPECTATOR || ((*st).flags & stand_rec.FLAG_MARKER) != 0 { return }
+        if !stack.is_none(held) && equip.item_is(srv, held.item, "name_tag") { return }
+        if stack.is_none(held) {
+            let clicked: i32 = clicked_slot(st, height)
+            var slot: i32 = clicked
+            if disabled(st, clicked) { slot = MAIN }
+            if worn(st, slot) { swap(srv, s, e, slot, hand) }
+            return
+        }
+        let slot: i32 = slot_for(srv, held.item)
+        if !disabled(st, slot) { swap(srv, s, e, slot, hand) }
+    }
+}

@@ -8,6 +8,7 @@ Everything about a player's body: damage, death, hunger, effects, experience, we
 - `viewers.fi` sends one packet to a player and to those who track it.
 - `hunger.fi` effort, eating and healing; `food_tick.fi` draining, natural healing and starving; `food_table.fi` what is edible
   (`use/use_food.fi` runs the meal); `effects/` status effects.
+- `totem.fi` a held totem of undying stops the death (gate `tools/mc/server/totem_run.sh`).
 - `death.fi`, `death_message.fi`, `kill_credit.fi`, `death_loot.fi`, `respawn.fi` dying and coming back; `xp/` experience and orbs.
 - `spawn/` beds, respawn anchors and other clicks on blocks; `dig/` survival digging time; `world/` weather, daylight, sleep, lightning.
 - `explosion/` blasts, TNT and what else they set off.

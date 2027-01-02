@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/leash/leash.fi -- tying and untying, and what a leash does every tick (vanilla Mob and PathfinderMob).
+
+import std.math
+import std.rt
+import mc.mc_encode
+import mc.mc_sem
+import mc.mc_version
+import mc.server.ent.ent_item
+import mc.server.ent.ent_table
+import mc.server.ent.ent_track
+import mc.server.ent.leash.leash_knot
+import mc.server.ent.leash.leash_table
+import mc.server.ent.ride.ride
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.nav
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_send
+import mc.server.sv_state
+
+export { leashable, tie_to_player, tie_to_knot, untie, holder_of, leash_phase, send_leash, leash_stored }
+
+// Beyond SNAP the lead tears, beyond PULL it drags, beyond STAY the mob walks after its holder.
+const SNAP: f64 = 10.0
+const PULL: f64 = 6.0
+const STAY: f64 = 2.0
+const PULL_FACTOR: f64 = 0.4
+const REPATH_TICKS: i32 = 10
+const RESOLVE_TICKS: i32 = 20
+const PLAYER_WAIT_TICKS: i32 = 100
+const NOT_LEASHABLE: u32 = mob_species.SP_HOSTILE | mob_species.SP_NPC | mob_species.SP_AQUATIC
+
+fn leashable(e: *mut ent_table.Entity) -> bool {
+    if !mob_rec.is_mob(e) { return false }
+    unsafe {
+        let flags: u32 = (*mob_world.species_of(e)).flags
+        return (*mob_rec.mob_of(e)).health > 0.0f && ((flags & NOT_LEASHABLE) == 0 as u32 || (flags & mob_species.SP_TAKES_LEAD) != 0 as u32)
+    }
+}
+
+// Who holds the mob: the entity, null when it is not tied or the holder is away.
+fn holder_of(srv: *mut sv_state.Server, mob_eid: i32) -> *mut ent_table.Entity {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let i: usize = leash_table.of_mob(t, mob_eid)
+        if i >= leash_table.count(t) || (*leash_table.at(t, i)).holder_eid == 0 { return 0 as *mut ent_table.Entity }
+        return ent_table.table_find_eid(t, (*leash_table.at(t, i)).holder_eid)
+    }
+}
+
+fn link_values(v: *mut rt.Buf, mob_eid: i32, holder_eid: i32) {
+    mc_encode.vals_i64(v, "entityId", mob_eid as i64)
+    mc_encode.vals_i64(v, "vehicleId", holder_eid as i64)
+}
+
+fn broadcast(srv: *mut sv_state.Server, mob: *mut ent_table.Entity, holder_eid: i32) {
+    var v: rt.Buf = rt.buf_new()
+    unsafe { link_values(&v, (*mob).eid, holder_eid) }
+    ent_track.track_send(srv, mob, mc_sem.SEM_PLAY_S2C_ATTACH_ENTITY, &v)
+    rt.buf_free(&v)
+}
+
+// A viewer that starts to see a tied mob learns who holds it.
+fn send_leash(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
+    unsafe {
+        let holder: *mut ent_table.Entity = holder_of(srv, (*e).eid)
+        if holder as u64 == 0 as u64 { return }
+        var v: rt.Buf = rt.buf_new()
+        link_values(&v, (*e).eid, (*holder).eid)
+        sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_ATTACH_ENTITY, &v)
+        rt.buf_free(&v)
+    }
+}
+
+// A new end for the mob's leash; `knot` leashes are kept by the post's position.
+fn tie(srv: *mut sv_state.Server, mob: *mut ent_table.Entity, holder: *mut ent_table.Entity) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let knot: bool = (*holder).kind == leash_knot.KIND_LEASH_KNOT
+        let l: leash_table.Leash = leash_table.Leash { mob_eid: (*mob).eid, mob_hi: (*mob).uuid_hi, mob_lo: (*mob).uuid_lo,
+            holder_eid: (*holder).eid, knot: knot, x: math.floor((*holder).x) as i32, y: math.floor((*holder).y) as i32,
+            z: math.floor((*holder).z) as i32, holder_hi: (*holder).uuid_hi, holder_lo: (*holder).uuid_lo, waited: 0 }
+        let i: usize = leash_table.of_mob(t, (*mob).eid)
+        if i < leash_table.count(t) { *leash_table.at(t, i) = l } else { leash_table.add(t, l) }
+        (*srv).ent_dirty = true
+        broadcast(srv, mob, (*holder).eid)
+    }
+}
+
+fn tie_to_player(srv: *mut sv_state.Server, mob: *mut ent_table.Entity, player: *mut ent_table.Entity) {
+    ride.dismount_rider(srv, mob)
+    tie(srv, mob, player)
+}
+
+fn tie_to_knot(srv: *mut sv_state.Server, mob: *mut ent_table.Entity, knot: *mut ent_table.Entity) { tie(srv, mob, knot) }
+
+fn drop_lead(srv: *mut sv_state.Server, mob: *mut ent_table.Entity) {
+    unsafe { ent_item.item_spawn(srv, (*mob).x, (*mob).y, (*mob).z, stack.of(equip.item_named(srv, "lead"), 1)) }
+}
+
+// Takes the leash off leash `i`, leaving the lead behind when `drop` says so.
+fn untie(srv: *mut sv_state.Server, i: usize, drop: bool) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let mob: *mut ent_table.Entity = ent_table.table_find_eid(t, (*leash_table.at(t, i)).mob_eid)
+        leash_table.remove(t, i)
+        (*srv).ent_dirty = true
+        if mob as u64 == 0 as u64 { return }
+        broadcast(srv, mob, 0)
+        if drop { drop_lead(srv, mob) }
+    }
+}
+
+fn pull(mob: *mut ent_table.Entity, holder: *mut ent_table.Entity, dist: f64) {
+    unsafe {
+        let dx: f64 = ((*holder).x - (*mob).x) / dist
+        let dy: f64 = ((*holder).y - (*mob).y) / dist
+        let dz: f64 = ((*holder).z - (*mob).z) / dist
+        (*mob).vx = (*mob).vx + dx * math.fabs(dx) * PULL_FACTOR
+        (*mob).vy = (*mob).vy + dy * math.fabs(dy) * PULL_FACTOR
+        (*mob).vz = (*mob).vz + dz * math.fabs(dz) * PULL_FACTOR
+    }
+}
+
+fn follow(srv: *mut sv_state.Server, mob: *mut ent_table.Entity, holder: *mut ent_table.Entity, dist: f64) {
+    unsafe {
+        if (*srv).game_time % (REPATH_TICKS as i64) != 0 { return }
+        let reach: f64 = (dist - STAY) / dist
+        nav.nav_to(srv, mob, (*mob).x + ((*holder).x - (*mob).x) * reach, (*mob).y + ((*holder).y - (*mob).y) * reach,
+            (*mob).z + ((*holder).z - (*mob).z) * reach, 0, 1.0)
+    }
+}
+
+// False when the leash ended.
+fn strain(srv: *mut sv_state.Server, i: usize, mob: *mut ent_table.Entity, holder: *mut ent_table.Entity) -> bool {
+    unsafe {
+        let dx: f64 = (*holder).x - (*mob).x
+        let dy: f64 = (*holder).y - (*mob).y
+        let dz: f64 = (*holder).z - (*mob).z
+        let dist: f64 = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > SNAP {
+            untie(srv, i, true)
+            return false
+        }
+        if dist > PULL { pull(mob, holder, dist) } else if dist > STAY { follow(srv, mob, holder, dist) }
+        return true
+    }
+}
+
+fn by_uuid(t: *mut ent_table.Table, hi: u64, lo: u64) -> *mut ent_table.Entity {
+    var i: usize = ent_table.table_next(t, 0)
+    while i < ent_table.TABLE_CAP {
+        let e: *mut ent_table.Entity = ent_table.table_at(t, i)
+        unsafe { if (*e).used && !(*e).dead && (*e).uuid_hi == hi && (*e).uuid_lo == lo { return e } }
+        i = ent_table.table_next(t, i + 1)
+    }
+    return 0 as *mut ent_table.Entity
+}
+
+// Finds the ends of a leash that came from the file or from an unloaded chunk. False when it was given up.
+fn resolve(srv: *mut sv_state.Server, i: usize) -> bool {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let l: *mut leash_table.Leash = leash_table.at(t, i)
+        let mob: *mut ent_table.Entity = by_uuid(t, (*l).mob_hi, (*l).mob_lo)
+        if mob as u64 == 0 as u64 { return true }
+        (*l).mob_eid = (*mob).eid
+        var holder: *mut ent_table.Entity = 0 as *mut ent_table.Entity
+        if (*l).knot { holder = leash_knot.knot_make(srv, (*l).x, (*l).y, (*l).z) } else { holder = by_uuid(t, (*l).holder_hi, (*l).holder_lo) }
+        if holder as u64 != 0 as u64 {
+            (*l).holder_eid = (*holder).eid
+            broadcast(srv, mob, (*holder).eid)
+            return true
+        }
+        (*l).waited = (*l).waited + RESOLVE_TICKS
+        if (*l).waited <= PLAYER_WAIT_TICKS { return true }
+        untie(srv, i, true)
+        return false
+    }
+}
+
+// False when leash `i` is gone, so that its slot holds another one now.
+fn step(srv: *mut sv_state.Server, i: usize) -> bool {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let l: leash_table.Leash = *leash_table.at(t, i)
+        if l.mob_eid == 0 || l.holder_eid == 0 {
+            if (*srv).game_time % (RESOLVE_TICKS as i64) != 0 { return true }
+            return resolve(srv, i)
+        }
+        let mob: *mut ent_table.Entity = ent_table.table_find_eid(t, l.mob_eid)
+        if mob as u64 == 0 as u64 || (*mob).dead {
+            leash_table.remove(t, i)
+            return false
+        }
+        let holder: *mut ent_table.Entity = ent_table.table_find_eid(t, l.holder_eid)
+        if (*mob_rec.mob_of(mob)).health <= 0.0f || holder as u64 == 0 as u64 || (*holder).dead || ride.riding(srv, l.mob_eid) {
+            untie(srv, i, true)
+            return false
+        }
+        return strain(srv, i, mob, holder)
+    }
+}
+
+fn leash_phase(srv: *mut sv_state.Server) {
+    var i: usize = 0
+    unsafe {
+        while i < leash_table.count(&(*srv).ents) {
+            if step(srv, i) { i = i + 1 }
+        }
+    }
+}
+
+// `e` is being put away with its chunk: the leash waits by uuid until it is back.
+fn leash_stored(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let t: *mut ent_table.Table = &(*srv).ents
+        let i: usize = leash_table.of_mob(t, (*e).eid)
+        if i < leash_table.count(t) {
+            (*leash_table.at(t, i)).mob_eid = 0
+            (*leash_table.at(t, i)).holder_eid = 0
+            (*leash_table.at(t, i)).waited = 0
+        }
+    }
+}

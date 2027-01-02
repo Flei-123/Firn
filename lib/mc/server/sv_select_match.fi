@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/server/sv_select_match.fi -- do the filters of a selector accept one player or entity? Caller: sv_select.fi.
 
+import mc.server.ent.common.ent_extra
 import std.rt
 import brigadier.text as tx
 import mc.cmd.cmd_entity as ce
@@ -14,6 +15,8 @@ const PLAYER_TYPE: str = "minecraft:player"
 const NAMESPACE: str = "minecraft:"
 const ROT_MAX_DEFAULT: f64 = 359.0
 const NOT_A_PLAYER: i32 = 0 - 1
+const NAME_OPEN: str = "{\"text\":\""
+const NAME_CLOSE: str = "\"}"
 
 struct Pos {
     x: f64,
@@ -33,6 +36,8 @@ struct Subject {
     player: *mut sv_state.Session,
     // With namespace for players, without for entities.
     type_name: str,
+    // Common tags of an entity (ent/common/ent_extra.fi), 0 for none.
+    extra: u64,
 }
 
 fn lower_ascii(c: u32) -> u32 {
@@ -178,7 +183,21 @@ fn type_is(who: *mut Subject, t: tx.U16) -> bool {
     }
 }
 
-// Entities here have no custom name: they answer to the title of their type ("Iron Golem").
+// A plain custom name is stored as {"text":"..."} (ent/common/extra_nbt.fi). ASCII only, like the type titles below.
+fn custom_name_is(extra: u64, t: tx.U16) -> bool {
+    unsafe {
+        let x: *mut ent_extra.Extra = extra as *mut ent_extra.Extra
+        if (*x).name.len != NAME_OPEN.n + t.n + NAME_CLOSE.n { return false }
+        return bytes_are((*x).name.ptr + NAME_OPEN.n as u64, t)
+    }
+}
+
+fn has_name(extra: u64) -> bool {
+    if extra == 0 as u64 { return false }
+    unsafe { return (*(extra as *mut ent_extra.Extra)).name.len != 0 }
+}
+
+// An entity without a custom name answers to the title of its type ("Iron Golem").
 fn title_is(who: *mut Subject, t: tx.U16) -> bool {
     var b: rt.Buf = rt.buf_new()
     tg.push_title(&b, type_name_of(who))
@@ -192,6 +211,7 @@ fn type_name_of(who: *mut Subject) -> str { unsafe { return (*who).type_name } }
 fn name_is(who: *mut Subject, t: tx.U16) -> bool {
     unsafe {
         if is_player(who) { return name_equals((*who).player, t, false) }
+        if has_name((*who).extra) { return custom_name_is((*who).extra, t) }
         return title_is(who, t)
     }
 }
@@ -201,6 +221,34 @@ fn gamemode_of(who: *mut Subject) -> i32 {
         if !is_player(who) { return NOT_A_PLAYER }
         return (*(*who).player).gamemode
     }
+}
+
+// `tag=` selects a carried tag; `tag=` with nothing selects those without any.
+fn has_tag(who: *mut Subject, want: tx.U16) -> bool {
+    unsafe {
+        if (*who).extra == 0 as u64 { return want.n == 0 }
+        let x: *mut ent_extra.Extra = (*who).extra as *mut ent_extra.Extra
+        if want.n == 0 { return (*x).tags.len == 0 }
+        var start: usize = 0
+        var i: usize = 0
+        while i < (*x).tags.len {
+            if rt.ld8((*x).tags.ptr, i) == 0 as u8 {
+                if i - start == want.n && bytes_are((*x).tags.ptr + start as u64, want) { return true }
+                start = i + 1
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn bytes_are(p: u64, t: tx.U16) -> bool {
+    var i: usize = 0
+    while i < t.n {
+        if tx.u16_at(t, i) != rt.ld8(p, i) as u32 { return false }
+        i = i + 1
+    }
+    return true
 }
 
 fn filter_ok(f: *mut ce.Filter, who: *mut Subject) -> bool {
@@ -219,7 +267,7 @@ fn filter_ok(f: *mut ce.Filter, who: *mut Subject) -> bool {
         } else if (*f).kind == ce.F_TYPE_TAG {
             hit = false
         } else if (*f).kind == ce.F_TAG {
-            hit = (*f).text.n == 0
+            hit = has_tag(who, (*f).text)
         } else {
             return false
         }
