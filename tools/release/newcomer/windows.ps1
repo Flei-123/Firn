@@ -39,14 +39,17 @@ function Enter-EmptyHome($sandbox) {
     $env:Path = $SystemPath
 }
 
+# In a console of its own, as the stranger types it: `iex` would otherwise share the variables of this script.
 function Install-AsStranger {
     $line = Join-Path $here "install-line.txt"
     if (Test-Path $line) {
-        Invoke-Expression (Get-Content -Raw $line)
+        $how = @("-Command", (Get-Content -Raw $line).Trim())
     } else {
         $url = "file:///" + (Join-Path $here "pub").Replace("\", "/")
-        & ([scriptblock]::Create((Get-Content -Raw (Join-Path $here "pub\install.ps1")))) -Url $url
+        $how = @("-File", (Join-Path $here "pub\install.ps1"), "-Url", $url)
     }
+    $output = powershell.exe -NoProfile -ExecutionPolicy Bypass @how
+    if ($LASTEXITCODE -ne 0) { throw "installer (exit $LASTEXITCODE): $(($output | Select-Object -Last 5) -join ' | ')" }
 }
 
 # What a terminal opened after the installation gets: Windows plus what the installer added to the user Path.
