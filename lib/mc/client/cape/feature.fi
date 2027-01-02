@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cape/feature.fi -- CapeLayer for every drawn player: hung on the cloak anchors of the figures.
+
+import mc.client.cape.shape
+import mc.client.cape.swing
+import mc.client.cl_ctx
+import mc.client.cl_env
+import mc.client.cl_feature
+import mc.client.entity_decor.draw_common
+import mc.client.player_pose.wings
+import mc.client.skins.feature as skins
+import mc.entity_data.state
+import mc.mc_backend
+import mc.mc_entity
+import mc.mc_inv
+import mc.quad.box_model
+import mc.quad.limb
+import mc.quad.sheet
+
+export { CapeState, cape_state_new, install }
+
+const TRACKS: usize = 16 // capes that can swing at once; a further one takes the slot drawn longest ago
+const CHEST_SLOT: i32 = 6 // player inventory window
+const PARTS_INDEX: i32 = 17 // Player metadata: DATA_PLAYER_MODE_CUSTOMISATION
+const PART_CAPE: i32 = 1
+const NECK_ABOVE_CENTRE: f64 = 6.0
+const LIFTED: f64 = 40.0 // degrees a cape reaches only when its wearer pulls it
+
+struct CapeState {
+    owners: [i32; 16],
+    tracks: [swing.Track; 16],
+    said_own: bool,
+    said_other: bool,
+    said_lift_own: bool,
+    said_lift_other: bool,
+}
+
+// What the wearer of one anchor is doing.
+struct Wearer {
+    at: [f64; 3],
+    walks: bool,
+    crouching: bool,
+    chest: i32, // item id, -1 = nothing worn
+    sprite: i32,
+}
+
+fn cape_state_new() -> CapeState {
+    return CapeState { owners: [0 - 1; 16], tracks: [swing.track_new(); 16], said_own: false, said_other: false,
+        said_lift_own: false, said_lift_other: false }
+}
+
+fn own_wearer(c: *mut cl_ctx.Ctx, w: inout Wearer) -> bool {
+    unsafe {
+        if (*c).cl.prefs.skin_parts & PART_CAPE == 0 { return false }
+        w.at = [(*c).pl.x, (*c).pl.y, (*c).pl.z]
+        w.walks = (*c).pl.on_ground && !(*c).pl.swimming
+        w.crouching = (*c).pl.sneaking
+        w.chest = mc_inv.inv_item(&(*c).inv, CHEST_SLOT)
+        w.sprite = skins.cape_sprite(c, (*c).cl.self_hi, (*c).cl.self_lo)
+        return true
+    }
+}
+
+fn other_wearer(c: *mut cl_ctx.Ctx, id: i32, w: inout Wearer) -> bool {
+    unsafe {
+        let e: *mut mc_entity.Entity = mc_entity.store_get(&(*c).ents, id)
+        if e as u64 == 0 as u64 || (*e).kind != mc_entity.KIND_PLAYER { return false }
+        if state.num(&(*e).data, PARTS_INDEX, 0) & PART_CAPE == 0 { return false }
+        w.at = [(*e).x, (*e).y, (*e).z]
+        if (*e).rinit { w.at = [(*e).rx, (*e).ry, (*e).rz] }
+        w.crouching = state.num(&(*e).data, state.IDX_POSE, state.POSE_STANDING) == state.POSE_CROUCHING
+        w.chest = (*e).data.equip[state.EQUIP_CHEST].id
+        w.sprite = skins.cape_sprite(c, (*e).uuid_hi, (*e).uuid_lo)
+        return true
+    }
+}
+
+fn track_of(s: inout CapeState, id: i32) -> usize {
+    var oldest: usize = 0
+    var i: usize = 0
+    while i < TRACKS {
+        if s.owners[i] == id { return i }
+        if s.tracks[i].tick_ms < s.tracks[oldest].tick_ms { oldest = i }
+        i = i + 1
+    }
+    s.owners[oldest] = id
+    s.tracks[oldest] = swing.track_new()
+    return oldest
+}
+
+// Each line once (read by the gate).
+fn say_once(said: inout bool, what: str) {
+    if said { return }
+    *said = true
+    cl_env.say(f"mcplay: cape {what}\n")
+}
+
+fn report(c: *mut cl_ctx.Ctx, own: bool, a: &swing.Angles) {
+    if own {
+        say_once(inout c.st.cape.said_own, "own")
+        if a.pitch > LIFTED { say_once(inout c.st.cape.said_lift_own, "own lifted") }
+        return
+    }
+    say_once(inout c.st.cape.said_other, "other")
+    if a.pitch > LIFTED { say_once(inout c.st.cape.said_lift_other, "other lifted") }
+}
+
+fn draw(c: *mut cl_ctx.Ctx, anchor: &limb.Limb) {
+    unsafe {
+        var w: Wearer = Wearer { at: [0.0; 3], walks: false, crouching: false, chest: 0 - 1, sprite: 0 - 1 }
+        let own: bool = anchor.entity == (*c).fx.own
+        var there: bool = false
+        if own { there = own_wearer(c, inout w) } else { there = other_wearer(c, anchor.entity, inout w) }
+        if !there || w.sprite < 0 || wings.is_elytra(c, w.chest) { return }
+        let now: u64 = cl_env.now_ms()
+        let k: usize = track_of(inout c.st.cape, anchor.entity)
+        swing.track_advance(inout c.st.cape.tracks[k], w.at, w.walks, now)
+        let s: swing.Sample = swing.track_sample(&(*c).st.cape.tracks[k], now)
+        let a: swing.Angles = swing.cloak_angles(&s, anchor.size[0], w.crouching)
+        var sk: box_model.Skin = box_model.Skin { sprite: sheet.sheet_get(&(*c).st.quads.sheet, w.sprite), tex_w: 64.0, tex_h: 32.0, light: 1.0, item: false }
+        let root = draw_common.limb_frame(anchor, [0.0, 0.0 - NECK_ABOVE_CENTRE, 0.0])
+        shape.cloak_emit(&(*c).st.quads.cut, &sk, &root, &a, w.crouching, w.chest >= 0)
+        report(c, own, &a)
+    }
+}
+
+fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
+    unsafe {
+        if (*c).cl.ver.protocol != 763 || !(*c).ents_on || !(*c).st.quads.ready { return }
+        var i: usize = 0
+        while i < limb.limb_count(&(*c).entl.limbs) {
+            let l: limb.Limb = limb.limb_at(&(*c).entl.limbs, i)
+            i = i + 1
+            if l.role == limb.LIMB_CLOAK { draw(c, &l) }
+        }
+    }
+}
+
+fn install(c: *mut cl_ctx.Ctx) {
+    var f: cl_feature.Feature = cl_feature.feature_new()
+    f.world = on_world
+    unsafe { cl_feature.features_add(&(*c).feats, f) }
+}

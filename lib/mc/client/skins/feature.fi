@@ -13,6 +13,7 @@ import mc.hand.default_skin
 import mc.mc_client
 import mc.mc_entity
 import mc.mc_gui_pack
+import mc.mc_gui_tex
 import mc.mc_item_icon
 import mc.mc_player_draw
 import mc.mc_pskin
@@ -22,7 +23,7 @@ import mc.skins.cache
 import mc.skins.textures
 import jobs.jobs
 
-export { SkinsState, skins_state_new, install, sprite_of_url, sprite_of_value }
+export { SkinsState, skins_state_new, install, sprite_of_url, sprite_of_value, cape_sprite }
 
 const SLOTS: usize = 64
 const FREE: u8 = 0
@@ -31,6 +32,8 @@ const READY: u8 = 2
 const FAILED: u8 = 3
 const FNV_BASIS: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
+const NO_SLOT: u8 = 255 // the value names no such texture
+const CAPE_KEY: u64 = 0x6361706500000000 // keeps the cape of a value apart from its skin
 
 struct SkinsState {
     keys: [u64; 64], // hash of the URL
@@ -67,6 +70,18 @@ fn read_skin(url: u64, n: usize, out: *mut mc_pskin.Skin) -> bool {
     var data: rt.Buf = rt.buf_new()
     var ok: bool = (fs.read_file(rt.buf_str(&path), &data) catch 0) > 0
     if ok { ok = mc_pskin.skin_from_png(out, rt.buf_ptr(&data), rt.buf_len(&data)) }
+    rt.buf_free(&data)
+    rt.buf_free(&path)
+    return ok
+}
+
+#[allow_escape]
+fn read_picture(url: u64, n: usize, out: *mut mc_gui_tex.GuiTex) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    cache.cache_path(url, n, &path)
+    var data: rt.Buf = rt.buf_new()
+    var ok: bool = (fs.read_file(rt.buf_str(&path), &data) catch 0) > 0
+    if ok { ok = mc_gui_tex.gtex_from_png(rt.buf_ptr(&data), rt.buf_len(&data), out) }
     rt.buf_free(&data)
     rt.buf_free(&path)
     return ok
@@ -123,16 +138,21 @@ fn ready(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 {
     return k
 }
 
-// The sheet sprite (64 x 64) of the texture at `url`, -1 while it is not there.
-fn sprite_of_url(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 {
+// The sheet sprite (64 x 64) of the skin at `url`, -1 while it is not there.
+fn sprite_of_url(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 { return url_sprite(c, url, n, false) }
+
+fn url_sprite(c: *mut cl_ctx.Ctx, url: u64, n: usize, cape: bool) -> i32 {
     let k: i32 = ready(c, url, n)
     if k < 0 { return 0 - 1 }
     unsafe {
         let have: i32 = (*c).st.skins.sprites[k as usize]
         if have >= 0 { return have }
         var s: mc_pskin.Skin = mc_pskin.skin_new()
+        var read: bool = false
+        // a cape is used as it is, only skins are converted to the square layout
+        if cape { read = read_picture(url, n, &s.t) } else { read = read_skin(url, n, &s) }
         var at: i32 = 0 - 1
-        if read_skin(url, n, &s) {
+        if read {
             let tag: u8 = k as u8
             at = sheet.sheet_add(&(*c).st.quads.sheet, f"skin:{tag as i32}", &s.t)
         }
@@ -143,14 +163,37 @@ fn sprite_of_url(c: *mut cl_ctx.Ctx, url: u64, n: usize) -> i32 {
     }
 }
 
-// sprite_of_url for a "textures" property value, parsed once per value.
+// The skin sprite of a "textures" property value, -1 while it is not there.
+fn sprite_of_value(c: *mut cl_ctx.Ctx, value: u64, n: usize) -> i32 { return value_sprite(c, value, n, false) }
+
+// The 64 x 32 cape sprite of a player's profile, -1 while there is none.
+fn cape_sprite(c: *mut cl_ctx.Ctx, hi: u64, lo: u64) -> i32 {
+    var n: usize = 0
+    var value: u64 = 0
+    unsafe { value = mc_entity.store_player_textures(&(*c).ents, hi, lo, &n) }
+    if n == 0 { return 0 - 1 }
+    return value_sprite(c, value, n, true)
+}
+
+fn remember(c: *mut cl_ctx.Ctx, key: u64, slot: u8) {
+    unsafe {
+        let at: usize = (*c).st.skins.value_next
+        (*c).st.skins.value_next = (at + 1) % SLOTS
+        (*c).st.skins.value_keys[at] = key
+        (*c).st.skins.value_slots[at] = slot
+    }
+}
+
+// The sprite of one texture of a property value; the value is parsed once and then found by its hash.
 #[allow_escape]
-fn sprite_of_value(c: *mut cl_ctx.Ctx, value: u64, n: usize) -> i32 {
-    let key: u64 = hash_of(value, n)
+fn value_sprite(c: *mut cl_ctx.Ctx, value: u64, n: usize, cape: bool) -> i32 {
+    var key: u64 = hash_of(value, n)
+    if cape { key = key ^ CAPE_KEY }
     unsafe {
         var i: usize = 0
         while i < SLOTS {
             if (*c).st.skins.value_keys[i] == key {
+                if (*c).st.skins.value_slots[i] == NO_SLOT { return 0 - 1 }
                 let k: usize = (*c).st.skins.value_slots[i] as usize
                 if (*c).st.skins.status[k] != READY { return 0 - 1 }
                 if (*c).st.skins.sprites[k] >= 0 { return (*c).st.skins.sprites[k] }
@@ -159,14 +202,20 @@ fn sprite_of_value(c: *mut cl_ctx.Ctx, value: u64, n: usize) -> i32 {
         }
         var t: textures.Textures = textures.textures_new()
         var out: i32 = 0 - 1
-        if textures.textures_parse(value, n, &t) && rt.buf_len(&t.skin) > 0 {
-            let k: i32 = slot_of(c, rt.buf_ptr(&t.skin), rt.buf_len(&t.skin))
-            if k >= 0 {
-                let at: usize = (*c).st.skins.value_next
-                (*c).st.skins.value_next = (at + 1) % SLOTS
-                (*c).st.skins.value_keys[at] = key
-                (*c).st.skins.value_slots[at] = k as u8
-                out = sprite_of_url(c, rt.buf_ptr(&t.skin), rt.buf_len(&t.skin))
+        if textures.textures_parse(value, n, &t) {
+            var url: u64 = rt.buf_ptr(&t.skin)
+            var len: usize = rt.buf_len(&t.skin)
+            if cape {
+                url = rt.buf_ptr(&t.cape)
+                len = rt.buf_len(&t.cape)
+            }
+            if len == 0 { remember(c, key, NO_SLOT) }
+            else {
+                let k: i32 = slot_of(c, url, len)
+                if k >= 0 {
+                    remember(c, key, k as u8)
+                    out = url_sprite(c, url, len, cape)
+                }
             }
         }
         textures.textures_free(&t)

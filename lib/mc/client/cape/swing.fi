@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/client/cape/swing.fi -- how a cape trails its wearer (Player.moveCloak, Player.aiStep's bob, CapeLayer's angles).
+
+import std.math
+
+export { Track, Sample, Angles, track_new, track_advance, track_step, track_sample, cloak_angles }
+
+const TICK_MS: u64 = 50
+const CATCH_UP_TICKS: u64 = 40 // longer gaps (not drawn for a while) start over
+const FOLLOW: f64 = 0.25 // share of the way the cloak point moves towards the wearer per tick
+const SNAP: f64 = 10.0 // further away than this on one axis it jumps instead
+const BOB_MAX: f64 = 0.1
+const BOB_EASE: f64 = 0.4
+const WALK_SCALE: f64 = 0.6
+const RAD_PER_DEG: f64 = 0.017453292519943295
+
+// Positions of the wearer and of the trailing point at the last two ticks.
+struct Track {
+    inited: bool,
+    tick_ms: u64,
+    at: [f64; 3], prev_at: [f64; 3],
+    cloak: [f64; 3], prev_cloak: [f64; 3],
+    bob: f64, prev_bob: f64,
+    walk: f64, prev_walk: f64,
+}
+
+// Between two ticks: trailing point minus wearer, and the walk cycle.
+struct Sample {
+    d: [f64; 3],
+    bob: f64,
+    walk: f64,
+}
+
+// Degrees, applied in the order pitch (x), roll (z), yaw (y).
+struct Angles { pitch: f64, roll: f64, yaw: f64 }
+
+fn track_new() -> Track {
+    return Track { inited: false, tick_ms: 0 as u64, at: [0.0; 3], prev_at: [0.0; 3], cloak: [0.0; 3], prev_cloak: [0.0; 3],
+        bob: 0.0, prev_bob: 0.0, walk: 0.0, prev_walk: 0.0 }
+}
+
+fn clamp(v: f64, low: f64, high: f64) -> f64 {
+    if v < low { return low }
+    if v > high { return high }
+    return v
+}
+
+// One tick. `walks` is set for a wearer that moves itself on the ground: vanilla advances the walk cycle and bob only
+// through its own movement, never for the position another player is set to.
+fn track_step(t: inout Track, at: [f64; 3], walks: bool) {
+    t.prev_at = t.at
+    t.at = at
+    t.prev_cloak = t.cloak
+    var i: usize = 0
+    while i < 3 {
+        let away: f64 = at[i] - t.cloak[i]
+        if away > SNAP || away < 0.0 - SNAP {
+            t.cloak[i] = at[i]
+            t.prev_cloak[i] = at[i]
+        }
+        t.cloak[i] = t.cloak[i] + away * FOLLOW
+        i = i + 1
+    }
+    var moved: f64 = 0.0
+    if walks {
+        let dx: f64 = at[0] - t.prev_at[0]
+        let dz: f64 = at[2] - t.prev_at[2]
+        moved = math.sqrt(dx * dx + dz * dz)
+    }
+    t.prev_bob = t.bob
+    t.bob = t.bob + (clamp(moved, 0.0, BOB_MAX) - t.bob) * BOB_EASE
+    t.prev_walk = t.walk
+    t.walk = t.walk + moved * WALK_SCALE
+}
+
+// Runs the ticks that are due at `now` with the wearer at `at`.
+fn track_advance(t: inout Track, at: [f64; 3], walks: bool, now: u64) {
+    if !t.inited || now < t.tick_ms || now - t.tick_ms > CATCH_UP_TICKS * TICK_MS {
+        *t = track_new()
+        t.inited = true
+        t.tick_ms = now
+        t.at = at
+        t.prev_at = at
+        t.cloak = at
+        t.prev_cloak = at
+        return
+    }
+    // A slow frame covers several ticks: the way since the last one is shared among them, as if each had seen its part.
+    let due: u64 = (now - t.tick_ms) / TICK_MS
+    let from: [f64; 3] = t.at
+    var k: u64 = 1
+    while k <= due {
+        let share: f64 = (k as f64) / (due as f64)
+        track_step(inout t, [mix(from[0], at[0], share), mix(from[1], at[1], share), mix(from[2], at[2], share)], walks)
+        t.tick_ms = t.tick_ms + TICK_MS
+        k = k + 1
+    }
+}
+
+fn mix(a: f64, b: f64, k: f64) -> f64 { return a + (b - a) * k }
+
+fn track_sample(t: &Track, now: u64) -> Sample {
+    let k: f64 = clamp(((now - t.tick_ms) as f64) / (TICK_MS as f64), 0.0, 1.0)
+    var s: Sample = Sample { d: [0.0; 3], bob: mix(t.prev_bob, t.bob, k), walk: mix(t.prev_walk, t.walk, k) }
+    var i: usize = 0
+    while i < 3 {
+        s.d[i] = mix(t.prev_cloak[i], t.cloak[i], k) - mix(t.prev_at[i], t.at[i], k)
+        i = i + 1
+    }
+    return s
+}
+
+fn cloak_angles(s: &Sample, body_yaw: f64, crouching: bool) -> Angles {
+    let back_x: f64 = math.sin(body_yaw * RAD_PER_DEG)
+    let back_z: f64 = 0.0 - math.cos(body_yaw * RAD_PER_DEG)
+    var lift: f64 = clamp(s.d[1] * 10.0, 0.0 - 6.0, 32.0)
+    let trail: f64 = clamp((s.d[0] * back_x + s.d[2] * back_z) * 100.0, 0.0, 150.0)
+    let side: f64 = clamp((s.d[0] * back_z - s.d[2] * back_x) * 100.0, 0.0 - 20.0, 20.0)
+    lift = lift + math.sin(s.walk * 6.0) * 32.0 * s.bob
+    if crouching { lift = lift + 25.0 }
+    return Angles { pitch: 6.0 + trail / 2.0 + lift, roll: side / 2.0, yaw: 180.0 - side / 2.0 }
+}
