@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gui_sheets/compose.fi -- builds a GUI sheet of 1.20.1 out of the single sprites a client jar of 1.20.2+ has instead.
+
+import std.rt
+import mc.mc_gui_tex
+import mc.gui_sheets.table
+
+export { sheet_compose }
+
+const GUI: str = "assets/minecraft/textures/gui/"
+const SPRITES: str = "assets/minecraft/textures/gui/sprites/"
+const TEXTURES: str = "assets/minecraft/textures"
+const PNG: str = ".png"
+const SPACE: u8 = 32
+const NEWLINE: u8 = 10
+const SHEET_MARK: u8 = 61
+const SLASH: u8 = 47
+
+struct Cursor { at: usize }
+struct Size { w: i32, h: i32 }
+struct Piece { x: i32, y: i32, sx: i32, sy: i32, w: i32, h: i32 }
+
+// The word of the table at `at`; moves behind it and a following space.
+fn word(c: inout Cursor) -> str {
+    let from: usize = c.at
+    while table.ROWS.chars(c.at) != SPACE && table.ROWS.chars(c.at) != NEWLINE { c.at = c.at + 1 }
+    let n: usize = c.at - from
+    if table.ROWS.chars(c.at) == SPACE { c.at = c.at + 1 }
+    unsafe { return str { p: (table.ROWS.p as u64 + from as u64) as *u8, n: n } }
+}
+
+fn number(c: inout Cursor) -> i32 {
+    let w: str = word(inout c)
+    var v: i32 = 0
+    var i: usize = 0
+    while i < w.n {
+        v = v * 10 + (w.chars(i) - 48 as u8) as i32
+        i = i + 1
+    }
+    return v
+}
+
+fn skip_line(c: inout Cursor) {
+    while table.ROWS.chars(c.at) != NEWLINE { c.at = c.at + 1 }
+    c.at = c.at + 1
+}
+
+fn push(b: *mut rt.Buf, s: str) { unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) } }
+
+fn starts_with(a: str, b: str) -> bool {
+    if a.n < b.n { return false }
+    unsafe { return rt.mem_eq(a.p as u64, b.p as u64, b.n) }
+}
+
+// `widgets` of `assets/minecraft/textures/gui/widgets.png`; empty for any other path.
+fn sheet_name(path: str) -> str {
+    let frame: usize = GUI.n + PNG.n
+    if path.n <= frame || !starts_with(path, GUI) { return "" }
+    unsafe { return str { p: (path.p as u64 + GUI.n as u64) as *u8, n: path.n - frame } }
+}
+
+// Moves to the first piece of the sheet; false = no such sheet.
+fn find_sheet(name: str, c: inout Cursor, size: inout Size) -> bool {
+    while c.at < table.ROWS.n {
+        if table.ROWS.chars(c.at) == SHEET_MARK {
+            c.at = c.at + 1
+            let here: str = word(inout c)
+            if here.n == name.n && starts_with(here, name) {
+                size.w = number(inout c)
+                size.h = number(inout c)
+                skip_line(inout c)
+                return true
+            }
+        }
+        skip_line(inout c)
+    }
+    return false
+}
+
+fn read_sprite(ctx: u64, read: fn(u64, str, *mut rt.Buf) -> bool, sprite: str, out: *mut mc_gui_tex.GuiTex) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    var raw: rt.Buf = rt.buf_new()
+    if sprite.chars(0) == SLASH { push(&path, TEXTURES) } else { push(&path, SPRITES) }
+    push(&path, sprite)
+    push(&path, PNG)
+    let ok: bool = read(ctx, rt.buf_str(&path), &raw) && mc_gui_tex.gtex_from_png(rt.buf_ptr(&raw), rt.buf_len(&raw), out)
+    rt.buf_free(&path)
+    rt.buf_free(&raw)
+    return ok
+}
+
+// Clear pixels leave what an earlier piece put there (an icon on its button).
+fn paste(sheet: *mut mc_gui_tex.GuiTex, sprite: *mut mc_gui_tex.GuiTex, p: &Piece) {
+    var y: i32 = 0
+    while y < p.h {
+        var x: i32 = 0
+        while x < p.w {
+            let c: u32 = mc_gui_tex.gtex_get(sprite, p.sx + x, p.sy + y)
+            if (c >> 24 as u32) != 0 as u32 { mc_gui_tex.gtex_set(sheet, p.x + x, p.y + y, c) }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// Fills `out` with the sheet `path` when the table knows it and the jar has at least one of its sprites.
+fn sheet_compose(path: str, ctx: u64, read: fn(u64, str, *mut rt.Buf) -> bool, out: *mut mc_gui_tex.GuiTex) -> bool {
+    var c: Cursor = Cursor { at: 0 }
+    var size: Size = Size { w: 0, h: 0 }
+    if !find_sheet(sheet_name(path), inout c, inout size) || !mc_gui_tex.gtex_blank(out, size.w, size.h) { return false }
+    var found: bool = false
+    while c.at < table.ROWS.n && table.ROWS.chars(c.at) != SHEET_MARK {
+        let sprite: str = word(inout c)
+        let p: Piece = Piece { x: number(inout c), y: number(inout c), sx: number(inout c), sy: number(inout c), w: number(inout c), h: number(inout c) }
+        c.at = c.at + 1
+        var t: mc_gui_tex.GuiTex = mc_gui_tex.gtex_empty()
+        if read_sprite(ctx, read, sprite, &t) {
+            paste(out, &t, &p)
+            found = true
+        }
+        mc_gui_tex.gtex_free(&t)
+    }
+    if !found { mc_gui_tex.gtex_free(out) }
+    return found
+}

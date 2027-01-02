@@ -2,6 +2,7 @@
 
 - Shown by `startscreen_pick` when a vanilla pack is found (`MC_VANILLA != 0`, `MCPLAY_MENU != 0`); otherwise the old start form.
 - Assets are read at run time from the launcher jar (`MC_VANILLA_JAR`) and the asset index (`MC_VANILLA_ASSETS`, `MC_VANILLA_INDEX`; the panorama lives in the index). Nothing from Mojang is in the repo.
+- Client jars of 1.20.2+ have one file per GUI sprite; `lib/mc/gui_sheets` builds the old sheets from them. Gate: `run_sheets.sh`.
 - Screens: title, multiplayer list (add / edit / delete / move / direct / join / refresh; up to 64 named entries, coloured descriptions; gate `run_serverlist.sh`, which also covers "Open to LAN"), singleplayer (below), realms notice, options.
 - Server list rows show MOTD, online/max and latency from a status ping run on a 2-worker job pool (`lib/mc/mc_menu_ping.fi`, `mc_net.net_status_on`). Refresh and list edits re-ping once no ping is pending.
 - Window pixels go through `mc_present.rgba_to_bgrx` (the raster is RGBA, X11/DIB want BGRX).
