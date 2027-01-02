@@ -5,6 +5,7 @@ import std.math
 import std.text
 import mc.mc_registry
 import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
 import mc.server.mob.mob_items
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_world
@@ -13,7 +14,7 @@ import mc.server.rs.rs_state
 import mc.server.sv_blocks
 import mc.server.sv_state
 
-export { Spot, profession_of_block, block_at, find_job_site, find_bed, is_bed_head }
+export { Spot, profession_of_block, block_at, find_job_site, find_bed, find_bell, find_shelter, is_bed_head, is_bell }
 
 // Block of each profession id (vanilla PoiTypes); "-" for none and nitwit.
 const JOB_BLOCKS: str = "- blast_furnace smoker cartography_table brewing_stand composter barrel fletching_table cauldron lectern stonecutter - loom smithing_table grindstone"
@@ -21,6 +22,13 @@ const JOB_COUNT: usize = 15
 // Vanilla searches 48 blocks; a narrower box keeps the walk over the blocks cheap.
 const REACH: i32 = 16
 const REACH_Y: i32 = 4
+// Vanilla LocateHidingPlace: a home right here first, else any home this far off.
+const SHELTER_REACH: i32 = 32
+const SHELTER_NEAR_SQ: i32 = 9
+
+const SITE_JOB: i32 = 0
+const SITE_BED: i32 = 1
+const SITE_BELL: i32 = 2
 
 fn name_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> str {
     if !sv_blocks.block_in_height(srv, y) { return "" }
@@ -75,39 +83,62 @@ struct Spot {
     dist: i32,
 }
 
-fn consider(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: i32, y: i32, z: i32, dist: i32, profession: i32, bed: bool, best: inout Spot) {
+fn is_bell(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool { return name_at(srv, x, y, z) == "bell" }
+
+// A bell has room for everybody; job blocks and beds belong to one villager.
+fn fits(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: i32, y: i32, z: i32, profession: i32, site: i32) -> bool {
+    if site == SITE_BELL { return is_bell(srv, x, y, z) }
+    if site == SITE_BED { return is_bed_head(srv, x, y, z) && !claimed(srv, e, x, y, z, true) }
+    let here: i32 = profession_of_block(srv, x, y, z)
+    if here == state.NONE || (profession != state.NONE && here != profession) { return false }
+    return !claimed(srv, e, x, y, z, false)
+}
+
+fn consider(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: i32, y: i32, z: i32, dist: i32, profession: i32, site: i32, best: inout Spot) {
     if best.found && dist >= best.dist { return }
-    if bed {
-        if !is_bed_head(srv, x, y, z) { return }
-    } else {
-        let here: i32 = profession_of_block(srv, x, y, z)
-        if here == state.NONE || (profession != state.NONE && here != profession) { return }
-    }
-    if claimed(srv, e, x, y, z, bed) { return }
+    if !fits(srv, e, x, y, z, profession, site) { return }
     *best = Spot { found: true, x: x, y: y, z: z, dist: dist }
 }
 
-fn search(srv: *mut sv_state.Server, e: *mut ent_table.Entity, profession: i32, bed: bool) -> Spot {
+fn cell_of(e: *mut ent_table.Entity) -> [i32; 3] {
+    unsafe { return [math.floor((*e).x) as i32, math.floor((*e).y) as i32, math.floor((*e).z) as i32] }
+}
+
+fn search(srv: *mut sv_state.Server, e: *mut ent_table.Entity, profession: i32, site: i32) -> Spot {
     var best: Spot = Spot { found: false, x: 0, y: 0, z: 0, dist: 0 }
-    var cx: i32 = 0
-    var cy: i32 = 0
-    var cz: i32 = 0
-    unsafe {
-        cx = math.floor((*e).x) as i32
-        cy = math.floor((*e).y) as i32
-        cz = math.floor((*e).z) as i32
-    }
+    let c: [i32; 3] = cell_of(e)
     for dy in 0 - REACH_Y..REACH_Y + 1 {
         for dz in 0 - REACH..REACH + 1 {
             for dx in 0 - REACH..REACH + 1 {
-                consider(srv, e, cx + dx, cy + dy, cz + dz, dx * dx + dy * dy + dz * dz, profession, bed, inout best)
+                consider(srv, e, c[0] + dx, c[1] + dy, c[2] + dz, dx * dx + dy * dy + dz * dz, profession, site, inout best)
             }
         }
     }
     return best
 }
 
-// Nearest free job block; `profession` NONE takes any kind.
-fn find_job_site(srv: *mut sv_state.Server, e: *mut ent_table.Entity, profession: i32) -> Spot { return search(srv, e, profession, false) }
+// A home to hide in: the one right here, else a random one around, whoever sleeps in it.
+fn find_shelter(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> Spot {
+    var pick: Spot = Spot { found: false, x: 0, y: 0, z: 0, dist: 0 }
+    var seen: i32 = 0
+    let c: [i32; 3] = cell_of(e)
+    for dy in 0 - REACH_Y..REACH_Y + 1 {
+        for dz in 0 - SHELTER_REACH..SHELTER_REACH + 1 {
+            for dx in 0 - SHELTER_REACH..SHELTER_REACH + 1 {
+                if !is_bed_head(srv, c[0] + dx, c[1] + dy, c[2] + dz) { continue }
+                let dist: i32 = dx * dx + dy * dy + dz * dz
+                if dist <= SHELTER_NEAR_SQ { return Spot { found: true, x: c[0] + dx, y: c[1] + dy, z: c[2] + dz, dist: dist } }
+                seen = seen + 1
+                if sense.chance(srv, seen) { pick = Spot { found: true, x: c[0] + dx, y: c[1] + dy, z: c[2] + dz, dist: dist } }
+            }
+        }
+    }
+    return pick
+}
 
-fn find_bed(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> Spot { return search(srv, e, state.NONE, true) }
+// Nearest free job block; `profession` NONE takes any kind.
+fn find_job_site(srv: *mut sv_state.Server, e: *mut ent_table.Entity, profession: i32) -> Spot { return search(srv, e, profession, SITE_JOB) }
+
+fn find_bed(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> Spot { return search(srv, e, state.NONE, SITE_BED) }
+
+fn find_bell(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> Spot { return search(srv, e, state.NONE, SITE_BELL) }

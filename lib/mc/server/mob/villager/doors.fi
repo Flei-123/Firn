@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/villager/doors.fi -- a villager opens the wooden doors on its way and shuts them behind it (vanilla InteractWithDoor).
+
+import mc.server.ent.ent_index
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.doors
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_world
+import mc.server.mob.villager.state
+import mc.server.sv_state
+
+export { tend_doors, shut_doors }
+
+const DOOR_CAP: usize = 4
+const NODE_WAIT: i32 = 20
+// Farther than this from its centre a door is forgotten instead of shut.
+const FORGET_SQ: f64 = 9.0
+const FOLLOWER_SQ: f64 = 4.0
+
+fn node_of(a: *mut st.Ai, i: usize) -> [i32; 3] {
+    unsafe { return [(*a).path.x[i], (*a).path.y[i], (*a).path.z[i]] }
+}
+
+fn same(a: [i32; 3], b: [i32; 3]) -> bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] }
+
+fn door_at(v: *mut state.Villager, i: usize) -> [i32; 3] {
+    unsafe { return [(*v).doors[i * 3], (*v).doors[i * 3 + 1], (*v).doors[i * 3 + 2]] }
+}
+
+fn remember(v: *mut state.Villager, at: [i32; 3]) {
+    unsafe {
+        var i: usize = 0
+        while i < (*v).ndoors {
+            if same(door_at(v, i), at) { return }
+            i = i + 1
+        }
+        if (*v).ndoors == DOOR_CAP { return }
+        var k: usize = 0
+        while k < 3 {
+            (*v).doors[(*v).ndoors * 3 + k] = at[k]
+            k = k + 1
+        }
+        (*v).ndoors = (*v).ndoors + 1
+    }
+}
+
+fn forget(v: *mut state.Villager, i: usize) {
+    unsafe {
+        (*v).ndoors = (*v).ndoors - 1
+        var k: usize = 0
+        while k < 3 {
+            (*v).doors[i * 3 + k] = (*v).doors[(*v).ndoors * 3 + k]
+            k = k + 1
+        }
+    }
+}
+
+// Whether the walker's path steps from or into the door right now.
+fn passing(o: *mut ent_table.Entity, at: [i32; 3]) -> bool {
+    unsafe {
+        let a: *mut st.Ai = st.ai_of(o)
+        if a as u64 == 0 as u64 || (*a).path_at == 0 || (*a).path_at >= (*a).path.n { return false }
+        return same(node_of(a, (*a).path_at), at) || same(node_of(a, (*a).path_at - 1), at)
+    }
+}
+
+fn someone_coming(srv: *mut sv_state.Server, e: *mut ent_table.Entity, at: [i32; 3]) -> bool {
+    unsafe {
+        let x: f64 = at[0] as f64 + 0.5
+        let z: f64 = at[2] as f64 + 0.5
+        var q: ent_index.Query = ent_index.query_box(&(*srv).ents, x - 2.0, z - 2.0, x + 2.0, z + 2.0)
+        while true {
+            let o: *mut ent_table.Entity = ent_index.query_next(&q)
+            if o as u64 == 0 as u64 { break }
+            if o as u64 == e as u64 || (*o).dead || !mob_rec.is_mob(o) || (*mob_world.species_of(o)).name != "villager" { continue }
+            let dy: f64 = at[1] as f64 + 0.5 - (*o).y
+            if (x - (*o).x) * (x - (*o).x) + dy * dy + (z - (*o).z) * (z - (*o).z) < FOLLOWER_SQ && passing(o, at) { return true }
+        }
+    }
+    return false
+}
+
+fn leave(srv: *mut sv_state.Server, e: *mut ent_table.Entity, at: [i32; 3]) {
+    var dist: f64 = 0.0
+    unsafe {
+        let dx: f64 = at[0] as f64 + 0.5 - (*e).x
+        let dy: f64 = at[1] as f64 + 0.5 - (*e).y
+        let dz: f64 = at[2] as f64 + 0.5 - (*e).z
+        dist = dx * dx + dy * dy + dz * dz
+    }
+    if dist < FORGET_SQ && !someone_coming(srv, e, at) { doors.set_open(srv, at[0], at[1], at[2], false) }
+}
+
+fn close_behind(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager, prev: [i32; 3], next: [i32; 3]) {
+    var i: usize = 0
+    unsafe {
+        while i < (*v).ndoors {
+            let at: [i32; 3] = door_at(v, i)
+            if same(at, prev) || same(at, next) {
+                i = i + 1
+            } else {
+                leave(srv, e, at)
+                forget(v, i)
+            }
+        }
+    }
+}
+
+// Lying down, it shuts whatever it still has open nearby (vanilla SleepInBed).
+fn shut_doors(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        while (*v).ndoors > 0 {
+            leave(srv, e, door_at(v, 0))
+            forget(v, 0)
+        }
+    }
+}
+
+// Vanilla rests a while after the path moved on before it looks at doors again.
+fn resting(v: *mut state.Villager, next: [i32; 3]) -> bool {
+    unsafe {
+        if same((*v).door_node, next) {
+            (*v).door_wait = NODE_WAIT
+        } else {
+            (*v).door_wait = (*v).door_wait - 1
+            if (*v).door_wait > 0 { return true }
+        }
+        (*v).door_node = next
+        return false
+    }
+}
+
+fn tend_doors(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    let a: *mut st.Ai = st.ai_of(e)
+    var at: usize = 0
+    unsafe {
+        at = (*a).path_at
+        if at == 0 || at >= (*a).path.n { return }
+    }
+    let next: [i32; 3] = node_of(a, at)
+    if resting(v, next) { return }
+    let prev: [i32; 3] = node_of(a, at - 1)
+    if doors.is_wooden(srv, prev[0], prev[1], prev[2]) {
+        doors.set_open(srv, prev[0], prev[1], prev[2], true)
+        remember(v, prev)
+    }
+    if doors.is_wooden(srv, next[0], next[1], next[2]) && !doors.is_open(srv, next[0], next[1], next[2]) {
+        doors.set_open(srv, next[0], next[1], next[2], true)
+        remember(v, next)
+    }
+    close_behind(srv, e, v, prev, next)
+}

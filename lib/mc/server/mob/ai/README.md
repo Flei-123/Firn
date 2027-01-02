@@ -5,4 +5,5 @@ the body (`controls.fi`), walking a found path (`nav.fi`), perception (`sense.fi
 
 - Caller: `mob/mob_tick.fi`. Species add their goals in `mob/species/`.
 - Goals live in `goal/`, one file per theme; a goal is a record of hooks built by a `..._goal()` function.
+- `doors.fi`: which block is a wooden door, opening and shutting it (villagers, `goal/doors.fi`).
 - Gate: the path search underneath has its own oracle (`tools/mc/server/path_oracle`). Goal choice and steering have no tick-exact gate.

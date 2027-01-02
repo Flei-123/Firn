@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/villager/shelter.fi -- what villagers do about trouble: before a wave they run to the bell and ring it; after
+// a bell or during a wave they hide at a home (vanilla RingBell, ReactToBell, LocateHidingPlace, SetHiddenState).
+
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.nav
+import mc.server.mob.ai.sense
+import mc.server.mob.villager.jobs
+import mc.server.mob.villager.routine
+import mc.server.mob.villager.state
+import mc.server.raid.raid_state
+import mc.server.raid.raids
+import mc.server.sv_state
+import mc.server.village.bell
+
+export { alarm_goal, hide_goal }
+
+const CALM: i32 = 0
+const BEFORE_WAVE: i32 = 1
+const WAVE: i32 = 2
+const HIDE_TICKS: i64 = 300
+// Vanilla rings with a chance of five percent per tick once within three blocks.
+const RING_CHANCE: i32 = 20
+const RING_REACH_SQ: f64 = 9.0
+const HIDDEN_SQ: f64 = 4.0
+
+fn raid_phase_here(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> i32 {
+    unsafe {
+        let r: *mut raid_state.Raid = raids.raid_at(srv, (*e).x as i32, (*e).z as i32)
+        if r as u64 == 0 as u64 || (*r).status != raid_state.ONGOING { return CALM }
+        if (*r).spawned > 0 && (*r).cooldown == 0 { return WAVE }
+        return BEFORE_WAVE
+    }
+}
+
+fn dist_sq(e: *mut ent_table.Entity, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        let dx: f64 = (*e).x - (x as f64 + 0.5)
+        let dy: f64 = (*e).y - y as f64
+        let dz: f64 = (*e).z - (z as f64 + 0.5)
+        return dx * dx + dy * dy + dz * dz
+    }
+}
+
+fn can_alarm(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe { if !(*state.villager_of(e)).has_bell { return false } }
+    return raid_phase_here(srv, e) == BEFORE_WAVE
+}
+
+fn alarm(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        if dist_sq(e, (*v).bell_x, (*v).bell_y, (*v).bell_z) > RING_REACH_SQ {
+            routine.walk_to(srv, e, g, (*v).bell_x, (*v).bell_y, (*v).bell_z)
+            return
+        }
+        if sense.chance(srv, RING_CHANCE) { bell.ring(srv, (*v).bell_x, (*v).bell_y, (*v).bell_z, 0 - 1) }
+    }
+}
+
+fn halt(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { nav.nav_stop(st.ai_of(e)) }
+
+fn heard_lately(srv: *mut sv_state.Server, e: *mut ent_table.Entity) -> bool {
+    var heard: i64 = 0
+    var now: i64 = 0
+    unsafe {
+        heard = (*state.villager_of(e)).bell_heard
+        now = (*sv_state.srv_root(srv)).game_time
+    }
+    return heard != 0 && now < heard + HIDE_TICKS
+}
+
+// A bell outside of a raid sends them home; during a raid only a running wave does.
+fn can_hide(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    let phase: i32 = raid_phase_here(srv, e)
+    return phase == WAVE || (phase == CALM && heard_lately(srv, e))
+}
+
+// The goal keeps the hiding place in x, y, z; without any home the villager stays where it is.
+fn pick_place(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let spot: jobs.Spot = jobs.find_shelter(srv, e)
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        (*g).timer = 0
+        if spot.found {
+            (*g).x = spot.x as f64
+            (*g).y = spot.y as f64
+            (*g).z = spot.z as f64
+        } else if (*v).has_bed {
+            (*g).x = (*v).bed_x as f64
+            (*g).y = (*v).bed_y as f64
+            (*g).z = (*v).bed_z as f64
+        } else {
+            (*g).x = (*e).x - 0.5
+            (*g).y = (*e).y
+            (*g).z = (*e).z - 0.5
+        }
+        (*v).sleeping = false
+        (*e).meta_dirty = true
+    }
+}
+
+fn hide(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    var x: i32 = 0
+    var y: i32 = 0
+    var z: i32 = 0
+    unsafe {
+        x = (*g).x as i32
+        y = (*g).y as i32
+        z = (*g).z as i32
+    }
+    if dist_sq(e, x, y, z) <= HIDDEN_SQ {
+        nav.nav_stop(st.ai_of(e))
+        return
+    }
+    routine.walk_to(srv, e, g, x, y, z)
+}
+
+fn alarm_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_alarm)
+    g.tick = alarm
+    g.stop = halt
+    g.speed = speed
+    g.every_tick = true
+    return g
+}
+
+fn hide_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_hide)
+    g.start = pick_place
+    g.tick = hide
+    g.stop = halt
+    g.speed = speed
+    return g
+}
