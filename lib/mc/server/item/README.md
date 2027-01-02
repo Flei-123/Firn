@@ -7,6 +7,8 @@ Item stacks of the server.
 - `item_record.fi`: the only way an item goes into an entity record (cargo, mob gear, stands, frames, projectiles, clouds);
   `tag_store.fi` keeps its extras in `firn_item_tags.bin`, because tag numbers do not survive a restart.
 - `charged.fi`: the arrows a loaded crossbow holds in its tag (`tools/mc/server/ranged_run.sh`).
+- `jar_lang.fi`: English item names and item tags from the game jar; `nbt_match.fi`: partial NBT comparison (`/clear` predicates).
+  Gate: `tools/mc/dedi/console_run.sh item_cmds.txt`.
 
 Callers: `inv/`, `menu/`, `be/`, `ent/ent_item.fi`, the slot codecs `v763/sv_slot_v763.fi` and `v777/sv_slot_v777.fi`.
 

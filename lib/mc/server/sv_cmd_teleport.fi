@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_teleport.fi -- /teleport and /tp: to a spot or an entity, optionally turned or facing something.
+// Messages follow vanilla TeleportCommand.
+
+import std.rt
+import std.math
+import brigadier.bmem as m
+import brigadier.exc as ex
+import brigadier.argtype as at
+import mc.cmd.cmd_args as ca
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_target as tg
+import mc.server.ent.ent_table
+import mc.server.sv_select
+import mc.server.sv_chunks
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_source as cs
+import mc.server.ent.ride.ride
+import mc.server.sv_cmd_util as cu
+import mc.server.sv_ver
+
+import mc.server.mob.mob_math
+export { teleport_register }
+
+const PLAYER_EYE_HEIGHT: f64 = 1.62
+const SNEAK_EYE_HEIGHT: f64 = 1.27
+// Vanilla's default eye height of an entity.
+const ENTITY_EYE_RATIO: f64 = 0.85
+
+fn push_target(b: *mut rt.Buf, srv: *mut sv_state.Server, list: *mut m.Arr[u64]) {
+    let n: usize = m.arr_len[u64](list)
+    if n == 1 {
+        tg.push_target_name(b, srv, *m.arr_at[u64](list, 0))
+        return
+    }
+    rt.buf_push_dec_u64(b, n as u64)
+    sv_send.push_str(b, " entities")
+}
+
+fn settle(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, x: f64, y: f64, z: f64) {
+    unsafe {
+        (*t).x = x
+        (*t).y = y
+        (*t).z = z
+        (*t).cx = sv_chunks.chunk_of(x)
+        (*t).cz = sv_chunks.chunk_of(z)
+    }
+}
+
+fn travel_dim(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, kind: i32, x: f64, y: f64, z: f64) -> bool {
+    unsafe {
+        let tr: fn(*mut sv_state.Server, *mut sv_state.Session, i32, f64, f64, f64, f32, f32) -> bool = (*(*c).srv).travel
+        return tr((*c).srv, t, kind, x, y, z, (*t).yaw, (*t).pitch)
+    }
+}
+
+// The view asked for; without `turned` everyone keeps theirs.
+struct View {
+    turned: bool,
+    yaw: f32,
+    pitch: f32,
+    // Look at this point from the new position instead.
+    facing: bool,
+    at: ca.V3,
+}
+
+fn view_of(v: View, from: ca.V3) -> View {
+    if !v.facing { return v }
+    var out: View = v
+    unsafe {
+        let dx: f64 = v.at.x - from.x
+        let dz: f64 = v.at.z - from.z
+        out.yaw = mob_math.yaw_to(dx, dz)
+        out.pitch = mob_math.pitch_to(v.at.y - from.y, math.sqrt(dx * dx + dz * dz))
+    }
+    out.turned = true
+    return out
+}
+
+fn move_to_location(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, cs: *mut ca.Coords, w: ca.V3, v: View) {
+    unsafe {
+        if v.turned {
+            (*t).yaw = v.yaw
+            (*t).pitch = v.pitch
+        }
+        if (*c).src.dim != (*t).dim {
+            travel_dim(c, t, (*c).src.dim, w.x, w.y, w.z)
+            return
+        }
+        let ad: *mut sv_ver.ServerVersion = sv_ver.adapter_of((*c).srv)
+        var flags: i64 = 0
+        var px: f64 = w.x
+        var py: f64 = w.y
+        var pz: f64 = w.z
+        if (*cs).x.relative {
+            flags = flags | (*ad).rel_x
+            px = w.x - (*t).x
+        }
+        if (*cs).y.relative {
+            flags = flags | (*ad).rel_y
+            py = w.y - (*t).y
+        }
+        if (*cs).z.relative {
+            flags = flags | (*ad).rel_z
+            pz = w.z - (*t).z
+        }
+        settle(c, t, w.x, w.y, w.z)
+        if v.turned {
+            let turn: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, f32, f32, i64) -> bool = (*ad).send_position_to
+            turn((*c).srv, t, px, py, pz, v.yaw, v.pitch, flags)
+        } else {
+            let send: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, i64) -> bool = (*ad).send_position_relative
+            send((*c).srv, t, px, py, pz, flags | (*ad).rel_rot)
+        }
+        sv_chunks.chunks_send_center((*c).srv, t)
+    }
+}
+
+// Where a teleport leads: the spot and view of a player or entity.
+struct Place {
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    dim: i32,
+}
+
+// Entities selected by a command are those of the caller's dimension.
+fn place_of(c: *mut sv_cmd_state.Cmds, ref: u64) -> Place {
+    unsafe {
+        if tg.is_entity(ref) {
+            let e: *mut ent_table.Entity = tg.entity_at_ref(ref)
+            return Place { x: (*e).x, y: (*e).y, z: (*e).z, yaw: (*e).yaw, pitch: (*e).pitch, dim: (*c).src.dim }
+        }
+        let s: *mut sv_state.Session = tg.session_at_ref(ref)
+        return Place { x: (*s).x, y: (*s).y, z: (*s).z, yaw: (*s).yaw, pitch: (*s).pitch, dim: (*s).dim }
+    }
+}
+
+// The tracker sends the new position; a jump this far goes out as a teleport by itself.
+fn move_entity(e: *mut ent_table.Entity, x: f64, y: f64, z: f64) {
+    unsafe {
+        (*e).x = x
+        (*e).y = y
+        (*e).z = z
+        (*e).vx = 0.0
+        (*e).vy = 0.0
+        (*e).vz = 0.0
+        (*e).impulse = true
+    }
+}
+
+fn move_to_place(c: *mut sv_cmd_state.Cmds, ref: u64, d: Place) {
+    unsafe {
+        if tg.is_entity(ref) {
+            let e: *mut ent_table.Entity = tg.entity_at_ref(ref)
+            // An entity cannot follow into another dimension yet.
+            if d.dim != (*c).src.dim { return }
+            (*e).yaw = d.yaw
+            (*e).pitch = d.pitch
+            move_entity(e, d.x, d.y, d.z)
+            return
+        }
+        let t: *mut sv_state.Session = tg.session_at_ref(ref)
+        ride.dismount(sv_state.srv_dim((*c).srv, t), (*t).eid)
+        (*t).yaw = d.yaw
+        (*t).pitch = d.pitch
+        if d.dim != (*t).dim {
+            travel_dim(c, t, d.dim, d.x, d.y, d.z)
+            return
+        }
+        settle(c, t, d.x, d.y, d.z)
+        let send: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, f32, f32, i64) -> bool = (*sv_ver.adapter_of((*c).srv)).send_position_to
+        send((*c).srv, t, d.x, d.y, d.z, d.yaw, d.pitch, 0)
+        sv_chunks.chunks_send_center((*c).srv, t)
+    }
+}
+
+fn coords_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str) -> *mut ca.Coords {
+    unsafe {
+        let v: *mut at.Value = cu.arg_of(c, ctx, name)
+        if v as u64 == 0 as u64 { return 0 as *mut ca.Coords }
+        return (*v).i as u64 as *mut ca.Coords
+    }
+}
+
+// The point "facing" names; false when the selector finds nothing.
+fn facing_point(c: *mut sv_cmd_state.Cmds, ctx: u64, v: *mut View, err: *mut ex.Exc) -> bool {
+    unsafe {
+        let spot: *mut ca.Coords = coords_arg(c, ctx, "facingLocation")
+        if spot as u64 != 0 as u64 {
+            (*v).facing = true
+            (*v).at = ca.coords_world(spot, (*c).src.x, (*c).src.y, (*c).src.z)
+            return true
+        }
+        if cu.arg_of(c, ctx, "facingEntity") as u64 == 0 as u64 { return true }
+        var found: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "facingEntity", sv_select.MSG_NO_ENTITY, &found, err) { return false }
+        let ref: u64 = *m.arr_at[u64](&found, 0)
+        let p: Place = place_of(c, ref)
+        var eyes: f64 = 0.0
+        let anchor: *mut at.Value = cu.arg_of(c, ctx, "facingAnchor")
+        if anchor as u64 != 0 as u64 && (*anchor).i == 1 { eyes = eye_height(ref) }
+        (*v).facing = true
+        (*v).at = ca.V3 { x: p.x, y: p.y + eyes, z: p.z }
+        return true
+    }
+}
+
+fn eye_height(ref: u64) -> f64 {
+    unsafe {
+        if tg.is_entity(ref) { return (*tg.entity_at_ref(ref)).height * ENTITY_EYE_RATIO }
+        if (*tg.session_at_ref(ref)).sneaking { return SNEAK_EYE_HEIGHT }
+        return PLAYER_EYE_HEIGHT
+    }
+}
+
+fn view_arg(c: *mut sv_cmd_state.Cmds, ctx: u64, v: *mut View, err: *mut ex.Exc) -> bool {
+    unsafe {
+        let rot: *mut ca.Coords = coords_arg(c, ctx, "rotation")
+        if rot as u64 == 0 as u64 { return facing_point(c, ctx, v, err) }
+        // The rotation argument keeps yaw in y and pitch in x.
+        let w: ca.V3 = ca.coords_world(rot, (*c).src.pitch as f64, (*c).src.yaw as f64, 0.0)
+        (*v).turned = true
+        (*v).yaw = mob_math.wrap_degrees(w.y as f32)
+        (*v).pitch = mob_math.wrap_degrees(w.x as f32)
+        return true
+    }
+}
+
+fn turn_entity(e: *mut ent_table.Entity, v: View) {
+    if !v.turned { return }
+    unsafe {
+        (*e).yaw = v.yaw
+        (*e).pitch = v.pitch
+    }
+}
+
+fn reply_moved(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], w: ca.V3) {
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, "Teleported ")
+    push_target(&b, cu.world_of(c), list)
+    sv_send.push_str(&b, " to ")
+    cu.push_decimal6(&b, w.x)
+    sv_send.push_str(&b, ", ")
+    cu.push_decimal6(&b, w.y)
+    sv_send.push_str(&b, ", ")
+    cu.push_decimal6(&b, w.z)
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+}
+
+fn teleport_coords(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let cs: *mut ca.Coords = coords_arg(c, ctx, "location")
+        if (*cs).local {
+            return cu.fail(c, err, "Local coordinates are not supported")
+        }
+        let w: ca.V3 = ca.coords_world(cs, (*c).src.x, (*c).src.y, (*c).src.z)
+        if !cu.in_bounds(w.x, w.y, w.z) {
+            return cu.fail(c, err, "Invalid position for teleport")
+        }
+        var wanted: View = View { turned: false, yaw: 0.0f, pitch: 0.0f, facing: false, at: w }
+        if !view_arg(c, ctx, &wanted, err) { return 0 }
+        let v: View = view_of(wanted, w)
+        let n: usize = m.arr_len[u64](list)
+        var i: usize = 0
+        while i < n {
+            let ref: u64 = *m.arr_at[u64](list, i)
+            if tg.is_entity(ref) {
+                turn_entity(tg.entity_at_ref(ref), v)
+                move_entity(tg.entity_at_ref(ref), w.x, w.y, w.z)
+            } else {
+                move_to_location(c, tg.session_at_ref(ref), cs, w, v)
+            }
+            i = i + 1
+        }
+        reply_moved(c, list, w)
+        return n as i32
+    }
+}
+
+fn teleport_session(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], err: *mut ex.Exc) -> i32 {
+    var dest: m.Arr[u64] = m.arr_new[u64]()
+    if !cu.resolve_targets(c, ctx, "destination", sv_select.MSG_NO_ENTITY, &dest, err) {
+        return 0
+    }
+    let to: u64 = *m.arr_at[u64](&dest, 0)
+    let d: Place = place_of(c, to)
+    let n: usize = m.arr_len[u64](list)
+    var i: usize = 0
+    while i < n {
+        move_to_place(c, *m.arr_at[u64](list, i), d)
+        i = i + 1
+    }
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, "Teleported ")
+    push_target(&b, cu.world_of(c), list)
+    sv_send.push_str(&b, " to ")
+    tg.push_target_name(&b, cu.world_of(c), to)
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+    return n as i32
+}
+
+fn h_teleport_location(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.self_entity(c, &list, err) { return 0 }
+        return teleport_coords(c, ctx, &list, err)
+    }
+}
+
+fn h_teleport_destination(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.self_entity(c, &list, err) { return 0 }
+        return teleport_session(c, ctx, &list, err)
+    }
+}
+
+fn h_teleport_targets_location(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_ENTITY, &list, err) {
+            return 0
+        }
+        return teleport_coords(c, ctx, &list, err)
+    }
+}
+
+fn h_teleport_targets_destination(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_ENTITY, &list, err) {
+            return 0
+        }
+        return teleport_session(c, ctx, &list, err)
+    }
+}
+
+fn teleport_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "teleport location", h_teleport_location)
+    cu.add(c, "teleport destination", h_teleport_destination)
+    cu.add(c, "teleport targets location", h_teleport_targets_location)
+    cu.add(c, "teleport targets destination", h_teleport_targets_destination)
+    cu.add(c, "teleport targets location rotation", h_teleport_targets_location)
+    cu.add(c, "teleport targets location facing facingLocation", h_teleport_targets_location)
+    cu.add(c, "teleport targets location facing entity facingEntity", h_teleport_targets_location)
+    cu.add(c, "teleport targets location facing entity facingEntity facingAnchor", h_teleport_targets_location)
+}

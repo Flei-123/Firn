@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_give.fi -- /give and /clear as vanilla 1.20.1 GiveCommand and ClearInventoryCommands.
+
+import std.rt
+import brigadier.bmem as m
+import brigadier.exc as ex
+import brigadier.argtype as at
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_effects
+import mc.server.sv_select
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.server.sv_cmd_item_arg as ia
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.jar_lang
+import mc.server.inv.sv_inv
+import mc.server.menu.give_back
+import mc.server.ent.ent_inv
+
+export { give_register }
+
+const MAX_STACKS: i32 = 100
+const PICKUP_VOLUME: f32 = 0.2f
+const PICKUP_PITCH: f32 = 2.0f
+const PLAYER_SOUND_CATEGORY: i32 = 7
+
+fn push_item(c: *mut sv_cmd_state.Cmds, item: i32, b: *mut rt.Buf) {
+    var n: usize = 0
+    let p: u64 = equip.name_of(cu.world_of(c), item, &n)
+    var id: str = ""
+    unsafe { id = str { p: p as *mut u8, n: n } }
+    rt.buf_push(b, 91 as u8)
+    jar_lang.push_item_name(cu.world_of(c), id, b)
+    rt.buf_push(b, 93 as u8)
+}
+
+fn give_one(srv: *mut sv_state.Server, s: *mut sv_state.Session, it: stack.Stack, max: i32) {
+    var left: i32 = it.count
+    while left > 0 {
+        var n: i32 = max
+        if left < n { n = left }
+        left = left - n
+        // give_back takes what fits and throws the rest at the player's feet.
+        give_back.give_back(srv, s, stack.with_count(it, n))
+    }
+    ent_inv.inv_push_all(srv, s)
+    unsafe { sv_effects.point_sound(srv, "entity.item.pickup", PLAYER_SOUND_CATEGORY, (*s).x, (*s).y, (*s).z, PICKUP_VOLUME, PICKUP_PITCH) }
+}
+
+fn reply_given(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], item: i32, count: i32) {
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, "Gave ")
+    rt.buf_push_dec_i64(&b, count as i64)
+    rt.buf_push(&b, 32 as u8)
+    push_item(c, item, &b)
+    sv_send.push_str(&b, " to ")
+    if m.arr_len[u64](list) == 1 {
+        cu.push_name(&b, cu.session_of(list, 0))
+    } else {
+        rt.buf_push_dec_u64(&b, m.arr_len[u64](list) as u64)
+        sv_send.push_str(&b, " players")
+    }
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+}
+
+fn too_many(c: *mut sv_cmd_state.Cmds, item: i32, max: i32, err: *mut ex.Exc) -> i32 {
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, "Can't give more than ")
+    rt.buf_push_dec_i64(&b, max as i64)
+    sv_send.push_str(&b, " of ")
+    push_item(c, item, &b)
+    cu.fail(c, err, rt.buf_str(&b))
+    return 0
+}
+
+fn give_to(c: *mut sv_cmd_state.Cmds, ctx: u64, a: *mut ia.ItemArg, list: *mut m.Arr[u64], err: *mut ex.Exc) -> i32 {
+    unsafe {
+        var count: i32 = 1
+        let typed: *mut at.Value = cu.arg_of(c, ctx, "count")
+        if typed as u64 != 0 as u64 { count = (*typed).i as i32 }
+        let max: i32 = sv_inv.stack_max(cu.world_of(c), (*a).item)
+        if count > max * MAX_STACKS { return too_many(c, (*a).item, max * MAX_STACKS, err) }
+        let it: stack.Stack = ia.item_arg_stack(c, a, count)
+        for i in 0..m.arr_len[u64](list) {
+            let s: *mut sv_state.Session = cu.session_of(list, i)
+            give_one(sv_state.srv_dim((*c).srv, s), s, it, max)
+        }
+        reply_given(c, list, (*a).item, count)
+        return m.arr_len[u64](list) as i32
+    }
+}
+
+fn h_give(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_PLAYER, &list, err) { return 0 }
+        var a: ia.ItemArg = ia.item_arg_none()
+        var result: i32 = 0
+        if ia.item_arg_read(c, ctx, "item", &a, err) { result = give_to(c, ctx, &a, &list, err) }
+        ia.item_arg_free(&a)
+        return result
+    }
+}
+
+// Vanilla walks hotbar, main, armour (feet first), off hand, crafting grid.
+fn slot_at(i: i32) -> i32 {
+    if i < 9 { return 36 + i }
+    if i < 36 { return i }
+    if i < 40 { return 8 - (i - 36) }
+    if i == 40 { return 45 }
+    return i - 40
+}
+
+const CLEAR_SLOTS: i32 = 45
+
+// What one stack loses of the `left` still to remove (-1 = all); maxCount 0 only counts.
+fn take(count: i32, limit: i32, done: i32) -> i32 {
+    if limit <= 0 { return count }
+    if limit - done < count { return limit - done }
+    return count
+}
+
+struct Filter {
+    // null = everything
+    arg: *mut ia.ItemArg,
+    limit: i32,
+}
+
+fn hit(c: *mut sv_cmd_state.Cmds, f: *mut Filter, st: stack.Stack, done: i32) -> bool {
+    unsafe {
+        if stack.is_none(st) { return false }
+        if (*f).limit > 0 && done >= (*f).limit { return false }
+        return (*f).arg as u64 == 0 as u64 || ia.item_arg_matches(c, (*f).arg, st)
+    }
+}
+
+fn clear_player(c: *mut sv_cmd_state.Cmds, s: *mut sv_state.Session, f: *mut Filter) -> i32 {
+    unsafe {
+        var done: i32 = 0
+        var i: i32 = 0
+        while i <= CLEAR_SLOTS {
+            var st: stack.Stack = stack.none()
+            if i < CLEAR_SLOTS { st = sv_inv.slot_get(s, slot_at(i)) } else { st = sv_inv.cursor_get(s) }
+            if hit(c, f, st, done) {
+                let n: i32 = take(st.count, (*f).limit, done)
+                done = done + n
+                var rest: stack.Stack = stack.none()
+                if n < st.count { rest = stack.with_count(st, st.count - n) }
+                if (*f).limit != 0 {
+                    if i < CLEAR_SLOTS { sv_inv.slot_put(s, slot_at(i), rest) } else { sv_inv.cursor_put(s, rest) }
+                }
+            }
+            i = i + 1
+        }
+        ent_inv.inv_push_all(sv_state.srv_dim((*c).srv, s), s)
+        return done
+    }
+}
+
+fn clear_message(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], total: i32, limit: i32, b: *mut rt.Buf) {
+    let one: bool = m.arr_len[u64](list) == 1
+    if total == 0 {
+        sv_send.push_str(b, "No items were found on ")
+    } else {
+        if limit == 0 { sv_send.push_str(b, "Found ") } else { sv_send.push_str(b, "Removed ") }
+        rt.buf_push_dec_i64(b, total as i64)
+        if limit == 0 { sv_send.push_str(b, " matching item(s) on ") } else { sv_send.push_str(b, " item(s) from ") }
+    }
+    if one {
+        sv_send.push_str(b, "player ")
+        cu.push_name(b, cu.session_of(list, 0))
+        return
+    }
+    rt.buf_push_dec_u64(b, m.arr_len[u64](list) as u64)
+    sv_send.push_str(b, " players")
+}
+
+fn clear_all(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], f: *mut Filter, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        var total: i32 = 0
+        for i in 0..m.arr_len[u64](list) { total = total + clear_player(c, cu.session_of(list, i), f) }
+        var b: rt.Buf = rt.buf_new()
+        clear_message(c, list, total, (*f).limit, &b)
+        if total == 0 {
+            cu.fail(c, err, rt.buf_str(&b))
+        } else {
+            cu.reply_buf(c, &b)
+        }
+        rt.buf_free(&b)
+        return total
+    }
+}
+
+fn h_clear(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if cu.arg_of(c, ctx, "targets") as u64 == 0 as u64 {
+            if !cu.self_player(c, &list, err) { return 0 }
+        } else if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_PLAYER, &list, err) {
+            return 0
+        }
+        var a: ia.ItemArg = ia.item_arg_none()
+        var f: Filter = Filter { arg: 0 as *mut ia.ItemArg, limit: 0 - 1 }
+        if cu.arg_of(c, ctx, "item") as u64 != 0 as u64 {
+            if !ia.item_arg_read(c, ctx, "item", &a, err) {
+                ia.item_arg_free(&a)
+                return 0
+            }
+            f.arg = &a
+        }
+        let max: *mut at.Value = cu.arg_of(c, ctx, "maxCount")
+        if max as u64 != 0 as u64 { f.limit = (*max).i as i32 }
+        let result: i32 = clear_all(c, &list, &f, err)
+        ia.item_arg_free(&a)
+        return result
+    }
+}
+
+fn give_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "give targets item", h_give)
+    cu.add(c, "give targets item count", h_give)
+    cu.add(c, "clear", h_clear)
+    cu.add(c, "clear targets", h_clear)
+    cu.add(c, "clear targets item", h_clear)
+    cu.add(c, "clear targets item maxCount", h_clear)
+}
