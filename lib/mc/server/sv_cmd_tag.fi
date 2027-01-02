@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_tag.fi -- /tag add, list and remove as vanilla 1.20.1 TagCommand.
+
+import std.rt
+import brigadier.bmem as m
+import brigadier.text as tx
+import brigadier.exc as ex
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_select
+import mc.server.sv_target as tg
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.server.ent.ent_table
+import mc.server.ent.common.ent_tags
+
+export { tag_register }
+
+const HASH_TABLE_START: u32 = 16
+const HASH_LIMIT: i32 = 64
+
+fn slot_of(ref: u64) -> *mut u64 {
+    unsafe {
+        if tg.is_entity(ref) { return &(*tg.entity_at_ref(ref)).extra }
+        return &(*tg.session_at_ref(ref)).extra
+    }
+}
+
+fn typed_name(c: *mut sv_cmd_state.Cmds, ctx: u64) -> str {
+    unsafe { return tx.u16_to_str(&(*c).work, (*cu.arg_of(c, ctx, "name")).s) }
+}
+
+// "Added tag 'x' to Steve" / "... to 3 entities".
+fn push_subject(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], b: *mut rt.Buf) {
+    if m.arr_len[u64](list) == 1 {
+        tg.push_target_name(b, (*c).srv, *m.arr_at[u64](list, 0))
+        return
+    }
+    rt.buf_push_dec_u64(b, m.arr_len[u64](list) as u64)
+    sv_send.push_str(b, " entities")
+}
+
+fn change(c: *mut sv_cmd_state.Cmds, ctx: u64, adding: bool, err: *mut ex.Exc) -> i32 {
+    var list: m.Arr[u64] = m.arr_new[u64]()
+    if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_ENTITY, &list, err) { return 0 }
+    let name: str = typed_name(c, ctx)
+    var changed: i32 = 0
+    for i in 0..m.arr_len[u64](&list) {
+        let slot: *mut u64 = slot_of(*m.arr_at[u64](&list, i))
+        var did: bool = false
+        unsafe {
+            if adding { did = ent_tags.tags_add(slot, name.p as u64, name.n) } else { did = ent_tags.tags_remove(*slot, name.p as u64, name.n) }
+        }
+        if did { changed = changed + 1 }
+    }
+    if changed == 0 {
+        if adding { return cu.fail(c, err, "Target either already has the tag or has too many tags") }
+        return cu.fail(c, err, "Target does not have this tag")
+    }
+    var b: rt.Buf = rt.buf_new()
+    if adding { sv_send.push_str(&b, "Added tag '") } else { sv_send.push_str(&b, "Removed tag '") }
+    sv_send.push_str(&b, name)
+    if adding { sv_send.push_str(&b, "' to ") } else { sv_send.push_str(&b, "' from ") }
+    push_subject(c, &list, &b)
+    cu.reply_buf(c, &b)
+    rt.buf_free(&b)
+    return changed
+}
+
+fn h_add(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    return change(cu_ as *mut sv_cmd_state.Cmds, ctx, true, err)
+}
+
+fn h_remove(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    return change(cu_ as *mut sv_cmd_state.Cmds, ctx, false, err)
+}
+
+struct Word {
+    p: u64,
+    n: usize,
+    bucket: u32,
+}
+
+// java.lang.String.hashCode spread as HashMap does; vanilla lists a HashSet, so the order is by bucket.
+fn hash_of(p: u64, n: usize) -> u32 {
+    var h: u32 = 0
+    for i in 0..n { h = h *% 31 +% rt.ld8(p, i) as u32 }
+    return h ^ (h >> 16)
+}
+
+fn collect(list: *mut m.Arr[u64], out: *mut [Word; 64]) -> i32 {
+    var count: i32 = 0
+    for i in 0..m.arr_len[u64](list) {
+        unsafe {
+            let extra: u64 = *slot_of(*m.arr_at[u64](list, i))
+            var k: i32 = 0
+            while k < ent_tags.tags_count(extra) && count < HASH_LIMIT {
+                var n: usize = 0
+                let p: u64 = ent_tags.tags_word(extra, k, &n)
+                if !seen(out, count, p, n) {
+                    (*out)[count as usize] = Word { p: p, n: n, bucket: 0 }
+                    count = count + 1
+                }
+                k = k + 1
+            }
+        }
+    }
+    return count
+}
+
+fn seen(words: *mut [Word; 64], count: i32, p: u64, n: usize) -> bool {
+    unsafe {
+        for k in 0..count {
+            let w: Word = (*words)[k as usize]
+            if w.n == n && rt.mem_eq(w.p, p, n) { return true }
+        }
+    }
+    return false
+}
+
+// Stable insertion sort by the bucket of a Java HashSet holding `count` words.
+fn hash_order(words: *mut [Word; 64], count: i32) {
+    var table: u32 = HASH_TABLE_START
+    while (count as u32) * 4 > table * 3 { table = table * 2 }
+    unsafe {
+        for i in 0..count {
+            var w: Word = (*words)[i as usize]
+            w.bucket = hash_of(w.p, w.n) & (table - 1)
+            var k: i32 = i
+            while k > 0 && (*words)[(k - 1) as usize].bucket > w.bucket {
+                (*words)[k as usize] = (*words)[(k - 1) as usize]
+                k = k - 1
+            }
+            (*words)[k as usize] = w
+        }
+    }
+}
+
+fn push_words(b: *mut rt.Buf, words: *mut [Word; 64], count: i32) {
+    unsafe {
+        for k in 0..count {
+            if k > 0 { sv_send.push_str(b, ", ") }
+            rt.buf_push_bytes(b, (*words)[k as usize].p, (*words)[k as usize].n)
+        }
+    }
+}
+
+fn list_message(c: *mut sv_cmd_state.Cmds, list: *mut m.Arr[u64], words: *mut [Word; 64], count: i32, b: *mut rt.Buf) {
+    let one: bool = m.arr_len[u64](list) == 1
+    if one {
+        push_subject(c, list, b)
+        if count == 0 {
+            sv_send.push_str(b, " has no tags")
+            return
+        }
+        sv_send.push_str(b, " has ")
+        rt.buf_push_dec_i64(b, count as i64)
+        sv_send.push_str(b, " tags: ")
+    } else {
+        if count == 0 { sv_send.push_str(b, "There are no tags on the ") } else { sv_send.push_str(b, "The ") }
+        push_subject(c, list, b)
+        if count == 0 { return }
+        sv_send.push_str(b, " have ")
+        rt.buf_push_dec_i64(b, count as i64)
+        sv_send.push_str(b, " total tags: ")
+    }
+    push_words(b, words, count)
+}
+
+fn h_list(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
+    var list: m.Arr[u64] = m.arr_new[u64]()
+    if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_ENTITY, &list, err) { return 0 }
+    var words: [Word; 64] = [Word { p: 0, n: 0, bucket: 0 }; 64]
+    let count: i32 = collect(&list, &words)
+    hash_order(&words, count)
+    var b: rt.Buf = rt.buf_new()
+    list_message(c, &list, &words, count, &b)
+    cu.answer_buf(c, &b)
+    rt.buf_free(&b)
+    return count
+}
+
+fn tag_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "tag targets add name", h_add)
+    cu.add(c, "tag targets list", h_list)
+    cu.add(c, "tag targets remove name", h_remove)
+}

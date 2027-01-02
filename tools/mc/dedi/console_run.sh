@@ -36,6 +36,8 @@ run_side() { # name command...
     printf '%s\n' online-mode=false "server-port=$port" level-type=minecraft:flat generate-structures=false view-distance=3 \
         spawn-protection=0 spawn-monsters=false spawn-animals=false max-players=7 >"$dir/server.properties"
     echo "eula=true" >"$dir/eula.txt"
+    # firnmc-server reads item names and tags from the jar beside its settings.
+    [ "$side" = firn ] && cp "$JARS/server-1.20.1.jar" "$dir/server.jar"
     mkfifo "$dir/console"; exec 3<>"$dir/console"
     (cd "$dir" && exec "$@" nogui <console >out.log 2>&1) &
     PID=$!
@@ -67,7 +69,7 @@ for part in log seen; do
     fi
 done
 # Negative control: one altered number must be reported.
-sed 's/Set the time to 6000/Set the time to 6001/; s/count: 2/count: 7/' "$W/firn.log.txt" >"$W/neg.txt"
-if ! diff -q "$W/vanilla.log.txt" "$W/neg.txt" >/dev/null && grep -q 'count: 7\|to 6001' "$W/neg.txt"; then pass "negative control: a changed reply is noticed"; else fail "negative control did not fail as expected"; fi
+sed 's/Set the time to 6000/Set the time to 6001/; s/count: 2/count: 7/; s/Gave 1 \[Diamond\]/Gave 7 [Diamond]/' "$W/firn.log.txt" >"$W/neg.txt"
+if ! diff -q "$W/vanilla.log.txt" "$W/neg.txt" >/dev/null && grep -q 'count: 7\|to 6001\|Gave 7 ' "$W/neg.txt"; then pass "negative control: a changed reply is noticed"; else fail "negative control did not fail as expected"; fi
 [ "$ERR" -eq 0 ] && echo "RESULT console: ok" || echo "RESULT console: FAIL"
 exit "$ERR"

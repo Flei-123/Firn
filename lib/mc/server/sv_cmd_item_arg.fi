@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/sv_cmd_item_arg.fi -- resolves the text of an item_stack / item_predicate argument (`id{nbt}`, `#tag{nbt}`).
+
+import std.rt
+import std.bytes
+import std.text
+import std.vec
+import brigadier.bmem as m
+import brigadier.text as tx
+import brigadier.exc as ex
+import brigadier.reader as rd
+import brigadier.argtype as at
+import mc.mc_nbt
+import mc.cmd.cmd_snbt
+import mc.server.sv_send
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.nbt_tag
+import mc.server.item.nbt_match
+import mc.server.item.tag_edit
+import mc.server.item.jar_lang
+
+export { ItemArg, item_arg_none, item_arg_read, item_arg_free, item_arg_stack, item_arg_matches }
+
+const CH_HASH: u8 = 35
+const CH_BRACE: u8 = 123
+
+struct ItemArg {
+    // -1 for a tag predicate.
+    item: i32,
+    members: vec.Vec[i32],
+    // The typed compound as a named root, empty without one.
+    nbt: bytes.Bytes,
+}
+
+fn item_arg_none() -> ItemArg {
+    return ItemArg { item: 0 - 1, members: vec.vec_new[i32](), nbt: bytes.bytes_new() }
+}
+
+fn item_arg_free(a: *mut ItemArg) {
+    unsafe {
+        vec.vec_free[i32](&(*a).members)
+        bytes.bytes_free(&(*a).nbt)
+    }
+}
+
+fn read_nbt(c: *mut sv_cmd_state.Cmds, typed: str, out: *mut bytes.Bytes) {
+    unsafe {
+        var reader: rd.Reader = rd.reader_new(&(*c).work, tx.u16_from_str(&(*c).work, typed))
+        var failure: ex.Exc = ex.exc_none()
+        // The argument parser has accepted this text already.
+        cmd_snbt.snbt_read_compound(&reader, out, &failure)
+    }
+}
+
+fn brace_at(s: str) -> usize {
+    var i: usize = 0
+    while i < s.n && rt.ld8(s.p as u64, i) != CH_BRACE { i = i + 1 }
+    return i
+}
+
+fn with_namespace(id: str, out: *mut rt.Buf) {
+    if text.field(id, ":", 1).n == 0 { sv_send.push_str(out, "minecraft:") }
+    sv_send.push_str(out, id)
+}
+
+fn fail_unknown(c: *mut sv_cmd_state.Cmds, err: *mut ex.Exc, head: str, id: str, typed: tx.U16) -> bool {
+    var b: rt.Buf = rt.buf_new()
+    sv_send.push_str(&b, head)
+    with_namespace(id, &b)
+    rt.buf_push(&b, 39 as u8)
+    cu.fail_at_word(c, err, rt.buf_str(&b), typed)
+    return false
+}
+
+// False with `err` set when the id or tag is unknown.
+fn item_arg_read(c: *mut sv_cmd_state.Cmds, ctx: u64, name: str, out: *mut ItemArg, err: *mut ex.Exc) -> bool {
+    unsafe {
+        let word: tx.U16 = (*cu.arg_of(c, ctx, name)).s
+        let typed: str = tx.u16_to_str(&(*c).work, word)
+        let cut: usize = brace_at(typed)
+        var id: str = str { p: typed.p, n: cut }
+        if cut < typed.n {
+            read_nbt(c, str { p: (typed.p as u64 + cut as u64) as *mut u8, n: typed.n - cut }, &(*out).nbt)
+        }
+        if id.n > 0 && rt.ld8(id.p as u64, 0) == CH_HASH {
+            id = str { p: (id.p as u64 + 1 as u64) as *mut u8, n: id.n - 1 }
+            (*out).members = jar_lang.tag_members(cu.world_of(c), id)
+            if vec.vec_len[i32](&(*out).members) == 0 { return fail_unknown(c, err, "Unknown item tag '", id, word) }
+            return true
+        }
+        var bare: str = id
+        if text.field(id, ":", 0) == "minecraft" { bare = text.field(id, ":", 1) }
+        (*out).item = equip.item_named(cu.world_of(c), bare)
+        if (*out).item <= 0 && bare != "air" { return fail_unknown(c, err, "Unknown item '", id, word) }
+        return true
+    }
+}
+
+// A stack of `count` of the item, carrying the typed compound.
+fn item_arg_stack(c: *mut sv_cmd_state.Cmds, a: *mut ItemArg, count: i32) -> stack.Stack {
+    unsafe {
+        var st: stack.Stack = stack.of((*a).item, count)
+        if bytes.bytes_len(&(*a).nbt) > 0 {
+            var view: bytes.Bytes = (*a).nbt
+            view.pos = 0
+            var damage: i32 = 0
+            st.tag = nbt_tag.tag_split(tag_edit.pool_of(cu.world_of(c)), &view, &damage)
+            st.damage = damage
+        }
+        return st
+    }
+}
+
+fn is_listed(a: *mut ItemArg, item: i32) -> bool {
+    unsafe {
+        if (*a).item >= 0 { return (*a).item == item }
+        for k in 0..vec.vec_len[i32](&(*a).members) {
+            if vec.vec_at[i32](&(*a).members, k) == item { return true }
+        }
+        return false
+    }
+}
+
+fn tag_matches(c: *mut sv_cmd_state.Cmds, a: *mut ItemArg, st: stack.Stack) -> bool {
+    var full: bytes.Bytes = bytes.bytes_new()
+    nbt_tag.tag_join(tag_edit.pool_of(cu.world_of(c)), st.tag, st.damage, true, &full)
+    var view: bytes.Bytes = bytes.Bytes { data: bytes.bytes_ptr(&full), cap: bytes.bytes_len(&full), len: bytes.bytes_len(&full), pos: 0, bad: false }
+    var wanted: bytes.Bytes = bytes.bytes_new()
+    unsafe { wanted = (*a).nbt }
+    wanted.pos = 0
+    var want: mc_nbt.Doc = mc_nbt.doc_new()
+    var have: mc_nbt.Doc = mc_nbt.doc_new()
+    let parsed: bool = mc_nbt.doc_parse(&want, &wanted, false, false) catch false
+    let tagged: bool = mc_nbt.doc_parse(&have, &view, false, false) catch false
+    let ok: bool = parsed && tagged && nbt_match.nbt_matches(&want, mc_nbt.doc_root(&want), &have, mc_nbt.doc_root(&have))
+    mc_nbt.doc_free(&want)
+    mc_nbt.doc_free(&have)
+    bytes.bytes_free(&full)
+    return ok
+}
+
+fn item_arg_matches(c: *mut sv_cmd_state.Cmds, a: *mut ItemArg, st: stack.Stack) -> bool {
+    if stack.is_none(st) || !is_listed(a, st.item) { return false }
+    unsafe {
+        if bytes.bytes_len(&(*a).nbt) == 0 { return true }
+    }
+    return tag_matches(c, a, st)
+}

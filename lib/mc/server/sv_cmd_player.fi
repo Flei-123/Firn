@@ -1,242 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/sv_cmd_player.fi -- teleport and gamemode handlers: targets come from the selector resolver, messages follow vanilla.
+// lib/mc/server/sv_cmd_player.fi -- the gamemode handlers: targets come from the selector resolver, messages follow vanilla.
 
 import std.rt
 import brigadier.bmem as m
 import brigadier.exc as ex
-import brigadier.argtype as at
-import mc.cmd.cmd_args as ca
 import mc.server.sv_state
 import mc.server.sv_send
-import mc.server.sv_target as tg
-import mc.server.ent.ent_table
 import mc.server.sv_select
-import mc.server.sv_chunks
 import mc.server.sv_cmd_state
 import mc.server.sv_cmd_source as cs
-import mc.server.ent.ride.ride
 import mc.server.sv_cmd_util as cu
 import mc.server.sv_ver
 
 export { handlers_register }
-
-fn push_target(b: *mut rt.Buf, srv: *mut sv_state.Server, list: *mut m.Arr[u64]) {
-    let n: usize = m.arr_len[u64](list)
-    if n == 1 {
-        tg.push_target_name(b, srv, *m.arr_at[u64](list, 0))
-        return
-    }
-    rt.buf_push_dec_u64(b, n as u64)
-    sv_send.push_str(b, " entities")
-}
-
-fn settle(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, x: f64, y: f64, z: f64) {
-    unsafe {
-        (*t).x = x
-        (*t).y = y
-        (*t).z = z
-        (*t).cx = sv_chunks.chunk_of(x)
-        (*t).cz = sv_chunks.chunk_of(z)
-    }
-}
-
-fn travel_dim(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, kind: i32, x: f64, y: f64, z: f64) -> bool {
-    unsafe {
-        let tr: fn(*mut sv_state.Server, *mut sv_state.Session, i32, f64, f64, f64, f32, f32) -> bool = (*(*c).srv).travel
-        return tr((*c).srv, t, kind, x, y, z, (*t).yaw, (*t).pitch)
-    }
-}
-
-fn move_to_location(c: *mut sv_cmd_state.Cmds, t: *mut sv_state.Session, cs: *mut ca.Coords, w: ca.V3) {
-    unsafe {
-        if (*c).src.dim != (*t).dim {
-            travel_dim(c, t, (*c).src.dim, w.x, w.y, w.z)
-            return
-        }
-        let ad: *mut sv_ver.ServerVersion = sv_ver.adapter_of((*c).srv)
-        var flags: i64 = (*ad).rel_rot
-        var px: f64 = w.x
-        var py: f64 = w.y
-        var pz: f64 = w.z
-        if (*cs).x.relative {
-            flags = flags | (*ad).rel_x
-            px = w.x - (*t).x
-        }
-        if (*cs).y.relative {
-            flags = flags | (*ad).rel_y
-            py = w.y - (*t).y
-        }
-        if (*cs).z.relative {
-            flags = flags | (*ad).rel_z
-            pz = w.z - (*t).z
-        }
-        settle(c, t, w.x, w.y, w.z)
-        let send: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, i64) -> bool = (*ad).send_position_relative
-        send((*c).srv, t, px, py, pz, flags)
-        sv_chunks.chunks_send_center((*c).srv, t)
-    }
-}
-
-// Where a teleport leads: the spot and view of a player or entity.
-struct Place {
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f32,
-    pitch: f32,
-    dim: i32,
-}
-
-// Entities selected by a command are those of the caller's dimension.
-fn place_of(c: *mut sv_cmd_state.Cmds, ref: u64) -> Place {
-    unsafe {
-        if tg.is_entity(ref) {
-            let e: *mut ent_table.Entity = tg.entity_at_ref(ref)
-            return Place { x: (*e).x, y: (*e).y, z: (*e).z, yaw: (*e).yaw, pitch: (*e).pitch, dim: (*c).src.dim }
-        }
-        let s: *mut sv_state.Session = tg.session_at_ref(ref)
-        return Place { x: (*s).x, y: (*s).y, z: (*s).z, yaw: (*s).yaw, pitch: (*s).pitch, dim: (*s).dim }
-    }
-}
-
-// The tracker sends the new position; a jump this far goes out as a teleport by itself.
-fn move_entity(e: *mut ent_table.Entity, x: f64, y: f64, z: f64) {
-    unsafe {
-        (*e).x = x
-        (*e).y = y
-        (*e).z = z
-        (*e).vx = 0.0
-        (*e).vy = 0.0
-        (*e).vz = 0.0
-        (*e).impulse = true
-    }
-}
-
-fn move_to_place(c: *mut sv_cmd_state.Cmds, ref: u64, d: Place) {
-    unsafe {
-        if tg.is_entity(ref) {
-            let e: *mut ent_table.Entity = tg.entity_at_ref(ref)
-            // An entity cannot follow into another dimension yet.
-            if d.dim != (*c).src.dim { return }
-            (*e).yaw = d.yaw
-            (*e).pitch = d.pitch
-            move_entity(e, d.x, d.y, d.z)
-            return
-        }
-        let t: *mut sv_state.Session = tg.session_at_ref(ref)
-        ride.dismount(sv_state.srv_dim((*c).srv, t), (*t).eid)
-        (*t).yaw = d.yaw
-        (*t).pitch = d.pitch
-        if d.dim != (*t).dim {
-            travel_dim(c, t, d.dim, d.x, d.y, d.z)
-            return
-        }
-        settle(c, t, d.x, d.y, d.z)
-        let send: fn(*mut sv_state.Server, *mut sv_state.Session, f64, f64, f64, f32, f32, i64) -> bool = (*sv_ver.adapter_of((*c).srv)).send_position_to
-        send((*c).srv, t, d.x, d.y, d.z, d.yaw, d.pitch, 0)
-        sv_chunks.chunks_send_center((*c).srv, t)
-    }
-}
-
-fn teleport_coords(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], err: *mut ex.Exc) -> i32 {
-    unsafe {
-        let v: *mut at.Value = cu.arg_of(c, ctx, "location")
-        let cs: *mut ca.Coords = (*v).i as u64 as *mut ca.Coords
-        if (*cs).local {
-            return cu.fail(c, err, "Local coordinates are not supported")
-        }
-        let w: ca.V3 = ca.coords_world(cs, (*c).src.x, (*c).src.y, (*c).src.z)
-        if !cu.in_bounds(w.x, w.y, w.z) {
-            return cu.fail(c, err, "Invalid position for teleport")
-        }
-        let n: usize = m.arr_len[u64](list)
-        var i: usize = 0
-        while i < n {
-            let ref: u64 = *m.arr_at[u64](list, i)
-            if tg.is_entity(ref) {
-                move_entity(tg.entity_at_ref(ref), w.x, w.y, w.z)
-            } else {
-                move_to_location(c, tg.session_at_ref(ref), cs, w)
-            }
-            i = i + 1
-        }
-        var b: rt.Buf = rt.buf_new()
-        sv_send.push_str(&b, "Teleported ")
-        push_target(&b, cu.world_of(c), list)
-        sv_send.push_str(&b, " to ")
-        cu.push_decimal6(&b, w.x)
-        sv_send.push_str(&b, ", ")
-        cu.push_decimal6(&b, w.y)
-        sv_send.push_str(&b, ", ")
-        cu.push_decimal6(&b, w.z)
-        cu.reply_buf(c, &b)
-        rt.buf_free(&b)
-        return n as i32
-    }
-}
-
-fn teleport_session(c: *mut sv_cmd_state.Cmds, ctx: u64, list: *mut m.Arr[u64], err: *mut ex.Exc) -> i32 {
-    var dest: m.Arr[u64] = m.arr_new[u64]()
-    if !cu.resolve_targets(c, ctx, "destination", sv_select.MSG_NO_ENTITY, &dest, err) {
-        return 0
-    }
-    let to: u64 = *m.arr_at[u64](&dest, 0)
-    let d: Place = place_of(c, to)
-    let n: usize = m.arr_len[u64](list)
-    var i: usize = 0
-    while i < n {
-        move_to_place(c, *m.arr_at[u64](list, i), d)
-        i = i + 1
-    }
-    var b: rt.Buf = rt.buf_new()
-    sv_send.push_str(&b, "Teleported ")
-    push_target(&b, cu.world_of(c), list)
-    sv_send.push_str(&b, " to ")
-    tg.push_target_name(&b, cu.world_of(c), to)
-    cu.reply_buf(c, &b)
-    rt.buf_free(&b)
-    return n as i32
-}
-
-fn h_teleport_location(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
-    unsafe {
-        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = m.arr_new[u64]()
-        if !cu.self_entity(c, &list, err) { return 0 }
-        return teleport_coords(c, ctx, &list, err)
-    }
-}
-
-fn h_teleport_destination(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
-    unsafe {
-        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = m.arr_new[u64]()
-        if !cu.self_entity(c, &list, err) { return 0 }
-        return teleport_session(c, ctx, &list, err)
-    }
-}
-
-fn h_teleport_targets_location(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
-    unsafe {
-        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = m.arr_new[u64]()
-        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_ENTITY, &list, err) {
-            return 0
-        }
-        return teleport_coords(c, ctx, &list, err)
-    }
-}
-
-fn h_teleport_targets_destination(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
-    unsafe {
-        let c: *mut sv_cmd_state.Cmds = cu_ as *mut sv_cmd_state.Cmds
-        var list: m.Arr[u64] = m.arr_new[u64]()
-        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_ENTITY, &list, err) {
-            return 0
-        }
-        return teleport_session(c, ctx, &list, err)
-    }
-}
 
 fn mode_label(mode: i32) -> str {
     if mode == sv_ver.GM_SURVIVAL { return "Survival Mode" }
@@ -302,10 +78,6 @@ fn h_gamemode_target(cu_: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
 }
 
 fn handlers_register(c: *mut sv_cmd_state.Cmds) {
-    cu.add(c, "teleport location", h_teleport_location)
-    cu.add(c, "teleport destination", h_teleport_destination)
-    cu.add(c, "teleport targets location", h_teleport_targets_location)
-    cu.add(c, "teleport targets destination", h_teleport_targets_destination)
     cu.add(c, "gamemode gamemode", h_gamemode_self)
     cu.add(c, "gamemode gamemode target", h_gamemode_target)
 }
