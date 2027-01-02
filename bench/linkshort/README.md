@@ -10,5 +10,7 @@ The link shortener of [raniellimontagna/blood-bench](https://github.com/ranielli
 To run it: clone blood-bench, add the binary to `LANGS` in `api/lib.mjs`, then `node test.mjs` (46 checks)
 and `node bench.mjs`.
 
+Comparison with Blood, Rust and Rattle on one machine: [compare](compare/README.md).
+
 Differences to the other versions: lib/db has no WAL (every commit writes a rollback journal) and no
 `RETURNING` (the redirect is an UPDATE and a SELECT).

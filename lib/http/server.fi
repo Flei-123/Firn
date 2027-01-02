@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/http/server.fi -- an HTTP/1.1 SERVER with WebSocket, Server-Sent
-// Events and optional TLS 1.3, in one poll loop.
+// lib/http/server.fi -- an HTTP/1.1 and HTTP/2 SERVER with WebSocket,
+// Server-Sent Events and optional TLS 1.3, one event loop per thread.
 //
 // ============================================================ IN SHORT
 //
@@ -22,11 +22,10 @@
 //
 // ============================================================ THE SHAPE
 //
-// ONE THREAD, NON-BLOCKING SOCKETS, poll(2). A phone that steers a laptop,
-// a dashboard with a live feed: a few dozen connections that are mostly
-// silent. One thread per connection (demos/mcserver) would be as many
-// stacks; a poll loop holds all of them in one. Every socket is created
-// with SOCK_NONBLOCK, so no call here can block except poll itself.
+// NON-BLOCKING SOCKETS ON lib/async/loop.fi (epoll, poll where there is
+// none). A round waits, reads every ready connection once, answers what is
+// complete and sends once per connection: pipelined requests share a write.
+// `serve` does that on the calling thread.
 //
 // A handler is called with the request and answers SYNCHRONOUSLY
 // (`reply`). A handler that returns without answering gets a 500 -- the
@@ -35,6 +34,35 @@
 // The strings a handler sees (path, query, headers, body, a WebSocket
 // message) point into the connection's buffer and are valid DURING the
 // call. Whoever wants to keep one copies it.
+//
+// ============================================================ ROUND END
+//
+// `hold(r)` keeps the reply of a request back until the callback given to
+// `on_round_end` has run. It runs once, after all requests of the round: a
+// database commits once for many requests. No held reply reaches its peer
+// before the callback returned; false turns every held reply into a 500.
+//
+//     fn save(r: *mut http.Req) { insert(r); http.hold(r); http.reply(r, 201, ..) }
+//     fn commit(a: *mut http.App) -> bool { return db_commit() }
+//     http.on_round_end(&app, commit)
+//
+// Only the reply is held: what a handler sends elsewhere (`sse_send`,
+// `ws_broadcast`) leaves at once, and another request may already read what
+// is not committed yet -- hold that reply too if it must not.
+//
+// ============================================================ THREADS
+//
+// `serve_threads(&app, n, setup)` runs `n` workers (0 = one per core), each
+// with its own App, loop and listening socket (SO_REUSEPORT). Routes, limits,
+// token and certificate are copied and only read. Handlers of different
+// workers run AT THE SAME TIME, so:
+//   * `userdata` is per worker -- `setup(app, number)` sets it. A database
+//     handle belongs there, one per worker.
+//   * what workers share has to be a `Mutex` or `Atomic` of std.sync, or sit
+//     in an `Arc`. The compiler does NOT check handlers for this: `--race`
+//     does not follow a function value.
+//   * `sse_send`, `ws_broadcast`, `ws_count` and `every` see and serve the
+//     connections of the worker that calls them.
 //
 // ============================================================ HTTP/1.1
 //
@@ -72,8 +100,8 @@
 //
 // H1 IPv4 only (lib/std/net.fi N2).
 // H2 HTTP/2 (TLS+ALPN and h2c prior knowledge, docs/HTTP2.md) for plain requests; WebSocket and SSE stay HTTP/1.1.
-// H3 A handler runs on the poll thread: a slow handler stalls every
-//    connection for that long.
+// H3 A handler runs on the loop thread: a slow handler stalls every
+//    connection of that thread for that long.
 // H4 No percent-decoding of the path; `query_param` returns the raw value.
 import std.rt
 import http.hs_types
