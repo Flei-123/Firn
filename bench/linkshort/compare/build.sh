@@ -19,9 +19,11 @@ printf '[source.crates-io]\nreplace-with = "vendored"\n[source.vendored]\ndirect
 cp rust/target/release/api /out/api-rust
 
 # --- Blood
-# Its packages come from the local clone, so this needs no network.
-export BLOOD_PKG_OFFICIAL_REPO=/src/blood-src BLOOD_PKG_ALLOW_LOCAL=1
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+# Its packages come from the local clone, so this needs no network. The clone
+# has to belong to the user that builds: git refuses a foreign one.
+rm -rf "$HOME/blood-src"
+cp -r /src/blood-src "$HOME/blood-src"
+export BLOOD_PKG_OFFICIAL_REPO="$HOME/blood-src" BLOOD_PKG_ALLOW_LOCAL=1
 (cd blood && /src/blood/blood pkg fetch && /src/blood/blood build api.main -o /out/api-blood) \
     && cp /out/api-blood /out/api-blood4 || echo "blood: build failed"
 
