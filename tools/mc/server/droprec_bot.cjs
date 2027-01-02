@@ -25,12 +25,17 @@ bot.c.on('experience', (d) => { experience = d.totalExperience })
 
 // Drops the whole held stack, as Ctrl+Q does.
 const dropStack = () => bot.c.write('block_dig', { status: 3, location: { x: 0, y: 0, z: 0 }, face: 0, sequence: 0 })
-const lying = () => k.of(bot, 'item').filter((e) => e.meta[8])
+// Only the platform: caves below may hold loot of mobs that died before the rules applied.
+const lying = () => k.of(bot, 'item').filter((e) => e.meta[8] && e.y > Y - 2)
 
 async function write () {
   await command(`/fill -2 ${Y - 1} -22 30 ${Y - 1} 8 minecraft:stone`, 800)
   await command(`/fill 31 ${Y - 1} -22 56 ${Y - 1} 8 minecraft:stone`, 800)
+  // No loot of passing or killed mobs among what the gate counts.
+  await command('/gamerule doMobSpawning false')
+  await command('/gamerule doMobLoot false')
   await command('/kill @e[type=!player]', 800)
+  await command('/kill @e[type=item]', 800)
   for (const drop of ITEMS) {
     await beside(drop.x, 0.5)
     await hold(drop.item, drop.tag, drop.count)
