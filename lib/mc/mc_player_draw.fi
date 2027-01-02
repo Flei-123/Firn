@@ -2,6 +2,8 @@
 import std.math
 import mc.mc_entity
 import mc.entity_data.state
+import mc.entity_data.facing
+import mc.entity_draw.turn
 import mc.mc_entity_draw
 import mc.mc_camera
 import mc.mc_math
@@ -19,7 +21,6 @@ export { PlayerDraw, pd_new, pd_free, pd_set_source, pd_forget, pd_swing, pd_sel
 const BED_REACH: f64 = 1.52 // standing eye height 1.62 - 0.1, as LivingEntityRenderer
 const SWING_MS: u64 = 300 as u64
 const CACHE: usize = 8
-const DEG_STEP: f64 = 50.0
 
 struct SelfState {
     inited: bool,
@@ -27,7 +28,7 @@ struct SelfState {
     last_ms: u64,
     phase: f64,
     amount: f64,
-    body_yaw: f64,
+    facing: facing.Facing,
     swing_start: u64,
     use_kind: i32,
     use_start: u64,
@@ -56,7 +57,7 @@ fn pd_new() -> PlayerDraw {
         cache: [mc_player_parts.pc_new(); 8], keys_hi: [0 as u64; 8], keys_lo: [0 as u64; 8], used: [0 as u64; 8], n_cached: 0,
         held: mc_held_item.held_new(), none: mc_held_item.held_new(),
         source: no_source, source_ctx: 0 as u64,
-        st: SelfState { inited: false, lx: 0.0, lz: 0.0, last_ms: 0 as u64, phase: 0.0, amount: 0.0, body_yaw: 0.0, swing_start: 0 as u64, use_kind: 0, use_start: 0 as u64 },
+        st: SelfState { inited: false, lx: 0.0, lz: 0.0, last_ms: 0 as u64, phase: 0.0, amount: 0.0, facing: facing.facing_new(), swing_start: 0 as u64, use_kind: 0, use_start: 0 as u64 },
         n_remote: 0 as u32,
     }
 }
@@ -110,14 +111,6 @@ fn wrap(a: f64) -> f64 {
     return r
 }
 
-fn follow_body(body: f64, head: f64, moving: bool) -> f64 {
-    if moving { return head }
-    let d: f64 = wrap(head - body)
-    if d > DEG_STEP { return head - DEG_STEP }
-    if d < 0.0 - DEG_STEP { return head + DEG_STEP }
-    return body
-}
-
 fn swing_progress(start: u64, now: u64) -> f64 {
     if start == 0 as u64 || now < start { return 0.0 - 1.0 }
     let dt: u64 = now - start
@@ -142,13 +135,11 @@ fn pd_self(pd: *mut PlayerDraw, l: *mut mc_entity_draw.EntList, ic: *mut mc_item
     unsafe {
         if !mc_player_parts.pc_built(&(*pd).me) { ensure_default(pd, &(*pd).me, uuid_hi, uuid_lo) }
         let st: *mut SelfState = &(*pd).st
-        var moving: bool = false
         if !(*st).inited {
             (*st).inited = true
             (*st).lx = x
             (*st).lz = z
             (*st).last_ms = now
-            (*st).body_yaw = yaw
         } else if now > (*st).last_ms {
             let dt: f64 = ((now - (*st).last_ms) as f64) * 0.001
             let dx: f64 = x - (*st).lx
@@ -162,15 +153,17 @@ fn pd_self(pd: *mut PlayerDraw, l: *mut mc_entity_draw.EntList, ic: *mut mc_item
             (*st).lx = x
             (*st).lz = z
             (*st).last_ms = now
-            moving = tick_speed > 0.02
         }
-        (*st).body_yaw = follow_body((*st).body_yaw, yaw, moving)
+        let rule: facing.Rule = facing.living_rule()
+        let seen: facing.Seen = facing.Seen { yaw: yaw, head: yaw, x: x, z: z, attacking: swing_progress((*st).swing_start, now) >= 0.0,
+            carries: false, now: now }
+        (*st).facing = facing.step(&(*st).facing, &rule, &seen)
         mc_held_item.held_update(&(*pd).held, ic, reg, item)
         var p: mc_player_model.Pose = mc_player_model.pose_new()
         p.x = x
         p.y = y
         p.z = z
-        p.body_yaw = (*st).body_yaw
+        p.body_yaw = facing.body_at(&(*st).facing, now)
         p.head_yaw = yaw
         p.pitch = pitch
         p.phase = (*st).phase
@@ -242,8 +235,9 @@ fn pd_remote(pd: *mut PlayerDraw, l: *mut mc_entity_draw.EntList, s: *mut mc_ent
             p.x = ex
             p.y = ey
             p.z = ez
-            p.body_yaw = eyaw
-            p.head_yaw = eyaw
+            let turned: turn.Turned = turn.turn_player(s, e, now)
+            p.body_yaw = turned.body
+            p.head_yaw = turned.body + turned.head
             p.pitch = epitch
             p.phase = (*e).swing * 0.5
             p.amount = (*e).swing_amount
