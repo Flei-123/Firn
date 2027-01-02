@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/repaintarea_bench_main.fi -- WHAT A PARTIAL FRAME COSTS ON THE WINDOW'S GL: the page of repaintarea_page.fi,
+// once painted whole every frame and once by damage rectangles, in alternating blocks of one process.
+//
+//     firnc --opt-level=release-fast --target=x86_64-windows -o bench.exe tools/fui/repaintarea_bench_main.fi && bench.exe
+//
+// Per case and way: the largest painted area of one frame (thousandths of the window), median microseconds until the frame is handed to the driver (submit) and until glFinish returns (done,
+// CPU + GPU). Vsync is off. Needs a window with OpenGL (Windows, Android); exit 77 without one.
+import std.rt
+import std.time
+import fui.app
+import fui.appctl
+import fui.framearea
+import fui.gpu
+import plat.blog
+import plat.fuishell
+import plat.fuiwirt
+import window.window
+import repaintarea_page
+
+const WIN_W: usize = 1920
+const WIN_H: usize = 1080
+const ROUNDS: usize = 6
+const FRAMES: usize = 120
+const WARMUP: usize = 20
+const SAMPLES: usize = 600 // (FRAMES - WARMUP) * ROUNDS
+const FRAME_MS: i64 = 16
+const CASES: usize = 3
+
+struct Bench {
+    s: *mut fuishell.Shell,
+    p: *mut repaintarea_page.Probe,
+    now: i64,
+    submit: [i64; 1200], // SAMPLES whole, then SAMPLES by damage
+    done: [i64; 1200],
+    painted: [usize; 2], // largest frame per way, in pixels
+    taken: [usize; 2], // measured frames per way
+}
+
+fn case_label(case_i: usize) -> str {
+    if case_i == 0 { return "hover" }
+    if case_i == 1 { return "spinner" }
+    return "wheel_list"
+}
+
+fn aim(b: *mut Bench, node: usize) {
+    unsafe {
+        let h: *mut fuiwirt.Host = app.app_host((*(*b).p).a)
+        let c: u32 = fuiwirt.host_pointer_move(h, repaintarea_page.center_x((*b).p, node), repaintarea_page.center_y((*b).p, node))
+    }
+}
+
+// The input of frame `i`, through the calls a window makes.
+fn drive(b: *mut Bench, case_i: usize, i: usize) {
+    unsafe {
+        let h: *mut fuiwirt.Host = app.app_host((*(*b).p).a)
+        if case_i == 0 {
+            var node: usize = (*(*b).p).first
+            if i % 2 == 1 { node = (*(*b).p).second }
+            aim(b, node)
+        }
+        if case_i == 2 {
+            var button: u32 = fuiwirt.BTN_WHEEL_DOWN
+            if (i / 10) % 2 == 1 { button = fuiwirt.BTN_WHEEL_UP }
+            let list: usize = (*(*b).p).list
+            let c: u32 = fuiwirt.host_pointer_down(h, repaintarea_page.center_x((*b).p, list), repaintarea_page.center_y((*b).p, list), button)
+        }
+    }
+}
+
+// False: nothing changed, so a window would not paint (and nothing is measured).
+fn frame(b: *mut Bench, whole: bool, submit: *mut i64, done: *mut i64) -> bool {
+    unsafe {
+        let a: *mut app.App = (*(*b).p).a
+        let h: *mut fuiwirt.Host = app.app_host(a)
+        (*b).now = (*b).now + FRAME_MS
+        fuiwirt.host_tick(h, (*b).now)
+        if !fuiwirt.host_dirty(h) { return false }
+        if whole { fuiwirt.host_touch(h) }
+        let t0: u64 = time.monotonic_ns()
+        fuishell.shell_begin((*b).s)
+        app.app_paint(a as u64, fuishell.shell_w((*b).s), fuishell.shell_h((*b).s))
+        fuishell.shell_end((*b).s)
+        // closes the counter's frame; what reaches the screen is the whole target either way
+        framearea.presented(0)
+        let t1: u64 = time.monotonic_ns()
+        gpu.gpu_finish(fuishell.shell_gpu((*b).s))
+        let t2: u64 = time.monotonic_ns()
+        fuiwirt.host_painted_at(h, (*b).now)
+        *submit = ((t1 - t0) / 1000) as i64
+        *done = ((t2 - t0) / 1000) as i64
+        return true
+    }
+}
+
+fn median(v: *mut i64, n: usize) -> i64 {
+    unsafe {
+        let q: u64 = v as u64
+        var i: usize = 1
+        while i < n {
+            let x: i64 = *((q + (i * 8) as u64) as *mut i64)
+            var k: usize = i
+            while k > 0 && *((q + ((k - 1) * 8) as u64) as *mut i64) > x {
+                *((q + (k * 8) as u64) as *mut i64) = *((q + ((k - 1) * 8) as u64) as *mut i64)
+                k = k - 1
+            }
+            *((q + (k * 8) as u64) as *mut i64) = x
+            i = i + 1
+        }
+        return *((q + (n / 2 * 8) as u64) as *mut i64)
+    }
+}
+
+fn report(b: *mut Bench, case_i: usize, way: str, at: usize) {
+    unsafe {
+        var line: rt.Buf = rt.buf_new()
+        let name: str = case_label(case_i)
+        rt.buf_push_bytes(&line, name.p as u64, name.n)
+        rt.buf_push_bytes(&line, way.p as u64, way.n)
+        rt.buf_push_bytes(&line, " painted_pm=".p as u64, 12)
+        let window_px: usize = fuishell.shell_w((*b).s) * fuishell.shell_h((*b).s)
+        rt.buf_push_dec_i64(&line, ((*b).painted[at / SAMPLES] * 1000 / window_px) as i64)
+        rt.buf_push_bytes(&line, " frames=".p as u64, 8)
+        rt.buf_push_dec_i64(&line, (*b).taken[at / SAMPLES] as i64)
+        rt.buf_push_bytes(&line, " submit_us=".p as u64, 11)
+        rt.buf_push_dec_i64(&line, median(&(*b).submit[at], (*b).taken[at / SAMPLES]))
+        rt.buf_push_bytes(&line, " done_us=".p as u64, 9)
+        rt.buf_push_dec_i64(&line, median(&(*b).done[at], (*b).taken[at / SAMPLES]))
+        blog.log("BENCH", str { p: rt.buf_ptr(&line) as *mut u8, n: rt.buf_len(&line) })
+        rt.buf_free(&line)
+    }
+}
+
+fn run_case(b: *mut Bench, case_i: usize) {
+    unsafe {
+        appctl.spinner_on((*(*b).p).a, (*(*b).p).spinner, case_i == 1)
+        (*b).taken = [0; 2]
+        // the wheel scrolls what the pointer is over
+        if case_i == 2 { aim(b, (*(*b).p).list) }
+        (*b).painted = [0; 2]
+        var round: usize = 0
+        while round < ROUNDS * 2 {
+            let way: usize = round % 2
+            var i: usize = 0
+            while i < FRAMES {
+                drive(b, case_i, i)
+                var submit: i64 = 0
+                var done: i64 = 0
+                framearea.reset()
+                let drawn: bool = frame(b, way == 0, &submit, &done)
+                if i >= WARMUP && framearea.max_painted() > (*b).painted[way] { (*b).painted[way] = framearea.max_painted() }
+                if drawn && i >= WARMUP {
+                    let slot: usize = way * SAMPLES + (*b).taken[way]
+                    (*b).submit[slot] = submit
+                    (*b).done[slot] = done
+                    (*b).taken[way] = (*b).taken[way] + 1
+                }
+                i = i + 1
+            }
+            round = round + 1
+        }
+        report(b, case_i, " whole", 0)
+        report(b, case_i, " damage", SAMPLES)
+    }
+}
+
+// the shell and the probe live as long as the program
+#[allow_escape]
+fn main() -> i32 {
+    unsafe {
+        var s: fuishell.Shell = fuishell.shell_new()
+        if !fuishell.shell_open(&s, "Repaint bench", WIN_W, WIN_H) { return 2 }
+        if !fuishell.shell_gpu_on(&s) {
+            blog.log("BENCH", "no OpenGL window")
+            return 77
+        }
+        let off: bool = window.gpu_vsync(fuishell.shell_window(&s), false)
+        let b: *mut Bench = rt.heap_alloc(65536) as *mut Bench
+        (*b).s = &s
+        (*b).p = repaintarea_page.probe_new("Repaint bench")
+        if (*b).p as u64 == 0 { return 2 }
+        (*b).now = 1000
+        let a: *mut app.App = (*(*b).p).a
+        fuiwirt.host_bind(app.app_host(a))
+        app.app_attach(a as u64, fuishell.shell_painter(&s))
+        var size: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&size, "window=".p as u64, 7)
+        rt.buf_push_dec_i64(&size, fuishell.shell_w(&s) as i64)
+        rt.buf_push_bytes(&size, "x".p as u64, 1)
+        rt.buf_push_dec_i64(&size, fuishell.shell_h(&s) as i64)
+        blog.log("BENCH", str { p: rt.buf_ptr(&size) as *mut u8, n: rt.buf_len(&size) })
+        var whole_submit: i64 = 0
+        var whole_done: i64 = 0
+        fuiwirt.host_touch(app.app_host(a))
+        let first: bool = frame(b, true, &whole_submit, &whole_done)
+        var case_i: usize = 0
+        while case_i < CASES {
+            run_case(b, case_i)
+            case_i = case_i + 1
+        }
+        blog.log("BENCH", "done")
+        fuishell.shell_close(&s)
+        return 0
+    }
+}

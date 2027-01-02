@@ -229,6 +229,11 @@ gate_or_skip tools/android/sysprefs_check.sh
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
 mkdir -p "$W/repaint-home"
 FUI_THEME_DIR="$W/repaint-home" "$W/scenerepaint"
+# partial = full on the GPU painter too, glass included (77 = no Vulkan device)
+gpu_rc=0
+mkdir -p "$W/repaint-home-gpu"
+FUI_TEST_GPU=1 FUI_THEME_DIR="$W/repaint-home-gpu" "$W/scenerepaint" || gpu_rc=$?
+[ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
 # A review picture and the slider frame time: printed, without a limit.
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
@@ -679,6 +684,10 @@ echo
 echo "== 18j1. A FRAME PAINTS ONLY WHAT CHANGED: AREA PER CASE, SAME PICTURE AS A FULL REPAINT (r214) =="
 "$FIRNC" --opt-level=dev -o "$W/repaintarea_gate" tools/fui/repaintarea_gate_main.fi
 "$W/repaintarea_gate"
+# the same cases with the pixels painted on the GPU (77 = no Vulkan device)
+gpu_rc=0
+FUI_TEST_GPU=1 "$W/repaintarea_gate" || gpu_rc=$?
+[ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
 gate_or_skip tools/fui/repaintarea_live.sh
 
 echo
