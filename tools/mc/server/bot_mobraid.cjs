@@ -3,22 +3,9 @@
 const { run } = require('./mob_kit.cjs')
 const { reset } = require('./mob_watch.cjs')
 
-const EFFECT_BAD_OMEN = 31
-const EFFECT_HERO = 32
-const HEAD_SLOT = 5
-const RAIDERS = ['pillager', 'vindicator', 'evoker', 'witch', 'ravager', 'vex']
+const { EFFECT_BAD_OMEN, EFFECT_HERO, RAIDERS, listen, living, raiders, village } = require('./raid_kit.cjs')
 
-// Boss bar titles, own effects and who wears what on the head.
-function listen(bot) {
-  const got = { titles: [], effects: [], heads: new Map() }
-  bot.client.on('boss_bar', (d) => { if (d.title) got.titles.push(String(typeof d.title === 'string' ? d.title : JSON.stringify(d.title))) })
-  bot.client.on('entity_effect', (d) => { if (d.entityId === bot.state.me) got.effects.push(d.effectId) })
-  bot.client.on('entity_equipment', (d) => {
-    for (const e of d.equipments) if (e.slot === HEAD_SLOT && e.item.present) got.heads.set(d.entityId, bot.data.items[e.item.itemId].name)
-  })
-  return got
-}
-
+const OMEN_AT = 400
 const text = (value) => ({ type: 'string', value })
 const int = (value) => ({ type: 'int', value })
 const compound = (value) => ({ type: 'compound', value })
@@ -36,9 +23,6 @@ const OMINOUS = {
     display: compound({ Name: text('{"color":"gold","translate":"block.minecraft.ominous_banner"}') }),
   },
 }
-
-const living = (bot, species) => bot.of(species).filter((e) => !bot.dead(e))
-const raiders = (bot) => RAIDERS.flatMap((s) => living(bot, s))
 
 // Walks up to it and strikes until it is gone; with strength one blow does.
 async function slay(bot, e) {
@@ -67,18 +51,6 @@ async function captain(bot, got) {
   const slain = await slay(bot, e)
   const omen = await bot.until(() => got.effects.slice(seen).includes(EFFECT_BAD_OMEN), 40)
   return { slain, givesBadOmen: !!omen }
-}
-
-// A villager walled in with a bed and a composter makes a village.
-async function village(bot) {
-  const g = bot.state.ground
-  await bot.cmd(`fill -9 ${g} -3 -3 ${g + 3} 3 minecraft:stone hollow`, 300)
-  await bot.cmd(`setblock -7 ${g} -1 minecraft:red_bed[part=foot,facing=east]`)
-  await bot.cmd(`setblock -6 ${g} -1 minecraft:red_bed[part=head,facing=east]`)
-  await bot.cmd(`setblock -5 ${g} 1 minecraft:composter`)
-  await bot.cmd('time set day')
-  await bot.cmd(`summon minecraft:villager -6.5 ${g} 0.5`, 300)
-  await bot.ticks(200)
 }
 
 async function wave(bot, got, number) {
@@ -117,7 +89,20 @@ async function raid(bot, got) {
   return facts
 }
 
-const SCENARIOS = { captain, raid }
+// A raid from the strongest omen: its first wave carries enchanted weapons. Far off, where no earlier raid still celebrates.
+async function omen(bot, got) {
+  await bot.goto(OMEN_AT, 0)
+  await village(bot, bot.state.ground, OMEN_AT)
+  await bot.cmd('effect give MobBot minecraft:bad_omen 1000 4', 400)
+  const came = !!(await bot.until(() => living(bot, 'pillager').length >= 3, 700))
+  await bot.ticks(40)
+  const carried = new Set(living(bot, 'pillager').flatMap((e) => got.hands.get(e.id) || []))
+  const facts = { came, multishot: carried.has('multishot') }
+  for (const species of RAIDERS) await bot.cmd(`kill @e[type=minecraft:${species}]`, 200)
+  return facts
+}
+
+const SCENARIOS = { captain, raid, omen }
 
 run(async (bot, facts) => {
   const only = process.argv[4]
