@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/item/tag_store.fi -- the item extras that entity records refer to, kept on disk. Tag numbers of the live pool
+// are handed out anew in every run; a reference into this store is the position of the blob in an append only file and stays valid.
+
+import std.io
+import std.rt
+import mc.server.item.tag_pool
+
+export { Store, store_new, store_ref, store_blob }
+
+const HEADER_BYTES: usize = 8
+
+struct Store {
+    pool: tag_pool.Pool,
+    loaded: bool,
+}
+
+fn store_new() -> Store { return Store { pool: tag_pool.pool_new(), loaded: false } }
+
+// Entries are a length word and the blob. An entry cut off by a crash is removed, or the next append would follow garbage.
+fn load(s: *mut Store, path: u64) {
+    unsafe { (*s).loaded = true }
+    var raw: rt.Buf = rt.buf_new()
+    if path != 0 as u64 && rt.read_file(path, &raw) {
+        var at: usize = 0
+        while at + HEADER_BYTES <= rt.buf_len(&raw) {
+            let n: usize = rt.ld64(rt.buf_ptr(&raw) + at as u64, 0) as usize
+            if n > rt.buf_len(&raw) - at - HEADER_BYTES { break }
+            unsafe { tag_pool.pool_intern(&(*s).pool, rt.buf_ptr(&raw) + (at + HEADER_BYTES) as u64, n) }
+            at = at + HEADER_BYTES + n
+        }
+        if at != rt.buf_len(&raw) && !rt.write_file(path, rt.buf_ptr(&raw), at) { io.print_line("cannot repair the item tag store") }
+    }
+    rt.buf_free(&raw)
+}
+
+fn append(path: u64, blob: u64, n: usize) {
+    var entry: rt.Buf = rt.buf_new()
+    rt.buf_reserve_or_die(&entry, HEADER_BYTES)
+    rt.buf_set_len(&entry, HEADER_BYTES)
+    rt.st64(rt.buf_ptr(&entry), 0, n as u64)
+    rt.buf_push_bytes(&entry, blob, n)
+    if !io.append_file(path, rt.buf_ptr(&entry), rt.buf_len(&entry)) { io.print_line("cannot write the item tag store") }
+    rt.buf_free(&entry)
+}
+
+// The reference of a blob, written to `path` (zero terminated, 0 = memory only) when it is new. 0 when there is no room.
+fn store_ref(s: *mut Store, path: u64, blob: u64, n: usize) -> i32 {
+    unsafe {
+        if !(*s).loaded { load(s, path) }
+        let before: usize = rt.buf_len(&(*s).pool.index)
+        let found: i32 = tag_pool.pool_intern(&(*s).pool, blob, n)
+        if path != 0 as u64 && rt.buf_len(&(*s).pool.index) != before { append(path, blob, n) }
+        return found
+    }
+}
+
+// The blob of a reference (null for an unknown one); valid until the next store_ref.
+fn store_blob(s: *mut Store, path: u64, reference: i32, len: *mut usize) -> u64 {
+    unsafe {
+        if !(*s).loaded { load(s, path) }
+        return tag_pool.pool_blob(&(*s).pool, reference, len)
+    }
+}

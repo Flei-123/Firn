@@ -7,3 +7,4 @@
 - `section_facts.fi`: whether a section holds randomly ticking blocks or lamps, remembered until a block is written there.
 - `climate.fi`: rain, snow or nothing per biome, from the registry codec. Test: `tests/8320_mc_server_climate.fi`.
 - `ray.fi`: first block or fluid a line hits, by outline shapes (buckets, item use).
+- `postprocess.fi`: fluids and neighbour shapes of a freshly generated chunk (vanilla `postProcessGeneration`), once per chunk from `ent/ent_worldgen.fi`. Gate: `tools/mc/wgen/border/border_gate.sh`.

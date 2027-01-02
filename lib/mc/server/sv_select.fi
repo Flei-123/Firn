@@ -9,7 +9,7 @@ import mc.cmd.cmd_entity as ce
 import mc.server.ent.ent_table
 import mc.server.sv_select_match as mt
 import mc.server.sv_state
-import mc.server.sv_ops
+import mc.server.sv_cmd_source as cs
 import mc.server.sv_target as tg
 
 export { select_find, select_allowed, MSG_NO_PLAYER, MSG_NO_ENTITY, MSG_NOT_SINGLE, MSG_SELECTOR_DENIED, SELECTOR_LEVEL }
@@ -44,7 +44,7 @@ fn selectable(e: *mut ent_table.Entity) -> bool {
     unsafe { return (*e).used && !(*e).dead && (*e).kind != ent_table.KIND_PLAYER }
 }
 
-fn find_by_uuid(srv: *mut sv_state.Server, cur: *mut sv_state.Session, sel: *mut ce.Sel, out: *mut m.Arr[u64], a: *mut m.BumpArena) {
+fn find_by_uuid(srv: *mut sv_state.Server, src: *mut cs.Source, sel: *mut ce.Sel, out: *mut m.Arr[u64], a: *mut m.BumpArena) {
     unsafe {
         var i: usize = 0
         while i < sv_state.session_slots(srv) {
@@ -55,7 +55,7 @@ fn find_by_uuid(srv: *mut sv_state.Server, cur: *mut sv_state.Session, sel: *mut
             }
             i = i + 1
         }
-        let dim: *mut sv_state.Server = sv_state.srv_dim(srv, cur)
+        let dim: *mut sv_state.Server = sv_state.srv_dim_at(srv, (*src).dim)
         i = ent_table.table_next(&(*dim).ents, 0)
         while i < ent_table.TABLE_CAP {
             let e: *mut ent_table.Entity = ent_table.table_at(&(*dim).ents, i)
@@ -107,9 +107,9 @@ fn add_entities(dim: *mut sv_state.Server, sel: *mut ce.Sel, p: mt.Pos, out: *mu
     }
 }
 
-fn origin_of(sel: *mut ce.Sel, cur: *mut sv_state.Session) -> mt.Pos {
+fn origin_of(sel: *mut ce.Sel, src: *mut cs.Source) -> mt.Pos {
     unsafe {
-        var p: mt.Pos = mt.Pos { x: (*cur).x, y: (*cur).y, z: (*cur).z }
+        var p: mt.Pos = mt.Pos { x: (*src).x, y: (*src).y, z: (*src).z }
         if (*sel).has_x { p.x = (*sel).x }
         if (*sel).has_y { p.y = (*sel).y }
         if (*sel).has_z { p.z = (*sel).z }
@@ -159,26 +159,40 @@ fn shuffle(srv: *mut sv_state.Server, list: *mut m.Arr[u64]) {
     }
 }
 
-fn select_allowed(srv: *mut sv_state.Server, cur: *mut sv_state.Session, sel: *mut ce.Sel) -> bool {
-    unsafe { return !(*sel).uses_selectors || sv_ops.op_level(srv, cur) >= SELECTOR_LEVEL }
+fn select_allowed(src: *mut cs.Source, sel: *mut ce.Sel) -> bool {
+    unsafe { return !(*sel).uses_selectors || (*src).level >= SELECTOR_LEVEL }
 }
 
-fn select_find(srv: *mut sv_state.Server, cur: *mut sv_state.Session, sel: *mut ce.Sel, out: *mut m.Arr[u64], a: *mut m.BumpArena) {
+// @s: the acting entity, which has to pass the filters like any other.
+fn find_self(srv: *mut sv_state.Server, src: *mut cs.Source, sel: *mut ce.Sel, p: mt.Pos, out: *mut m.Arr[u64], a: *mut m.BumpArena) {
+    unsafe {
+        let ref: u64 = (*src).actor
+        if ref == 0 as u64 { return }
+        var me: mt.Subject = mt.Subject { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f, pitch: 0.0f, half_width: 0.0, height: 0.0,
+            player: 0 as *mut sv_state.Session, type_name: "", extra: 0 }
+        if tg.is_entity(ref) {
+            if !(*sel).includes_entities { return }
+            me = entity_subject(sv_state.srv_dim_at(srv, (*src).dim), tg.entity_at_ref(ref))
+        } else {
+            me = player_subject(tg.session_at_ref(ref))
+        }
+        if mt.matches(sel, p, &me) { m.arr_push[u64](a, out, ref) }
+    }
+}
+
+fn select_find(srv: *mut sv_state.Server, src: *mut cs.Source, sel: *mut ce.Sel, out: *mut m.Arr[u64], a: *mut m.BumpArena) {
     unsafe {
         if (*sel).kind == ce.SK_NAME {
             find_by_name(srv, (*sel).player_name, out, a)
             return
         }
         if (*sel).kind == ce.SK_UUID {
-            find_by_uuid(srv, cur, sel, out, a)
+            find_by_uuid(srv, src, sel, out, a)
             return
         }
-        let p: mt.Pos = origin_of(sel, cur)
+        let p: mt.Pos = origin_of(sel, src)
         if (*sel).current_entity {
-            let me: mt.Subject = player_subject(cur)
-            if mt.matches(sel, p, &me) {
-                m.arr_push[u64](a, out, cur as u64)
-            }
+            find_self(srv, src, sel, p, out, a)
             return
         }
         var i: usize = 0
@@ -190,7 +204,7 @@ fn select_find(srv: *mut sv_state.Server, cur: *mut sv_state.Session, sel: *mut 
             }
             i = i + 1
         }
-        if (*sel).includes_entities { add_entities(sv_state.srv_dim(srv, cur), sel, p, out, a) }
+        if (*sel).includes_entities { add_entities(sv_state.srv_dim_at(srv, (*src).dim), sel, p, out, a) }
         if m.arr_len[u64](out) > 1 {
             if (*sel).order == ce.OR_NEAREST {
                 sort_by_distance(a, out, p, false)

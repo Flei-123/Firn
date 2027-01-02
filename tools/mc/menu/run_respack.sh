@@ -51,6 +51,12 @@ magenta() {
     python3 -I -c 'import sys; from PIL import Image
 print(sum(1 for r, g, b in Image.open(sys.argv[1]).convert("RGB").getdata() if r > 120 and b > 120 and g < 80))' "$W/$1.png"
 }
+# drawn NAME WHAT: waits for the picture, a loaded machine needs longer than any fixed pause
+drawn() {
+    local n=0
+    for _ in $(seq 1 30); do n=$(magenta "$1"); [ "$n" -gt 20000 ] && return 0; sleep 2; done
+    bad "$2 ($n magenta pixels)"
+}
 
 menu_xvfb
 export MCPLAY_GAME_DIR="$W/game" MCPLAY_CONFIG="$W/m.cfg"
@@ -62,7 +68,7 @@ start_server offered "${OFFER[@]}" "resource-pack-sha1=$SHA"
 join accept; shot "$WIN" prompt
 click "$WIN" 266 260
 wait_line "$W/accept.out" 'server resource pack result=0' || bad "accept: the pack was not reported as loaded"
-gold_floor; N=$(magenta accepted); [ "$N" -gt 20000 ] || bad "accept: the pack texture is not drawn ($N magenta pixels)"
+gold_floor; drawn accepted "accept: the pack texture is not drawn"
 grep -q '/pack.zip' "$W/http.log" || bad "accept: nothing was downloaded"
 leave; sleep 2
 
@@ -92,7 +98,7 @@ click "$WIN" 266 108; shot "$WIN" packs_selected
 click "$WIN" 426 442; sleep 1; leave
 grep -qx gate.zip "$W/game/resourcepacks.txt" 2>/dev/null || bad "page: the selection was not saved"
 start_server plain
-join chosen; gold_floor; N=$(magenta chosen); [ "$N" -gt 20000 ] || bad "page: the chosen pack is not drawn ($N magenta pixels)"
+join chosen; gold_floor; drawn chosen "page: the chosen pack is not drawn"
 leave
 
 [ $ERR -eq 0 ] && echo "RESULT mc-respack: ok" || echo "RESULT mc-respack: FAIL"

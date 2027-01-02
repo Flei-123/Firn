@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/world/postprocess.fi -- vanilla LevelChunk.postProcessGeneration for a freshly generated chunk: fluids that
+// generation marked get their tick, marked blocks take their shape from the finished neighbours, including those across
+// the chunk border. Caller: ent/ent_worldgen.fi, once per chunk.
+import std.rt
+import mc.mc_bdata
+import mc.gen.wgdf_aquifer
+import mc.gen.structure.st_contents
+import mc.gen.structure.st_marks
+import mc.server.sv_state
+import mc.server.sv_gen
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.fluid.fl_state
+
+export { postprocess_chunk }
+
+// vanilla scheduleTick with delay 0 runs on the next game tick
+const NEXT_TICK: i32 = 1
+
+fn takes_fluid(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, kind: i32) -> bool {
+    unsafe {
+        var flag: u32 = mc_bdata.BF_HOLDS_WATER
+        if kind == fl_state.LAVA { flag = mc_bdata.BF_HOLDS_LAVA }
+        let n: i32 = rs_core.rs_get(rs, x, y, z)
+        return n >= 0 && mc_bdata.bd_has(&(*rs).facts, n, flag)
+    }
+}
+
+// A source with nowhere to go would tick without effect.
+fn can_spread(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, kind: i32) -> bool {
+    return takes_fluid(rs, x, y - 1, z, kind) || takes_fluid(rs, x - 1, y, z, kind) || takes_fluid(rs, x + 1, y, z, kind)
+    || takes_fluid(rs, x, y, z - 1, kind) || takes_fluid(rs, x, y, z + 1, kind)
+}
+
+fn tick_fluid(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) {
+    let kind: i32 = fl_state.fl_kind(fl_state.fl_at(rs, x, y, z))
+    if kind != fl_state.NONE { rs_core.rs_schedule_fluid(rs, x, y, z, kind, NEXT_TICK) }
+}
+
+// The aquifer and carver marks are not stored: they are recomputed for the sources that have somewhere to flow.
+fn aquifer_fluids(srv: *mut sv_state.Server, cx: i32, cz: i32, blocks: u64) {
+    unsafe {
+        let ctx: u64 = (*srv).world.ctx
+        let aq: *mut wgdf_aquifer.Aquifer = sv_gen.gen_flow_open(ctx, cx, cz)
+        if aq == (0 as *mut wgdf_aquifer.Aquifer) { return }
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let total: i32 = (*srv).world.height * 256
+        var i: i32 = 0
+        while i < total {
+            let state: i32 = rt.ld16(blocks, i as usize) as i32
+            let f: i32 = fl_state.fl_of(rs, state)
+            if fl_state.fl_is_source(f) {
+                let x: i32 = cx * 16 + (i & 15)
+                let y: i32 = (*srv).world.min_y + (i >> 8)
+                let z: i32 = cz * 16 + ((i >> 4) & 15)
+                if can_spread(rs, x, y, z, fl_state.fl_kind(f)) && sv_gen.gen_flow_at(ctx, aq, x, y, z) { tick_fluid(rs, x, y, z) }
+            }
+            i = i + 1
+        }
+        sv_gen.gen_flow_close(aq)
+    }
+}
+
+// The neighbour order of vanilla's updateFromNeighbourShapes.
+fn update_order(i: i32) -> i32 {
+    if i == 0 { return rs_dir.WEST }
+    if i == 1 { return rs_dir.EAST }
+    if i == 2 { return rs_dir.NORTH }
+    if i == 3 { return rs_dir.SOUTH }
+    if i == 4 { return rs_dir.DOWN }
+    return rs_dir.UP
+}
+
+// One neighbour direction of updateShape; false once the block is gone. Vanilla drops nothing here.
+fn update_side(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, d: i32) -> bool {
+    unsafe {
+        let s: i32 = rs_core.rs_get(rs, x, y, z)
+        let k: i32 = rs_core.rs_kind_of_state(rs, s)
+        if s <= 0 || k < 0 { return false }
+        let c: *mut rs_core.Comp = rs_core.rs_comp_at(rs, k)
+        let watch: fn(*mut rs_core.Rs, i32) -> i32 = (*c).watch
+        if (watch(rs, s) & (1 << d)) != 0 && !rs_core.rs_survives(rs, x, y, z, s) {
+            let leave: fn(*mut rs_core.Rs, i32) -> i32 = (*rs).fluid_left
+            rs_core.rs_set(rs, x, y, z, leave(rs, s), 2)
+            return false
+        }
+        let shape: fn(*mut rs_core.Rs, i32, i32, i32, i32, i32) = (*c).shape
+        shape(rs, x, y, z, s, d)
+        return true
+    }
+}
+
+fn settle_shape(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) {
+    var i: i32 = 0
+    while i < 6 && update_side(rs, x, y, z, update_order(i)) { i = i + 1 }
+}
+
+// `blocks` is the column of the chunk as generated; `contents` what its decoration reported.
+fn postprocess_chunk(srv: *mut sv_state.Server, cx: i32, cz: i32, contents: *st_contents.Contents, blocks: u64) {
+    unsafe {
+        aquifer_fluids(srv, cx, cz, blocks)
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        var i: usize = 0
+        while i < (*contents).marks.n {
+            let m: st_marks.Mark = st_marks.marks_get(&(*contents).marks, i)
+            if m.fluid { tick_fluid(rs, cx * 16 + m.x, m.y, cz * 16 + m.z) }
+            else { settle_shape(rs, cx * 16 + m.x, m.y, cz * 16 + m.z) }
+            i = i + 1
+        }
+    }
+}

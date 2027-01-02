@@ -2,6 +2,7 @@
 import std.math
 import mc.mc_entity
 import mc.mc_arm_pose
+import mc.entity_data.motion
 import mc.entity_data.state
 import mc.entity_data.facing
 import mc.entity_draw.turn
@@ -17,9 +18,12 @@ import mc.mc_registry
 import mc.mc_hurt_tint
 import mc.mc_use_bar
 
-export { PlayerDraw, pd_new, pd_free, pd_set_source, pd_forget, pd_swing, pd_self, pd_remote, pd_set_self_skin, pd_set_use, pd_sync_use, pd_swing_progress }
+export { PlayerDraw, pd_new, pd_free, pd_set_source, pd_forget, pd_swing, pd_self, pd_remote, pd_set_self_skin, pd_set_use, pd_sync_use, pd_sync_self, pd_swing_progress }
 
 const BED_REACH: f64 = 1.52 // standing eye height 1.62 - 0.1, as LivingEntityRenderer
+const SPIN_BIT: i32 = 4 // LivingEntity flags: auto spin attack
+const SPIN_PER_TICK: f64 = 75.0
+const SPIN_WRAP_MS: u64 = 3600000 // keeps the angle small
 const LIVING_FLAGS: i32 = 8 // LivingEntity metadata: bit 0 = using an item, bit 1 = with the off hand
 const USING_BIT: i32 = 1
 const OFF_HAND_BIT: i32 = 2
@@ -34,6 +38,9 @@ struct SelfState {
     amount: f64,
     facing: facing.Facing,
     swing_start: u64,
+    pose: i32, // own metadata (pd_sync_self)
+    living_flags: i32,
+    bed_yaw: f32,
     use_kind: i32,
     use_start: u64,
 }
@@ -61,7 +68,7 @@ fn pd_new() -> PlayerDraw {
         cache: [mc_player_parts.pc_new(); 8], keys_hi: [0 as u64; 8], keys_lo: [0 as u64; 8], used: [0 as u64; 8], n_cached: 0,
         held: mc_held_item.held_new(), none: mc_held_item.held_new(),
         source: no_source, source_ctx: 0 as u64,
-        st: SelfState { inited: false, lx: 0.0, lz: 0.0, last_ms: 0 as u64, phase: 0.0, amount: 0.0, facing: facing.facing_new(), swing_start: 0 as u64, use_kind: 0, use_start: 0 as u64 },
+        st: SelfState { inited: false, lx: 0.0, lz: 0.0, last_ms: 0 as u64, phase: 0.0, amount: 0.0, facing: facing.facing_new(), swing_start: 0 as u64, pose: state.POSE_STANDING, living_flags: 0, bed_yaw: 0.0f, use_kind: 0, use_start: 0 as u64 },
         n_remote: 0 as u32,
     }
 }
@@ -178,6 +185,7 @@ fn pd_self(pd: *mut PlayerDraw, l: *mut mc_entity_draw.EntList, ic: *mut mc_item
         p.time_s = (now as f64) * 0.001
         p.arm_mode = (*st).use_kind
         if p.arm_mode == mc_arm_pose.ARM_NONE && item >= 0 { p.arm_mode = mc_arm_pose.ARM_ITEM }
+        stance(&p, (*st).pose, (*st).living_flags, (*st).bed_yaw as f64, now)
         mc_player_model.pm_draw(l, &(*pd).me, &p, &(*pd).held)
     }
 }
@@ -250,12 +258,14 @@ fn pd_remote(pd: *mut PlayerDraw, l: *mut mc_entity_draw.EntList, s: *mut mc_ent
             p.time_s = (now as f64) * 0.001
             let pose: i32 = state.num(&(*e).data, state.IDX_POSE, state.POSE_STANDING)
             p.sneak = pose == state.POSE_CROUCHING
-            p.prone = pose == state.POSE_SWIMMING || pose == state.POSE_FALL_FLYING || pose == state.POSE_SPIN_ATTACK
-            if pose == state.POSE_SLEEPING { lie_down(&p, (*e).data.motion.bed_yaw as f64) }
+            p.prone = pose == state.POSE_SWIMMING || pose == state.POSE_FALL_FLYING
+            stance(&p, pose, state.num(&(*e).data, LIVING_FLAGS, 0), (*e).data.motion.bed_yaw as f64, now)
             p.arm_mode = arm_of(reg, &(*e).data, state.EQUIP_MAINHAND)
             p.off_mode = arm_of(reg, &(*e).data, state.EQUIP_OFFHAND)
             p.sitting = (*e).data.vehicle >= 0
             if p.sitting { p.amount = 0.0 }
+            let swung: f64 = motion.swing_progress(&(*e).data.motion, now)
+            if swung > 0.0 { p.swing = swung }
             if (*l).hurt != 0 as u64 { p.tint_k = mc_hurt_tint.hurt_strength_permille((*l).hurt as *mut mc_hurt_tint.HurtTable, (*e).id, (*l).now_ms) }
             (*pd).n_remote = (*pd).n_remote + 1 as u32
             if far_lod > 0.0 && d2 > far_lod * far_lod {
@@ -277,6 +287,27 @@ fn arm_of(reg: *mut mc_registry.Registry, d: &state.EntData, slot: usize) -> i32
     let flags: i32 = state.num(d, LIVING_FLAGS, 0)
     let hand: usize = if (flags & OFF_HAND_BIT) != 0 { state.EQUIP_OFFHAND } else { state.EQUIP_MAINHAND }
     return mc_arm_pose.pose_of(p, n, (flags & USING_BIT) != 0 && hand == slot)
+}
+
+// What the metadata adds to a figure, the own one and others alike: lying in a bed, the riptide spin.
+fn stance(p: *mut mc_player_model.Pose, pose: i32, living_flags: i32, bed_yaw: f64, now: u64) {
+    if pose == state.POSE_SLEEPING { lie_down(p, bed_yaw) }
+    if pose != state.POSE_SPIN_ATTACK && (living_flags & SPIN_BIT) == 0 { return }
+    unsafe {
+        (*p).spinning = true
+        (*p).prone = false
+        (*p).sneak = false
+        (*p).spin = 0.0 - SPIN_PER_TICK * (((now % SPIN_WRAP_MS) as f64) / (motion.MS_PER_TICK as f64))
+    }
+}
+
+// The own metadata, which has no entry in the entity store.
+fn pd_sync_self(pd: *mut PlayerDraw, d: &state.EntData) {
+    unsafe {
+        (*pd).st.pose = state.num(d, state.IDX_POSE, state.POSE_STANDING)
+        (*pd).st.living_flags = state.num(d, LIVING_FLAGS, 0)
+        (*pd).st.bed_yaw = d.motion.bed_yaw
+    }
 }
 
 // The server puts a sleeper over the head half of the bed; the model's feet start BED_REACH back from there.

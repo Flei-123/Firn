@@ -4,7 +4,7 @@
 import std.rt
 import mc.server.ent.ent_codec as codec
 import mc.server.ent.ent_table
-import mc.server.item.stack
+import mc.server.item.item_record
 import mc.server.mob.mob_rec
 import mc.server.mob.mob_spawn
 import mc.server.mob.mob_species
@@ -52,7 +52,7 @@ fn get_name(p: u64, at: usize) -> str {
     unsafe { return str { p: start as *mut u8, n: n } }
 }
 
-fn mob_write(out: u64, at: usize, e: *mut ent_table.Entity) {
+fn mob_write(srv: *mut sv_state.Server, out: u64, at: usize, e: *mut ent_table.Entity) {
     unsafe {
         let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
         put_name(out, at, (*mob_world.species_of(e)).name)
@@ -76,29 +76,28 @@ fn mob_write(out: u64, at: usize, e: *mut ent_table.Entity) {
         rt.st64(out, a + 14, codec.enc_fixed((*m).attrs.speed, SPEED_SCALE))
         rt.st64(out, a + 15, codec.pack((*m).home_x, (*m).home_z))
         rt.st64(out, a + 16, codec.pack((*m).home_y, 0))
-        write_gear(out, a + GEAR_AT, m)
+        write_gear(srv, out, a + GEAR_AT, m)
         let save: fn(*mut ent_table.Entity, u64, usize) = (*mob_world.species_of(e)).save
         save(e, out, at + EXTRA_AT)
         write_effects(out, at, m)
     }
 }
 
-fn write_gear(out: u64, at: usize, m: *mut mob_rec.Mob) {
+fn write_gear(srv: *mut sv_state.Server, out: u64, at: usize, m: *mut mob_rec.Mob) {
     unsafe {
         var flags: i32 = HAS_GEAR
         if (*m).picks_up { flags = flags | PICKS_UP }
         rt.st64(out, at, codec.pack(flags, ((*m).attrs.max_health as f64 * FINE_SCALE) as i32))
         var slot: usize = 0
         while slot < GEAR_SLOTS {
-            let it: stack.Stack = (*m).gear[slot]
-            rt.st64(out, at + 1 + slot * 2, codec.pack(it.item, it.count))
-            rt.st64(out, at + 2 + slot * 2, codec.pack(it.damage, ((*m).drop_chance[slot] as f64 * FINE_SCALE) as i32))
+            let chance: i32 = ((*m).drop_chance[slot] as f64 * FINE_SCALE) as i32
+            item_record.put(srv, out, at + 1 + slot * item_record.RECORD_WORDS, (*m).gear[slot], chance)
             slot = slot + 1
         }
     }
 }
 
-fn read_gear(p: u64, at: usize, m: *mut mob_rec.Mob) {
+fn read_gear(srv: *mut sv_state.Server, p: u64, at: usize, m: *mut mob_rec.Mob) {
     unsafe {
         let flags: i32 = codec.unpack_high(rt.ld64(p, at))
         if (flags & HAS_GEAR) == 0 { return }
@@ -106,10 +105,9 @@ fn read_gear(p: u64, at: usize, m: *mut mob_rec.Mob) {
         (*m).attrs.max_health = (codec.unpack_low(rt.ld64(p, at)) as f64 / FINE_SCALE) as f32
         var slot: usize = 0
         while slot < GEAR_SLOTS {
-            var it: stack.Stack = stack.of(codec.unpack_high(rt.ld64(p, at + 1 + slot * 2)), codec.unpack_low(rt.ld64(p, at + 1 + slot * 2)))
-            it.damage = codec.unpack_high(rt.ld64(p, at + 2 + slot * 2))
-            (*m).gear[slot] = it
-            (*m).drop_chance[slot] = (codec.unpack_low(rt.ld64(p, at + 2 + slot * 2)) as f64 / FINE_SCALE) as f32
+            let from: usize = at + 1 + slot * item_record.RECORD_WORDS
+            (*m).gear[slot] = item_record.get(srv, p, from)
+            (*m).drop_chance[slot] = (item_record.aux(p, from) as f64 / FINE_SCALE) as f32
             slot = slot + 1
         }
     }
@@ -141,13 +139,13 @@ fn read_effects(p: u64, at: usize, m: *mut mob_rec.Mob) {
     }
 }
 
-fn restore(e: *mut ent_table.Entity, p: u64, a: usize) {
+fn restore(srv: *mut sv_state.Server, e: *mut ent_table.Entity, p: u64, a: usize) {
     unsafe {
         let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
         (*e).head_yaw = (codec.unpack_low(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
         (*e).sent_head = (*e).head_yaw
         (*m).body_yaw = (*e).yaw
-        read_gear(p, a + GEAR_AT, m)
+        read_gear(srv, p, a + GEAR_AT, m)
         (*m).health = codec.dec_fixed(rt.ld64(p, a + 4), FINE_SCALE) as f32
         mob_spawn.set_age(e, codec.unpack_high(rt.ld64(p, a + 5)))
         (*m).love = codec.unpack_low(rt.ld64(p, a + 5))
@@ -181,7 +179,7 @@ fn mob_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
     let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, name, codec.dec_fixed(rt.ld64(p, a), POS_SCALE),
         codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), yaw)
     if e as u64 == 0 as u64 { return false }
-    restore(e, p, a)
+    restore(srv, e, p, a)
     read_effects(p, at, mob_rec.mob_of(e))
     let load: fn(*mut sv_state.Server, *mut ent_table.Entity, u64, usize) = (*mob_world.species_of(e)).load
     load(srv, e, p, at + EXTRA_AT)

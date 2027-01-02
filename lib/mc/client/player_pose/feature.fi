@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/client/player_pose/feature.fi -- what the pose of another player adds to his model: the bed he lies in, elytra
-// wings and the riptide swirls. The model itself turns in mc.mc_player_draw.
+// lib/mc/client/player_pose/feature.fi -- what a player's pose adds to the figure, the own one (third person) included: the bed he lies in, elytra
+// wings and the riptide swirls. The figure itself turns in mc.mc_player_draw.
 
 import mc.mc_backend
 import mc.mc_entity
+import mc.mc_inv
+import mc.mc_camera3p
 import mc.entity_data.state
 import mc.quad.limb
 import mc.quad.quad_list
 import mc.client.cl_ctx
+import mc.client.cl_elytra
+import mc.client.entity_data.feature as entity_data
 import mc.client.cl_env
 import mc.client.cl_feature
 import mc.client.world_env
@@ -22,6 +26,10 @@ const SPIN_BIT: i32 = 4
 const SAY_BED: u32 = 1
 const SAY_WINGS: u32 = 2
 const SAY_SPIN: u32 = 4
+const SAY_OWN_BED: u32 = 8
+const SAY_OWN_WINGS: u32 = 16
+const SAY_OWN_SPIN: u32 = 32
+const CHEST_SLOT: i32 = 6 // player inventory window
 
 static mut said: u32 = 0
 
@@ -42,6 +50,29 @@ fn player_of(c: *mut cl_ctx.Ctx, id: i32) -> *mut mc_entity.Entity {
     }
 }
 
+fn own_wings(c: *mut cl_ctx.Ctx, body: &limb.Limb) -> bool {
+    unsafe {
+        if !wings.is_elytra(c, mc_inv.inv_item(&(*c).inv, CHEST_SLOT)) { return false }
+        var pose: i32 = state.num(entity_data.own_data(c), state.IDX_POSE, state.POSE_STANDING)
+        if cl_elytra.gliding(c) { pose = state.POSE_FALL_FLYING }
+        else if (*c).pl.sneaking { pose = state.POSE_CROUCHING }
+        let dive: wings.Dive = wings.level((*c).pl.vx, (*c).pl.vy, (*c).pl.vz)
+        wings.wings_on_body(c, body, pose, &dive)
+        return true
+    }
+}
+
+// Other players' fall speed is not tracked: their wings are drawn as in level flight.
+fn other_wings(c: *mut cl_ctx.Ctx, body: &limb.Limb) -> bool {
+    unsafe {
+        let e: *mut mc_entity.Entity = player_of(c, body.entity)
+        if e as u64 == 0 as u64 || !wings.wearing_elytra(c, &(*e).data) { return false }
+        let dive: wings.Dive = wings.Dive { open: 1.0 }
+        wings.wings_on_body(c, body, state.num(&(*e).data, state.IDX_POSE, state.POSE_STANDING), &dive)
+        return true
+    }
+}
+
 fn wings_pass(c: *mut cl_ctx.Ctx) {
     unsafe {
         var i: usize = 0
@@ -49,24 +80,27 @@ fn wings_pass(c: *mut cl_ctx.Ctx) {
             let l: limb.Limb = limb.limb_at(&(*c).entl.limbs, i)
             i = i + 1
             if l.role != limb.LIMB_BODY { continue }
-            let e: *mut mc_entity.Entity = player_of(c, l.entity)
-            if e as u64 == 0 as u64 || !wings.wearing_elytra(c, &(*e).data) { continue }
-            wings.wings_on_body(c, &l, state.num(&(*e).data, state.IDX_POSE, state.POSE_STANDING))
-            report(SAY_WINGS, "elytra")
+            if l.entity == (*c).fx.own {
+                if own_wings(c, &l) { report(SAY_OWN_WINGS, "own elytra") }
+            } else if other_wings(c, &l) {
+                report(SAY_WINGS, "elytra")
+            }
         }
     }
 }
 
-fn pose_of_entity(c: *mut cl_ctx.Ctx, env: *mut world_env.Env, e: *mut mc_entity.Entity, now: u64) {
+// Bed direction and riptide swirls of one player standing at `at`, looking along yaw / pitch.
+fn pose_extras(c: *mut cl_ctx.Ctx, env: *mut world_env.Env, d: *mut state.EntData, at: [f64; 3], yaw_deg: f64, pitch: f64, own: bool) {
     unsafe {
-        if state.num(&(*e).data, state.IDX_POSE, state.POSE_STANDING) == state.POSE_SLEEPING {
-            let block: i32 = world_env.env_id(env, (*e).x, (*e).y, (*e).z)
-            (*e).data.motion.bed_yaw = yaw.yaw_of(&(*c).reg, block) as f32
-            report(SAY_BED, "sleeping")
+        let ticks: f64 = ((cl_env.now_ms() % (3600000 as u64)) as f64) / 50.0
+        if state.num(d, state.IDX_POSE, state.POSE_STANDING) == state.POSE_SLEEPING {
+            let block: i32 = world_env.env_id(env, at[0], at[1], at[2])
+            (*d).motion.bed_yaw = yaw.yaw_of(&(*c).reg, block) as f32
+            if own { report(SAY_OWN_BED, "own sleeping") } else { report(SAY_BED, "sleeping") }
         }
-        if (state.num(&(*e).data, LIVING_FLAGS, 0) & SPIN_BIT) != 0 {
-            riptide.swirls(c, (*e).rx, (*e).ry, (*e).rz, (*e).ryaw, (*e).rpitch, ((now % (3600000 as u64)) as f64) / 50.0)
-            report(SAY_SPIN, "riptide")
+        if (state.num(d, LIVING_FLAGS, 0) & SPIN_BIT) != 0 {
+            riptide.swirls(c, at[0], at[1], at[2], yaw_deg, pitch, ticks)
+            if own { report(SAY_OWN_SPIN, "own riptide") } else { report(SAY_SPIN, "riptide") }
         }
     }
 }
@@ -76,13 +110,19 @@ fn on_world(c: *mut cl_ctx.Ctx, b: *mut mc_backend.Backend) {
         if (*c).cl.ver.protocol != 763 || !(*c).ents_on || !(*c).st.quads.ready { return }
         wings_pass(c)
         var env: world_env.Env = world_env.env_new(c, 0 - 1)
-        let now: u64 = cl_env.now_ms()
+        // the own figure only exists in the third person views
+        if mc_camera3p.mode_is_third((*c).cam3_mode) {
+            let at: [f64; 3] = [(*c).pl.x, (*c).pl.y, (*c).pl.z]
+            pose_extras(c, &env, entity_data.own_data(c), at, (*c).pl.yaw, (*c).pl.pitch, true)
+        }
         let cap: usize = mc_entity.store_slot_cap(&(*c).ents)
         var k: usize = 0
         while k < cap {
             let e: *mut mc_entity.Entity = mc_entity.store_drawable_at(&(*c).ents, k)
             k = k + 1
-            if e as u64 != 0 as u64 && (*e).kind == mc_entity.KIND_PLAYER { pose_of_entity(c, &env, e, now) }
+            if e as u64 == 0 as u64 || (*e).kind != mc_entity.KIND_PLAYER { continue }
+            let at: [f64; 3] = [(*e).x, (*e).y, (*e).z]
+            pose_extras(c, &env, &(*e).data, at, (*e).yaw, (*e).pitch, false)
         }
     }
 }

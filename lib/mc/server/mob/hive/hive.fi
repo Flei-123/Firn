@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/hive/hive.fi -- the bees inside a hive or nest (vanilla 1.20.1 BeehiveBlockEntity): entering, waiting,
+// coming out again and what nectar does to the honey level. A bee inside is two words of the block entity record.
+
+import mc.server.be.be_access
+import mc.server.be.be_store
+import mc.server.block.bk_query
+import mc.server.ent.ent_table
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_rec
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.sv_blocks
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.world.daylight
+
+export { Bee, NECTAR_BIT, MAX_BEES, bees_in, has_room, put, read, enter, hive_tick, evict_at }
+
+const MAX_BEES: i32 = 3
+// Bit of a bee's `variant` while it carries nectar.
+const NECTAR_BIT: i32 = 2
+const STAY_NECTAR: i32 = 2400
+const STAY_EMPTY: i32 = 600
+const FULL_HONEY: i32 = 5
+// One release in a hundred brings a double share.
+const LUCKY_ONE_IN: i32 = 100
+const NIGHT_DARKENING: i32 = 4
+const RAINING: f32 = 0.2f
+const FLAGS_ALL: i32 = 3
+const BLOCKS: i32 = 4
+const USED: i32 = 1
+const NECTAR: i32 = 2
+
+struct Bee {
+    ticks: i32,
+    stay: i32,
+    nectar: bool,
+}
+
+// The bee in place `i`; `stay` is 0 for an empty place.
+fn read(r: *mut be_store.Record, i: i32) -> Bee {
+    unsafe {
+        let packed: i32 = (*r).data[(i * 2 + 1) as usize]
+        if (packed & USED) == 0 { return Bee { ticks: 0, stay: 0, nectar: false } }
+        return Bee { ticks: (*r).data[(i * 2) as usize], stay: packed >> 2, nectar: (packed & NECTAR) != 0 }
+    }
+}
+
+// False when all places are taken.
+fn put(r: *mut be_store.Record, ticks: i32, stay: i32, nectar: bool) -> bool {
+    var i: i32 = 0
+    while i < MAX_BEES {
+        if read(r, i).stay == 0 {
+            var packed: i32 = (stay << 2) | USED
+            if nectar { packed = packed | NECTAR }
+            unsafe {
+                (*r).data[(i * 2) as usize] = ticks
+                (*r).data[(i * 2 + 1) as usize] = packed
+                (*r).version = (*r).version +% (1 as u32)
+            }
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn bees_in(r: *mut be_store.Record) -> i32 {
+    var n: i32 = 0
+    var i: i32 = 0
+    while i < MAX_BEES {
+        if read(r, i).stay != 0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn has_room(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> bool {
+    let r: *mut be_store.Record = be_access.record_at(srv, x, y, z)
+    return r as u64 != 0 as u64 && bees_in(r) < MAX_BEES
+}
+
+// Takes the bee into the hive at (x, y, z); false when it is full.
+fn enter(srv: *mut sv_state.Server, e: *mut ent_table.Entity, x: i32, y: i32, z: i32) -> bool {
+    let r: *mut be_store.Record = be_access.record_at(srv, x, y, z)
+    if r as u64 == 0 as u64 { return false }
+    var nectar: bool = false
+    unsafe { nectar = ((*mob_rec.mob_of(e)).variant & NECTAR_BIT) != 0 }
+    var stay: i32 = STAY_EMPTY
+    if nectar { stay = STAY_NECTAR }
+    if !put(r, 0, stay, nectar) { return false }
+    unsafe { (*e).dead = true }
+    sv_effects.point_sound(srv, "minecraft:block.beehive.enter", BLOCKS, x as f64 + 0.5, y as f64, z as f64 + 0.5, 1.0f, 1.0f)
+    return true
+}
+
+fn bad_weather(srv: *mut sv_state.Server) -> bool {
+    unsafe { return daylight.sky_darkening(srv) >= NIGHT_DARKENING || (*sv_state.srv_root(srv)).rain_level > RAINING }
+}
+
+fn add_honey(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    unsafe {
+        let rs: *mut rs_core.Rs = &(*srv).rs
+        let state: i32 = bk_query.state_at(rs, x, y, z)
+        let level: i32 = bk_query.int_of(rs, state, "honey_level")
+        if level >= FULL_HONEY { return }
+        var more: i32 = 1
+        if sense.roll(srv, LUCKY_ONE_IN) == 0 && level + 2 <= FULL_HONEY { more = 2 }
+        rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, state, "honey_level", level + more), FLAGS_ALL)
+    }
+}
+
+// The bee comes out in front of the hive; false while something is in the way.
+fn release(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, nectar: bool) -> bool {
+    var face: i32 = 0
+    unsafe { face = bk_query.facing_of(&(*srv).rs, bk_query.state_at(&(*srv).rs, x, y, z)) }
+    let fx: i32 = x + rs_dir.dir_dx(face)
+    let fz: i32 = z + rs_dir.dir_dz(face)
+    if sv_blocks.block_get(srv, fx, y, fz) != 0 { return false }
+    mob_registry.mobs_ensure(srv)
+    let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, "bee", fx as f64 + 0.5, y as f64 + 0.2, fz as f64 + 0.5, 0.0f)
+    if e as u64 == 0 as u64 { return false }
+    if nectar { add_honey(srv, x, y, z) }
+    sv_effects.point_sound(srv, "minecraft:block.beehive.exit", BLOCKS, x as f64 + 0.5, y as f64, z as f64 + 0.5, 1.0f, 1.0f)
+    return true
+}
+
+fn hive_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    var i: i32 = 0
+    while i < MAX_BEES {
+        let bee: Bee = read(r, i)
+        if bee.stay != 0 {
+            unsafe {
+                (*r).data[(i * 2) as usize] = bee.ticks + 1
+                if bee.ticks > bee.stay && !bad_weather(srv) && release(srv, (*r).x, (*r).y, (*r).z, bee.nectar) {
+                    (*r).data[(i * 2 + 1) as usize] = 0
+                    (*r).version = (*r).version +% (1 as u32)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// A player mining the hive lets everybody out, whatever the weather. A hive removed by command takes its bees with it.
+fn evict_at(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    let r: *mut be_store.Record = be_store.find(bees_of(srv), x, y, z)
+    if r as u64 == 0 as u64 { return }
+    mob_registry.mobs_ensure(srv)
+    var i: i32 = 0
+    while i < MAX_BEES {
+        if read(r, i).stay != 0 {
+            mob_spawn.mob_named(srv, "bee", x as f64 + 0.5, y as f64 + 0.2, z as f64 + 0.5, 0.0f)
+            unsafe { (*r).data[(i * 2 + 1) as usize] = 0 }
+        }
+        i = i + 1
+    }
+}
+
+fn bees_of(srv: *mut sv_state.Server) -> *mut be_store.Store { unsafe { return &(*srv).bes } }

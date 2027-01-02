@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mount/mount_inv.fi -- the inventory of a horse-like mount (vanilla AbstractHorse.inventory): slot 0 the saddle,
+// slot 1 horse armor or a llama's carpet, from slot 2 on the chest. It hangs on Mob.ext and is made on first use.
+
+import std.rt
+import std.text
+import mc.server.ent.ent_item
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.mob.ai.sense
+import mc.server.mob.gear.gear
+import mc.server.mob.mob_items
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+import mc.server.vitals.death_loot
+
+export {
+    MountInv, SLOT_SADDLE, SLOT_ARMOR, SLOT_CHEST, MAX_SLOTS, FLAG_TAMED, FLAG_SADDLED, of, peek, traits, size, sync, changed, roll_strength,
+    drop_all, release, chested_meta, llama_meta, saddle_item,
+}
+
+const SLOT_SADDLE: i32 = 0
+const SLOT_ARMOR: i32 = 1
+const SLOT_CHEST: i32 = 2
+const MAX_SLOTS: i32 = 17
+// Bits of the synced DATA_ID_FLAGS, kept in Mob.state.
+const FLAG_TAMED: i32 = 2
+const FLAG_SADDLED: i32 = 4
+const CHEST_ROWS: i32 = 3
+const DONKEY_COLUMNS: i32 = 5
+const MAX_STRENGTH: i32 = 5
+// Vanilla Llama.setRandomStrength: one llama in 25 may be stronger than 3.
+const STRONG_ONE_IN: i32 = 25
+const USUAL_STRENGTH: i32 = 3
+// Dye colors in their id order, as the llama's swag value counts them.
+const CARPET_COLORS: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
+
+struct MountInv {
+    slots: [stack.Stack; 17],
+    chest: bool,
+    // Chest columns of a llama, 0 until rolled.
+    strength: i32,
+    // Color of the llama's carpet as synced to clients, -1 for none.
+    swag: i32,
+    version: u32,
+}
+
+// Null while the mount never held anything.
+fn peek(e: *mut ent_table.Entity) -> *mut MountInv {
+    unsafe { return (*mob_rec.mob_of(e)).ext as *mut MountInv }
+}
+
+fn of(e: *mut ent_table.Entity) -> *mut MountInv {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).ext == 0 as u64 {
+            (*m).ext = rt.heap_alloc(size_of[MountInv]())
+            rt.mem_set((*m).ext, 0 as u8, size_of[MountInv]())
+            let inv: *mut MountInv = (*m).ext as *mut MountInv
+            (*inv).swag = 0 - 1
+        }
+        return (*m).ext as *mut MountInv
+    }
+}
+
+fn release(e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if (*m).ext != 0 as u64 { rt.heap_free((*m).ext, size_of[MountInv]()) }
+        (*m).ext = 0 as u64
+    }
+}
+
+fn traits(e: *mut ent_table.Entity) -> i32 {
+    unsafe { return (*mob_world.species_of(e)).pack }
+}
+
+fn columns(e: *mut ent_table.Entity) -> i32 {
+    if (traits(e) & mob_species.PACK_CARPET) == 0 { return DONKEY_COLUMNS }
+    let inv: *mut MountInv = of(e)
+    unsafe {
+        if (*inv).strength < 1 { return 1 }
+        return (*inv).strength
+    }
+}
+
+// Slots the window shows before the player's own.
+fn size(e: *mut ent_table.Entity) -> i32 {
+    let inv: *mut MountInv = of(e)
+    unsafe { if !(*inv).chest { return SLOT_CHEST } }
+    return SLOT_CHEST + CHEST_ROWS * columns(e)
+}
+
+fn roll_strength(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    var top: i32 = USUAL_STRENGTH
+    if sense.chance(srv, STRONG_ONE_IN) { top = MAX_STRENGTH }
+    let inv: *mut MountInv = of(e)
+    unsafe { (*inv).strength = 1 + sense.roll(srv, top) }
+}
+
+fn swag_of(srv: *mut sv_state.Server, it: stack.Stack) -> i32 {
+    if stack.is_none(it) { return 0 - 1 }
+    let name: str = mob_items.item_name(srv, it.item)
+    var i: i32 = 0
+    while i < 16 {
+        let color: str = text.field(CARPET_COLORS, " ", i as usize)
+        if name.n == color.n + 7 && rt.mem_eq(name.p as u64, color.p as u64, color.n) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Brings what clients and combat see in line with the slots (vanilla updateContainerEquipment).
+fn sync(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let inv: *mut MountInv = of(e)
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        if stack.is_none((*inv).slots[SLOT_SADDLE as usize]) { (*m).state = (*m).state & (0 - 1 - FLAG_SADDLED) }
+        else { (*m).state = (*m).state | FLAG_SADDLED }
+        if (traits(e) & mob_species.PACK_HORSE_ARMOR) != 0 {
+            gear.put(e, gear.SLOT_CHEST, (*inv).slots[SLOT_ARMOR as usize])
+            // The inventory drops it; the equipment copy must not.
+            (*m).drop_chance[gear.SLOT_CHEST] = 0.0f
+        }
+        (*inv).swag = swag_of(srv, (*inv).slots[SLOT_ARMOR as usize])
+        (*e).meta_dirty = true
+    }
+}
+
+// A slot or the chest changed.
+fn changed(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let inv: *mut MountInv = of(e)
+    unsafe {
+        (*inv).version = (*inv).version +% (1 as u32)
+        (*mob_rec.mob_of(e)).persistent = true
+        (*srv).ent_dirty = true
+    }
+    sync(srv, e)
+}
+
+fn drop_one(srv: *mut sv_state.Server, e: *mut ent_table.Entity, it: stack.Stack) {
+    if death_loot.vanishes(srv, it) { return }
+    unsafe { ent_item.item_spawn(srv, (*e).x, (*e).y, (*e).z, it) }
+}
+
+// The `died` hook: everything it carried, and the chest itself.
+fn drop_all(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    let inv: *mut MountInv = peek(e)
+    if inv as u64 == 0 as u64 { return }
+    var i: i32 = 0
+    while i < MAX_SLOTS {
+        unsafe { drop_one(srv, e, (*inv).slots[i as usize]) }
+        i = i + 1
+    }
+    unsafe {
+        if (*inv).chest { drop_one(srv, e, stack.of(equip.item_named(srv, "chest"), 1)) }
+    }
+}
+
+fn chested_meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe {
+        mob_meta.put_byte(e, list, "DATA_ID_FLAGS", (*mob_rec.mob_of(e)).state, 0)
+        let inv: *mut MountInv = peek(e)
+        if inv as u64 != 0 as u64 { mob_meta.put_bool(e, list, "DATA_ID_CHEST", (*inv).chest, false) }
+    }
+}
+
+fn llama_meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    chested_meta(e, list)
+    let inv: *mut MountInv = peek(e)
+    if inv as u64 == 0 as u64 { return }
+    unsafe {
+        mob_meta.put_int(e, list, "DATA_STRENGTH_ID", (*inv).strength, 0)
+        mob_meta.put_int(e, list, "DATA_SWAG_ID", (*inv).swag, 0 - 1)
+    }
+}
+
+fn saddle_item(srv: *mut sv_state.Server) -> stack.Stack { return stack.of(equip.item_named(srv, "saddle"), 1) }
