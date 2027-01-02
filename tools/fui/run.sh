@@ -229,6 +229,11 @@ gate_or_skip tools/android/sysprefs_check.sh
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
 mkdir -p "$W/repaint-home"
 FUI_THEME_DIR="$W/repaint-home" "$W/scenerepaint"
+# partial = full on the GPU painter too, glass included (77 = no Vulkan device)
+gpu_rc=0
+mkdir -p "$W/repaint-home-gpu"
+FUI_TEST_GPU=1 FUI_THEME_DIR="$W/repaint-home-gpu" "$W/scenerepaint" || gpu_rc=$?
+[ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
 # A review picture and the slider frame time: printed, without a limit.
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
@@ -679,7 +684,17 @@ echo
 echo "== 18j1. A FRAME PAINTS ONLY WHAT CHANGED: AREA PER CASE, SAME PICTURE AS A FULL REPAINT (r214) =="
 "$FIRNC" --opt-level=dev -o "$W/repaintarea_gate" tools/fui/repaintarea_gate_main.fi
 "$W/repaintarea_gate"
+# the same cases with the pixels painted on the GPU (77 = no Vulkan device)
+gpu_rc=0
+FUI_TEST_GPU=1 "$W/repaintarea_gate" || gpu_rc=$?
+[ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
+"$FIRNC" --opt-level=dev -o "$W/gpuwindows" tools/fui/gpuwindows_main.fi
+gpu_rc=0
+"$W/gpuwindows" || gpu_rc=$?
+[ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
 gate_or_skip tools/fui/repaintarea_live.sh
+# the timing tool for a real GPU (tools/fui/repaintarea_bench.fi) is not run here, but has to keep building
+"$FIRNC" --opt-level=dev -o "$W/repaintarea_bench.bin" tools/fui/repaintarea_bench.fi
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="
@@ -1140,6 +1155,7 @@ else
 fi
 echo "== 18p5c2. THE WEB BUILDS STAY WITHIN THEIR SIZE BUDGET (tools/wasm/sizegate.sh) =="
 FIRNC="$FIRNC" bash tools/wasm/sizegate.sh || exit 1
+gate_or_skip tools/wasm/cffgate.sh
 echo "== 18p5c3. A LATE OR EMPTY PAGE NEVER PASSES AS A SCREENSHOT (tools/wasm/shotgate.sh) =="
 if command -v chromium >/dev/null 2>&1; then
     FIRNC="$FIRNC" bash tools/wasm/shotgate.sh || exit 1
@@ -1366,6 +1382,7 @@ if [ -x /usr/lib/wine/wine64 ]; then
     tail -n 2 "$W/uiatextcom.log"
     if [ "$rc" != 0 ]; then echo "uiatextcom FAILED ($rc)"; exit 1; fi
     gate_or_skip tools/fui/appwin_wine.sh
+    gate_or_skip tools/fui/appwin_gl_wine.sh
 else
     echo "  uiacom: wine missing, skipped"
 fi

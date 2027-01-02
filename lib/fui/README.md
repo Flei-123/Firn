@@ -13,6 +13,12 @@ on a separate path.
   `tools/fui/lay_ref.py`), `display_main.fi`, `clip_main.fi`,
   `boxshape_main.fi`, `layscroll_main.fi`.
 
+## GPU painter, several windows
+
+`gpu.fi` paints (`gpu_vk.fi` is the Vulkan table, `vkvao.fi` its vertex arrays). Every window has its own painter;
+the window host binds the window's GL context before it draws and releases the painter's objects on close. Gates:
+`tools/fui/repaintarea_gate_main.fi` with `FUI_TEST_GPU=1` (two painters), `gpuwindows_main.fi`, `appwin_gl_wine.sh`.
+
 ## Clipboard
 
 `clipport.fi` is the one clipboard of every text field; the window host

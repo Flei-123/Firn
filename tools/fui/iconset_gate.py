@@ -6,6 +6,8 @@ import os
 import re
 import sys
 
+# run.sh calls the gate with `python3 -I`, which leaves the script's folder off the path
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import svgpath
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

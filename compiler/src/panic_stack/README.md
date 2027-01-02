@@ -5,7 +5,7 @@ x86-64 Linux, AArch64 Linux and Windows. A kernel, a `#[panic_handler]`, release
 print the message only. No `eh_frame`: the compiler writes a table and an unwinder walks the stack with it. Nothing
 runs outside the panic path.
 
-- `mod.rs` (entry, called by `codegen_x86::emit` and `codegen_a64::emit`), `sites.rs` (reads the text of one function;
+- `mod.rs` (entry, called by `codegen_x86::emit` and `codegen_a64::emit`), `contexts.rs` (encodes the inline contexts), `sites.rs` (reads the text of one function;
   the function cache keeps the result with the text), `table.rs` (writes the table). Positions of inlined code: `../inline_sites.rs`. The inline chain reaches
   `sites.rs` as the DWARF discriminator of `.loc`, which is written only when a table is built.
 - Unwinders: `lib/firnc1/panicstack_x86.s` (both compilers, also Windows), `unwind_a64.s` (firnc0).
@@ -21,18 +21,19 @@ runs outside the panic path.
 | Field | Meaning |
 |---|---|
 | uleb | distance of the return address from the previous one (the first: from `.Lstk_anchor`); 0 ends the table |
-| uleb tag | bit 0: a new function starts; bit 1: inlined; bit 2: the file changes; rest: line delta, zigzag |
+| uleb tag | bit 0: a new function starts; bit 1: inlined, same context as the last inlined record; bit 2: inlined, a context reference follows; bit 3: the file changes; rest: line delta, zigzag |
 | if bit 0 | uleb frame, uleb file string id, uleb name length, name octets. The line delta starts from 0 |
-| if bit 2 | uleb file string id |
-| if bit 1 | uleb context index (1-based) |
+| if bit 3 | uleb file string id |
+| if bit 2 | uleb context id, zigzag difference from the last referenced one (the first: from 0) |
 
 frame 0: the return address is at `[fp+8]`, the caller's frame pointer at `[fp]`. frame `n` > 0 (no frame pointer):
 x86-64 has the return address at `[sp + 8*(n-1)]`, the caller's `sp` is `sp + 8*n`; AArch64 has it in the link
 register (only the innermost function can be frameless there).
 
-`.Lstk_ctx` holds 16 octets per inlined level, four `u32`: line of the call, name id, file id of the call,
-parent context (0 = the function itself); large programs pass 65,535 contexts. String ids index `.Lpanicstr`/`.Lpanictext` (the pool of the panic
-messages); ids 4..7 are the fixed words of the printer.
+`.Lstk_ctx` holds one entry per distinct inlined level, four ulebs: line of the call, name id, file id of the
+call, distance back to the parent entry (0 = the function itself). A context id is the entry's octet offset plus 1.
+String ids index `.Lpanicstr`/`.Lpanictext` (the pool of the panic messages); ids 4..7 are the fixed words of the
+printer. firnc1 inlines nothing and writes no contexts.
 
 ## Output
 

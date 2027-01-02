@@ -21,6 +21,7 @@
 //   - FUI_GPU_FAIL=open  -> `vkgl_api` returns false; FUI_GPU_FAIL=compile -> `program` returns 0 (gpu.gpu_open fails,
 //     the CPU painter keeps running, the frame is bit-equal to a CPU-only run).
 // THREADS: main thread only (like gpu.vk). Struct offsets are x86_64 / Vulkan 1.0 headers.
+import fui.vkvao
 import std.rt
 import std.env
 import std.dynlib
@@ -143,7 +144,7 @@ struct VG {
     cur_tex: [u64; 8],
     unit: u64,
     arr_buf: u64,
-    attr_buf: [u64; 9],
+    arrays: vkvao.Arrays, // which buffer feeds each attribute, per vertex array
     rfb: u64,
     dfb: u64,
     vp_x: i64,
@@ -158,7 +159,6 @@ struct VG {
     blend_on: bool,
     cc: [f64; 4],
     dummy: u64,
-    next_vao: u64,
     fail_compile: bool,
     // a command buffer could not be submitted / waited for (or FUI_GPU_FAIL=lost): every later call does nothing, vkgl_alive() is false
     lost: bool,
@@ -221,9 +221,9 @@ fn vg_new() -> VG {
         ubo: vk_mem.buf_none(), stg: vk_mem.buf_none(), stg_n: 0, stg_off: 0, rb: vk_mem.buf_none(), rb_n: 0, br0: 0, br1: 0, br2: 0, br3: 0, br4: 0, br5: 0, br6: 0, why: 0, pass_fb: 0, rec: 0, dsets: 0, set_n: 0, ops: 0,
         scr: 0, top: 0, texs: 0, bufs: 0, fbs: 0,
         p0n: vk_desc.vpipe_none(), p0b: vk_desc.vpipe_none(), p1n: vk_desc.vpipe_none(), p1b: vk_desc.vpipe_none(),
-        nprog: 0, uni: 0, samp_unit: [0; 8], cur_prog: 0, cur_tex: [0; 8], unit: 0, arr_buf: 0, attr_buf: [0; 9],
+        nprog: 0, uni: 0, samp_unit: [0; 8], cur_prog: 0, cur_tex: [0; 8], unit: 0, arr_buf: 0, arrays: vkvao.arrays_new(),
         rfb: 0, dfb: 0, vp_x: 0, vp_y: 0, vp_w: 0, vp_h: 0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, sc_on: false,
-        blend_on: false, cc: [0.0; 4], dummy: 0, next_vao: 0, fail_compile: false, lost: false, fail_lost: false, fail_pr_open: false, fail_pr_stop: false,
+        blend_on: false, cc: [0.0; 4], dummy: 0, fail_compile: false, lost: false, fail_lost: false, fail_pr_open: false, fail_pr_stop: false,
         draws: 0, submits: 0, uploads: 0, readbacks: 0, passes: 0,
         swc: vk.sc_blank(), swc_on: false, swc_dirty: false, presents: 0,
     }
@@ -859,12 +859,14 @@ fn f_buffer_sub_data(target: u64, off: usize, p: u64, n: usize) {
 fn f_create_vertex_array() -> u64 {
     unsafe {
         let s: *mut VG = gs()
-        (*s).next_vao = (*s).next_vao + 1
-        return (*s).next_vao
+        return vkvao.create(&(*s).arrays)
     }
 }
 
 fn f_bind_vertex_array(v: u64) {
+    unsafe {
+        vkvao.bind(&(*gs()).arrays, v)
+    }
 }
 
 fn f_enable_vertex_attrib_array(i: u64) {
@@ -874,9 +876,7 @@ fn f_enable_vertex_attrib_array(i: u64) {
 fn f_vertex_attrib_pointer(i: u64, size: i64, ty: u64, norm: u64, stride: i64, off: usize) {
     unsafe {
         let s: *mut VG = gs()
-        if i < 9 {
-            (*s).attr_buf[i as usize] = (*s).arr_buf
-        }
+        vkvao.attach(&(*s).arrays, i, (*s).arr_buf)
     }
 }
 
@@ -1319,9 +1319,11 @@ fn f_draw_arrays_instanced(mode: u64, first: i64, count: i64, n: i64) {
         if !(*f).ok {
             return
         }
-        let b0: *mut VBuf = buf_at((*s).attr_buf[0])
-        let b1: *mut VBuf = buf_at((*s).attr_buf[1])
-        if (*s).attr_buf[0] >= BUF_MAX as u64 || (*s).attr_buf[1] >= BUF_MAX as u64 || !(*b0).ok || !(*b1).ok {
+        let a0: u64 = vkvao.buffer_of(&(*s).arrays, 0)
+        let a1: u64 = vkvao.buffer_of(&(*s).arrays, 1)
+        let b0: *mut VBuf = buf_at(a0)
+        let b1: *mut VBuf = buf_at(a1)
+        if a0 >= BUF_MAX as u64 || a1 >= BUF_MAX as u64 || !(*b0).ok || !(*b1).ok {
             return
         }
         if (*s).set_n >= SET_MAX {
@@ -1530,7 +1532,9 @@ fn f_delete_obj(kind: u64, id: u64) {
         if id == 0 {
             return
         }
-        if kind == gl.GLK_TEXTURE as u64 && id < TEX_MAX as u64 {
+        if kind == gl.GLK_VERTEX_ARRAY as u64 {
+            vkvao.remove(&(*s).arrays, id)
+        } else if kind == gl.GLK_TEXTURE as u64 && id < TEX_MAX as u64 {
             let t: *mut VTex = tex_at(id)
             tex_release(t)
             (*t).used = false

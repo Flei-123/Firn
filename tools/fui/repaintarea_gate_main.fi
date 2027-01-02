@@ -3,17 +3,24 @@
 //
 //     firnc -o /tmp/areagate tools/fui/repaintarea_gate_main.fi && /tmp/areagate
 //
+// FUI_TEST_GPU=1 paints both windows on the GPU (Vulkan), each with a painter of its own as two windows of one process
+// have: this also proves the painters do not disturb each other. Exit 77 = no Vulkan device.
+//
 // Headless and timeless: the clock is counted, areas are pixels. Every case of repaintarea_page.fi is painted the way a
 // window paints it; a second window, painted whole on every turn, must show byte for byte the same picture.
 import std.rt
+import std.env
 import font.metrics
 import paint.canvas
+import paint.gl
+import fui.gpu
 import fui.painter
 import fui.app
 import fui.framearea
 import plat.fuiwirt
 import plat.sysfont
 import repaintarea_page
+import gpumirror
 
 const FRAMES_PER_CASE: usize = 12
 const FRAME_MS: i64 = 40
@@ -75,6 +82,7 @@ fn host_of(v: *mut View) -> *mut fuiwirt.Host {
 
 fn paint(v: *mut View) {
     unsafe {
+        gpumirror.begin(&(*v).cv)
         app.app_paint((*(*v).p).a as u64, repaintarea_page.WIN_W, repaintarea_page.WIN_H)
     }
 }
@@ -103,6 +111,29 @@ fn frame(g: *mut Gate) {
     }
 }
 
+fn paint_whole(v: *mut View, now: i64) {
+    fuiwirt.host_touch(host_of(v))
+    paint(v)
+    fuiwirt.host_painted_at(host_of(v), now)
+}
+
+fn pixels_of(v: *mut View) -> u64 {
+    unsafe {
+        gpumirror.sync(&(*v).cv)
+        return canvas.canvas_pixels(&(*v).cv) as u64
+    }
+}
+
+// Does the picture after this turn equal the same instant painted whole?
+fn same_as_whole(g: *mut Gate) -> bool {
+    unsafe {
+        let bytes: usize = repaintarea_page.WIN_W * repaintarea_page.WIN_H * 4
+        let wanted: bool = turn(&(*g).full, (*g).now)
+        paint_whole(&(*g).full, (*g).now)
+        return rt.mem_eq(pixels_of(&(*g).part), pixels_of(&(*g).full), bytes)
+    }
+}
+
 // The window loop for one case, a frame time per turn; after every turn both pictures must be the same.
 fn run_case(g: *mut Gate, step: usize) {
     unsafe {
@@ -112,17 +143,10 @@ fn run_case(g: *mut Gate, step: usize) {
         (*g).wrong_frames = 0
         repaintarea_page.act((*g).part.p, step)
         repaintarea_page.act((*g).full.p, step)
-        let bytes: usize = repaintarea_page.WIN_W * repaintarea_page.WIN_H * 4
         for i in 0..FRAMES_PER_CASE {
             (*g).now = (*g).now + FRAME_MS
             if turn(&(*g).part, (*g).now) { frame(g) }
-            let wanted: bool = turn(&(*g).full, (*g).now)
-            fuiwirt.host_touch(host_of(&(*g).full))
-            paint(&(*g).full)
-            fuiwirt.host_painted_at(host_of(&(*g).full), (*g).now)
-            let a: u64 = canvas.canvas_pixels(&(*g).part.cv) as u64
-            let b: u64 = canvas.canvas_pixels(&(*g).full.cv) as u64
-            if !rt.mem_eq(a, b, bytes) { (*g).wrong_frames = (*g).wrong_frames + 1 }
+            if !same_as_whole(g) { (*g).wrong_frames = (*g).wrong_frames + 1 }
         }
     }
 }
@@ -152,7 +176,7 @@ fn judge(g: *mut Gate, step: usize, name: str) {
     }
 }
 
-fn open(v: *mut View, fs: *mut metrics.FontSet) -> bool {
+fn open(v: *mut View, fs: *mut metrics.FontSet, g: *mut gpu.Gpu) -> bool {
     unsafe {
         (*v).p = repaintarea_page.probe_new("Repaint area gate")
         if (*v).p as u64 == 0 { return false }
@@ -163,6 +187,7 @@ fn open(v: *mut View, fs: *mut metrics.FontSet) -> bool {
         (*v).z = painter.painter_new()
         if !canvas.canvas_init(&(*v).cv, w, h) || !painter.painter_init(&(*v).z, &(*v).cv, w, h) { return false }
         painter.painter_set_font(&(*v).z, fs as u64)
+        if g as u64 != 0 && !gpumirror.attach(g, &(*v).cv) { return false }
         app.app_attach((*(*v).p).a as u64, &(*v).z)
         paint(v)
         fuiwirt.host_painted_at(host_of(v), START_MS)
@@ -170,11 +195,31 @@ fn open(v: *mut View, fs: *mut metrics.FontSet) -> bool {
     }
 }
 
+fn no_gpu() -> *mut gpu.Gpu {
+    unsafe { return 0 as u64 as *mut gpu.Gpu }
+}
+
+// the GPU painters live as long as main, and so do the windows that use them
+#[allow_escape]
 fn main() -> i32 {
+    var part_api: gl.GlApi = gl.gl_api_new()
+    var full_api: gl.GlApi = gl.gl_api_new()
+    var part_gpu: gpu.Gpu = gpu.gpu_new()
+    var full_gpu: gpu.Gpu = gpu.gpu_new()
+    var part_gp: *mut gpu.Gpu = no_gpu()
+    var full_gp: *mut gpu.Gpu = no_gpu()
+    if env.has("FUI_TEST_GPU") {
+        if !gpumirror.open(&part_api, &part_gpu) || !gpumirror.open(&full_api, &full_gpu) {
+            say("repaintarea: SKIP, no Vulkan\n")
+            return 77
+        }
+        part_gp = &part_gpu
+        full_gp = &full_gpu
+    }
     unsafe {
         let g: *mut Gate = rt.heap_alloc(65536) as *mut Gate
         let fs: *mut metrics.FontSet = rt.heap_alloc(FONT_BYTES) as *mut metrics.FontSet
-        if !sysfont.sysfont_load(fs) || !open(&(*g).part, fs) || !open(&(*g).full, fs) {
+        if !sysfont.sysfont_load(fs) || !open(&(*g).part, fs, part_gp) || !open(&(*g).full, fs, full_gp) {
             say("repaintarea: no font or window\n")
             return 2
         }
@@ -185,6 +230,12 @@ fn main() -> i32 {
             let name: str = repaintarea_page.case_name(step)
             if name.n > 0 { judge(g, step, name) }
             step = step + 1
+        }
+        // a write the GPU canvas refused is a drawing call that forgot the GPU
+        if canvas.canvas_stray_writes() != 0 {
+            say_field("  WRONG dropped canvas writes=", canvas.canvas_stray_writes() as usize)
+            say("\n")
+            BAD = BAD + 1
         }
         if BAD == 0 {
             say("REPAINTAREA PASSED\n")

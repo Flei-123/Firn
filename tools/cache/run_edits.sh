@@ -18,13 +18,14 @@ FAIL=0
 PASS=0
 check() { if [ "$2" = "0" ]; then PASS=$((PASS + 1)); else echo "  FAIL  $1"; FAIL=$((FAIL + 1)); fi; }
 
+SRC=main.fi
 compare() { # <label>
     rm -f warm cold again
-    "$FIRNC" main.fi -o warm 2> warm.err
+    "$FIRNC" "$SRC" -o warm 2> warm.err
     local w=$?
-    "$FIRNC" --no-cache main.fi -o cold 2> cold.err
+    "$FIRNC" --no-cache "$SRC" -o cold 2> cold.err
     local c=$?
-    "$FIRNC" main.fi -o again 2> again.err
+    "$FIRNC" "$SRC" -o again 2> again.err
     local a=$?
     [ "$w" = "$c" ] && [ "$a" = "$c" ]; check "$1: exit codes" $?
     cmp -s warm.err cold.err && cmp -s again.err cold.err; check "$1: diagnostics" $?
@@ -36,11 +37,11 @@ compare() { # <label>
 
 # `check` answers like the build: from scratch, fresh and remembered.
 compare_check() { # <label> <build exit code>
-    "$FIRNC" check main.fi 2> fresh.err
+    "$FIRNC" check "$SRC" 2> fresh.err
     local f=$?
-    "$FIRNC" check main.fi 2> kept.err
+    "$FIRNC" check "$SRC" 2> kept.err
     local k=$?
-    "$FIRNC" check --no-cache main.fi 2> scratch.err
+    "$FIRNC" check --no-cache "$SRC" 2> scratch.err
     local s=$?
     [ "$f" = "$2" ] && [ "$k" = "$2" ] && [ "$s" = "$2" ]; check "$1: check exit codes" $?
     cmp -s fresh.err cold.err && cmp -s kept.err cold.err && cmp -s scratch.err cold.err
@@ -56,7 +57,7 @@ edit() { # <file> <from> <to>
 
 compare "first build"
 grep -q '^main.fi\|shapes.fi' cold.err; check "the fixture has a warning" $?
-FIRN_CACHE_LOG=1 "$FIRNC" main.fi -o hit 2> hit.log
+FIRN_CACHE_LOG=1 "$FIRNC" "$SRC" -o hit 2> hit.log
 grep -q '^cache: hit' hit.log; check "warnings and include still hit" $?
 FIRN_CACHE_LOG=1 "$FIRNC" check main.fi 2> /dev/null
 FIRN_CACHE_LOG=1 "$FIRNC" check main.fi 2> hit.log
@@ -86,6 +87,17 @@ printf 'second note' > note.txt
 compare "included file"
 rm note.txt
 compare "included file missing"
+
+SRC=attrs.fi
+compare "carried attribute"
+[ ! -s cold.err ]; check "the attribute fixture is clean" $?
+edit attrs.fi "return p.a as i32" "return (p.a + 1) as i32"
+compare "carried attribute, its function left alone"
+edit attrs.fi "fn bump() {" "fn idle() {
+}
+
+fn bump() {"
+compare "carried attribute goes to a new function"
 
 echo "cache edits: $PASS ok, $FAIL failed"
 [ "$FAIL" = "0" ]
