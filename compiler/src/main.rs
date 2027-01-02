@@ -267,6 +267,7 @@ mod package_world;
 mod printany;
 mod prof;
 mod parser;
+mod pe_exports;
 mod pe_image;
 mod regalloc;
 mod regalloc_a64;
@@ -1752,6 +1753,12 @@ fn finish(
                 Some(p) => p.clone(),
                 None => out.with_extension("so"),
             };
+            if asm_intern::pe_direct() && object.is_none() {
+                return match write_dll(asm.unwrap_or(""), &so, &link.exports, opts.keep_asm) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                };
+            }
             let obj_path = so.with_extension("o");
             if let Err(code) = make_object(asm, &mut object, &asm_path, &obj_path, slot, opts.keep_asm, tm) {
                 return code;
@@ -1788,7 +1795,8 @@ fn finish(
     }
     // A cached object comes from an `as` build and is linked like one.
     let linked = if asm_intern::pe_direct() && object.is_none() {
-        write_pe(asm.unwrap_or(""), &asm_path, &staged_out, opts.keep_asm)
+        let kind = pe_image::ImageKind::Program { window: win::subsystem() == "windows" };
+        write_pe(asm.unwrap_or(""), &kind, &asm_path, &staged_out, opts.keep_asm)
     } else {
         match make_object(asm, &mut object, &asm_path, &obj_path, slot, opts.keep_asm, tm) {
             Ok(()) => {
@@ -2011,15 +2019,15 @@ fn link_dll(obj: &Path, dll: &Path, names: &[String]) -> Result<(), i32> {
     }
 }
 
-/// Assembler text straight to the `.exe` (`pe_image.rs`).
-fn write_pe(text: &str, asm_path: &Path, out: &Path, keep_asm: bool) -> Result<(), i32> {
+/// Assembler text straight to the `.exe` or `.dll` (`pe_image.rs`).
+fn write_pe(text: &str, kind: &pe_image::ImageKind, asm_path: &Path, out: &Path, keep_asm: bool) -> Result<(), i32> {
     if keep_asm {
         if let Err(e) = std::fs::write(asm_path, text.as_bytes()) {
             driver_error!("cannot write '{}': {}", asm_path.display(), e);
             return Err(2);
         }
     }
-    let image = pe_image::image(text, win::subsystem() == "windows").map_err(|e| {
+    let image = pe_image::image(text, kind).map_err(|e| {
         driver_error!("integrated assembler: {}", e);
         3
     })?;
@@ -2105,6 +2113,17 @@ fn assemble(asm: &Path, obj: &Path) -> Result<(), i32> {
             Err(3)
         }
     }
+}
+
+/// `--shared --target=x86_64-windows` without binutils: the DLL comes straight from `pe_image.rs`.
+fn write_dll(text: &str, dll: &Path, exports: &[String], keep_asm: bool) -> Result<(), i32> {
+    if exports.is_empty() {
+        driver_error!("--shared: no #[export_c] function in the program");
+        return Err(2);
+    }
+    let name = dll.file_name().and_then(|x| x.to_str()).unwrap_or(brand::DEFAULT_DLL);
+    let kind = pe_image::ImageKind::Dll { name, exports };
+    write_pe(text, &kind, &dll.with_extension("s"), dll, keep_asm)
 }
 
 fn check_link(link: &buildcache::LinkInfo) -> Result<(), i32> {

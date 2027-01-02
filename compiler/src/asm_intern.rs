@@ -20,7 +20,7 @@ pub fn get() -> bool {
     MODE.with(|c| c.get()).unwrap_or_else(default_on)
 }
 
-/// A Windows executable is written by `pe_image.rs`, without `as` and `ld`,
+/// A Windows executable or DLL is written by `pe_image.rs`, without `as` and `ld`,
 /// unless `--asm-as` or FIRN_USE_AS asks for binutils. Object files (`-c`) still need `as`.
 pub fn pe_direct() -> bool {
     target::windows()

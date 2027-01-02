@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `x86_64-windows` executables without `as` and `ld`: the integrated
+//! `x86_64-windows` executables and DLLs without `as` and `ld`: the integrated
 //! encoder (`asm_x86.rs`) and a PE32+ image written straight from it.
 //! A Firn program is ONE translation unit with its own import table
 //! (`win.rs::idata_asm`), so there is nothing a linker would have to merge.
 //! Debug sections are dropped.
 
+use crate::pe_exports;
 use crate::asm_x86::{self, Assembled, R_RVA, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32};
 
 /// What `ld` uses for a 64-bit console or window program.
@@ -15,6 +16,7 @@ const HEADERS_SIZE: u64 = 0x400;
 const OPTIONAL_HEADER_SIZE: u16 = 240;
 /// Executable, large addresses, line numbers and local symbols stripped.
 const FILE_CHARACTERISTICS: u16 = 0x22E;
+const FILE_IS_DLL: u16 = 0x2000;
 /// High entropy ASLR, relocatable, NX compatible, terminal server aware.
 const DLL_CHARACTERISTICS: u16 = 0x8160;
 const STACK_RESERVE: u64 = 0x20_0000;
@@ -29,6 +31,29 @@ const DATA: u32 = 0xC000_0040;
 const READ_ONLY: u32 = 0x4000_0040;
 const BSS: u32 = 0xC000_0080;
 const DISCARDABLE: u32 = 0x4200_0040;
+
+/// What the assembled text becomes.
+pub enum ImageKind<'a> {
+    Program { window: bool },
+    Dll { name: &'a str, exports: &'a [String] },
+}
+
+impl ImageKind<'_> {
+    fn entry_symbol(&self) -> &'static str {
+        match self {
+            ImageKind::Program { .. } => "_start",
+            ImageKind::Dll { .. } => crate::win::DLL_ENTRY,
+        }
+    }
+
+    /// IMAGE_SUBSYSTEM_WINDOWS_GUI / _CUI; `ld` marks a DLL as GUI.
+    fn subsystem(&self) -> u16 {
+        match self {
+            ImageKind::Program { window: false } => 3,
+            _ => 2,
+        }
+    }
+}
 
 struct ImageSection {
     name: &'static str,
@@ -181,7 +206,7 @@ impl Out {
     }
 }
 
-fn file_header(o: &mut Out, sections: usize) {
+fn file_header(o: &mut Out, sections: usize, characteristics: u16) {
     // DOS header: the magic and, at 0x3C, the offset of the PE header.
     o.0.extend_from_slice(b"MZ");
     o.0.resize(0x3C, 0);
@@ -191,10 +216,10 @@ fn file_header(o: &mut Out, sections: usize) {
     o.u16(sections as u16);
     o.0.extend_from_slice(&[0; 12]);
     o.u16(OPTIONAL_HEADER_SIZE);
-    o.u16(FILE_CHARACTERISTICS);
+    o.u16(characteristics);
 }
 
-fn optional_header(o: &mut Out, l: &Layout, entry: u64, subsystem: u16, reloc: (u64, u64)) {
+fn optional_header(o: &mut Out, l: &Layout, entry: u64, subsystem: u16, export: (u64, u64), reloc: (u64, u64)) {
     let size_of = |flags: u32| -> u64 {
         l.sections.iter().filter(|s| s.flags == flags).map(|s| align(s.size, FILE_ALIGN)).sum()
     };
@@ -224,6 +249,7 @@ fn optional_header(o: &mut Out, l: &Layout, entry: u64, subsystem: u16, reloc: (
     o.u32(16);
     for directory in 0..16 {
         let (rva, size) = match directory {
+            0 => export,
             1 => l.import,
             5 => reloc,
             12 => l.addresses,
@@ -251,23 +277,44 @@ fn section_table(o: &mut Out, l: &Layout) {
     }
 }
 
-/// Assembler text in, the octets of the `.exe` out.
-pub fn image(text: &str, window_subsystem: bool) -> Result<Vec<u8>, String> {
+fn find_symbol(a: &Assembled, l: &Layout, name: &str) -> Result<u64, String> {
+    let found = a.symbols.iter().position(|s| s.name == name);
+    symbol_rva(a, l, found.ok_or_else(|| format!("no '{}'", name))?)
+}
+
+/// Appends `.edata` for a DLL; answers its data directory.
+fn export_directory(a: &Assembled, l: &mut Layout, kind: &ImageKind) -> Result<(u64, u64), String> {
+    let ImageKind::Dll { name, exports } = kind else {
+        return Ok((0, 0));
+    };
+    let mut named = Vec::with_capacity(exports.len());
+    for export in exports.iter() {
+        named.push((export.as_str(), find_symbol(a, l, export)?));
+    }
+    let rva = l.end;
+    let bytes = pe_exports::section(name, &named, rva);
+    let size = bytes.len() as u64;
+    l.push(".edata", READ_ONLY, bytes, size);
+    Ok((rva, size))
+}
+
+/// Assembler text in, the octets of the `.exe` or `.dll` out.
+pub fn image(text: &str, kind: &ImageKind) -> Result<Vec<u8>, String> {
     let a = asm_x86::assemble(text)?;
     let mut l = layout(&a);
     let absolute = relocate(&a, &mut l)?;
-    let entry = a.symbols.iter().position(|s| s.name == "_start").ok_or("no '_start'")?;
-    let entry = symbol_rva(&a, &l, entry)?;
+    let entry = find_symbol(&a, &l, kind.entry_symbol())?;
+    let export = export_directory(&a, &mut l, kind)?;
     let blocks = base_relocations(&absolute);
     let reloc = (l.end, blocks.len() as u64);
     l.push(".reloc", DISCARDABLE, blocks, reloc.1);
     let reloc = if reloc.1 == 0 { (0, 0) } else { reloc };
 
+    let dll = matches!(kind, ImageKind::Dll { .. });
     let mut o = Out(Vec::new());
-    file_header(&mut o, l.sections.len());
-    // IMAGE_SUBSYSTEM_WINDOWS_GUI / _CUI
-    let subsystem = if window_subsystem { 2 } else { 3 };
-    optional_header(&mut o, &l, entry, subsystem, reloc);
+    let characteristics = if dll { FILE_CHARACTERISTICS | FILE_IS_DLL } else { FILE_CHARACTERISTICS };
+    file_header(&mut o, l.sections.len(), characteristics);
+    optional_header(&mut o, &l, entry, kind.subsystem(), export, reloc);
     section_table(&mut o, &l);
     o.pad(HEADERS_SIZE);
     for s in &l.sections {
@@ -281,6 +328,8 @@ pub fn image(text: &str, window_subsystem: bool) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    const CONSOLE: ImageKind = ImageKind::Program { window: false };
+
     const PROGRAM: &str = ".intel_syntax noprefix\n.globl _start\n.text\n_start:\n    call qword ptr [rip + slot]\n    ret\n.section .data\npointer:\n    .quad _start\n.section .idata$2\n    .rva table\n    .long 0\n    .long 0\n    .rva dll\n    .rva slot\n.section .idata$4\ntable:\n    .rva name\n    .long 0\n    .quad 0\n.section .idata$5\nslot:\n    .rva name\n    .long 0\n    .quad 0\n.section .idata$6\nname:\n    .short 0\n    .asciz \"ExitProcess\"\n.section .idata$7\ndll:\n    .asciz \"KERNEL32.dll\"\n";
 
     fn word(image: &[u8], at: usize) -> u32 {
@@ -289,7 +338,7 @@ mod tests {
 
     #[test]
     fn a_program_becomes_an_image_with_imports_and_relocations() {
-        let exe = image(PROGRAM, false).expect("image");
+        let exe = image(PROGRAM, &CONSOLE).expect("image");
         assert_eq!(&exe[..2], b"MZ");
         assert_eq!(&exe[0x40..0x44], b"PE\0\0");
         let optional = 0x40 + 24;
@@ -301,8 +350,20 @@ mod tests {
     }
 
     #[test]
+    fn a_dll_carries_its_exports() {
+        let text = ".intel_syntax noprefix\n.globl __firn_dll_entry\n.text\n__firn_dll_entry:\n    ret\n.globl answer\nanswer:\n    ret\n";
+        let exports = [String::from("answer")];
+        let dll = image(text, &ImageKind::Dll { name: "a.dll", exports: &exports }).expect("image");
+        let optional = 0x40 + 24;
+        assert_eq!(word(&dll, 0x40 + 22) & FILE_IS_DLL as u32, FILE_IS_DLL as u32);
+        assert!(word(&dll, optional + 112) > 0 && word(&dll, optional + 116) > 40);
+        let missing = [String::from("nowhere")];
+        assert!(image(text, &ImageKind::Dll { name: "a.dll", exports: &missing }).unwrap_err().contains("nowhere"));
+    }
+
+    #[test]
     fn an_unknown_symbol_is_an_error() {
         let text = ".globl _start\n.text\n_start:\n    call nowhere\n";
-        assert!(image(text, false).unwrap_err().contains("nowhere"));
+        assert!(image(text, &CONSOLE).unwrap_err().contains("nowhere"));
     }
 }

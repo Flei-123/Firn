@@ -8,10 +8,9 @@
 //! written for Windows as well, character for character. What changes is
 //! everything AROUND the instructions:
 //!
-//!   1. **The object format.** ELF cannot become a PE image. The COFF port
-//!      of the same binutils (`x86_64-w64-mingw32-as` / `-ld`) does it, and
-//!      it is used exactly the way `as`/`ld` are used on Linux: as an
-//!      assembler and as a linker, never as a compiler.
+//!   1. **The object format.** ELF cannot become a PE image. Programs and
+//!      DLLs are written by `pe_image.rs`; only `-c` object files (and
+//!      FIRN_USE_AS=1) go through `x86_64-w64-mingw32-as` / `-ld`.
 //!   2. **The binding to the operating system.** There is no `syscall`
 //!      instruction on Windows that a program may use; the numbers are not
 //!      stable between Windows versions on purpose. Everything goes through
