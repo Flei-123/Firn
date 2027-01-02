@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/walckpt.fi -- the checkpoint: committed pages move from the log into the
+// database file, as far as no reader still needs the older version there.
+//
+// Order (SQLite's): sync the log, write the pages, and once the whole log is in, cut
+// the file to size, sync it; only then is nBackfill raised.
+
+import std.rt
+import db.dberr
+import db.vfsos
+import db.dblock as lk
+import db.crashpoint as cp
+import db.walstate as ws
+import db.walindex as wx
+import db.wal
+
+export {
+    CkptResult, wal_checkpoint, CKPT_PASSIVE, CKPT_FULL, CKPT_RESTART, CKPT_TRUNCATE,
+}
+
+const CKPT_PASSIVE: i32 = 0
+const CKPT_FULL: i32 = 1
+const CKPT_RESTART: i32 = 2
+const CKPT_TRUNCATE: i32 = 3
+
+// the row of PRAGMA wal_checkpoint
+struct CkptResult {
+    busy: bool, // could not do all that the mode asks for
+    frames: i64, // frames in the log, -1: unknown
+    done: i64, // of those in the database file now
+}
+
+struct Job {
+    w: *mut ws.Wal,
+    db_fd: i64,
+    sync_mode: i32,
+    wait_ms: i64, // 0 for PASSIVE: never wait for anybody
+    crash: *mut cp.Crash,
+    syncs: *mut u64,
+}
+
+// READ(slot) exclusively, waiting if the mode allows it
+fn lock_readers(j: *mut Job, slot: u64, count: u64) -> bool {
+    unsafe {
+        var b: lk.Backoff = lk.backoff_new((*j).wait_ms)
+        while true {
+            if wx.idx_lock(&(*(*j).w).idx, slot, count, true) == 0 {
+                return true
+            }
+            if !lk.busy_backoff(&b) {
+                return false
+            }
+        }
+        return false
+    }
+}
+
+// The last frame that may go into the database file: readers with an older mark keep it.
+fn safe_frame(j: *mut Job, frames: u32) -> u32 {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*(*j).w).idx
+        var safe: u32 = frames
+        var i: u32 = 1
+        while i < wx.READERS {
+            let mark: u32 = wx.idx_mark(x, i)
+            if safe > mark {
+                if lock_readers(j, wx.LOCK_READ0 + i as u64, 1) {
+                    var next: u32 = wx.MARK_UNUSED
+                    if i == 1 {
+                        next = safe
+                    }
+                    wx.idx_set_mark(x, i, next)
+                    wx.idx_unlock(x, wx.LOCK_READ0 + i as u64, 1)
+                } else {
+                    safe = mark
+                }
+            }
+            i = i + 1
+        }
+        return safe
+    }
+}
+
+fn sync_file(j: *mut Job, fd: i64, what: str) -> DbError!bool {
+    unsafe {
+        if (*j).sync_mode >= 1 {
+            cp.crash_here((*j).crash)
+            let s: i64 = vfsos.os_sync(fd)
+            *(*j).syncs = *(*j).syncs + 1
+            if s < 0 {
+                return lk.os_fail(s, what)
+            }
+        }
+        return true
+    }
+}
+
+// latest[p] = the newest frame in (from, to] holding page p
+fn collect_latest(j: *mut Job, from: u32, to: u32, latest: u64, pages: u32) {
+    unsafe {
+        var f: u32 = from + 1
+        while f <= to {
+            let pgno: u32 = wx.idx_frame_page(&(*(*j).w).idx, f)
+            if pgno >= 1 && pgno <= pages {
+                *((latest + (pgno as u64) * 4) as *mut u32) = f
+            }
+            f = f + 1
+        }
+    }
+}
+
+// copies the collected frames in page order
+fn copy_pages(j: *mut Job, latest: u64, pages: u32, page: u64, page_size: usize) -> DbError!bool {
+    unsafe {
+        var pgno: u32 = 1
+        while pgno <= pages {
+            let f: u32 = *((latest + (pgno as u64) * 4) as *mut u32)
+            if f != 0 {
+                try wal.wal_read_page((*j).w, f, page, page_size)
+                var n: usize = page_size
+                let dying: bool = cp.crash_due((*j).crash)
+                if dying {
+                    n = n / 2
+                }
+                let r: i64 = vfsos.os_write((*j).db_fd, ((pgno - 1) as u64) * (page_size as u64), page, n)
+                if dying {
+                    cp.crash_die()
+                }
+                if r < 0 {
+                    return lk.os_fail(r, "cannot write the database file")
+                }
+            }
+            pgno = pgno + 1
+        }
+        return true
+    }
+}
+
+fn copy_frames(j: *mut Job, from: u32, to: u32) -> DbError!bool {
+    unsafe {
+        let pages: u32 = wx.hdr_pages(&(*(*j).w).hdr)
+        let page_size: usize = wx.hdr_page_size(&(*(*j).w).hdr)
+        let bytes: usize = (pages as usize + 1) * 4
+        let latest: u64 = rt.heap_alloc(bytes)
+        let page: u64 = rt.heap_alloc(page_size)
+        var r: DbError!bool = true
+        if latest == 0 || page == 0 {
+            r = dberr.fail(DbError::NoMemory, "out of memory")
+        } else {
+            rt.mem_set(latest, 0, bytes)
+            collect_latest(j, from, to, latest, pages)
+            r = copy_pages(j, latest, pages, page, page_size)
+        }
+        rt.heap_free(latest, bytes)
+        rt.heap_free(page, page_size)
+        return r
+    }
+}
+
+// Holding READ(0): nobody reads the database file alone, it may change.
+fn backfill(j: *mut Job, safe: u32) -> DbError!bool {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*(*j).w).idx
+        wx.idx_set_attempted(x, safe)
+        try sync_file(j, (*(*j).w).fd, "cannot sync the write-ahead log")
+        try copy_frames(j, wx.idx_backfill(x), safe)
+        var now: wx.IdxHeader = wx.hdr_zero()
+        if wx.idx_read_header(x, &now) && safe == wx.hdr_frames(&now) {
+            let size: u64 = (wx.hdr_pages(&(*(*j).w).hdr) as u64) * (wx.hdr_page_size(&(*(*j).w).hdr) as u64)
+            let t: i64 = vfsos.os_truncate((*j).db_fd, size)
+            if t < 0 {
+                return lk.os_fail(t, "cannot shorten the database file")
+            }
+            try sync_file(j, (*j).db_fd, "cannot sync the database file")
+        }
+        cp.crash_here((*j).crash)
+        wx.idx_set_backfill(x, safe)
+        return true
+    }
+}
+
+// RESTART and TRUNCATE: wait until nobody looks into the log, then start it over.
+fn restart(j: *mut Job, truncate: bool, out: *mut CkptResult) -> DbError!bool {
+    unsafe {
+        let first: u64 = wx.LOCK_READ0 + 1
+        if !lock_readers(j, first, (wx.READERS - 1) as u64) {
+            (*out).busy = true
+            return true
+        }
+        wal.wal_restart_header((*j).w)
+        var r: i64 = 0
+        if truncate {
+            r = vfsos.os_truncate((*(*j).w).fd, 0)
+            (*out).frames = 0
+            (*out).done = 0
+        }
+        wx.idx_unlock(&(*(*j).w).idx, first, (wx.READERS - 1) as u64)
+        if r < 0 {
+            return lk.os_fail(r, "cannot shorten the write-ahead log")
+        }
+        return true
+    }
+}
+
+// The work under the CKPT lock (and, for modes above PASSIVE, the WRITE lock).
+fn run(j: *mut Job, mode: i32, out: *mut CkptResult) -> DbError!bool {
+    unsafe {
+        let w: *mut ws.Wal = (*j).w
+        let x: *mut wx.WalIndex = &(*w).idx
+        var changed: bool = false
+        try wal.wal_load_header(w, (*j).wait_ms + 1000, true, &changed)
+        let frames: u32 = wx.hdr_frames(&(*w).hdr)
+        if frames > 0 {
+            let safe: u32 = safe_frame(j, frames)
+            if wx.idx_backfill(x) < safe {
+                if lock_readers(j, wx.LOCK_READ0, 1) {
+                    let r: DbError!bool = backfill(j, safe)
+                    wx.idx_unlock(x, wx.LOCK_READ0, 1)
+                    try r
+                } else {
+                    (*out).busy = true
+                }
+            }
+        }
+        (*out).frames = frames as i64
+        (*out).done = wx.idx_backfill(x) as i64
+        if mode >= CKPT_FULL && (*out).done < (*out).frames {
+            (*out).busy = true
+        }
+        if mode >= CKPT_RESTART && !(*out).busy {
+            try restart(j, mode == CKPT_TRUNCATE, out)
+        }
+        return true
+    }
+}
+
+// The connection must hold no read or write transaction (a process's own locks do not
+// keep it from itself).
+fn wal_checkpoint(w: *mut ws.Wal, mode: i32, db_fd: i64, sync_mode: i32, busy_ms: i64,
+    crash: *mut cp.Crash, syncs: *mut u64, out: *mut CkptResult) -> DbError!bool {
+    unsafe {
+        *out = CkptResult { busy: false, frames: -1, done: -1 }
+        var j: Job = Job { w: w, db_fd: db_fd, sync_mode: sync_mode, wait_ms: 0, crash: crash, syncs: syncs }
+        if mode != CKPT_PASSIVE {
+            j.wait_ms = busy_ms
+        }
+        if wx.idx_lock(&(*w).idx, wx.LOCK_CKPT, 1, true) != 0 {
+            (*out).busy = true
+            return true
+        }
+        var effective: i32 = mode
+        var writer: bool = false
+        if mode != CKPT_PASSIVE {
+            writer = lock_readers(&j, wx.LOCK_WRITE, 1)
+            if !writer {
+                // somebody keeps writing: do what a passive checkpoint can do
+                effective = CKPT_PASSIVE
+                j.wait_ms = 0
+            }
+        }
+        (*w).write_lock = writer
+        let r: DbError!bool = run(&j, effective, out)
+        if writer {
+            wx.idx_unlock(&(*w).idx, wx.LOCK_WRITE, 1)
+            (*w).write_lock = false
+        } else if mode != CKPT_PASSIVE {
+            (*out).busy = true
+        }
+        wx.idx_unlock(&(*w).idx, wx.LOCK_CKPT, 1)
+        return r
+    }
+}

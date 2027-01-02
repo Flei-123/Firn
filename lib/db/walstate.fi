@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/walstate.fi -- what one connection holds of a WAL: the two files, its private
+// copy of the wal-index header (its snapshot) and its locks. Used by wal.fi (read and
+// write transactions), walrecover.fi and walckpt.fi.
+
+import std.rt
+import db.util as util
+import db.vfsos
+import db.walindex as wx
+import db.walfile as wf
+
+export {
+    Wal, wal_new, wal_init, wal_free, wal_is_open, wal_open_files, wal_close_files, wal_buffer,
+    wal_delete_files,
+}
+
+struct Wal {
+    path: rt.Buf, // database path + "-wal"
+    shm_path: rt.Buf,
+    fd: i64, // the -wal file, -1: closed
+    idx: wx.WalIndex,
+    hdr: wx.IdxHeader, // the snapshot this connection reads
+    read_lock: i32, // the READ lock held (0..4), -1: none
+    write_lock: bool,
+    min_frame: u32, // frames below are in the database file already
+    ckpt_seq: u32,
+    buf: u64, // staging area for frames
+    buf_size: usize,
+    staged: usize, // frames in buf
+    page_size: usize,
+    sum: wf.Sum, // running checksum of the transaction being written
+    end: u32, // last frame written, committed or not
+}
+
+fn wal_new() -> Wal {
+    return Wal { path: rt.buf_new(), shm_path: rt.buf_new(), fd: -1, idx: wx.idx_new(), hdr: wx.hdr_zero(),
+        read_lock: -1, write_lock: false, min_frame: 1, ckpt_seq: 0, buf: 0, buf_size: 0, staged: 0,
+        page_size: 0, sum: wf.sum_of(0, 0), end: 0 }
+}
+
+fn wal_init(w: *mut Wal, dbpath: str) {
+    unsafe {
+        util.put_text(&(*w).path, dbpath)
+        util.put_text(&(*w).path, "-wal")
+        util.put_text(&(*w).shm_path, dbpath)
+        util.put_text(&(*w).shm_path, "-shm")
+    }
+}
+
+#[inline]
+fn wal_is_open(w: *mut Wal) -> bool {
+    unsafe { return (*w).fd >= 0 }
+}
+
+fn text_of(b: *mut rt.Buf) -> str {
+    return str { p: rt.buf_data(b), n: rt.buf_len(b) }
+}
+
+// Opens (creates) -wal and -shm. 0, a negative error or vfsos.OS_BUSY.
+fn wal_open_files(w: *mut Wal, page_size: usize) -> i64 {
+    unsafe {
+        let r: i64 = wx.idx_open(&(*w).idx, text_of(&(*w).shm_path))
+        if r != 0 {
+            return r
+        }
+        let fd: i64 = vfsos.os_open_file(text_of(&(*w).path), vfsos.OS_CREATE)
+        if fd < 0 {
+            wx.idx_close(&(*w).idx)
+            return fd
+        }
+        (*w).fd = fd
+        (*w).page_size = page_size
+        (*w).hdr = wx.hdr_zero()
+        (*w).read_lock = -1
+        (*w).write_lock = false
+        (*w).ckpt_seq = 0
+        return 0
+    }
+}
+
+// Closes both files (and with them every lock on the wal-index).
+fn wal_close_files(w: *mut Wal) {
+    unsafe {
+        if (*w).fd >= 0 {
+            vfsos.os_close((*w).fd)
+            (*w).fd = -1
+        }
+        wx.idx_close(&(*w).idx)
+        (*w).read_lock = -1
+        (*w).write_lock = false
+    }
+}
+
+// the last connection after a complete checkpoint
+fn wal_delete_files(w: *mut Wal) {
+    unsafe {
+        wal_close_files(w)
+        vfsos.os_delete(text_of(&(*w).shm_path))
+        vfsos.os_delete(text_of(&(*w).path))
+    }
+}
+
+// at least `need` octets of staging space, 0 if there is no memory
+fn wal_buffer(w: *mut Wal, need: usize) -> u64 {
+    unsafe {
+        if (*w).buf_size < need {
+            if (*w).buf != 0 {
+                rt.heap_free((*w).buf, (*w).buf_size)
+            }
+            (*w).buf = rt.heap_alloc(need)
+            (*w).buf_size = need
+            if (*w).buf == 0 {
+                (*w).buf_size = 0
+            }
+        }
+        return (*w).buf
+    }
+}
+
+fn wal_free(w: *mut Wal) {
+    unsafe {
+        wal_close_files(w)
+        if (*w).buf != 0 {
+            rt.heap_free((*w).buf, (*w).buf_size)
+            (*w).buf = 0
+            (*w).buf_size = 0
+        }
+        rt.buf_free(&(*w).path)
+        rt.buf_free(&(*w).shm_path)
+    }
+}

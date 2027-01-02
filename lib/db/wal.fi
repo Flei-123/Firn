@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/wal.fi -- read and write transactions on a write-ahead log, SQLite's protocol
+// (sqlite.org/walformat.html):
+//
+//   reader   copies the wal-index header (its snapshot) and holds one READ lock whose
+//            mark says how far into the log it looks; a checkpoint never overwrites
+//            pages such a reader still takes from the database file
+//   writer   one at a time (WRITE lock), only on the newest snapshot; appends frames,
+//            the last one carries the commit; publishes the header
+//
+// The pager decides what to write and when to sync.
+
+import db.dberr
+import db.vfsos
+import db.dblock as lk
+import db.crashpoint as cp
+import db.walstate as ws
+import db.walindex as wx
+import db.walfile as wf
+import db.walrecover as wr
+
+export {
+    wal_load_header, wal_begin_read, wal_end_read, wal_find, wal_read_page, wal_begin_write,
+    wal_end_write, wal_rollback, wal_restart_log, wal_restart_header, wal_start_append, wal_put, wal_finish,
+}
+
+const STAGE_BYTES: usize = 65536
+
+// The current header into (*w).hdr, recovering if it cannot be read. *changed is set
+// when it differs from the one held.
+fn wal_load_header(w: *mut ws.Wal, busy_ms: i64, has_ckpt: bool, changed: *mut bool) -> DbError!bool {
+    unsafe {
+        var b: lk.Backoff = lk.backoff_new(busy_ms)
+        var h: wx.IdxHeader = wx.hdr_zero()
+        while true {
+            if wx.idx_read_header(&(*w).idx, &h) {
+                var same: bool = true
+                var i: usize = 0
+                while i < 6 {
+                    same = same && h.w[i] == (*w).hdr.w[i]
+                    i = i + 1
+                }
+                if !same {
+                    (*w).hdr = h
+                    *changed = true
+                }
+                return true
+            }
+            // torn or missing: whoever gets the WRITE lock rebuilds it
+            let held: bool = (*w).write_lock
+            if held || wx.idx_lock(&(*w).idx, wx.LOCK_WRITE, 1, true) == 0 {
+                var r: DbError!bool = true
+                if !wx.idx_read_header(&(*w).idx, &h) {
+                    r = wr.wal_recover(w, has_ckpt)
+                    *changed = true
+                }
+                if !held {
+                    wx.idx_unlock(&(*w).idx, wx.LOCK_WRITE, 1)
+                }
+                if !dberr.failed_bool(r) {
+                    continue
+                }
+                if !lk.busy_backoff(&b) {
+                    return r
+                }
+            } else if !lk.busy_backoff(&b) {
+                return dberr.fail(DbError::Busy, "database is locked (the write-ahead log is being recovered)")
+            }
+        }
+        return true
+    }
+}
+
+// Tries to get READ(0): the log is completely in the database file, read only that.
+fn try_database_only(w: *mut ws.Wal) -> bool {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*w).idx
+        if wx.idx_lock(x, wx.LOCK_READ0, 1, false) != 0 {
+            return false
+        }
+        wx.idx_barrier(x)
+        if !wx.idx_header_same(x, &(*w).hdr) {
+            wx.idx_unlock(x, wx.LOCK_READ0, 1)
+            return false
+        }
+        (*w).read_lock = 0
+        return true
+    }
+}
+
+// The slot (1..4) whose mark is the newest not beyond the snapshot; moves a free one up to
+// the snapshot if none is there. 0: all are taken.
+fn pick_mark(w: *mut ws.Wal, mark: *mut u32) -> u32 {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*w).idx
+        let frames: u32 = wx.hdr_frames(&(*w).hdr)
+        var best: u32 = 0
+        var slot: u32 = 0
+        var i: u32 = 1
+        while i < wx.READERS {
+            let m: u32 = wx.idx_mark(x, i)
+            if m <= frames && m >= best {
+                best = m
+                slot = i
+            }
+            i = i + 1
+        }
+        if slot == 0 || best < frames {
+            i = 1
+            while i < wx.READERS {
+                if wx.idx_lock(x, wx.LOCK_READ0 + i as u64, 1, true) == 0 {
+                    wx.idx_set_mark(x, i, frames)
+                    wx.idx_unlock(x, wx.LOCK_READ0 + i as u64, 1)
+                    best = frames
+                    slot = i
+                    break
+                }
+                i = i + 1
+            }
+        }
+        *mark = best
+        return slot
+    }
+}
+
+// one attempt; false: something moved or a lock is taken, try again
+fn try_read(w: *mut ws.Wal, use_log: bool) -> bool {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*w).idx
+        if !use_log && wx.idx_backfill(x) == wx.hdr_frames(&(*w).hdr) {
+            if try_database_only(w) {
+                return true
+            }
+        }
+        var mark: u32 = 0
+        let slot: u32 = pick_mark(w, &mark)
+        if slot == 0 || wx.idx_lock(x, wx.LOCK_READ0 + slot as u64, 1, false) != 0 {
+            return false
+        }
+        (*w).min_frame = wx.idx_backfill(x) + 1
+        wx.idx_barrier(x)
+        // a checkpoint or a writer may have moved things before the lock was ours
+        if wx.idx_mark(x, slot) != mark || !wx.idx_header_same(x, &(*w).hdr) {
+            wx.idx_unlock(x, wx.LOCK_READ0 + slot as u64, 1)
+            return false
+        }
+        (*w).read_lock = slot as i32
+        return true
+    }
+}
+
+// Takes a snapshot and its READ lock. *changed: the database is not as it was when this
+// connection last looked.
+fn wal_begin_read(w: *mut ws.Wal, busy_ms: i64, use_log: bool, changed: *mut bool) -> DbError!bool {
+    unsafe {
+        var limit: i64 = busy_ms
+        if limit < 1000 {
+            limit = 1000
+        }
+        var b: lk.Backoff = lk.backoff_new(limit)
+        var tries: u32 = 0
+        while true {
+            try wal_load_header(w, limit, false, changed)
+            if try_read(w, use_log) {
+                return true
+            }
+            // the first collisions are over at once; sleep only when they go on
+            tries = tries + 1
+            if tries > 5 && !lk.busy_backoff(&b) {
+                return dberr.fail(DbError::Busy, "database is locked")
+            }
+        }
+        return true
+    }
+}
+
+fn wal_end_read(w: *mut ws.Wal) {
+    unsafe {
+        if (*w).read_lock >= 0 {
+            wx.idx_unlock(&(*w).idx, wx.LOCK_READ0 + (*w).read_lock as u64, 1)
+            (*w).read_lock = -1
+        }
+    }
+}
+
+// the frame that holds page pgno in this snapshot (or this writer's own), 0: read the file
+#[inline]
+fn wal_find(w: *mut ws.Wal, pgno: u32) -> u32 {
+    unsafe {
+        if (*w).read_lock == 0 {
+            return 0
+        }
+        var high: u32 = wx.hdr_frames(&(*w).hdr)
+        if (*w).write_lock && (*w).end > high {
+            high = (*w).end
+        }
+        return wx.idx_find(&(*w).idx, pgno, (*w).min_frame, high)
+    }
+}
+
+fn wal_read_page(w: *mut ws.Wal, frame: u32, data: u64, page_size: usize) -> DbError!bool {
+    unsafe {
+        let off: u64 = wf.frame_offset(frame, page_size) + wf.FRAME_HEADER as u64
+        let n: i64 = vfsos.os_read((*w).fd, off, data, page_size)
+        if n != page_size as i64 {
+            return lk.os_fail(n, "cannot read the write-ahead log")
+        }
+        return true
+    }
+}
+
+// 0: we are the writer. 1: the snapshot is not the newest (start over). 2: someone else writes.
+fn wal_begin_write(w: *mut ws.Wal) -> DbError!i32 {
+    unsafe {
+        let r: i64 = wx.idx_lock(&(*w).idx, wx.LOCK_WRITE, 1, true)
+        if r == vfsos.OS_BUSY {
+            return 2
+        }
+        if r != 0 {
+            return lk.os_fail(r, "cannot lock the wal-index")
+        }
+        if !wx.idx_header_same(&(*w).idx, &(*w).hdr) {
+            wx.idx_unlock(&(*w).idx, wx.LOCK_WRITE, 1)
+            return 1
+        }
+        (*w).write_lock = true
+        (*w).staged = 0
+        (*w).end = wx.hdr_frames(&(*w).hdr)
+        (*w).sum = wx.hdr_sum(&(*w).hdr)
+        return 0
+    }
+}
+
+fn wal_end_write(w: *mut ws.Wal) {
+    unsafe {
+        if (*w).write_lock {
+            wx.idx_unlock(&(*w).idx, wx.LOCK_WRITE, 1)
+            (*w).write_lock = false
+        }
+        (*w).staged = 0
+    }
+}
+
+// Forgets what was written and not committed. The frames stay in the file; their entries
+// in the hash tables go when the next writer reuses the places.
+fn wal_rollback(w: *mut ws.Wal) {
+    unsafe {
+        (*w).staged = 0
+        (*w).end = wx.hdr_frames(&(*w).hdr)
+        (*w).sum = wx.hdr_sum(&(*w).hdr)
+    }
+}
+
+// The log starts over at frame 1: new salts, so that no old frame can be taken for a new
+// one. The caller holds READ(1..4) exclusively (no reader looks into the log).
+fn wal_restart_header(w: *mut ws.Wal) {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*w).idx
+        var salt: [u32; 2] = [0; 2]
+        wx.hdr_salt(&(*w).hdr, &salt)
+        var raw: [u32; 1] = [0]
+        if !vfsos.os_random((&raw[0]) as u64, 4) {
+            raw[0] = salt[1] +% 2654435761
+        }
+        // salt1 counts up as the big-endian number the file holds
+        let low: u32 = salt[0]
+        let big: u32 = (low >> 24) | ((low >> 8) & 65280) | ((low & 65280) << 8) | (low << 24)
+        let next: u32 = big +% 1
+        salt[0] = (next >> 24) | ((next >> 8) & 65280) | ((next & 65280) << 8) | (next << 24)
+        salt[1] = raw[0]
+        (*w).ckpt_seq = (*w).ckpt_seq +% 1
+        wx.hdr_set_salt(&(*w).hdr, &salt)
+        wx.hdr_set_end(&(*w).hdr, 0, wx.hdr_pages(&(*w).hdr), wx.hdr_sum(&(*w).hdr))
+        wx.idx_write_header(x, &(*w).hdr)
+        wx.idx_set_backfill(x, 0)
+        wx.idx_set_attempted(x, 0)
+        wx.idx_set_mark(x, 1, 0)
+        var i: u32 = 2
+        while i < wx.READERS {
+            wx.idx_set_mark(x, i, wx.MARK_UNUSED)
+            i = i + 1
+        }
+    }
+}
+
+// A writer that reads the database file only (READ(0)): the whole log is in the file, so
+// it may start over; then the writer needs a READ mark, its own frames are in the log.
+fn wal_restart_log(w: *mut ws.Wal, busy_ms: i64) -> DbError!bool {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*w).idx
+        if (*w).read_lock != 0 {
+            return true
+        }
+        if wx.idx_backfill(x) > 0 {
+            let first: u64 = wx.LOCK_READ0 + 1
+            if wx.idx_lock(x, first, (wx.READERS - 1) as u64, true) == 0 {
+                wal_restart_header(w)
+                wx.idx_unlock(x, first, (wx.READERS - 1) as u64)
+                (*w).end = 0
+                (*w).sum = wx.hdr_sum(&(*w).hdr)
+            }
+        }
+        wal_end_read(w)
+        var changed: bool = false
+        try wal_begin_read(w, busy_ms, true, &changed)
+        return true
+    }
+}
+
+// Writes the file header in front of the first frame of a log.
+fn write_file_header(w: *mut ws.Wal, sync_mode: i32, syncs: *mut u64) -> DbError!bool {
+    unsafe {
+        var h: wf.WalFileHeader = wf.WalFileHeader { page_size: (*w).page_size, ckpt_seq: (*w).ckpt_seq,
+            salt: [0; 2], big_end: false, sum: wf.sum_of(0, 0) }
+        wx.hdr_salt(&(*w).hdr, &h.salt)
+        if (*w).ckpt_seq == 0 {
+            if !vfsos.os_random((&h.salt[0]) as u64, 8) {
+                h.salt[0] = h.salt[0] +% 1
+            }
+            wx.hdr_set_salt(&(*w).hdr, &h.salt)
+        }
+        var raw: [u64; 4] = [0; 4]
+        wf.header_encode((&raw[0]) as u64, &h)
+        wx.hdr_set_format(&(*w).hdr, false, h.page_size)
+        (*w).sum = h.sum
+        let r: i64 = vfsos.os_write((*w).fd, 0, (&raw[0]) as u64, wf.WAL_HEADER)
+        if r < 0 {
+            return lk.os_fail(r, "cannot write the write-ahead log")
+        }
+        // the new salts must be on the disk before a frame that relies on them
+        if sync_mode >= 1 {
+            let s: i64 = vfsos.os_sync((*w).fd)
+            *syncs = *syncs + 1
+            if s < 0 {
+                return lk.os_fail(s, "cannot sync the write-ahead log")
+            }
+        }
+        return true
+    }
+}
+
+// Before the first frame of a transaction (and again after a spill: then a no-op).
+fn wal_start_append(w: *mut ws.Wal, busy_ms: i64, sync_mode: i32, syncs: *mut u64) -> DbError!bool {
+    unsafe {
+        try wal_restart_log(w, busy_ms)
+        if (*w).end == 0 && (*w).staged == 0 {
+            try write_file_header(w, sync_mode, syncs)
+        }
+        return true
+    }
+}
+
+fn frames_per_stage(page_size: usize) -> usize {
+    let n: usize = STAGE_BYTES / (page_size + wf.FRAME_HEADER)
+    if n == 0 {
+        return 1
+    }
+    return n
+}
+
+// writes the staged frames with one system call and enters them into the hash tables
+fn flush(w: *mut ws.Wal, crash: *mut cp.Crash) -> DbError!bool {
+    unsafe {
+        if (*w).staged == 0 {
+            return true
+        }
+        let step: usize = (*w).page_size + wf.FRAME_HEADER
+        let first: u32 = (*w).end + 1
+        var n: usize = (*w).staged * step
+        let dying: bool = cp.crash_due(crash)
+        if dying {
+            n = n - step / 2
+        }
+        let r: i64 = vfsos.os_write((*w).fd, wf.frame_offset(first, (*w).page_size), (*w).buf, n)
+        if dying {
+            cp.crash_die()
+        }
+        if r < 0 {
+            return lk.os_fail(r, "cannot write the write-ahead log")
+        }
+        var i: usize = 0
+        while i < (*w).staged {
+            let f: u32 = first + i as u32
+            let g: i64 = wx.idx_extend(&(*w).idx, wx.idx_units_for(f))
+            if g != 0 {
+                return lk.os_fail(g, "cannot grow the wal-index")
+            }
+            let pgno: u32 = wf_page((*w).buf + (i * step) as u64)
+            if !wx.idx_append(&(*w).idx, f, pgno) {
+                return dberr.fail(DbError::Corrupt, "the wal-index hash table is damaged")
+            }
+            i = i + 1
+        }
+        (*w).end = (*w).end + (*w).staged as u32
+        (*w).staged = 0
+        return true
+    }
+}
+
+// the page number of a staged frame (big-endian, first field)
+fn wf_page(frame: u64) -> u32 {
+    unsafe {
+        let v: u32 = *(frame as *mut u32)
+        return (v >> 24) | ((v >> 8) & 65280) | ((v & 65280) << 8) | (v << 24)
+    }
+}
+
+// Appends one page. `commit`: the database size in pages for the last frame of a
+// transaction, else 0.
+fn wal_put(w: *mut ws.Wal, pgno: u32, data: u64, commit: u32, crash: *mut cp.Crash) -> DbError!bool {
+    unsafe {
+        let ps: usize = (*w).page_size
+        let step: usize = ps + wf.FRAME_HEADER
+        let room: usize = frames_per_stage(ps)
+        if (*w).staged == room {
+            try flush(w, crash)
+        }
+        let buf: u64 = ws.wal_buffer(w, room * step)
+        if buf == 0 {
+            return dberr.fail(DbError::NoMemory, "cannot allocate the frame buffer")
+        }
+        var salt: [u32; 2] = [0; 2]
+        wx.hdr_salt(&(*w).hdr, &salt)
+        wf.frame_encode(buf + ((*w).staged * step) as u64, data, ps, pgno, commit, &salt,
+            wx.hdr_big_end(&(*w).hdr), &(*w).sum)
+        (*w).staged = (*w).staged + 1
+        return true
+    }
+}
+
+// Writes out what is staged. With `commit_pages` != 0 this ends a transaction: sync (FULL
+// only, SQLite's rule), then publish the new header for the readers.
+fn wal_finish(w: *mut ws.Wal, commit_pages: u32, sync_mode: i32, crash: *mut cp.Crash,
+    syncs: *mut u64) -> DbError!bool {
+    unsafe {
+        try flush(w, crash)
+        if commit_pages == 0 {
+            return true
+        }
+        if sync_mode >= 2 {
+            cp.crash_here(crash)
+            let s: i64 = vfsos.os_sync((*w).fd)
+            *syncs = *syncs + 1
+            if s < 0 {
+                return lk.os_fail(s, "cannot sync the write-ahead log")
+            }
+        }
+        cp.crash_here(crash)
+        wx.hdr_set_end(&(*w).hdr, (*w).end, commit_pages, (*w).sum)
+        wx.hdr_bump_change(&(*w).hdr)
+        wx.idx_write_header(&(*w).idx, &(*w).hdr)
+        return true
+    }
+}

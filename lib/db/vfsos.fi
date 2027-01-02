@@ -7,9 +7,12 @@
 // WHAT IT OFFERS (every answer is 0 or a positive count on success and a
 // NEGATIVE errno-like number on failure; `OS_BUSY` = 1 is "somebody else holds
 // a conflicting lock"):
-//   os_open / os_close            open a file read-write (create) or read-only
-//   os_read / os_write            at an absolute offset (lseek + read/write)
+//   os_open / os_close            open a database file (kept in the table below)
+//   os_open_file                  open a journal, a WAL or a wal-index (no locks on them
+//                                 outside the connection that holds the database)
+//   os_read / os_write            at an absolute offset (pread/pwrite)
 //   os_sync / os_truncate / os_size
+//   os_map / os_unmap             the shared memory of the wal-index
 //   os_lock / os_unlock           byte-range locks: the SAME ranges and the
 //                                 same protocol as SQLite's unix VFS, so a
 //                                 SQLite process and a Firn process on one
@@ -30,7 +33,8 @@ export {
     os_open, os_close, os_read, os_write, os_sync, os_truncate, os_size,
     os_lock, os_unlock, os_check_lock, os_delete, os_exists, os_sync_dir,
     os_sleep_ms, os_random, os_kill_self,
-    OS_BUSY, OS_LOCKED, OS_LOCK_SHARED, OS_LOCK_EXCLUSIVE,
+    os_open_file, os_map, os_unmap, os_shared_memory,
+    OS_BUSY, OS_LOCKED, OS_LOCK_SHARED, OS_LOCK_EXCLUSIVE, OS_EXISTING, OS_CREATE, OS_CREATE_EMPTY,
 }
 
 const OS_BUSY: i64 = 1
@@ -38,17 +42,26 @@ const OS_LOCKED: i64 = -200
 const OS_LOCK_SHARED: i64 = 0
 const OS_LOCK_EXCLUSIVE: i64 = 1
 
-const SYS_READ: i64 = 0
-const SYS_WRITE: i64 = 1
+// how os_open_file opens
+const OS_EXISTING: i64 = 0
+const OS_CREATE: i64 = 1
+const OS_CREATE_EMPTY: i64 = 2
+
 const SYS_OPEN: i64 = 2
 const SYS_CLOSE: i64 = 3
 const SYS_LSEEK: i64 = 8
+const SYS_MMAP: i64 = 9
+const SYS_MUNMAP: i64 = 11
+const SYS_PREAD: i64 = 17
+const SYS_PWRITE: i64 = 18
+const SYS_ACCESS: i64 = 21
 const SYS_GETPID: i64 = 39
 const SYS_NANOSLEEP: i64 = 35
 const SYS_KILL: i64 = 62
 const SYS_FCNTL: i64 = 72
 const SYS_FSYNC: i64 = 74
 const SYS_FTRUNCATE: i64 = 77
+const SYS_FDATASYNC: i64 = 75
 const SYS_UNLINK: i64 = 87
 const SYS_STATX: i64 = 332
 const SYS_GETRANDOM: i64 = 318
@@ -57,6 +70,9 @@ const O_RDONLY_CLOEXEC: i64 = 524288 // 0x80000
 const O_RDWR_CLOEXEC: i64 = 524290 // 0x80002
 const O_RDWR_CREAT_CLOEXEC: i64 = 524354 // 0x80042
 const O_DIR: i64 = 524288
+const O_RDWR_CREAT_TRUNC_CLOEXEC: i64 = 524866 // 0x80242
+const PROT_READ_WRITE: i64 = 3
+const MAP_SHARED: i64 = 1
 
 const F_GETLK: i64 = 5
 const F_SETLK: i64 = 6
@@ -158,6 +174,40 @@ fn os_open(path: str, create: bool, readonly: bool) -> i64 {
     return fd
 }
 
+// A journal, WAL or wal-index file: no table entry and no statx, the database file's
+// entry already keeps a second connection of this process away.
+fn os_open_file(path: str, how: i64) -> i64 {
+    var c: rt.Buf = rt.buf_new()
+    if !path_c(path, &c) {
+        rt.buf_free(&c)
+        return -22
+    }
+    var flags: i64 = O_RDWR_CLOEXEC
+    if how == OS_CREATE {
+        flags = O_RDWR_CREAT_CLOEXEC
+    } else if how == OS_CREATE_EMPTY {
+        flags = O_RDWR_CREAT_TRUNC_CLOEXEC
+    }
+    let fd: i64 = syscall(SYS_OPEN, rt.buf_ptr(&c) as i64, flags, 420, 0, 0, 0)
+    rt.buf_free(&c)
+    return fd
+}
+
+// is there shared memory between processes here (what a WAL needs)?
+fn os_shared_memory() -> bool {
+    return true
+}
+
+// Maps `len` octets of the file, shared. Octets beyond the end of the file may be mapped
+// but not touched before the file has grown. A negative answer is an error.
+fn os_map(fd: i64, len: usize) -> i64 {
+    return syscall(SYS_MMAP, 0, len as i64, PROT_READ_WRITE, MAP_SHARED, fd, 0)
+}
+
+fn os_unmap(addr: u64, len: usize) {
+    syscall(SYS_MUNMAP, addr as i64, len as i64, 0, 0, 0, 0)
+}
+
 fn os_close(fd: i64) {
     var i: usize = 0
     while i < 64 {
@@ -173,13 +223,9 @@ fn os_close(fd: i64) {
 
 // Reads up to n octets at `off`; answers the count (short only at the end).
 fn os_read(fd: i64, off: u64, p: u64, n: usize) -> i64 {
-    let s: i64 = syscall(SYS_LSEEK, fd, off as i64, 0, 0, 0, 0)
-    if s < 0 {
-        return s
-    }
     var done: usize = 0
     while done < n {
-        let r: i64 = syscall(SYS_READ, fd, (p + done as u64) as i64, (n - done) as i64, 0, 0, 0)
+        let r: i64 = syscall(SYS_PREAD, fd, (p + done as u64) as i64, (n - done) as i64, (off + done as u64) as i64, 0, 0)
         if r < 0 {
             return r
         }
@@ -193,13 +239,9 @@ fn os_read(fd: i64, off: u64, p: u64, n: usize) -> i64 {
 
 // Writes all n octets at `off`; 0 or a negative error.
 fn os_write(fd: i64, off: u64, p: u64, n: usize) -> i64 {
-    let s: i64 = syscall(SYS_LSEEK, fd, off as i64, 0, 0, 0, 0)
-    if s < 0 {
-        return s
-    }
     var done: usize = 0
     while done < n {
-        let r: i64 = syscall(SYS_WRITE, fd, (p + done as u64) as i64, (n - done) as i64, 0, 0, 0)
+        let r: i64 = syscall(SYS_PWRITE, fd, (p + done as u64) as i64, (n - done) as i64, (off + done as u64) as i64, 0, 0)
         if r < 0 {
             return r
         }
@@ -211,6 +253,14 @@ fn os_write(fd: i64, off: u64, p: u64, n: usize) -> i64 {
     return 0
 }
 
+// fdatasync is what SQLite's unix VFS calls on Linux: data and the size needed to read
+// it back. The AArch64 backend translates fsync only, which flushes more, never less.
+#[arch(x86_64)]
+fn os_sync(fd: i64) -> i64 {
+    return syscall(SYS_FDATASYNC, fd, 0, 0, 0, 0, 0)
+}
+
+#[arch(aarch64)]
 fn os_sync(fd: i64) -> i64 {
     return syscall(SYS_FSYNC, fd, 0, 0, 0, 0, 0)
 }
@@ -270,19 +320,17 @@ fn os_delete(path: str) -> i64 {
     return r
 }
 
+// access(2), not open/close: closing any descriptor of a file drops every record lock
+// this process holds on it.
 fn os_exists(path: str) -> bool {
     var c: rt.Buf = rt.buf_new()
     if !path_c(path, &c) {
         rt.buf_free(&c)
         return false
     }
-    let fd: i64 = syscall(SYS_OPEN, rt.buf_ptr(&c) as i64, O_RDONLY_CLOEXEC, 0, 0, 0, 0)
+    let r: i64 = syscall(SYS_ACCESS, rt.buf_ptr(&c) as i64, 0, 0, 0, 0, 0)
     rt.buf_free(&c)
-    if fd < 0 {
-        return false
-    }
-    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
-    return true
+    return r == 0
 }
 
 // Flushes a directory so a create/delete inside it survives a power cut.

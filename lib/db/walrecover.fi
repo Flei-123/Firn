@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/walrecover.fi -- rebuilds the wal-index from the `-wal` file: the first
+// connection after the others died, or anybody who finds the header torn.
+//
+// Frames count up to the last COMMIT frame whose salts and checksum chain hold; what
+// follows (a transaction cut off by a crash, a stale tail of an older log) is ignored.
+
+import std.rt
+import db.dberr
+import db.vfsos
+import db.dblock as lk
+import db.walstate as ws
+import db.walindex as wx
+import db.walfile as wf
+
+export { wal_recover }
+
+struct Found {
+    frames: u32,
+    pages: u32,
+    sum: wf.Sum,
+}
+
+// Reads the frames behind a valid header and enters them into the hash tables.
+fn scan_frames(w: *mut ws.Wal, h: *mut wf.WalFileHeader, size: u64, buf: u64, out: *mut Found) -> DbError!bool {
+    unsafe {
+        let ps: usize = (*h).page_size
+        let step: usize = ps + wf.FRAME_HEADER
+        var s: wf.Sum = (*h).sum
+        var f: u32 = 1
+        while wf.frame_offset(f, ps) + step as u64 <= size {
+            let n: i64 = vfsos.os_read((*w).fd, wf.frame_offset(f, ps), buf, step)
+            if n < 0 {
+                return lk.os_fail(n, "cannot read the write-ahead log")
+            }
+            var pgno: u32 = 0
+            var commit: u32 = 0
+            if n < step as i64 || !wf.frame_decode(buf, ps, &(*h).salt, (*h).big_end, &s, &pgno, &commit) {
+                break
+            }
+            let r: i64 = wx.idx_extend(&(*w).idx, wx.idx_units_for(f))
+            if r != 0 {
+                return lk.os_fail(r, "cannot grow the wal-index")
+            }
+            if !wx.idx_append(&(*w).idx, f, pgno) {
+                return dberr.fail(DbError::Corrupt, "the wal-index hash table is damaged")
+            }
+            if commit != 0 {
+                (*out).frames = f
+                (*out).pages = commit
+                (*out).sum = s
+            }
+            f = f + 1
+        }
+        return true
+    }
+}
+
+// Builds the header for what the file holds into (*w).hdr.
+fn rebuild_header(w: *mut ws.Wal) -> DbError!bool {
+    unsafe {
+        let change: u64 = (*w).hdr.w[1] & 4294967295
+        (*w).hdr = wx.hdr_zero()
+        (*w).hdr.w[1] = change
+        (*w).ckpt_seq = 0
+        let size: i64 = vfsos.os_size((*w).fd)
+        if size <= wf.WAL_HEADER as i64 {
+            return true
+        }
+        var raw: [u64; 4] = [0; 4]
+        var h: wf.WalFileHeader = wf.WalFileHeader { page_size: 0, ckpt_seq: 0, salt: [0; 2], big_end: false,
+            sum: wf.sum_of(0, 0) }
+        let n: i64 = vfsos.os_read((*w).fd, 0, (&raw[0]) as u64, wf.WAL_HEADER)
+        if n != wf.WAL_HEADER as i64 || !wf.header_decode((&raw[0]) as u64, &h) {
+            return true
+        }
+        let buf: u64 = rt.heap_alloc(h.page_size + wf.FRAME_HEADER)
+        if buf == 0 {
+            return dberr.fail(DbError::NoMemory, "out of memory")
+        }
+        var found: Found = Found { frames: 0, pages: 0, sum: h.sum }
+        let r: DbError!bool = scan_frames(w, &h, size as u64, buf, &found)
+        rt.heap_free(buf, h.page_size + wf.FRAME_HEADER)
+        try r
+        (*w).ckpt_seq = h.ckpt_seq
+        wx.hdr_set_format(&(*w).hdr, h.big_end, h.page_size)
+        wx.hdr_set_salt(&(*w).hdr, &h.salt)
+        wx.hdr_set_end(&(*w).hdr, found.frames, found.pages, found.sum)
+        return true
+    }
+}
+
+// nothing is backfilled; the read marks restart where no reader holds them
+fn reset_checkpoint_info(w: *mut ws.Wal) {
+    unsafe {
+        let x: *mut wx.WalIndex = &(*w).idx
+        let frames: u32 = wx.hdr_frames(&(*w).hdr)
+        wx.idx_set_backfill(x, 0)
+        wx.idx_set_attempted(x, frames)
+        wx.idx_set_mark(x, 0, 0)
+        var i: u32 = 1
+        while i < wx.READERS {
+            if wx.idx_lock(x, wx.LOCK_READ0 + i as u64, 1, true) == 0 {
+                var mark: u32 = wx.MARK_UNUSED
+                if i == 1 && frames > 0 {
+                    mark = frames
+                }
+                wx.idx_set_mark(x, i, mark)
+                wx.idx_unlock(x, wx.LOCK_READ0 + i as u64, 1)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn rebuild(w: *mut ws.Wal) -> DbError!bool {
+    unsafe {
+        let r: i64 = wx.idx_extend(&(*w).idx, 1)
+        if r != 0 {
+            return lk.os_fail(r, "cannot grow the wal-index")
+        }
+        try rebuild_header(w)
+        wx.idx_write_header(&(*w).idx, &(*w).hdr)
+        reset_checkpoint_info(w)
+        return true
+    }
+}
+
+// The caller holds the WRITE lock. CKPT is taken too unless `has_ckpt` says it is held.
+fn wal_recover(w: *mut ws.Wal, has_ckpt: bool) -> DbError!bool {
+    unsafe {
+        var first: u64 = wx.LOCK_CKPT
+        var count: u64 = 2
+        if has_ckpt {
+            first = wx.LOCK_RECOVER
+            count = 1
+        }
+        let l: i64 = wx.idx_lock(&(*w).idx, first, count, true)
+        if l != 0 {
+            return lk.os_fail(l, "cannot lock the wal-index")
+        }
+        let r: DbError!bool = rebuild(w)
+        wx.idx_unlock(&(*w).idx, first, count)
+        return r
+    }
+}

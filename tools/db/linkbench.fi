@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/db/linkbench.fi -- the three statements of a link shortener, one at a time
+// (tools/db/linkbench_sqlite.c is the same program against SQLite in C; tools/db/linkbench.py
+// runs both and compares):
+//
+//     linkbench <db> <insert|redirect|redirect2|select> <delete|wal> <off|normal|full> <batch> <n>
+//
+// `batch` statements share one transaction (1 = autocommit). `redirect` is one
+// UPDATE ... RETURNING, `redirect2` the UPDATE followed by a SELECT.
+// Prints "cpu_ns <n> wall_ns <n>": the measured loop only.
+import std.rt
+import std.io
+import db.dbcore as dc
+import db.sqlite as sq
+
+const ROWS: u64 = 10000
+const CLOCK_MONOTONIC: i64 = 1
+const CLOCK_PROCESS_CPU: i64 = 2
+const ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const URL: str = "https://example.com/some/reasonably/long/path?with=query&and=more"
+
+struct Bench {
+    db: *mut dc.Db,
+    main_st: *mut dc.Stmt,
+    read_st: *mut dc.Stmt,
+}
+
+fn now_ns(clock: i64) -> u64 {
+    var ts: [i64; 2] = [0; 2]
+    unsafe { syscall(228, clock, ((&ts[0]) as u64) as i64, 0, 0, 0, 0) }
+    return (ts[0] as u64) * 1000000000 + ts[1] as u64
+}
+
+fn die(what: str) {
+    io.eprint(what)
+    io.eprint(": ")
+    io.eprint_line(sq.last_error_message())
+    rt.finish(1)
+}
+
+fn exec(d: *mut dc.Db, sql: str) {
+    let ok: bool = sq.db_exec(d, sql) catch false
+    if !ok { die(sql) }
+}
+
+fn prepare(d: *mut dc.Db, sql: str) -> *mut dc.Stmt {
+    unsafe {
+        let st: *mut dc.Stmt = sq.db_prepare(d, sql) catch | e | (0 as *mut dc.Stmt)
+        if st as u64 == 0 { die(sql) }
+        return st
+    }
+}
+
+// 7 base-62 digits of a permutation of the counter: codes arrive in random order.
+fn code_of(i: u64, out: *mut [u8; 7]) {
+    var v: u64 = (i *% 2654435761 +% 12345) % 3521614606208
+    var k: usize = 0
+    while k < 7 {
+        unsafe { (*out)[k] = ALPHABET[(v % 62) as usize] }
+        v = v / 62
+        k = k + 1
+    }
+}
+
+// `raw` has to outlive the call only: the text is copied.
+fn bind_text(st: *mut dc.Stmt, index: i32, value: str) {
+    let bound: bool = sq.stmt_bind_text(st, index, value) catch false
+    if !bound { die("bind") }
+}
+
+fn bind_code(st: *mut dc.Stmt, i: u64) {
+    var raw: [u8; 7] = [0; 7]
+    code_of(i, &raw)
+    unsafe { bind_text(st, 1, str { p: (&raw[0]) as *mut u8, n: 7 }) }
+}
+
+// Binds the code of row `i`, runs the statement to its end, answers the rows it gave.
+fn run_for(st: *mut dc.Stmt, i: u64) -> u64 {
+    sq.stmt_reset(st)
+    bind_code(st, i)
+    var rows: u64 = 0
+    var more: bool = true
+    while more {
+        more = sq.stmt_step(st) catch | e | (false)
+        if more {
+            let url: str = sq.stmt_column_text(st, 0)
+            if url.length() != URL.length() { die("wrong row") }
+            rows = rows + 1
+        }
+    }
+    sq.stmt_reset(st)
+    return rows
+}
+
+fn insert_row(st: *mut dc.Stmt, i: u64) {
+    sq.stmt_reset(st)
+    bind_code(st, i)
+    bind_text(st, 2, URL)
+    let row: bool = sq.stmt_step(st) catch | e | (true)
+    if row { die("insert") }
+    sq.stmt_reset(st)
+}
+
+fn one_op(b: *mut Bench, op: str, i: u64) {
+    unsafe {
+        let old: u64 = (i *% 7919) % ROWS
+        if op == "insert" {
+            insert_row((*b).main_st, ROWS + i)
+        } else if op == "redirect" {
+            if run_for((*b).main_st, old) != 1 { die("redirect") }
+        } else if op == "redirect2" {
+            run_for((*b).main_st, old)
+            if run_for((*b).read_st, old) != 1 { die("redirect2") }
+        } else {
+            if run_for((*b).main_st, old) != 1 { die("select") }
+        }
+    }
+}
+
+fn main_sql(op: str) -> str {
+    if op == "insert" { return "INSERT INTO links(code, url) VALUES(?1, ?2)" }
+    if op == "redirect" { return "UPDATE links SET clicks = clicks + 1 WHERE code = ?1 RETURNING url" }
+    if op == "redirect2" { return "UPDATE links SET clicks = clicks + 1 WHERE code = ?1" }
+    return "SELECT url, clicks FROM links WHERE code = ?1"
+}
+
+fn setup(path: str, journal: str, synchronous: str) -> *mut dc.Db {
+    unsafe {
+        let d: *mut dc.Db = sq.db_open(path, sq.OPEN_CREATE) catch | e | (0 as *mut dc.Db)
+        if d as u64 == 0 { die("open") }
+        exec(d, "PRAGMA journal_mode=" + journal)
+        exec(d, "PRAGMA synchronous=" + synchronous)
+        exec(d, "CREATE TABLE links(code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0)")
+        exec(d, "BEGIN")
+        let st: *mut dc.Stmt = prepare(d, main_sql("insert"))
+        var i: u64 = 0
+        while i < ROWS {
+            insert_row(st, i)
+            i = i + 1
+        }
+        sq.stmt_finalize(st)
+        exec(d, "COMMIT")
+        return d
+    }
+}
+
+fn run(b: *mut Bench, op: str, batch: u64, n: u64) {
+    unsafe {
+        var i: u64 = 0
+        while i < n {
+            if batch > 1 && i % batch == 0 { exec((*b).db, "BEGIN IMMEDIATE") }
+            one_op(b, op, i)
+            i = i + 1
+            if batch > 1 && (i % batch == 0 || i == n) { exec((*b).db, "COMMIT") }
+        }
+    }
+}
+
+fn argument(start: u64, i: usize) -> str {
+    let p: u64 = rt.arg_ptr(start, i)
+    unsafe { return str { p: p as *mut u8, n: rt.c_length(p) } }
+}
+
+fn number(s: str) -> u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < s.length() {
+        v = v * 10 + (s.chars(i) as u64) - 48
+        i = i + 1
+    }
+    return v
+}
+
+fn print_field(name: str, v: u64) {
+    io.print(name)
+    io.print(" ")
+    io.fmt_print(io.fmt_number(io.fmt_new(), v as i64))
+    io.print(" ")
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 7 {
+        io.eprint_line("usage: linkbench <db> <op> <delete|wal> <off|normal|full> <batch> <n>")
+        return 2
+    }
+    let op: str = argument(start, 2)
+    let d: *mut dc.Db = setup(argument(start, 1), argument(start, 3), argument(start, 4))
+    var b: Bench = Bench { db: d, main_st: prepare(d, main_sql(op)),
+        read_st: prepare(d, "SELECT url FROM links WHERE code = ?1") }
+    let c0: u64 = now_ns(CLOCK_PROCESS_CPU)
+    let w0: u64 = now_ns(CLOCK_MONOTONIC)
+    run(&b, op, number(argument(start, 5)), number(argument(start, 6)))
+    print_field("cpu_ns", now_ns(CLOCK_PROCESS_CPU) - c0)
+    print_field("wall_ns", now_ns(CLOCK_MONOTONIC) - w0)
+    io.new_line()
+    sq.stmt_finalize(b.main_st)
+    sq.stmt_finalize(b.read_st)
+    sq.db_close(d)
+    return 0
+}

@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/walindex.fi -- the `<file>-shm`, SQLite's wal-index, byte for byte
+// (sqlite.org/walformat.html). All integers in native byte order.
+//
+//   0    header copy 1 (48): version, unused, change, isInit u8, bigEndCksum u8,
+//        page size u16, mxFrame, nPage, frame checksum[2], salt[2], header checksum[2]
+//   48   header copy 2
+//   96   nBackfill, aReadMark[5] @100, eight lock bytes @120, nBackfillAttempted @128
+//
+// Then hash tables in units of 32768 octets: 4096 page numbers (unit 0: 4062, behind
+// the 136 header octets) followed at 16384 by 8192 u16 hash slots.
+//
+// LOCKS are fcntl byte locks on this file: 120 WRITE, 121 CKPT, 122 RECOVER,
+// 123..127 READ(0..4), and 128, the "dead man switch": every connection holds it shared,
+// the first one to come takes it exclusively and truncates the file, so no stale index
+// of a dead process survives.
+
+import std.rt
+import db.vfsos
+import db.walfile as wf
+
+export {
+    WalIndex, IdxHeader, idx_new, idx_open, idx_close, idx_is_open, idx_ready, idx_extend,
+    idx_read_header, idx_header_same, idx_write_header, idx_lock, idx_unlock, idx_barrier,
+    idx_backfill, idx_set_backfill, idx_set_attempted, idx_mark, idx_set_mark,
+    idx_append, idx_find, idx_frame_page, idx_units_for, hdr_zero, hdr_frames, hdr_pages,
+    hdr_page_size, hdr_big_end, hdr_sum, hdr_salt, hdr_set_salt, hdr_set_end, hdr_set_format,
+    hdr_bump_change,
+    LOCK_WRITE, LOCK_CKPT, LOCK_RECOVER, LOCK_READ0, READERS, MARK_UNUSED,
+}
+
+const LOCK_BASE: u64 = 120
+const LOCK_WRITE: u64 = 0
+const LOCK_CKPT: u64 = 1
+const LOCK_RECOVER: u64 = 2
+const LOCK_READ0: u64 = 3
+const DMS_BYTE: u64 = 128
+const READERS: u32 = 5
+const MARK_UNUSED: u32 = 4294967295
+
+const INDEX_VERSION: u32 = 3007000
+const UNIT: usize = 32768
+const HEADER_BYTES: usize = 136
+const PAGES_PER_UNIT: u32 = 4096
+const PAGES_IN_FIRST: u32 = 4062
+const SLOTS: u32 = 8192
+const HASH_AT: usize = 16384
+const HASH_PRIME: u32 = 383
+const TRUNCATED_SIZE: u64 = 3 // SQLite's own "reset" size: smaller than any header
+
+// Address space reserved for the map: the file grows inside it (2048 units, 8 million
+// frames). Only touched pages cost memory.
+const MAP_BYTES: usize = 67108864
+
+// the 48 octets of one header copy as six words, so that comparing is six compares
+struct IdxHeader {
+    w: [u64; 6],
+}
+
+struct WalIndex {
+    fd: i64,
+    map: u64,
+    size: u64, // the file size this connection knows of
+    fence: u64, // target of the memory barrier
+}
+
+fn idx_new() -> WalIndex {
+    return WalIndex { fd: -1, map: 0, size: 0, fence: 0 }
+}
+
+fn idx_is_open(x: *mut WalIndex) -> bool {
+    unsafe { return (*x).fd >= 0 }
+}
+
+// A full fence (a locked instruction) between the accesses to the two header copies.
+fn idx_barrier(x: *mut WalIndex) {
+    unsafe { __atomic_add(&(*x).fence, 0) }
+}
+
+fn idx_lock(x: *mut WalIndex, slot: u64, count: u64, exclusive: bool) -> i64 {
+    unsafe {
+        var kind: i64 = vfsos.OS_LOCK_SHARED
+        if exclusive {
+            kind = vfsos.OS_LOCK_EXCLUSIVE
+        }
+        return vfsos.os_lock((*x).fd, kind, LOCK_BASE + slot, count)
+    }
+}
+
+fn idx_unlock(x: *mut WalIndex, slot: u64, count: u64) {
+    unsafe { vfsos.os_unlock((*x).fd, LOCK_BASE + slot, count) }
+}
+
+// The dead man switch: see the head of this file. OS_BUSY: somebody is resetting.
+fn take_dms(fd: i64) -> i64 {
+    if !vfsos.os_check_lock(fd, DMS_BYTE, 1) {
+        // nobody holds it exclusively; are we the first at all?
+        let r: i64 = vfsos.os_lock(fd, vfsos.OS_LOCK_EXCLUSIVE, DMS_BYTE, 1)
+        if r == 0 {
+            let t: i64 = vfsos.os_truncate(fd, TRUNCATED_SIZE)
+            if t < 0 {
+                return t
+            }
+        } else if r != vfsos.OS_BUSY {
+            return r
+        }
+    }
+    // converts our exclusive lock, or joins the other readers
+    return vfsos.os_lock(fd, vfsos.OS_LOCK_SHARED, DMS_BYTE, 1)
+}
+
+// Opens (creates) the index and joins its users. 0 or a negative error / OS_BUSY.
+fn idx_open(x: *mut WalIndex, path: str) -> i64 {
+    unsafe {
+        let fd: i64 = vfsos.os_open_file(path, vfsos.OS_CREATE)
+        if fd < 0 {
+            return fd
+        }
+        let r: i64 = take_dms(fd)
+        if r != 0 {
+            vfsos.os_close(fd)
+            return r
+        }
+        let m: i64 = vfsos.os_map(fd, MAP_BYTES)
+        if m < 0 && m > -4096 {
+            vfsos.os_close(fd)
+            return m
+        }
+        (*x).fd = fd
+        (*x).map = m as u64
+        (*x).size = vfsos.os_size(fd) as u64
+        return 0
+    }
+}
+
+// Unmaps and closes; all locks on the file go with the descriptor.
+fn idx_close(x: *mut WalIndex) {
+    unsafe {
+        if (*x).fd >= 0 {
+            vfsos.os_unmap((*x).map, MAP_BYTES)
+            vfsos.os_close((*x).fd)
+        }
+        (*x).fd = -1
+        (*x).map = 0
+        (*x).size = 0
+    }
+}
+
+// May the header be looked at? Refreshes the known size if needed.
+fn idx_ready(x: *mut WalIndex) -> bool {
+    unsafe {
+        if (*x).size >= UNIT as u64 {
+            return true
+        }
+        let s: i64 = vfsos.os_size((*x).fd)
+        if s >= UNIT as i64 {
+            (*x).size = s as u64
+            return true
+        }
+        return false
+    }
+}
+
+// Makes the file at least `units` units long by writing zeros (allocates the blocks, so a
+// full disk is an error here and not a fault inside the map). Only under the WRITE lock:
+// two writers would wipe each other's unit.
+fn idx_extend(x: *mut WalIndex, units: usize) -> i64 {
+    unsafe {
+        let want: u64 = (units * UNIT) as u64
+        if want > MAP_BYTES as u64 {
+            return -28
+        }
+        if (*x).size >= want {
+            return 0
+        }
+        var at: u64 = vfsos.os_size((*x).fd) as u64
+        if at >= want {
+            (*x).size = at
+            return 0
+        }
+        if at < UNIT as u64 {
+            at = 0
+        }
+        let zeros: u64 = rt.heap_alloc(UNIT)
+        if zeros == 0 {
+            return -12
+        }
+        var r: i64 = 0
+        while at < want && r == 0 {
+            var n: usize = UNIT - (at % UNIT as u64) as usize
+            r = vfsos.os_write((*x).fd, at, zeros, n)
+            at = at + n as u64
+        }
+        rt.heap_free(zeros, UNIT)
+        if r == 0 {
+            (*x).size = want
+        }
+        return r
+    }
+}
+
+// ---------------------------------------------------------------- header
+#[inline]
+fn word32(x: *mut WalIndex, at: usize) -> *mut u32 {
+    unsafe { return ((*x).map + at as u64) as *mut u32 }
+}
+
+#[inline]
+fn word64(x: *mut WalIndex, at: usize) -> *mut u64 {
+    unsafe { return ((*x).map + at as u64) as *mut u64 }
+}
+
+fn header_sum(h: *mut IdxHeader) -> wf.Sum {
+    unsafe {
+        var s: wf.Sum = wf.sum_of(0, 0)
+        wf.checksum(false, (&(*h).w[0]) as u64, 40, &s)
+        return s
+    }
+}
+
+// Reads the header the way a reader must: copy 1, fence, copy 2 (the writer writes copy 2
+// first). False: torn, not initialised or damaged -- recovery is needed (or a writer is at
+// work this instant).
+fn idx_read_header(x: *mut WalIndex, out: *mut IdxHeader) -> bool {
+    unsafe {
+        if !idx_ready(x) {
+            return false
+        }
+        var second: IdxHeader = IdxHeader { w: [0; 6] }
+        var i: usize = 0
+        while i < 6 {
+            (*out).w[i] = *word64(x, i * 8)
+            i = i + 1
+        }
+        idx_barrier(x)
+        i = 0
+        while i < 6 {
+            second.w[i] = *word64(x, 48 + i * 8)
+            if second.w[i] != (*out).w[i] {
+                return false
+            }
+            i = i + 1
+        }
+        let is_init: u64 = (*out).w[1] >> 32 & 255
+        if is_init == 0 {
+            return false
+        }
+        let s: wf.Sum = header_sum(out)
+        return (*out).w[5] == ((s.a as u64) | ((s.b as u64) << 32))
+    }
+}
+
+// is the shared header still the one in `mine`?
+fn idx_header_same(x: *mut WalIndex, mine: *mut IdxHeader) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < 6 {
+            if *word64(x, i * 8) != (*mine).w[i] {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// Publishes `h` (sets version, isInit and the header checksum). Writer or recovery only.
+fn idx_write_header(x: *mut WalIndex, h: *mut IdxHeader) {
+    unsafe {
+        (*h).w[0] = INDEX_VERSION as u64
+        (*h).w[1] = ((*h).w[1] & 18446742978492891135) | (1 << 32)
+        let s: wf.Sum = header_sum(h)
+        (*h).w[5] = (s.a as u64) | ((s.b as u64) << 32)
+        var i: usize = 0
+        while i < 6 {
+            *word64(x, 48 + i * 8) = (*h).w[i]
+            i = i + 1
+        }
+        idx_barrier(x)
+        i = 0
+        while i < 6 {
+            *word64(x, i * 8) = (*h).w[i]
+            i = i + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------- header fields
+fn hdr_zero() -> IdxHeader {
+    return IdxHeader { w: [0; 6] }
+}
+
+// mxFrame: the number of committed frames
+#[inline]
+fn hdr_frames(h: *mut IdxHeader) -> u32 {
+    unsafe { return ((*h).w[2] & 4294967295) as u32 }
+}
+
+// the database size in pages after the last commit, 0 if the WAL never had one
+#[inline]
+fn hdr_pages(h: *mut IdxHeader) -> u32 {
+    unsafe { return ((*h).w[2] >> 32) as u32 }
+}
+
+fn hdr_page_size(h: *mut IdxHeader) -> usize {
+    unsafe {
+        let v: u64 = (*h).w[1] >> 48
+        if v == 1 {
+            return 65536
+        }
+        return v as usize
+    }
+}
+
+fn hdr_big_end(h: *mut IdxHeader) -> bool {
+    unsafe { return ((*h).w[1] >> 40) & 255 != 0 }
+}
+
+// the checksum of the last committed frame: the next one continues it
+fn hdr_sum(h: *mut IdxHeader) -> wf.Sum {
+    unsafe { return wf.sum_of(((*h).w[3] & 4294967295) as u32, ((*h).w[3] >> 32) as u32) }
+}
+
+fn hdr_salt(h: *mut IdxHeader, out: *mut [u32; 2]) {
+    unsafe {
+        (*out)[0] = ((*h).w[4] & 4294967295) as u32
+        (*out)[1] = ((*h).w[4] >> 32) as u32
+    }
+}
+
+fn hdr_set_salt(h: *mut IdxHeader, salt: *mut [u32; 2]) {
+    unsafe { (*h).w[4] = ((*salt)[0] as u64) | (((*salt)[1] as u64) << 32) }
+}
+
+// where the log ends: last committed frame, database size, running checksum
+fn hdr_set_end(h: *mut IdxHeader, frames: u32, pages: u32, sum: wf.Sum) {
+    unsafe {
+        (*h).w[2] = (frames as u64) | ((pages as u64) << 32)
+        (*h).w[3] = (sum.a as u64) | ((sum.b as u64) << 32)
+    }
+}
+
+// byte order of the checksums and page size (65536 is stored as 1)
+fn hdr_set_format(h: *mut IdxHeader, big_end: bool, page_size: usize) {
+    unsafe {
+        var ps: u64 = page_size as u64
+        if ps == 65536 {
+            ps = 1
+        }
+        var e: u64 = 0
+        if big_end {
+            e = 1
+        }
+        (*h).w[1] = ((*h).w[1] & 1099511627775) | (e << 40) | (ps << 48)
+    }
+}
+
+// one more transaction
+fn hdr_bump_change(h: *mut IdxHeader) {
+    unsafe {
+        let c: u64 = ((*h).w[1] +% 1) & 4294967295
+        (*h).w[1] = ((*h).w[1] & 18446744069414584320) | c
+    }
+}
+
+// the number of 32768 octet units needed to index frame f
+fn idx_units_for(f: u32) -> usize {
+    return unit_of(f) as usize + 1
+}
+
+// ------------------------------------------------------- checkpoint info
+fn idx_backfill(x: *mut WalIndex) -> u32 {
+    unsafe { return *word32(x, 96) }
+}
+
+fn idx_set_backfill(x: *mut WalIndex, v: u32) {
+    unsafe { *word32(x, 96) = v }
+}
+
+fn idx_set_attempted(x: *mut WalIndex, v: u32) {
+    unsafe { *word32(x, 128) = v }
+}
+
+fn idx_mark(x: *mut WalIndex, i: u32) -> u32 {
+    unsafe { return *word32(x, 100 + (i as usize) * 4) }
+}
+
+fn idx_set_mark(x: *mut WalIndex, i: u32, v: u32) {
+    unsafe { *word32(x, 100 + (i as usize) * 4) = v }
+}
+
+// ------------------------------------------------------------ hash tables
+// which unit holds frame f (1-based)
+fn unit_of(f: u32) -> u32 {
+    return (f + PAGES_PER_UNIT - PAGES_IN_FIRST - 1) / PAGES_PER_UNIT
+}
+
+// the number of frames before unit u
+fn unit_base(u: u32) -> u32 {
+    if u == 0 {
+        return 0
+    }
+    return PAGES_IN_FIRST + (u - 1) * PAGES_PER_UNIT
+}
+
+// address of the page-number array of unit u (entry i for frame base+i+1)
+fn unit_pages(x: *mut WalIndex, u: u32) -> u64 {
+    unsafe {
+        var at: u64 = (*x).map + (u as u64) * (UNIT as u64)
+        if u == 0 {
+            at = at + HEADER_BYTES as u64
+        }
+        return at
+    }
+}
+
+fn unit_slots(x: *mut WalIndex, u: u32) -> u64 {
+    unsafe { return (*x).map + (u as u64) * (UNIT as u64) + HASH_AT as u64 }
+}
+
+#[inline]
+fn slot_get(slots: u64, k: u32) -> u32 {
+    unsafe { return (*((slots + (k as u64) * 2) as *mut u16)) as u32 }
+}
+
+#[inline]
+fn slot_set(slots: u64, k: u32, v: u32) {
+    unsafe { *((slots + (k as u64) * 2) as *mut u16) = v as u16 }
+}
+
+// the page that frame f holds
+fn idx_frame_page(x: *mut WalIndex, f: u32) -> u32 {
+    unsafe {
+        let u: u32 = unit_of(f)
+        return *((unit_pages(x, u) + ((f - unit_base(u) - 1) as u64) * 4) as *mut u32)
+    }
+}
+
+// Removes the entries of unit u beyond its first `keep` frames: what a writer left that
+// never committed (rolled back or killed).
+fn trim_unit(x: *mut WalIndex, u: u32, keep: u32) {
+    unsafe {
+        let slots: u64 = unit_slots(x, u)
+        var k: u32 = 0
+        while k < SLOTS {
+            if slot_get(slots, k) > keep {
+                slot_set(slots, k, 0)
+            }
+            k = k + 1
+        }
+        var at: u64 = unit_pages(x, u) + (keep as u64) * 4
+        while at < slots {
+            *(at as *mut u32) = 0
+            at = at + 4
+        }
+    }
+}
+
+// Enters frame f -> page pgno (the unit must exist: idx_extend). False: the table is damaged.
+fn idx_append(x: *mut WalIndex, f: u32, pgno: u32) -> bool {
+    unsafe {
+        let u: u32 = unit_of(f)
+        let i: u32 = f - unit_base(u)
+        let slots: u64 = unit_slots(x, u)
+        let pages: u64 = unit_pages(x, u)
+        let entry: *mut u32 = (pages + ((i - 1) as u64) * 4) as *mut u32
+        if i == 1 {
+            // the first frame of a unit: wipe page numbers and slots
+            trim_unit(x, u, 0)
+        } else if *entry != 0 {
+            trim_unit(x, u, i - 1)
+        }
+        var k: u32 = (pgno *% HASH_PRIME) & (SLOTS - 1)
+        var left: u32 = i
+        while slot_get(slots, k) != 0 {
+            if left == 0 {
+                return false
+            }
+            left = left - 1
+            k = (k + 1) & (SLOTS - 1)
+        }
+        *entry = pgno
+        slot_set(slots, k, i)
+        return true
+    }
+}
+
+// the newest frame in [low, high] that holds page pgno, 0 if none
+fn idx_find(x: *mut WalIndex, pgno: u32, low: u32, high: u32) -> u32 {
+    unsafe {
+        if high == 0 || low > high {
+            return 0
+        }
+        var u: u32 = unit_of(high)
+        let first: u32 = unit_of(low)
+        while true {
+            let slots: u64 = unit_slots(x, u)
+            let pages: u64 = unit_pages(x, u)
+            let base: u32 = unit_base(u)
+            var k: u32 = (pgno *% HASH_PRIME) & (SLOTS - 1)
+            var best: u32 = 0
+            var left: u32 = SLOTS
+            var i: u32 = slot_get(slots, k)
+            while i != 0 && left > 0 {
+                let f: u32 = base + i
+                if f >= low && f <= high && f > best && i <= PAGES_PER_UNIT
+                && *((pages + ((i - 1) as u64) * 4) as *mut u32) == pgno {
+                    best = f
+                }
+                k = (k + 1) & (SLOTS - 1)
+                i = slot_get(slots, k)
+                left = left - 1
+            }
+            if best != 0 {
+                return best
+            }
+            if u == first {
+                break
+            }
+            u = u - 1
+        }
+        return 0
+    }
+}

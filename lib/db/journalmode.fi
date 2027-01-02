@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/journalmode.fi -- PRAGMA journal_mode, wal_checkpoint and wal_autocheckpoint.
+// They run their own transactions, so they are handled before any read transaction of
+// the statement starts.
+
+import std.rt
+import db.dberr
+import db.util as ut
+import db.record as rc
+import db.value as vl
+import db.dbcore as dc
+import db.pager as pgr
+import db.pagealloc as pa
+import db.walckpt as wk
+import db.dbheader as dh
+import db.sqlast as ax
+import db.select as sl
+
+export { pragma_control }
+
+// is `nd` (the PRAGMA's value) the word `w`?
+fn value_is(st: *mut dc.Stmt, nd: *mut ax.Node, w: str) -> bool {
+    unsafe {
+        if (*nd).a < 0 {
+            return false
+        }
+        let vn: *mut ax.Node = ax.ast_n(&(*st).ast, (*nd).a)
+        return (*vn).kind == ax.N_STR && dc.name_eq((*vn).sp, (*vn).sn, w.p as u64, w.length())
+    }
+}
+
+fn answer(st: *mut dc.Stmt, name: str, value: rc.Val) -> DbError!u64 {
+    unsafe {
+        let it: *mut sl.SelIter = sl.sel_fixed_new((*st).db, st, 1)
+        sl.sel_fixed_add_name(it, name)
+        var row: [rc.Val; 1] = [value]
+        try sl.sel_fixed_row(it, &row[0])
+        return it as u64
+    }
+}
+
+// opens the log if the file is in WAL mode, without leaving a transaction behind
+fn look(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        let pg: *mut pgr.Pager = &(*d).pg
+        if (*pg).state == 0 {
+            try pgr.pager_begin_read(pg)
+            pgr.pager_end_read(pg)
+        }
+        return pgr.pager_in_wal(pg)
+    }
+}
+
+// one rollback-journal transaction that writes the two format bytes of the header
+fn write_version(d: *mut dc.Db, version: u64) -> DbError!bool {
+    unsafe {
+        let pg: *mut pgr.Pager = &(*d).pg
+        try pgr.pager_begin_write(pg)
+        var r: DbError!bool = pa.pager_init_new(pg)
+        var page: u64 = 0
+        if !dberr.failed_bool(r) {
+            let w: DbError!u64 = pgr.pager_write(pg, 1)
+            page = w catch 0
+            if page == 0 {
+                pgr.pager_rollback(pg) catch false
+                try w
+            }
+            ut.wr8(page, dh.OFF_WRITE_VERSION, version)
+            ut.wr8(page, dh.OFF_READ_VERSION, version)
+            r = pgr.pager_commit(pg)
+        }
+        if dberr.failed_bool(r) {
+            pgr.pager_rollback(pg) catch false
+        }
+        return r
+    }
+}
+
+fn enter_wal(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        if (*d).in_txn || (*d).readers > 0 {
+            return dberr.fail(DbError::Sql, "cannot change into wal mode from within a transaction")
+        }
+        if !pgr.pager_supports_wal() {
+            return dberr.fail(DbError::Unsupported, "WAL mode is not supported on this system")
+        }
+        try write_version(d, dh.VERSION_WAL)
+        return try look(d) // opens the log now
+    }
+}
+
+fn leave_wal(d: *mut dc.Db) -> DbError!bool {
+    unsafe {
+        if (*d).in_txn || (*d).readers > 0 {
+            return dberr.fail(DbError::Sql, "cannot change out of wal mode from within a transaction")
+        }
+        let pg: *mut pgr.Pager = &(*d).pg
+        try pgr.pager_leave_wal(pg)
+        pgr.pager_enter_rollback_only(pg, true)
+        let r: DbError!bool = write_version(d, dh.VERSION_ROLLBACK)
+        pgr.pager_enter_rollback_only(pg, false)
+        return r
+    }
+}
+
+// Switches between the two modes this library has; any other mode name leaves things
+// as they are (SQLite also answers the mode that is in force).
+fn journal_mode(st: *mut dc.Stmt, nd: *mut ax.Node) -> DbError!u64 {
+    unsafe {
+        let d: *mut dc.Db = (*st).db
+        var wal: bool = try look(d)
+        if value_is(st, nd, "wal") && !wal {
+            try enter_wal(d)
+            wal = true
+        } else if value_is(st, nd, "delete") && wal {
+            try leave_wal(d)
+            wal = false
+        }
+        var mode: str = "delete"
+        if wal {
+            mode = "wal"
+        }
+        return try answer(st, "journal_mode", rc.val_text(mode.p as u64, mode.length()))
+    }
+}
+
+fn checkpoint(st: *mut dc.Stmt, nd: *mut ax.Node) -> DbError!u64 {
+    unsafe {
+        let d: *mut dc.Db = (*st).db
+        if (*d).in_txn || (*d).readers > 0 {
+            return dberr.fail(DbError::Locked, "database table is locked")
+        }
+        var mode: i32 = wk.CKPT_PASSIVE
+        if value_is(st, nd, "full") {
+            mode = wk.CKPT_FULL
+        } else if value_is(st, nd, "restart") {
+            mode = wk.CKPT_RESTART
+        } else if value_is(st, nd, "truncate") {
+            mode = wk.CKPT_TRUNCATE
+        }
+        var res: wk.CkptResult = wk.CkptResult { busy: false, frames: 0, done: 0 }
+        try pgr.pager_checkpoint(&(*d).pg, mode, &res)
+        let it: *mut sl.SelIter = sl.sel_fixed_new(d, st, 3)
+        sl.sel_fixed_add_name(it, "busy")
+        sl.sel_fixed_add_name(it, "log")
+        sl.sel_fixed_add_name(it, "checkpointed")
+        var busy: i64 = 0
+        if res.busy {
+            busy = 1
+        }
+        var row: [rc.Val; 3] = [rc.val_int(busy), rc.val_int(res.frames), rc.val_int(res.done)]
+        try sl.sel_fixed_row(it, &row[0])
+        return it as u64
+    }
+}
+
+fn autocheckpoint(st: *mut dc.Stmt, nd: *mut ax.Node) -> DbError!u64 {
+    unsafe {
+        let pg: *mut pgr.Pager = &(*(*st).db).pg
+        if (*nd).a >= 0 {
+            let vn: *mut ax.Node = ax.ast_n(&(*st).ast, (*nd).a)
+            var n: i64 = 0
+            if (*vn).kind == ax.N_INT {
+                n = (*vn).ival
+            } else if (*vn).kind == ax.N_STR {
+                var x: rc.Val = rc.val_text((*vn).sp, (*vn).sn)
+                n = vl.val_to_int(&x)
+            }
+            if n < 0 || n > 2147483647 {
+                n = 0
+            }
+            pgr.pager_set_autocheckpoint(pg, n as u32)
+        }
+        return try answer(st, "wal_autocheckpoint", rc.val_int(pgr.pager_autocheckpoint(pg) as i64))
+    }
+}
+
+// The result iterator of one of the PRAGMAs of this file, 0 for any other PRAGMA.
+fn pragma_control(st: *mut dc.Stmt) -> DbError!u64 {
+    unsafe {
+        let nd: *mut ax.Node = ax.ast_n(&(*st).ast, (*st).root)
+        let p: u64 = (*nd).sp
+        let n: usize = (*nd).sn
+        if dc.name_eq(p, n, "journal_mode".p as u64, 12) {
+            return try journal_mode(st, nd)
+        }
+        if dc.name_eq(p, n, "wal_checkpoint".p as u64, 14) {
+            return try checkpoint(st, nd)
+        }
+        if dc.name_eq(p, n, "wal_autocheckpoint".p as u64, 18) {
+            return try autocheckpoint(st, nd)
+        }
+        return 0
+    }
+}

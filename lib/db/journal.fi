@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/journal.fi -- the rollback journal in SQLite's own format (`<file>-journal`:
+// magic d9d505f920a163d7, per-page checksums with a nonce): a process that dies in the
+// middle of a commit leaves a "hot journal" that this library AND SQLite roll back.
+//
+// Before a page is first changed its old content goes here; the commit deletes the
+// file. The locking around it is the pager's job.
+
+import std.rt
+import db.dberr
+import db.util as util
+import db.vfsos
+import db.dblock as lk
+import db.crashpoint as cp
+import db.pageset as ps
+
+export {
+    Journal, journal_new, journal_init, journal_free, journal_has, journal_record, journal_sync,
+    journal_delete, journal_close, journal_reset, journal_playback, journal_exists, journal_is_journal,
+    journal_dir_sync, journal_ensure, journal_is_open, journal_fd,
+}
+
+const SECTOR: usize = 512
+const JOURNAL_HDR: usize = 28
+const MAX_PAGE_SIZE: usize = 65536
+
+struct Journal {
+    path: rt.Buf, // database path + "-journal"
+    fd: i64, // -1: not open
+    count: u32, // records written
+    synced: u32, // records the header on disk knows about
+    nonce: u32,
+    seed: u64, // state of the nonce generator, 0 until first used
+    dir_synced: bool,
+    buf: u64, // one record or the header
+    buf_size: usize,
+    pages: ps.PageSet,
+}
+
+fn journal_new() -> Journal {
+    return Journal { path: rt.buf_new(), fd: -1, count: 0, synced: 0, nonce: 0, seed: 0,
+        dir_synced: false, buf: 0, buf_size: 0, pages: ps.set_new() }
+}
+
+fn journal_init(j: *mut Journal, dbpath: str) {
+    unsafe {
+        util.put_text(&(*j).path, dbpath)
+        util.put_text(&(*j).path, "-journal")
+    }
+}
+
+fn journal_free(j: *mut Journal) {
+    unsafe {
+        journal_close(j)
+        if (*j).buf != 0 {
+            rt.heap_free((*j).buf, (*j).buf_size)
+            (*j).buf = 0
+            (*j).buf_size = 0
+        }
+        rt.buf_free(&(*j).path)
+        ps.set_free(&(*j).pages)
+    }
+}
+
+fn path_of(j: *mut Journal) -> str {
+    unsafe { return str { p: rt.buf_data(&(*j).path), n: rt.buf_len(&(*j).path) } }
+}
+
+fn journal_exists(j: *mut Journal) -> bool {
+    return vfsos.os_exists(path_of(j))
+}
+
+// has this page's old content been saved in the running transaction?
+fn journal_has(j: *mut Journal, pgno: u32) -> bool {
+    unsafe { return ps.set_has(&(*j).pages, pgno) }
+}
+
+fn journal_dir_sync(j: *mut Journal) {
+    unsafe {
+        let jp: str = path_of(j)
+        let n: usize = jp.length()
+        var cut: usize = 0
+        var found: bool = false
+        var i: usize = 0
+        while i < n {
+            let c: u8 = jp.chars(i)
+            if c == 47 as u8 || c == 92 as u8 {
+                cut = i
+                found = true
+            }
+            i = i + 1
+        }
+        if !found {
+            vfsos.os_sync_dir(".")
+        } else if cut == 0 {
+            vfsos.os_sync_dir("/")
+        } else {
+            vfsos.os_sync_dir(__str_copy(str { p: jp.p, n: cut }))
+        }
+    }
+}
+
+// The nonce only has to differ between journals that lie at the same place: one
+// random seed per connection, then a xorshift step (SQLite uses its PRNG the same way).
+fn next_nonce(j: *mut Journal) -> u32 {
+    unsafe {
+        if (*j).seed == 0 {
+            var raw: [u64; 1] = [0]
+            if !vfsos.os_random((&raw[0]) as u64, 8) {
+                raw[0] = (&raw[0]) as u64
+            }
+            (*j).seed = raw[0] | 1
+        }
+        var x: u64 = (*j).seed
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        (*j).seed = x
+        return (x & 4294967295) as u32
+    }
+}
+
+fn put_magic(p: u64) {
+    var mg: [u8; 8] = [217, 213, 5, 249, 32, 161, 99, 215]
+    var i: usize = 0
+    while i < 8 {
+        rt.st8(p, i, mg[i])
+        i = i + 1
+    }
+}
+
+// do the 8 octets at p spell the journal magic?
+fn journal_is_journal(p: u64) -> bool {
+    var mg: [u8; 8] = [217, 213, 5, 249, 32, 161, 99, 215]
+    var i: usize = 0
+    while i < 8 {
+        if rt.ld8(p, i) != mg[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn buffer_for(j: *mut Journal, page_size: usize) -> DbError!u64 {
+    unsafe {
+        var need: usize = page_size + 8
+        if need < SECTOR {
+            need = SECTOR
+        }
+        if (*j).buf_size < need {
+            if (*j).buf != 0 {
+                rt.heap_free((*j).buf, (*j).buf_size)
+            }
+            (*j).buf = rt.heap_alloc(need)
+            if (*j).buf == 0 {
+                (*j).buf_size = 0
+                return dberr.fail(DbError::NoMemory, "cannot allocate the journal buffer")
+            }
+            (*j).buf_size = need
+        }
+        return (*j).buf
+    }
+}
+
+fn open_new(j: *mut Journal, page_size: usize, orig_pages: u32) -> DbError!bool {
+    unsafe {
+        let h: u64 = try buffer_for(j, page_size)
+        let fd: i64 = vfsos.os_open_file(path_of(j), vfsos.OS_CREATE_EMPTY)
+        if fd < 0 {
+            return lk.os_fail(fd, "cannot create the journal file")
+        }
+        (*j).nonce = next_nonce(j)
+        util.zero_bytes(h, SECTOR)
+        put_magic(h)
+        util.wr32(h, 12, (*j).nonce as u64)
+        util.wr32(h, 16, orig_pages as u64)
+        util.wr32(h, 20, SECTOR as u64)
+        util.wr32(h, 24, page_size as u64)
+        let r: i64 = vfsos.os_write(fd, 0, h, SECTOR)
+        if r < 0 {
+            vfsos.os_close(fd)
+            return lk.os_fail(r, "cannot write the journal header")
+        }
+        (*j).fd = fd
+        (*j).count = 0
+        (*j).synced = 0
+        (*j).dir_synced = false
+        return true
+    }
+}
+
+fn cksum_page(nonce: u32, data: u64, size: usize) -> u32 {
+    var c: u64 = nonce as u64
+    var i: usize = size - 200
+    while i > 0 {
+        c = c + (rt.ld8(data, i) as u64)
+        if i < 200 {
+            break
+        }
+        i = i - 200
+    }
+    return (c & 4294967295) as u32
+}
+
+fn journal_is_open(j: *mut Journal) -> bool {
+    unsafe { return (*j).fd >= 0 }
+}
+
+fn journal_fd(j: *mut Journal) -> i64 {
+    unsafe { return (*j).fd }
+}
+
+// Opens the journal if the transaction has none yet. A transaction that only grows the
+// file needs one too: its header holds the size to cut the file back to.
+fn journal_ensure(j: *mut Journal, page_size: usize, orig_pages: u32) -> DbError!bool {
+    unsafe {
+        if (*j).fd < 0 {
+            try open_new(j, page_size, orig_pages)
+        }
+        return true
+    }
+}
+
+// Saves the old content of page pgno (opens the journal on the first record).
+fn journal_record(j: *mut Journal, pgno: u32, data: u64, page_size: usize, orig_pages: u32,
+    crash: *mut cp.Crash) -> DbError!bool {
+    unsafe {
+        try journal_ensure(j, page_size, orig_pages)
+        let b: u64 = (*j).buf
+        util.wr32(b, 0, pgno as u64)
+        util.move_bytes(b + 4, data, page_size)
+        util.wr32(b, 4 + page_size, cksum_page((*j).nonce, data, page_size) as u64)
+        let off: u64 = (SECTOR as u64) + ((*j).count as u64) * ((page_size + 8) as u64)
+        var n: usize = page_size + 8
+        let dying: bool = cp.crash_due(crash)
+        if dying {
+            n = n / 2
+        }
+        let r: i64 = vfsos.os_write((*j).fd, off, b, n)
+        if dying {
+            cp.crash_die()
+        }
+        if r < 0 {
+            return lk.os_fail(r, "cannot write the journal")
+        }
+        (*j).count = (*j).count + 1
+        ps.set_add(&(*j).pages, pgno)
+        return true
+    }
+}
+
+fn sync_file(j: *mut Journal, syncs: *mut u64) -> DbError!bool {
+    unsafe {
+        let r: i64 = vfsos.os_sync((*j).fd)
+        *syncs = *syncs + 1
+        if r < 0 {
+            return lk.os_fail(r, "cannot sync the journal")
+        }
+        return true
+    }
+}
+
+// Makes the records durable and tells the header how many there are. FULL (2) syncs
+// before AND after the count, NORMAL (1) once after it, OFF (0) never -- SQLite's rule.
+fn journal_sync(j: *mut Journal, sync_mode: i32, crash: *mut cp.Crash, syncs: *mut u64) -> DbError!bool {
+    unsafe {
+        if (*j).fd < 0 || (*j).count == (*j).synced {
+            return true
+        }
+        if sync_mode >= 2 {
+            cp.crash_here(crash)
+            try sync_file(j, syncs)
+        }
+        var cnt: [u8; 4] = [0; 4]
+        util.wr32((&cnt[0]) as u64, 0, (*j).count as u64)
+        if cp.crash_due(crash) {
+            // half of the count: two of its four octets
+            vfsos.os_write((*j).fd, 8, (&cnt[0]) as u64, 2)
+            cp.crash_die()
+        }
+        let w: i64 = vfsos.os_write((*j).fd, 8, (&cnt[0]) as u64, 4)
+        if w < 0 {
+            return lk.os_fail(w, "cannot write the journal header")
+        }
+        if sync_mode >= 1 {
+            try sync_file(j, syncs)
+            if !(*j).dir_synced {
+                journal_dir_sync(j)
+                (*j).dir_synced = true
+            }
+        }
+        (*j).synced = (*j).count
+        return true
+    }
+}
+
+fn journal_close(j: *mut Journal) {
+    unsafe {
+        if (*j).fd >= 0 {
+            vfsos.os_close((*j).fd)
+            (*j).fd = -1
+        }
+    }
+}
+
+// forgets the state of the finished transaction
+fn journal_reset(j: *mut Journal) {
+    unsafe {
+        journal_close(j)
+        (*j).count = 0
+        (*j).synced = 0
+        ps.set_clear(&(*j).pages)
+    }
+}
+
+// Removes the file: this is the moment a commit happens.
+fn journal_delete(j: *mut Journal, crash: *mut cp.Crash) -> DbError!bool {
+    journal_close(j)
+    cp.crash_here(crash)
+    let d: i64 = vfsos.os_delete(path_of(j))
+    if d < 0 && d != -2 {
+        return lk.os_fail(d, "cannot delete the journal")
+    }
+    return true
+}
+
+struct Segment {
+    nrec: u64,
+    nonce: u32,
+    db_pages: u64,
+    sector: usize,
+    page_size: usize,
+}
+
+// the header of the journal segment at `off`; false if there is none
+fn read_segment(fd: i64, off: u64, out: *mut Segment) -> bool {
+    unsafe {
+        var hb: [u8; 32] = [0; 32]
+        let h: u64 = (&hb[0]) as u64
+        let n: i64 = vfsos.os_read(fd, off, h, JOURNAL_HDR)
+        if n < (JOURNAL_HDR as i64) || !journal_is_journal(h) {
+            return false
+        }
+        (*out).nrec = util.rd32(h, 8)
+        (*out).nonce = util.rd32(h, 12) as u32
+        (*out).db_pages = util.rd32(h, 16)
+        (*out).sector = util.rd32(h, 20) as usize
+        (*out).page_size = util.rd32(h, 24) as usize
+        return true
+    }
+}
+
+fn pow2_in(n: usize, low: usize) -> bool {
+    return n >= low && n <= MAX_PAGE_SIZE && (n & (n - 1)) == 0
+}
+
+// writes the records of one segment back into the database file
+fn play_segment(fd: i64, db_fd: i64, seg: *mut Segment, rec_off: u64, size: u64, page_size: usize,
+    rec: u64) -> DbError!u64 {
+    unsafe {
+        let step: u64 = (page_size + 8) as u64
+        var r: u64 = 0
+        while r < (*seg).nrec {
+            let ro: u64 = rec_off + r * step
+            if ro + step > size || vfsos.os_read(fd, ro, rec, page_size + 8) < (step as i64) {
+                break
+            }
+            let pgno: u64 = util.rd32(rec, 0)
+            if pgno == 0 || pgno > 2147483647 {
+                break
+            }
+            if cksum_page((*seg).nonce, rec + 4, page_size) != util.rd32(rec, 4 + page_size) as u32 {
+                break
+            }
+            let w: i64 = vfsos.os_write(db_fd, (pgno - 1) * (page_size as u64), rec + 4, page_size)
+            if w < 0 {
+                return lk.os_fail(w, "cannot write the database file during recovery")
+            }
+            r = r + 1
+        }
+        return r
+    }
+}
+
+// Rolls the journal open at `fd` back into the database file.
+fn play(fd: i64, db_fd: i64, page_size: usize, rec: u64, changed: *mut bool) -> DbError!bool {
+    unsafe {
+        let size: u64 = vfsos.os_size(fd) as u64
+        var off: u64 = 0
+        var first: bool = true
+        var size_pages: u64 = 0
+        var psz: usize = page_size
+        var seg: Segment = Segment { nrec: 0, nonce: 0, db_pages: 0, sector: 0, page_size: 0 }
+        while off + (JOURNAL_HDR as u64) <= size && read_segment(fd, off, &seg) {
+            if first {
+                if !pow2_in(seg.page_size, 512) || !pow2_in(seg.sector, 32) {
+                    return dberr.fail(DbError::Corrupt, "the journal header is damaged")
+                }
+                psz = seg.page_size
+                size_pages = seg.db_pages
+            } else if seg.page_size != psz {
+                break
+            }
+            let rec_off: u64 = off + (seg.sector as u64)
+            if seg.nrec == 4294967295 {
+                seg.nrec = (size - rec_off) / ((psz + 8) as u64)
+            }
+            let done: u64 = try play_segment(fd, db_fd, &seg, rec_off, size, psz, rec)
+            if done > 0 {
+                *changed = true
+            }
+            if first {
+                vfsos.os_truncate(db_fd, size_pages * (psz as u64))
+                *changed = true
+                first = false
+            }
+            let sec: u64 = seg.sector as u64
+            let next: u64 = (rec_off + seg.nrec * ((psz + 8) as u64) + sec - 1) / sec * sec
+            if next <= off {
+                break
+            }
+            off = next
+        }
+        return true
+    }
+}
+
+// Rolls the journal of this database back into `db_fd` (the caller holds EXCLUSIVE).
+// `fd` is the open journal: our own one, or one a dead process left.
+fn journal_playback(j: *mut Journal, fd: i64, db_fd: i64, page_size: usize, sync_mode: i32) -> DbError!bool {
+    unsafe {
+        let rec: u64 = rt.heap_alloc(MAX_PAGE_SIZE + 8)
+        if rec == 0 {
+            return dberr.fail(DbError::NoMemory, "cannot allocate the playback buffer")
+        }
+        var changed: bool = false
+        let r: DbError!bool = play(fd, db_fd, page_size, rec, &changed)
+        rt.heap_free(rec, MAX_PAGE_SIZE + 8)
+        try r
+        if changed && sync_mode >= 1 {
+            let s: i64 = vfsos.os_sync(db_fd)
+            if s < 0 {
+                return lk.os_fail(s, "cannot sync the database file during recovery")
+            }
+        }
+        return true
+    }
+}

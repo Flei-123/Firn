@@ -30,6 +30,7 @@ import db.arena as ar
 import db.value as vl
 import db.dbcore as dc
 import db.pager as pgr
+import db.pagealloc as pa
 import db.btree as bx
 import db.sqlast as ax
 import db.sqlparse as sp
@@ -38,6 +39,8 @@ import db.select as sl
 import db.schema as sch
 import db.dml as dm
 import db.ddl as dd
+import db.pragma as pm
+import db.journalmode as jm
 
 export {
     db_open, db_close, db_exec, db_prepare, stmt_step, stmt_reset, stmt_finalize,
@@ -559,25 +562,11 @@ fn stmt_step(st: *mut dc.Stmt) -> DbError!bool {
         if k == ax.N_SELECT {
             return try step_select(st)
         }
-        if k == ax.N_PRAGMA {
-            if (*st).state == dc.ST_DONE {
-                return false
-            }
-            if (*st).state == dc.ST_RUNNING {
-                return try iterate(st)
-            }
-            let more0: bool = try run_other(st)
-            if !more0 {
-                (*st).state = dc.ST_DONE
-                return false
-            }
-            (*st).state = dc.ST_RUNNING
-            let it0: *mut sl.SelIter = (*st).it as *mut sl.SelIter
-            try sl.sel_start(it0)
-            return try iterate(st)
-        }
         if (*st).state == dc.ST_DONE {
             return false
+        }
+        if (*st).state == dc.ST_RUNNING {
+            return try iterate(st)
         }
         (*st).state = dc.ST_DONE
         if k == ax.N_BEGIN {
@@ -592,31 +581,38 @@ fn stmt_step(st: *mut dc.Stmt) -> DbError!bool {
             try txn_rollback(d)
             return false
         }
-        let more: bool = try run_other(st)
-        return false
+        let has_rows: bool = try run_other(st)
+        if !has_rows {
+            return false
+        }
+        (*st).state = dc.ST_RUNNING
+        try sl.sel_start((*st).it as *mut sl.SelIter)
+        return try iterate(st)
     }
 }
 
-// PRAGMA with rows, and the statements that write.
+// PRAGMA and the statements that write. True: Stmt.it holds the result rows
+// (a PRAGMA's, or those of a RETURNING clause).
 fn run_other(st: *mut dc.Stmt) -> DbError!bool {
     unsafe {
         let d: *mut dc.Db = (*st).db
         let k: u32 = (*st).kind
         if k == ax.N_PRAGMA {
-            let handled: bool = try dd.pragma_set_nowrite(st)
+            let control: u64 = try jm.pragma_control(st)
+            if control != 0 {
+                replace_result(st, control)
+                return true
+            }
+            let handled: bool = try pm.pragma_set_nowrite(st)
             if handled {
                 return false
             }
-            if dd.pragma_is_write(st) {
+            if pm.pragma_is_write(st) {
                 try run_write(st)
                 return false
             }
             try begin_read_for(st)
-            if (*st).it != 0 {
-                sl.sel_free((*st).it as *mut sl.SelIter)
-                (*st).it = 0
-            }
-            let r: DbError!u64 = dd.pragma_query(st)
+            let r: DbError!u64 = pm.pragma_query(st)
             if dberr.failed_bool(pr_wrap(r)) {
                 stmt_end_read(st)
                 let ig: u64 = try r
@@ -627,8 +623,7 @@ fn run_other(st: *mut dc.Stmt) -> DbError!bool {
                 stmt_end_read(st)
                 return false
             }
-            (*st).it = ita
-            (*st).ncols = sl.sel_ncols(ita as *mut sl.SelIter)
+            replace_result(st, ita)
             return true
         }
         if k == ax.N_VACUUM {
@@ -638,7 +633,18 @@ fn run_other(st: *mut dc.Stmt) -> DbError!bool {
             return false
         }
         try run_write(st)
-        return false
+        return (*st).it != 0
+    }
+}
+
+// the rows of a PRAGMA become the statement's result
+fn replace_result(st: *mut dc.Stmt, it: u64) {
+    unsafe {
+        if (*st).it != 0 {
+            sl.sel_free((*st).it as *mut sl.SelIter)
+        }
+        (*st).it = it
+        (*st).ncols = sl.sel_ncols(it as *mut sl.SelIter)
     }
 }
 
@@ -667,7 +673,7 @@ fn run_write(st: *mut dc.Stmt) -> DbError!bool {
         // a new file: page 1 and the empty sqlite_master
         var prep: DbError!bool = true
         if pgr.pager_page_count(&(*d).pg) == 0 {
-            prep = pgr.pager_init_new(&(*d).pg)
+            prep = pa.pager_init_new(&(*d).pg)
         }
         let pr2: DbError!bool = prep
         if !dberr.failed_bool(pr2) {
@@ -686,7 +692,8 @@ fn run_write(st: *mut dc.Stmt) -> DbError!bool {
         var savepoint: bool = true
         if (*st).kind == ax.N_INSERT {
             let ins: *mut ax.Node = ax.ast_n(&(*st).ast, (*st).root)
-            if (*ins).b >= 0 && (*ax.ast_n(&(*st).ast, (*ins).b)).next < 0 && (*ins).d < 0 && (*ins).c < 0 {
+            // (a RETURNING expression can still fail after the row is in)
+            if (*ins).b >= 0 && (*ax.ast_n(&(*st).ast, (*ins).b)).next < 0 && (*ins).d < 0 && (*ins).c < 0 && (*ins).e < 0 {
                 savepoint = false
             }
         }
@@ -738,7 +745,7 @@ fn exec_write_kind(st: *mut dc.Stmt) -> DbError!bool {
             return true
         }
         if k == ax.N_PRAGMA {
-            try dd.exec_pragma_set(st)
+            try pm.exec_pragma_set(st)
             return true
         }
         try dd.exec_ddl(st)

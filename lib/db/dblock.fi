@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dblock.fi -- the locks on the database file: the SAME byte ranges and the
+// same protocol as SQLite's unix VFS (SHARED / RESERVED / PENDING / EXCLUSIVE at
+// 0x40000000), so SQLite and lib/db exclude each other on one file; and the busy
+// wait every lock of lib/db uses.
+
+import db.dberr
+import db.vfsos
+
+export {
+    DbLock, dblock_new, dblock_wait, dblock_try_reserved, dblock_drop, dblock_to_shared,
+    dblock_other_reserved, busy_backoff, Backoff, backoff_new, os_fail,
+    LOCK_NONE, LOCK_SHARED, LOCK_RESERVED, LOCK_PENDING, LOCK_EXCLUSIVE, PENDING_BYTE,
+}
+
+const PENDING_BYTE: u64 = 1073741824 // 0x40000000
+const RESERVED_BYTE: u64 = 1073741825
+const SHARED_FIRST: u64 = 1073741826
+const SHARED_SIZE: u64 = 510
+
+const LOCK_NONE: i64 = 0
+const LOCK_SHARED: i64 = 1
+const LOCK_RESERVED: i64 = 2
+const LOCK_PENDING: i64 = 3
+const LOCK_EXCLUSIVE: i64 = 4
+
+struct DbLock {
+    level: i64,
+}
+
+// A wait with growing pauses, at most `limit` milliseconds in total.
+struct Backoff {
+    waited: i64,
+    step: i64,
+    limit: i64,
+}
+
+fn backoff_new(limit: i64) -> Backoff {
+    return Backoff { waited: 0, step: 1, limit: limit }
+}
+
+// Sleeps once; false (without sleeping) when the time is used up.
+fn busy_backoff(b: *mut Backoff) -> bool {
+    unsafe {
+        if (*b).waited >= (*b).limit {
+            return false
+        }
+        vfsos.os_sleep_ms((*b).step)
+        (*b).waited = (*b).waited + (*b).step
+        if (*b).step < 50 {
+            (*b).step = (*b).step * 2
+        }
+        return true
+    }
+}
+
+// the DbError of a negative answer of the OS layer
+fn os_fail(r: i64, what: str) -> DbError {
+    if r == vfsos.OS_BUSY {
+        return dberr.fail(DbError::Busy, "database is locked")
+    }
+    if r == vfsos.OS_LOCKED {
+        return dberr.fail(DbError::Locked, "this process has the file open already")
+    }
+    if r == -28 || r == -122 {
+        return dberr.fail(DbError::Full, "no space left on the device")
+    }
+    if r == -30 {
+        return dberr.fail(DbError::ReadOnly, "attempt to write a readonly database")
+    }
+    return dberr.fail(DbError::Io, what)
+}
+
+fn dblock_new() -> DbLock {
+    return DbLock { level: LOCK_NONE }
+}
+
+fn try_shared(fd: i64) -> i64 {
+    var r: i64 = vfsos.os_lock(fd, vfsos.OS_LOCK_SHARED, PENDING_BYTE, 1)
+    if r != 0 {
+        return r
+    }
+    r = vfsos.os_lock(fd, vfsos.OS_LOCK_SHARED, SHARED_FIRST, SHARED_SIZE)
+    vfsos.os_unlock(fd, PENDING_BYTE, 1)
+    return r
+}
+
+// PENDING first (new readers stay out), then the whole shared range
+fn try_exclusive(l: *mut DbLock, fd: i64) -> i64 {
+    unsafe {
+        if (*l).level < LOCK_PENDING {
+            let r: i64 = vfsos.os_lock(fd, vfsos.OS_LOCK_EXCLUSIVE, PENDING_BYTE, 1)
+            if r != 0 {
+                return r
+            }
+            (*l).level = LOCK_PENDING
+        }
+        return vfsos.os_lock(fd, vfsos.OS_LOCK_EXCLUSIVE, SHARED_FIRST, SHARED_SIZE)
+    }
+}
+
+fn dblock_try_reserved(l: *mut DbLock, fd: i64) -> i64 {
+    unsafe {
+        let r: i64 = vfsos.os_lock(fd, vfsos.OS_LOCK_EXCLUSIVE, RESERVED_BYTE, 1)
+        if r == 0 {
+            (*l).level = LOCK_RESERVED
+        }
+        return r
+    }
+}
+
+// level: LOCK_SHARED or LOCK_EXCLUSIVE. Waits up to busy_ms.
+fn dblock_wait(l: *mut DbLock, fd: i64, level: i64, busy_ms: i64) -> DbError!bool {
+    unsafe {
+        var b: Backoff = backoff_new(busy_ms)
+        while true {
+            var r: i64 = 0
+            if level == LOCK_SHARED {
+                r = try_shared(fd)
+            } else {
+                r = try_exclusive(l, fd)
+            }
+            if r == 0 {
+                if (*l).level < level {
+                    (*l).level = level
+                }
+                return true
+            }
+            if r != vfsos.OS_BUSY {
+                return os_fail(r, "cannot lock the database file")
+            }
+            if !busy_backoff(&b) {
+                return dberr.fail(DbError::Busy, "database is locked")
+            }
+        }
+        return true
+    }
+}
+
+fn dblock_drop(l: *mut DbLock, fd: i64) {
+    unsafe {
+        if (*l).level > LOCK_NONE {
+            vfsos.os_unlock(fd, PENDING_BYTE, 512)
+        }
+        (*l).level = LOCK_NONE
+    }
+}
+
+// back to SHARED after a commit, a recovery or a checkpoint at close
+fn dblock_to_shared(l: *mut DbLock, fd: i64) {
+    unsafe {
+        if (*l).level > LOCK_SHARED {
+            if (*l).level == LOCK_EXCLUSIVE {
+                vfsos.os_lock(fd, vfsos.OS_LOCK_SHARED, SHARED_FIRST, SHARED_SIZE)
+            }
+            vfsos.os_unlock(fd, PENDING_BYTE, 1)
+            vfsos.os_unlock(fd, RESERVED_BYTE, 1)
+            (*l).level = LOCK_SHARED
+        }
+    }
+}
+
+// does another process hold RESERVED? (then its journal is not hot)
+fn dblock_other_reserved(fd: i64) -> bool {
+    return vfsos.os_check_lock(fd, RESERVED_BYTE, 1)
+}

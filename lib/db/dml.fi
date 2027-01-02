@@ -36,6 +36,7 @@ import db.rowset as rs
 import db.plan as pl
 import db.select as sl
 import db.constraintmsg as cm
+import db.returning as rg
 
 export { exec_insert, exec_update, exec_delete, plan_free, master_rowid_next, tbl_index_list }
 
@@ -61,7 +62,13 @@ struct Dml {
     changes: i64,
     hook: i32,
     gen: u64,
+    ret: rg.Returning,
 }
+
+// what store_new_row did
+const ROW_SKIPPED: i32 = 0
+const ROW_INSERTED: i32 = 1
+const ROW_UPDATED: i32 = 2 // by the upsert clause
 
 fn dml_sz_of[T: Any]() -> usize {
     return size_of[T]()
@@ -125,7 +132,7 @@ fn dml_new(db: *mut dc.Db, st: *mut dc.Stmt) -> Dml {
             cxc: ex.ctx_new(db, &(*db).schema.ast, 0 as *mut ar.Arena),
             rr: [ex.RowRef { vals: 0, ncols: 0, rowid: 0, valid: true }, ex.RowRef { vals: 0, ncols: 0, rowid: 0, valid: true }],
             arena: ar.arena_new(), nidx: 0, idx: [-1; 16], vals: 0, exc: 0, rec: rt.buf_new(), keyrec: rt.buf_new(),
-            kv: 0, vals_n: 0, dsrc: pl.source_new(), mode: ax.CF_ABORT, changes: 0, hook: 0, gen: (*db).schema_gen }
+            kv: 0, vals_n: 0, dsrc: pl.source_new(), mode: ax.CF_ABORT, changes: 0, hook: 0, gen: (*db).schema_gen, ret: rg.returning_none() }
         return dv
     }
 }
@@ -133,6 +140,7 @@ fn dml_new(db: *mut dc.Db, st: *mut dc.Stmt) -> Dml {
 fn dml_free(e: *mut Dml) {
     unsafe {
         pl.src_free(&(*e).dsrc)
+        rg.returning_free(&(*e).ret)
         ar.arena_free(&(*e).arena)
         rt.buf_free(&(*e).rec)
         rt.buf_free(&(*e).keyrec)
@@ -218,6 +226,22 @@ fn dml_start(e: *mut Dml, name_p: u64, name_n: usize, with_excluded: bool) -> Db
         (*e).cxc.arena = &(*e).arena
         (*e).cxc.params = rt.buf_ptr(&(*st).params)
         (*e).cxc.nparams = (*st).nparams
+        return true
+    }
+}
+
+// A changed row (values at `vals`) goes to the RETURNING clause, if there is one.
+fn emit_row(e: *mut Dml, vals: u64, rowid: i64) -> DbError!bool {
+    unsafe {
+        if (*e).ret.head < 0 {
+            return true
+        }
+        (*e).rr[0].vals = vals
+        (*e).rr[0].rowid = rowid
+        (*e).rr[0].valid = true
+        let r: DbError!bool = rg.returning_row(&(*e).ret, &(*e).cx, table_of(e), &(*e).rr[0])
+        (*e).rr[0].vals = (*e).vals
+        try r
         return true
     }
 }
@@ -435,7 +459,10 @@ fn delete_row_vals(e: *mut Dml, rowid: i64, vals: *mut rc.Val) -> DbError!bool {
     }
 }
 
-// What to do with a conflict. 0: go on; 1: skip the row. `other` is the rowid in the way.
+const CONFLICT_SKIP: i32 = 1
+const CONFLICT_UPDATED: i32 = 2
+
+// What to do with a conflict. 0: go on; CONFLICT_SKIP: skip the row. `other` is the rowid in the way.
 fn on_conflict(e: *mut Dml, ix: *mut dc.Index, other: i64, mode: u32) -> DbError!i32 {
     unsafe {
         if mode == ax.CF_IGNORE {
@@ -458,7 +485,8 @@ fn on_conflict(e: *mut Dml, ix: *mut dc.Index, other: i64, mode: u32) -> DbError
 
 // Checks the uniqueness of the new row (rowid and every unique index) and applies the
 // conflict mode. `own` is the rowid of the row being updated (-1 for an insert).
-// Returns 0 to go on, 1 to skip the row, 2 when an upsert already handled it.
+// Returns 0 to go on, CONFLICT_SKIP to skip the row, CONFLICT_UPDATED when the upsert
+// clause changed the row in the way.
 fn check_unique(e: *mut Dml, rowid: i64, own: i64, mode: u32, upsert: i32) -> DbError!i32 {
     unsafe {
         let db: *mut dc.Db = (*e).db
@@ -775,8 +803,10 @@ fn insert_inner(e: *mut Dml, st: *mut dc.Stmt, fresh: bool) -> DbError!bool {
         let upsert: i32 = (*ins).d
         if fresh {
             try dml_start(e, (*ins).sp, (*ins).sn, upsert >= 0)
+            try rg.returning_compile(&(*e).ret, st, (*ins).e, &(*e).scope, table_of(e))
         }
         let t: *mut dc.Table = table_of(e)
+        try rg.returning_begin(&(*e).ret, st, t)
         (*e).mode = (*ins).op
         var mapbuf: rt.Buf = rt.buf_new()
         rt.buf_reserve(&mapbuf, ((*t).ncols + 4) * 4)
@@ -815,11 +845,7 @@ fn insert_rows(e: *mut Dml, st: *mut dc.Stmt, ins: *mut ax.Node, map: *mut i32, 
             // DEFAULT VALUES
             var explicit: bool = false
             let rowid: i64 = try build_new_row(e, map, src, 0, &explicit)
-            let done: bool = try store_new_row(e, rowid, upsert, !explicit)
-            if done {
-                changes = changes + 1
-                last = rowid
-            }
+            count_row(try store_new_row(e, rowid, upsert, !explicit), rowid, &changes, &last)
         } else if (*ins).b >= 0 {
             var row: i32 = (*ins).b
             while row >= 0 {
@@ -849,11 +875,7 @@ fn insert_rows(e: *mut Dml, st: *mut dc.Stmt, ins: *mut ax.Node, map: *mut i32, 
                 }
                 var explicit2: bool = false
                 let rowid: i64 = try build_new_row(e, map, src, cnt, &explicit2)
-                let done: bool = try store_new_row(e, rowid, upsert, !explicit2)
-                if done {
-                    changes = changes + 1
-                    last = rowid
-                }
+                count_row(try store_new_row(e, rowid, upsert, !explicit2), rowid, &changes, &last)
                 row = (*rn).next
             }
         } else if (*ins).c >= 0 {
@@ -895,15 +917,12 @@ fn insert_rows(e: *mut Dml, st: *mut dc.Stmt, ins: *mut ax.Node, map: *mut i32, 
                     try rr
                 }
                 let rowid: i64 = rr catch 0
-                let sr2: DbError!bool = store_new_row(e, rowid, upsert, !explicit3)
-                if dberr.failed_bool(sr2) {
+                let sr2: DbError!i32 = store_new_row(e, rowid, upsert, !explicit3)
+                if dberr.failed_i32(sr2) {
                     rs.rs_free(&rows)
                     try sr2
                 }
-                if sr2 catch false {
-                    changes = changes + 1
-                    last = rowid
-                }
+                count_row(sr2 catch ROW_SKIPPED, rowid, &changes, &last)
                 i = i + 1
             }
             rs.rs_free(&rows)
@@ -932,8 +951,21 @@ fn drain_select(it: *mut sl.SelIter, r: *mut rs.RowSet) -> DbError!bool {
     }
 }
 
-// Validates and writes e.vals as a new row. True if a row was stored (changes += 1).
-fn store_new_row(e: *mut Dml, rowid: i64, upsert: i32, fresh_rowid: bool) -> DbError!bool {
+// changes() counts inserted and upserted rows, last_insert_rowid() only inserted ones
+fn count_row(outcome: i32, rowid: i64, changes: *mut i64, last: *mut i64) {
+    unsafe {
+        if outcome == ROW_SKIPPED {
+            return
+        }
+        *changes = *changes + 1
+        if outcome == ROW_INSERTED {
+            *last = rowid
+        }
+    }
+}
+
+// Validates and writes e.vals as a new row. Returns ROW_*.
+fn store_new_row(e: *mut Dml, rowid: i64, upsert: i32, fresh_rowid: bool) -> DbError!i32 {
     unsafe {
         try validate_row(e, rowid)
         var own: i64 = -1
@@ -942,7 +974,10 @@ fn store_new_row(e: *mut Dml, rowid: i64, upsert: i32, fresh_rowid: bool) -> DbE
         }
         let u: i32 = try check_unique(e, rowid, own, (*e).mode, upsert)
         if u != 0 {
-            return false
+            if u == CONFLICT_UPDATED {
+                return ROW_UPDATED
+            }
+            return ROW_SKIPPED
         }
         try write_row(e, rowid, true)
         // AUTOINCREMENT: the sequence follows the largest rowid used
@@ -955,7 +990,8 @@ fn store_new_row(e: *mut Dml, rowid: i64, upsert: i32, fresh_rowid: bool) -> DbE
                 try seq_store((*e).db, (*t).name_p, (*t).name_n, rowid)
             }
         }
-        return true
+        try emit_row(e, (*e).vals, rowid)
+        return ROW_INSERTED
     }
 }
 
@@ -1125,8 +1161,11 @@ fn do_upsert(e: *mut Dml, upsert: i32, other: i64, ix: *mut dc.Index) -> DbError
         let r: DbError!bool = update_existing(e, other, ov, nv, new_rowid)
         rt.buf_free(&old)
         rt.buf_free(&sets)
-        try r
-        return 1
+        if !(try r) {
+            return CONFLICT_SKIP
+        }
+        try emit_row(e, (*e).vals, new_rowid)
+        return CONFLICT_UPDATED
     }
 }
 
@@ -1293,6 +1332,8 @@ fn update_inner(e: *mut Dml, st: *mut dc.Stmt) -> DbError!bool {
         let un: *mut ax.Node = ax.ast_n(ast, (*st).root)
         try dml_start(e, (*un).sp, (*un).sn, false)
         let t: *mut dc.Table = table_of(e)
+        try rg.returning_compile(&(*e).ret, st, (*un).e, &(*e).scope, t)
+        try rg.returning_begin(&(*e).ret, st, t)
         (*e).mode = (*un).op
         // resolve SET targets and expressions, and WHERE
         var targets: [i32; 64] = [-1; 64]
@@ -1410,6 +1451,12 @@ fn update_inner(e: *mut Dml, st: *mut dc.Stmt) -> DbError!bool {
             }
             if ur catch false {
                 changes = changes + 1
+                let rr: DbError!bool = emit_row(e, (*e).vals, new_rowid)
+                if dberr.failed_bool(rr) {
+                    r = rr
+                    failed = true
+                    break
+                }
             }
         }
         rt.buf_free(&oldbuf)
@@ -1445,8 +1492,10 @@ fn delete_inner(e: *mut Dml, st: *mut dc.Stmt) -> DbError!bool {
         let dn: *mut ax.Node = ax.ast_n(ast, (*st).root)
         try dml_start(e, (*dn).sp, (*dn).sn, false)
         let t: *mut dc.Table = table_of(e)
-        if (*dn).a < 0 {
-            // no WHERE: clear every tree
+        try rg.returning_compile(&(*e).ret, st, (*dn).e, &(*e).scope, t)
+        try rg.returning_begin(&(*e).ret, st, t)
+        if (*dn).a < 0 && (*e).ret.head < 0 {
+            // no WHERE and nobody asks for the rows: clear every tree
             let n: i64 = try bx.bt_count(&(*db).bt, (*t).root, false)
             try bx.bt_clear(&(*db).bt, (*t).root)
             var i: usize = 0
@@ -1494,6 +1543,13 @@ fn delete_inner(e: *mut Dml, st: *mut dc.Stmt) -> DbError!bool {
             }
             if dr catch false {
                 changes = changes + 1
+                let rr: DbError!bool = emit_row(e, dvp as u64, rowid)
+                if dberr.failed_bool(rr) {
+                    rt.buf_free(&ids)
+                    rt.buf_free(&dvals)
+                    rs.rs_free(&oldrs)
+                    return rr
+                }
             }
         }
         rt.buf_free(&ids)

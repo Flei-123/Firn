@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/pagecache.fi -- the page frames of one connection: a hash by page number
+// and clock replacement. It knows nothing about files; the pager loads and writes.
+//
+// Frame i is at frames + i*32: pgno u32 @0, flags u32 @4, next u32 @8,
+// last operation u64 @16; its data is mem + i * page_size.
+
+import std.rt
+import db.util as util
+
+export {
+    PageCache, cache_new, cache_ready, cache_alloc, cache_free, cache_purge,
+    cache_find, cache_claim, cache_link, cache_drop, cache_data, cache_pgno,
+    cache_touch, cache_is_dirty, cache_mark_dirty, cache_mark_clean,
+    cache_next_op, cache_used, cache_dirty_count,
+}
+
+const FR_DIRTY: u32 = 1
+const FR_REF: u32 = 2
+const MIN_FRAMES: usize = 64
+
+struct PageCache {
+    page_size: usize,
+    nframes: usize,
+    nused: usize,
+    hand: usize,
+    frames: u64,
+    buckets: u64, // nbuckets u32: frame index + 1
+    nbuckets: usize,
+    mem: u64,
+    dirty: usize,
+    epoch: u64,
+}
+
+#[inline]
+fn f32g(base: u64, i: usize) -> u32 {
+    unsafe { return *((base + (i * 4) as u64) as *mut u32) }
+}
+
+#[inline]
+fn f32s(base: u64, i: usize, v: u32) {
+    unsafe { *((base + (i * 4) as u64) as *mut u32) = v }
+}
+
+#[inline]
+fn frame(c: *mut PageCache, i: usize) -> u64 {
+    unsafe { return (*c).frames + (i as u64) * 32 }
+}
+
+#[inline]
+fn last_op(fa: u64) -> *mut u64 {
+    unsafe { return (fa + 16) as *mut u64 }
+}
+
+fn cache_new() -> PageCache {
+    return PageCache { page_size: 0, nframes: 0, nused: 0, hand: 0, frames: 0, buckets: 0,
+        nbuckets: 0, mem: 0, dirty: 0, epoch: 1 }
+}
+
+#[inline]
+fn cache_ready(c: *mut PageCache) -> bool {
+    unsafe { return (*c).mem != 0 }
+}
+
+fn cache_alloc(c: *mut PageCache, pages: usize, page_size: usize) -> bool {
+    unsafe {
+        var n: usize = pages
+        if n < MIN_FRAMES {
+            n = MIN_FRAMES
+        }
+        var nb: usize = 128
+        while nb < n * 2 {
+            nb = nb * 2
+        }
+        let mem: u64 = rt.heap_alloc(n * page_size)
+        let fr: u64 = rt.heap_alloc(n * 32)
+        let bu: u64 = rt.heap_alloc(nb * 4)
+        if mem == 0 || fr == 0 || bu == 0 {
+            rt.heap_free(mem, n * page_size)
+            rt.heap_free(fr, n * 32)
+            rt.heap_free(bu, nb * 4)
+            return false
+        }
+        (*c).mem = mem
+        (*c).frames = fr
+        (*c).buckets = bu
+        (*c).nframes = n
+        (*c).nbuckets = nb
+        (*c).page_size = page_size
+        (*c).nused = 0
+        (*c).hand = 0
+        (*c).dirty = 0
+        return true
+    }
+}
+
+fn cache_free(c: *mut PageCache) {
+    unsafe {
+        if (*c).mem != 0 {
+            rt.heap_free((*c).mem, (*c).nframes * (*c).page_size)
+            rt.heap_free((*c).frames, (*c).nframes * 32)
+            rt.heap_free((*c).buckets, (*c).nbuckets * 4)
+        }
+        (*c).mem = 0
+        (*c).frames = 0
+        (*c).buckets = 0
+        (*c).nframes = 0
+        (*c).nused = 0
+        (*c).hand = 0
+        (*c).dirty = 0
+    }
+}
+
+// Forgets every page, dirty ones included.
+fn cache_purge(c: *mut PageCache) {
+    unsafe {
+        (*c).dirty = 0
+        if (*c).mem == 0 || (*c).nused == 0 {
+            return
+        }
+        util.zero_bytes((*c).buckets, (*c).nbuckets * 4)
+        var i: usize = 0
+        while i < (*c).nused {
+            let fa: u64 = frame(c, i)
+            f32s(fa, 0, 0)
+            f32s(fa, 1, 0)
+            f32s(fa, 2, 0)
+            i = i + 1
+        }
+        (*c).nused = 0
+        (*c).hand = 0
+    }
+}
+
+#[inline]
+fn cache_find(c: *mut PageCache, pgno: u32) -> i64 {
+    unsafe {
+        var idx: u32 = f32g((*c).buckets, (pgno as usize) & ((*c).nbuckets - 1))
+        while idx != 0 {
+            let fa: u64 = frame(c, (idx - 1) as usize)
+            if f32g(fa, 0) == pgno {
+                return (idx - 1) as i64
+            }
+            idx = f32g(fa, 2)
+        }
+        return -1
+    }
+}
+
+fn unlink(c: *mut PageCache, i: usize) {
+    unsafe {
+        let fa: u64 = frame(c, i)
+        let pgno: u32 = f32g(fa, 0)
+        if pgno == 0 {
+            return
+        }
+        let b: usize = (pgno as usize) & ((*c).nbuckets - 1)
+        var idx: u32 = f32g((*c).buckets, b)
+        if idx == (i + 1) as u32 {
+            f32s((*c).buckets, b, f32g(fa, 2))
+        } else {
+            while idx != 0 {
+                let ca: u64 = frame(c, (idx - 1) as usize)
+                let nx: u32 = f32g(ca, 2)
+                if nx == (i + 1) as u32 {
+                    f32s(ca, 2, f32g(fa, 2))
+                    break
+                }
+                idx = nx
+            }
+        }
+        f32s(fa, 0, 0)
+        f32s(fa, 2, 0)
+    }
+}
+
+// Takes frame i out of the cache, whatever it holds.
+fn cache_drop(c: *mut PageCache, i: usize) {
+    unsafe {
+        cache_mark_clean(c, i)
+        unlink(c, i)
+        f32s(frame(c, i), 1, 0)
+    }
+}
+
+// An empty frame: never used yet, or a clean one not touched by the current
+// operation. -1: every frame is dirty or in use.
+fn cache_claim(c: *mut PageCache) -> i64 {
+    unsafe {
+        if (*c).nused < (*c).nframes {
+            let i: usize = (*c).nused
+            (*c).nused = i + 1
+            return i as i64
+        }
+        var scanned: usize = 0
+        let limit: usize = 2 * (*c).nframes
+        while scanned < limit {
+            let i: usize = (*c).hand
+            (*c).hand = (i + 1) % (*c).nframes
+            scanned = scanned + 1
+            let fa: u64 = frame(c, i)
+            let fl: u32 = f32g(fa, 1)
+            if (fl & FR_DIRTY) != 0 || *last_op(fa) == (*c).epoch {
+                continue
+            }
+            if (fl & FR_REF) != 0 {
+                f32s(fa, 1, fl & (4294967295 - FR_REF))
+                continue
+            }
+            unlink(c, i)
+            return i as i64
+        }
+        return -1
+    }
+}
+
+// Gives the claimed (empty) frame i to page pgno.
+fn cache_link(c: *mut PageCache, i: usize, pgno: u32) {
+    unsafe {
+        let fa: u64 = frame(c, i)
+        let b: usize = (pgno as usize) & ((*c).nbuckets - 1)
+        f32s(fa, 0, pgno)
+        f32s(fa, 1, FR_REF)
+        f32s(fa, 2, f32g((*c).buckets, b))
+        f32s((*c).buckets, b, (i + 1) as u32)
+        *last_op(fa) = (*c).epoch
+    }
+}
+
+#[inline]
+fn cache_touch(c: *mut PageCache, i: usize) {
+    unsafe {
+        let fa: u64 = frame(c, i)
+        f32s(fa, 1, f32g(fa, 1) | FR_REF)
+        *last_op(fa) = (*c).epoch
+    }
+}
+
+#[inline]
+fn cache_data(c: *mut PageCache, i: usize) -> u64 {
+    unsafe { return (*c).mem + (i as u64) * ((*c).page_size as u64) }
+}
+
+// 0 for a frame that holds no page
+#[inline]
+fn cache_pgno(c: *mut PageCache, i: usize) -> u32 {
+    return f32g(frame(c, i), 0)
+}
+
+#[inline]
+fn cache_is_dirty(c: *mut PageCache, i: usize) -> bool {
+    return (f32g(frame(c, i), 1) & FR_DIRTY) != 0
+}
+
+fn cache_mark_dirty(c: *mut PageCache, i: usize) {
+    unsafe {
+        let fa: u64 = frame(c, i)
+        let fl: u32 = f32g(fa, 1)
+        if (fl & FR_DIRTY) == 0 {
+            f32s(fa, 1, fl | FR_DIRTY)
+            (*c).dirty = (*c).dirty + 1
+        }
+    }
+}
+
+fn cache_mark_clean(c: *mut PageCache, i: usize) {
+    unsafe {
+        let fa: u64 = frame(c, i)
+        let fl: u32 = f32g(fa, 1)
+        if (fl & FR_DIRTY) != 0 {
+            f32s(fa, 1, fl & (4294967295 - FR_DIRTY))
+            (*c).dirty = (*c).dirty - 1
+        }
+    }
+}
+
+// Pages touched from now on are not thrown out until the next call.
+#[inline]
+fn cache_next_op(c: *mut PageCache) {
+    unsafe { (*c).epoch = (*c).epoch + 1 }
+}
+
+#[inline]
+fn cache_used(c: *mut PageCache) -> usize {
+    unsafe { return (*c).nused }
+}
+
+#[inline]
+fn cache_dirty_count(c: *mut PageCache) -> usize {
+    unsafe { return (*c).dirty }
+}

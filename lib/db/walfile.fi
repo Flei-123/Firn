@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/walfile.fi -- the bytes of a `<file>-wal`, SQLite's format
+// (sqlite.org/fileformat2.html#walformat):
+//
+//   header 32: magic, version 3007000, page size, checkpoint number, salt1, salt2,
+//              checksum of the first 24 octets
+//   frame  24 + page: page number, database size after a commit (else 0), salt1, salt2,
+//              checksum over everything so far, then the page
+//
+// All fields are big-endian. The checksum runs on from frame to frame over 32-bit words
+// in the byte order the magic's last bit names (0: little-endian, what we write).
+
+import std.rt
+import db.util as util
+
+export {
+    Sum, sum_of, checksum, header_encode, header_decode, frame_encode, frame_decode, frame_offset,
+    WalFileHeader, WAL_HEADER, FRAME_HEADER,
+}
+
+const WAL_HEADER: usize = 32
+const FRAME_HEADER: usize = 24
+const MAGIC: u64 = 931071618 // 0x377f0682; 0x377f0683 = big-endian checksums
+const WAL_VERSION: u64 = 3007000
+
+// a running checksum
+struct Sum {
+    a: u32,
+    b: u32,
+}
+
+struct WalFileHeader {
+    page_size: usize,
+    ckpt_seq: u32,
+    salt: [u32; 2], // the raw octets, as they are compared and copied
+    big_end: bool,
+    sum: Sum,
+}
+
+fn sum_of(a: u32, b: u32) -> Sum {
+    return Sum { a: a, b: b }
+}
+
+#[inline]
+fn swap32(v: u32) -> u32 {
+    return (v >> 24) | ((v >> 8) & 65280) | ((v & 65280) << 8) | (v << 24)
+}
+
+// Continues `s` over n octets (a multiple of 8). The loop is the hot part of a commit.
+fn checksum(big_end: bool, p: u64, n: usize, s: *mut Sum) {
+    unsafe {
+        var a: u32 = (*s).a
+        var b: u32 = (*s).b
+        var at: u64 = p
+        let end: u64 = p + n as u64
+        if !big_end {
+            while at < end {
+                a = a +% *(at as *mut u32) +% b
+                b = b +% *((at + 4) as *mut u32) +% a
+                at = at + 8
+            }
+        } else {
+            while at < end {
+                a = a +% swap32(*(at as *mut u32)) +% b
+                b = b +% swap32(*((at + 4) as *mut u32)) +% a
+                at = at + 8
+            }
+        }
+        (*s).a = a
+        (*s).b = b
+    }
+}
+
+// octets of the file at which frame `frame` (1-based) begins
+fn frame_offset(frame: u32, page_size: usize) -> u64 {
+    return (WAL_HEADER as u64) + ((frame - 1) as u64) * ((FRAME_HEADER + page_size) as u64)
+}
+
+#[inline]
+fn load_raw(p: u64) -> u32 {
+    unsafe { return *(p as *mut u32) }
+}
+
+#[inline]
+fn store_raw(p: u64, v: u32) {
+    unsafe { *(p as *mut u32) = v }
+}
+
+// Writes the header into buf[32] (little-endian checksums).
+fn header_encode(buf: u64, h: *mut WalFileHeader) {
+    unsafe {
+        (*h).big_end = false
+        util.wr32(buf, 0, MAGIC)
+        util.wr32(buf, 4, WAL_VERSION)
+        util.wr32(buf, 8, (*h).page_size as u64)
+        util.wr32(buf, 12, (*h).ckpt_seq as u64)
+        store_raw(buf + 16, (*h).salt[0])
+        store_raw(buf + 20, (*h).salt[1])
+        var s: Sum = sum_of(0, 0)
+        checksum(false, buf, 24, &s)
+        util.wr32(buf, 24, s.a as u64)
+        util.wr32(buf, 28, s.b as u64)
+        (*h).sum = s
+    }
+}
+
+// false: this is not (or no longer) the beginning of a WAL
+fn header_decode(buf: u64, out: *mut WalFileHeader) -> bool {
+    unsafe {
+        let magic: u64 = util.rd32(buf, 0)
+        let page_size: usize = util.rd32(buf, 8) as usize
+        if (magic & 4294967294) != MAGIC || util.rd32(buf, 4) != WAL_VERSION {
+            return false
+        }
+        if page_size < 512 || page_size > 65536 || (page_size & (page_size - 1)) != 0 {
+            return false
+        }
+        let big_end: bool = (magic & 1) == 1
+        var s: Sum = sum_of(0, 0)
+        checksum(big_end, buf, 24, &s)
+        if s.a as u64 != util.rd32(buf, 24) || s.b as u64 != util.rd32(buf, 28) {
+            return false
+        }
+        (*out).page_size = page_size
+        (*out).ckpt_seq = util.rd32(buf, 12) as u32
+        (*out).salt[0] = load_raw(buf + 16)
+        (*out).salt[1] = load_raw(buf + 20)
+        (*out).big_end = big_end
+        (*out).sum = s
+        return true
+    }
+}
+
+// Writes frame header + page into buf and runs `s` on over them.
+fn frame_encode(buf: u64, data: u64, page_size: usize, pgno: u32, commit: u32, salt: *mut [u32; 2],
+    big_end: bool, s: *mut Sum) {
+    unsafe {
+        util.wr32(buf, 0, pgno as u64)
+        util.wr32(buf, 4, commit as u64)
+        store_raw(buf + 8, (*salt)[0])
+        store_raw(buf + 12, (*salt)[1])
+        util.move_bytes(buf + FRAME_HEADER as u64, data, page_size)
+        checksum(big_end, buf, 8, s)
+        checksum(big_end, buf + FRAME_HEADER as u64, page_size, s)
+        util.wr32(buf, 16, (*s).a as u64)
+        util.wr32(buf, 20, (*s).b as u64)
+    }
+}
+
+// Is the frame at buf the next one of this WAL? Runs `s` on and answers page number and
+// commit size.
+fn frame_decode(buf: u64, page_size: usize, salt: *mut [u32; 2], big_end: bool, s: *mut Sum,
+    pgno: *mut u32, commit: *mut u32) -> bool {
+    unsafe {
+        if load_raw(buf + 8) != (*salt)[0] || load_raw(buf + 12) != (*salt)[1] {
+            return false
+        }
+        let page: u64 = util.rd32(buf, 0)
+        if page == 0 {
+            return false
+        }
+        checksum(big_end, buf, 8, s)
+        checksum(big_end, buf + FRAME_HEADER as u64, page_size, s)
+        if (*s).a as u64 != util.rd32(buf, 16) || (*s).b as u64 != util.rd32(buf, 20) {
+            return false
+        }
+        *pgno = page as u32
+        *commit = util.rd32(buf, 4) as u32
+        return true
+    }
+}

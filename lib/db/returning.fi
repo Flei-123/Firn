@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/returning.fi -- the RETURNING clause of INSERT, UPDATE, DELETE.
+//
+// As in SQLite every change is made before the first row comes out: the rows are
+// collected while the statement runs and stmt_step hands them out afterwards (in
+// autocommit mode after the commit). INSERT and UPDATE report the new values,
+// DELETE the old ones; rows removed by REPLACE are not reported.
+
+import std.rt
+import db.dberr
+import db.util as ut
+import db.record as rc
+import db.dbcore as dc
+import db.sqlast as ax
+import db.expr as ex
+import db.select as sl
+
+export { Returning, returning_none, returning_free, returning_compile, returning_begin, returning_row }
+
+struct Returning {
+    head: i32, // first N_RESCOL of the clause, -1: the statement has none
+    ncols: usize,
+    out: *mut sl.SelIter, // collects the rows; owned by the statement (Stmt.it)
+    row: rt.Buf, // the output row being assembled
+}
+
+fn returning_none() -> Returning {
+    return Returning { head: -1, ncols: 0, out: 0 as *mut sl.SelIter, row: rt.buf_new() }
+}
+
+fn returning_free(rg: *mut Returning) {
+    unsafe {
+        rt.buf_free(&(*rg).row)
+    }
+}
+
+// how many output columns one N_RESCOL stands for
+fn column_width(cn: *mut ax.Node, t: *mut dc.Table) -> DbError!usize {
+    unsafe {
+        if (*cn).flag != 1 {
+            return 1
+        }
+        if (*cn).sn2 > 0 {
+            return dberr.fail(DbError::Sql, "RETURNING may not use \"TABLE.*\" wildcards")
+        }
+        return (*t).ncols
+    }
+}
+
+// Once per plan: names of the clause `head` are resolved against the changed table
+// (source 0 of `sc`; the upsert's `excluded` row is not visible here, as in SQLite).
+fn returning_compile(rg: *mut Returning, st: *mut dc.Stmt, head: i32, sc: *mut ex.Scope, t: *mut dc.Table) -> DbError!bool {
+    unsafe {
+        (*rg).head = head
+        (*rg).ncols = 0
+        let sources: usize = (*sc).n
+        (*sc).n = 1
+        var r: DbError!bool = true
+        var c: i32 = head
+        while c >= 0 && !dberr.failed_bool(r) {
+            let cn: *mut ax.Node = ax.ast_n(&(*st).ast, c)
+            if (*cn).flag != 1 {
+                r = sl.resolve_stmt((*st).db, st, sc, (*cn).a, false)
+            }
+            c = (*cn).next
+        }
+        (*sc).n = sources
+        try r
+        c = head
+        while c >= 0 {
+            let cn: *mut ax.Node = ax.ast_n(&(*st).ast, c)
+            (*rg).ncols = (*rg).ncols + try column_width(cn, t)
+            c = (*cn).next
+        }
+        if (*rg).ncols > 0 {
+            rt.buf_reserve(&(*rg).row, ((*rg).ncols + 1) * 40)
+        }
+        return true
+    }
+}
+
+fn add_names(rg: *mut Returning, st: *mut dc.Stmt, t: *mut dc.Table) {
+    unsafe {
+        var c: i32 = (*rg).head
+        while c >= 0 {
+            let cn: *mut ax.Node = ax.ast_n(&(*st).ast, c)
+            if (*cn).flag == 1 {
+                var i: usize = 0
+                while i < (*t).ncols {
+                    let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + i
+                    sl.sel_fixed_add_name((*rg).out, str { p: (*col).name_p as *mut u8, n: (*col).name_n })
+                    i = i + 1
+                }
+            } else {
+                var p: u64 = 0
+                var n: usize = 0
+                sl.result_column_name(st, &(*st).ast, cn, &p, &n)
+                sl.sel_fixed_add_name((*rg).out, str { p: p as *mut u8, n: n })
+            }
+            c = (*cn).next
+        }
+    }
+}
+
+// Before every execution: the statement gets an empty result set (the one of the
+// last run while the schema is unchanged).
+fn returning_begin(rg: *mut Returning, st: *mut dc.Stmt, t: *mut dc.Table) -> DbError!bool {
+    unsafe {
+        if (*rg).head < 0 {
+            return true
+        }
+        let gen: u64 = (*(*st).db).schema_gen
+        if (*st).it != 0 && (*st).gen == gen {
+            (*rg).out = (*st).it as *mut sl.SelIter
+            sl.sel_fixed_clear((*rg).out)
+            return true
+        }
+        if (*st).it != 0 {
+            sl.sel_free((*st).it as *mut sl.SelIter)
+            (*st).it = 0
+        }
+        (*rg).out = sl.sel_fixed_new((*st).db, st, (*rg).ncols)
+        if ((*rg).out as u64) == 0 {
+            return dberr.fail(DbError::NoMemory, "out of memory")
+        }
+        add_names(rg, st, t)
+        (*st).it = (*rg).out as u64
+        (*st).ncols = (*rg).ncols
+        (*st).gen = gen
+        return true
+    }
+}
+
+// the columns of `*`: the row as stored, the rowid alias filled in
+fn copy_all(t: *mut dc.Table, row: *mut ex.RowRef, out: *mut rc.Val) {
+    unsafe {
+        let vals: *mut rc.Val = (*row).vals as *mut rc.Val
+        var i: usize = 0
+        while i < (*t).ncols {
+            *(out + i) = *(vals + i)
+            i = i + 1
+        }
+        if (*t).rowid_col >= 0 {
+            *(out + ((*t).rowid_col as usize)) = rc.val_int((*row).rowid)
+        }
+    }
+}
+
+// One changed row (`row` is what `cx` reads as source 0) goes into the result.
+fn returning_row(rg: *mut Returning, cx: *mut ex.Ctx, t: *mut dc.Table, row: *mut ex.RowRef) -> DbError!bool {
+    unsafe {
+        let out: *mut rc.Val = rt.buf_ptr(&(*rg).row) as *mut rc.Val
+        var k: usize = 0
+        var c: i32 = (*rg).head
+        while c >= 0 {
+            let cn: *mut ax.Node = ax.ast_n((*cx).ast, c)
+            if (*cn).flag == 1 {
+                copy_all(t, row, out + k)
+                k = k + (*t).ncols
+            } else {
+                *(out + k) = try ex.eval(cx, (*cn).a)
+                k = k + 1
+            }
+            c = (*cn).next
+        }
+        try sl.sel_fixed_row((*rg).out, out)
+        return true
+    }
+}

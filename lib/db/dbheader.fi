@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/dbheader.fi -- the 100 octet header of a database file: read and checked,
+// and written for a new file.
+
+import std.rt
+import db.dberr
+import db.util as util
+
+export {
+    Header, header_new, header_read, header_init_page, header_touch, HEADER_SIZE,
+    OFF_WRITE_VERSION, OFF_READ_VERSION, OFF_PAGES, VERSION_ROLLBACK, VERSION_WAL,
+}
+
+const HEADER_SIZE: usize = 100
+const OFF_PAGE_SIZE: usize = 16
+const OFF_WRITE_VERSION: usize = 18
+const OFF_READ_VERSION: usize = 19
+const OFF_RESERVED: usize = 20
+const OFF_CHANGE_COUNTER: usize = 24
+const OFF_PAGES: usize = 28
+const OFF_LARGEST_ROOT: usize = 52
+const OFF_ENCODING: usize = 56
+const OFF_VERSION_VALID_FOR: usize = 92
+const OFF_SQLITE_VERSION: usize = 96
+const VERSION_ROLLBACK: u64 = 1
+const VERSION_WAL: u64 = 2
+const WRITER_VERSION: u64 = 3045000
+const MIN_USABLE: usize = 480
+
+struct Header {
+    page_size: usize,
+    usable: usize,
+    pages: u64, // 0: the header does not say (take it from the file size)
+    counter: u32,
+    nowrite: bool, // an auto-vacuum file: readable only
+    wal: bool,
+}
+
+fn header_new() -> Header {
+    return Header { page_size: 0, usable: 0, pages: 0, counter: 0, nowrite: false, wal: false }
+}
+
+fn magic_ok(h: u64) -> bool {
+    let m: str = "SQLite format 3"
+    var i: usize = 0
+    while i < 15 {
+        if rt.ld8(h, i) != m.chars(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return rt.ld8(h, 15) == 0 as u8
+}
+
+// Is the header at `h` one this library can work with?
+fn header_read(h: u64, out: *mut Header) -> DbError!bool {
+    unsafe {
+        if !magic_ok(h) {
+            return dberr.fail(DbError::NotADb, "file is not a database")
+        }
+        var ps: usize = util.rd16(h, OFF_PAGE_SIZE) as usize
+        if ps == 1 {
+            ps = 65536
+        }
+        if ps < 512 || (ps & (ps - 1)) != 0 {
+            return dberr.fail(DbError::Corrupt, "invalid page size in the database header")
+        }
+        let wv: u64 = util.rd8(h, OFF_WRITE_VERSION)
+        let rv: u64 = util.rd8(h, OFF_READ_VERSION)
+        if wv > VERSION_WAL || rv > VERSION_WAL {
+            return dberr.fail(DbError::Unsupported, "unknown file format version")
+        }
+        if util.rd8(h, 21) != 64 || util.rd8(h, 22) != 32 || util.rd8(h, 23) != 32 {
+            return dberr.fail(DbError::Corrupt, "invalid payload fractions in the database header")
+        }
+        let reserved: usize = util.rd8(h, OFF_RESERVED) as usize
+        if ps - reserved < MIN_USABLE {
+            return dberr.fail(DbError::Corrupt, "invalid reserved space in the database header")
+        }
+        let enc: u64 = util.rd32(h, OFF_ENCODING)
+        if enc != 1 && enc != 0 {
+            return dberr.fail(DbError::Unsupported, "text encoding is not UTF-8 (not supported)")
+        }
+        let counter: u64 = util.rd32(h, OFF_CHANGE_COUNTER)
+        var pages: u64 = util.rd32(h, OFF_PAGES)
+        if counter != util.rd32(h, OFF_VERSION_VALID_FOR) {
+            pages = 0
+        }
+        (*out).page_size = ps
+        (*out).usable = ps - reserved
+        (*out).pages = pages
+        (*out).counter = counter as u32
+        (*out).nowrite = util.rd32(h, OFF_LARGEST_ROOT) != 0
+        (*out).wal = wv == VERSION_WAL || rv == VERSION_WAL
+        return true
+    }
+}
+
+// Page 1 of a brand new file: the header and an empty sqlite_master leaf.
+fn header_init_page(d: u64, page_size: usize) {
+    util.zero_bytes(d, page_size)
+    let m: str = "SQLite format 3"
+    var i: usize = 0
+    while i < 15 {
+        rt.st8(d, i, m.chars(i))
+        i = i + 1
+    }
+    var ps: u64 = page_size as u64
+    if ps == 65536 {
+        ps = 1
+    }
+    util.wr16(d, OFF_PAGE_SIZE, ps)
+    util.wr8(d, OFF_WRITE_VERSION, VERSION_ROLLBACK)
+    util.wr8(d, OFF_READ_VERSION, VERSION_ROLLBACK)
+    util.wr8(d, 21, 64)
+    util.wr8(d, 22, 32)
+    util.wr8(d, 23, 32)
+    util.wr32(d, 44, 4)
+    util.wr32(d, OFF_ENCODING, 1)
+    util.wr32(d, OFF_SQLITE_VERSION, WRITER_VERSION)
+    // the empty sqlite_master leaf behind the header
+    util.wr8(d, HEADER_SIZE, 13)
+    util.wr16(d, HEADER_SIZE + 5, page_size as u64)
+}
+
+// what every commit writes into page 1: change counter, size in pages
+fn header_touch(d: u64, counter: u32, pages: u32) {
+    util.wr32(d, OFF_CHANGE_COUNTER, counter as u64)
+    util.wr32(d, OFF_PAGES, pages as u64)
+    util.wr32(d, OFF_VERSION_VALID_FOR, counter as u64)
+    util.wr32(d, OFF_SQLITE_VERSION, WRITER_VERSION)
+}

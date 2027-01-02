@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/pagealloc.fi -- pages handed out and taken back: the freelist of the file
+// format (trunk and leaf pages), growth at the end, and page 1 of a new file.
+// Page 1 header: first trunk page @32, number of free pages @36.
+
+import db.dberr
+import db.util as util
+import db.pager as pgr
+import db.dbheader as dh
+
+export { pager_alloc_page, pager_free_page, pager_freelist_count, pager_init_new }
+
+const FIRST_TRUNK: usize = 32
+const FREE_COUNT: usize = 36
+
+fn pager_freelist_count(pg: *mut pgr.Pager) -> DbError!u32 {
+    let p1: u64 = try pgr.pager_get(pg, 1)
+    return util.rd32(p1, FREE_COUNT) as u32
+}
+
+// one page off the freelist (the count is not 0)
+fn reuse_page(pg: *mut pgr.Pager) -> DbError!u32 {
+    let pages: u32 = pgr.pager_page_count(pg)
+    let p1: u64 = try pgr.pager_write(pg, 1)
+    let count: u64 = util.rd32(p1, FREE_COUNT)
+    let trunk: u32 = util.rd32(p1, FIRST_TRUNK) as u32
+    if trunk < 2 || trunk > pages {
+        return dberr.fail(DbError::Corrupt, "freelist trunk page out of range")
+    }
+    let td: u64 = try pgr.pager_write(pg, trunk)
+    let n: u64 = util.rd32(td, 4)
+    if n > 0 {
+        if n > (pgr.pager_usable(pg) as u64) / 4 - 2 {
+            return dberr.fail(DbError::Corrupt, "freelist trunk page has too many entries")
+        }
+        let leaf: u32 = util.rd32(td, 8 + ((n - 1) as usize) * 4) as u32
+        if leaf < 2 || leaf > pages {
+            return dberr.fail(DbError::Corrupt, "freelist leaf page out of range")
+        }
+        util.wr32(td, 4, n - 1)
+        util.wr32(p1, FREE_COUNT, count - 1)
+        let ld: u64 = try pgr.pager_write(pg, leaf)
+        util.zero_bytes(ld, pgr.pager_page_size(pg))
+        return leaf
+    }
+    // an empty trunk: the trunk itself is the page
+    util.wr32(p1, FIRST_TRUNK, util.rd32(td, 0))
+    util.wr32(p1, FREE_COUNT, count - 1)
+    util.zero_bytes(td, pgr.pager_page_size(pg))
+    return trunk
+}
+
+// A zeroed page, marked as changed.
+fn pager_alloc_page(pg: *mut pgr.Pager) -> DbError!u32 {
+    try pgr.pager_prepare_change(pg)
+    if pgr.pager_page_count(pg) > 0 {
+        let count: u32 = try pager_freelist_count(pg)
+        if count > 0 {
+            return try reuse_page(pg)
+        }
+    }
+    return try pgr.pager_append_page(pg)
+}
+
+fn pager_free_page(pg: *mut pgr.Pager, pgno: u32) -> DbError!bool {
+    let pages: u32 = pgr.pager_page_count(pg)
+    if pgno < 2 || pgno > pages {
+        return dberr.fail(DbError::Corrupt, "free of a page out of range")
+    }
+    let p1: u64 = try pgr.pager_write(pg, 1)
+    let count: u64 = util.rd32(p1, FREE_COUNT)
+    let trunk: u32 = util.rd32(p1, FIRST_TRUNK) as u32
+    if trunk != 0 {
+        if trunk < 2 || trunk > pages {
+            return dberr.fail(DbError::Corrupt, "freelist trunk page out of range")
+        }
+        let td: u64 = try pgr.pager_write(pg, trunk)
+        let n: u64 = util.rd32(td, 4)
+        let room: u64 = (pgr.pager_usable(pg) as u64) / 4 - 8
+        if n < room {
+            util.wr32(td, 8 + (n as usize) * 4, pgno as u64)
+            util.wr32(td, 4, n + 1)
+            util.wr32(p1, FREE_COUNT, count + 1)
+            return true
+        }
+    }
+    let nd: u64 = try pgr.pager_write(pg, pgno)
+    util.zero_bytes(nd, pgr.pager_page_size(pg))
+    util.wr32(nd, 0, trunk as u64)
+    util.wr32(nd, 4, 0)
+    util.wr32(p1, FIRST_TRUNK, pgno as u64)
+    util.wr32(p1, FREE_COUNT, count + 1)
+    return true
+}
+
+// A brand new file: page 1 with the SQLite header and an empty table
+// B-tree page for sqlite_master. Called inside a write transaction.
+fn pager_init_new(pg: *mut pgr.Pager) -> DbError!bool {
+    if pgr.pager_page_count(pg) != 0 {
+        return true
+    }
+    let p1: u32 = try pager_alloc_page(pg)
+    let d: u64 = try pgr.pager_write(pg, p1)
+    dh.header_init_page(d, pgr.pager_page_size(pg))
+    return true
+}

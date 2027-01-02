@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/stmtjournal.fi -- the statement savepoint: old page contents in memory, so one
+// failed statement of a bigger transaction can be undone without ending it.
+// Records are (page number u32 BE, page) back to back.
+
+import std.rt
+import db.util as util
+import db.pageset as ps
+
+export {
+    StmtJournal, sj_new, sj_free, sj_begin, sj_end, sj_wants, sj_record, sj_count, sj_entry,
+    sj_active, sj_pages_at_begin,
+}
+
+struct StmtJournal {
+    on: bool,
+    pages: u32, // size of the database when the statement began
+    page_size: usize,
+    data: rt.Buf,
+    set: ps.PageSet,
+}
+
+fn sj_new() -> StmtJournal {
+    return StmtJournal { on: false, pages: 0, page_size: 0, data: rt.buf_new(), set: ps.set_new() }
+}
+
+fn sj_free(s: *mut StmtJournal) {
+    unsafe {
+        rt.buf_free(&(*s).data)
+        ps.set_free(&(*s).set)
+    }
+}
+
+fn record_size(s: *mut StmtJournal) -> usize {
+    unsafe { return (*s).page_size + 4 }
+}
+
+fn sj_count(s: *mut StmtJournal) -> usize {
+    unsafe {
+        if rt.buf_len(&(*s).data) == 0 {
+            return 0
+        }
+        return rt.buf_len(&(*s).data) / record_size(s)
+    }
+}
+
+// the address of the saved content of record i; its page number goes to *pgno
+fn sj_entry(s: *mut StmtJournal, i: usize, pgno: *mut u32) -> u64 {
+    unsafe {
+        let at: u64 = rt.buf_ptr(&(*s).data) + (i * record_size(s)) as u64
+        *pgno = util.rd32(at, 0) as u32
+        return at + 4
+    }
+}
+
+fn clear(s: *mut StmtJournal) {
+    unsafe {
+        let n: usize = sj_count(s)
+        var i: usize = 0
+        while i < n {
+            var pgno: u32 = 0
+            sj_entry(s, i, &pgno)
+            ps.set_remove(&(*s).set, pgno)
+            i = i + 1
+        }
+        rt.buf_clear(&(*s).data)
+    }
+}
+
+fn sj_begin(s: *mut StmtJournal, db_pages: u32, page_size: usize) {
+    unsafe {
+        clear(s)
+        (*s).on = true
+        (*s).pages = db_pages
+        (*s).page_size = page_size
+    }
+}
+
+// Ends the savepoint and forgets the records (after a commit or after they were replayed).
+fn sj_end(s: *mut StmtJournal) {
+    unsafe {
+        clear(s)
+        (*s).on = false
+    }
+}
+
+#[inline]
+fn sj_active(s: *mut StmtJournal) -> bool {
+    unsafe { return (*s).on }
+}
+
+fn sj_pages_at_begin(s: *mut StmtJournal) -> u32 {
+    unsafe { return (*s).pages }
+}
+
+// is this page's content still to be saved before it changes?
+fn sj_wants(s: *mut StmtJournal, pgno: u32) -> bool {
+    unsafe { return (*s).on && pgno <= (*s).pages && !ps.set_has(&(*s).set, pgno) }
+}
+
+fn sj_record(s: *mut StmtJournal, pgno: u32, data: u64) {
+    unsafe {
+        let rec: usize = record_size(s)
+        let at: usize = rt.buf_len(&(*s).data)
+        rt.buf_reserve(&(*s).data, at + rec)
+        let base: u64 = rt.buf_ptr(&(*s).data)
+        util.wr32(base + at as u64, 0, pgno as u64)
+        util.move_bytes(base + (at + 4) as u64, data, (*s).page_size)
+        rt.buf_set_len(&(*s).data, at + rec)
+        ps.set_add(&(*s).set, pgno)
+    }
+}

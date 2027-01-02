@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-# tools/db/check_crash.py <sql_probe> -- a process killed in the middle of a commit.
+# tools/db/check_crash.py <sql_probe> [wal] -- a process killed in the middle of a commit
+# (`wal`: in WAL mode, also in the middle of a checkpoint).
 #
 # 1. DETERMINISTIC: the probe kills itself (SIGKILL, in the middle of a page write when the
 #    event is a write) at the n-th commit event, for n = 1, 2, 3 ... until the commit
@@ -11,6 +12,9 @@
 import os, random, shutil, sqlite3, subprocess, sys, tempfile, time
 
 probe = sys.argv[1]
+WAL = sys.argv[2:] == ["wal"]
+# what belongs to a database file and moves with a copy of it
+COMPANIONS = ("-journal", "-wal", "-shm")
 RUNNER = os.environ.get("RUNNER", "").split()
 random.seed(7)
 fails = 0
@@ -25,7 +29,10 @@ def mine(db, script_lines, crash=None, timeout=120):
     shutil.rmtree(d)
     return r
 
-SETUP = ["PRAGMA cache_size = 64",
+# per connection; a small autocheckpoint threshold puts checkpoints inside the run
+CONNECTION = ["PRAGMA cache_size = 64"] + (["PRAGMA wal_autocheckpoint = 40"] if WAL else [])
+
+SETUP = (["PRAGMA journal_mode = WAL"] if WAL else []) + CONNECTION + [
          "CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)",
          "CREATE INDEX acct_bal ON acct(bal)",
          "CREATE TABLE log(n INTEGER PRIMARY KEY, note TEXT)",
@@ -36,7 +43,7 @@ SETUP = ["PRAGMA cache_size = 64",
 SETUP += [f"INSERT INTO acct VALUES ({i}, 100)" for i in range(1, 51)]
 
 def txn(i, big):
-    s = ["PRAGMA cache_size = 64", "BEGIN"]
+    s = CONNECTION + ["BEGIN"]
     for j in range(6):
         a = random.randint(1, 50)
         b = random.randint(1, 50)
@@ -51,7 +58,17 @@ def txn(i, big):
             s.append(f"INSERT INTO filler(pad) VALUES ('{'z' * 200}{i}_{k}')")
         s.append(f"UPDATE meta SET filler = filler + 43")
     s.append("COMMIT")
+    if WAL and i % 2 == 0:
+        s.append("PRAGMA wal_checkpoint(RESTART)")  # kill points inside a checkpoint
     return s
+
+def copy_db(source, target):
+    """The file with its journal or log; the -shm too, as a crash leaves it behind."""
+    for ext in ("",) + COMPANIONS:
+        if os.path.exists(target + ext):
+            os.unlink(target + ext)
+        if os.path.exists(source + ext):
+            shutil.copy(source + ext, target + ext)
 
 def check_invariants(path, label):
     global fails
@@ -104,26 +121,15 @@ with tempfile.TemporaryDirectory() as d:
     outcomes = {}
     while n < 400:
         work = os.path.join(d, "work.db")
-        for ext in ("", "-journal"):
-            if os.path.exists(work + ext):
-                os.unlink(work + ext)
-        shutil.copy(base, work)
+        copy_db(base, work)
         big = (n % 3 != 0)
         script = txn(100 + n, big)
         r = mine(work, script, crash=n)
         killed = r.returncode in (-9, 9)
         # recovery by SQLite on one copy, by lib/db on another
         w1 = os.path.join(d, "w1.db"); w2 = os.path.join(d, "w2.db")
-        for ext in ("", "-journal"):
-            if os.path.exists(w1 + ext): os.unlink(w1 + ext)
-            if os.path.exists(w2 + ext): os.unlink(w2 + ext)
-        shutil.copy(work, w1)
-        if os.path.exists(work + "-journal"):
-            shutil.copy(work + "-journal", w1 + "-journal")
-            shutil.copy(work, w2)
-            shutil.copy(work + "-journal", w2 + "-journal")
-        else:
-            shutil.copy(work, w2)
+        copy_db(work, w1)
+        copy_db(work, w2)
         ok1 = check_invariants(w1, f"point {n} (SQLite recovery)")
         ok2 = check_mine(w2, f"point {n} (lib/db recovery)")
         c = sqlite3.connect(w1)
@@ -144,10 +150,7 @@ with tempfile.TemporaryDirectory() as d:
             i, "x" * 300, " UNION ALL ".join(f"SELECT {j} AS k" for j in range(150))))
     big_txn += ["UPDATE meta SET v = v + 1, filler = filler + 1800", "INSERT INTO log(note) VALUES ('big')", "COMMIT"]
     work = os.path.join(d, "big.db")
-    for ext in ("", "-journal"):
-        if os.path.exists(work + ext):
-            os.unlink(work + ext)
-    shutil.copy(base, work)
+    copy_db(base, work)
     t0 = time.time()
     r = mine(work, big_txn)
     assert r.returncode == 0, r.stderr
@@ -156,19 +159,12 @@ with tempfile.TemporaryDirectory() as d:
     points = sorted(set([1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1500, 2000] + [random.randint(1, 1500) for _ in range(25)]))
     spilled_back = 0
     for n in points:
-        for ext in ("", "-journal"):
-            if os.path.exists(work + ext):
-                os.unlink(work + ext)
-        shutil.copy(base, work)
+        copy_db(base, work)
         r = mine(work, big_txn, crash=n)
         killed = r.returncode in (-9, 9)
         w1 = os.path.join(d, "b1.db"); w2 = os.path.join(d, "b2.db")
-        for ext in ("", "-journal"):
-            for w in (w1, w2):
-                if os.path.exists(w + ext): os.unlink(w + ext)
-        shutil.copy(work, w1); shutil.copy(work, w2)
-        if os.path.exists(work + "-journal"):
-            shutil.copy(work + "-journal", w1 + "-journal"); shutil.copy(work + "-journal", w2 + "-journal")
+        copy_db(work, w1)
+        copy_db(work, w2)
         ok1 = check_invariants(w1, f"big txn point {n} (SQLite recovery)")
         ok2 = check_mine(w2, f"big txn point {n} (lib/db recovery)")
         if killed and ok1 and ok2:
@@ -184,14 +180,13 @@ with tempfile.TemporaryDirectory() as d:
         print("FAILED" if fails else "ALL OK", fails)
         sys.exit(1 if fails else 0)
     work = os.path.join(d, "ext.db")
-    shutil.copy(base, work)
+    copy_db(base, work)
     kills = 0
     for round_ in range(25):
         script = []
-        for i in range(60):
-            script += txn(1000 + round_ * 100 + i, i % 5 == 0)[1:]
-            # (the PRAGMA line only once)
-        script = ["PRAGMA cache_size = 64"] + script
+        for i in range(300):  # long enough that the kill lands inside the run
+            script += txn(1000 + round_ * 100 + i, i % 5 == 0)[len(CONNECTION):]
+        script = CONNECTION + script
         dd = tempfile.mkdtemp()
         sc = os.path.join(dd, "s.sql")
         open(sc, "w").write("\n".join(script) + "\n")
@@ -203,11 +198,7 @@ with tempfile.TemporaryDirectory() as d:
         p.wait()
         shutil.rmtree(dd)
         w1 = os.path.join(d, "x1.db")
-        for ext in ("", "-journal"):
-            if os.path.exists(w1 + ext): os.unlink(w1 + ext)
-        shutil.copy(work, w1)
-        if os.path.exists(work + "-journal"):
-            shutil.copy(work + "-journal", w1 + "-journal")
+        copy_db(work, w1)
         if round_ % 2 == 0:
             check_invariants(w1, f"external kill {round_} (SQLite recovery)")
             # lib/db then recovers the REAL file and goes on

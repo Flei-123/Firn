@@ -2,7 +2,7 @@
 // tools/db/sql_probe.fi -- runs the statements of a script (one per line) on a database
 // and prints the result in a canonical form that check_sql.py compares with SQLite:
 //
-//     sql_probe <db> <script> [crash_point]
+//     sql_probe <db> <script> [crash_point]      (script "-": from stdin, line by line)
 //
 // per statement: "R <v>|<v>|.." for every row (I:int R:hexbits T:hexoctets B:hexoctets N),
 // then "OK" or "E <message>". The statements of a line are run as one script (db_exec
@@ -50,6 +50,26 @@ fn enc_col(st: *mut dc.Stmt, i: usize, out: *mut rt.Buf) {
     }
 }
 
+// set by .names: every result starts with a line "C <name>|<name>|.."
+static mut show_names: bool = false
+
+fn put_names(st: *mut dc.Stmt, out: *mut rt.Buf) {
+    rt.buf_push(out, 67 as u8)
+    rt.buf_push(out, 32 as u8)
+    var c: usize = 0
+    while c < sq.stmt_column_count(st) {
+        if c > 0 {
+            rt.buf_push(out, 124 as u8)
+        }
+        let name: str = sq.stmt_column_name(st, c)
+        unsafe {
+            rt.buf_push_bytes(out, name.p as u64, name.length())
+        }
+        c = c + 1
+    }
+    rt.buf_push(out, 10 as u8)
+}
+
 fn run_line(d: *mut dc.Db, line: str, out: *mut rt.Buf) -> DbError!bool {
     unsafe {
         var rest: str = line
@@ -60,6 +80,7 @@ fn run_line(d: *mut dc.Db, line: str, out: *mut rt.Buf) -> DbError!bool {
                 sq.stmt_finalize(st)
                 break
             }
+            var named: bool = false
             while true {
                 let r: DbError!bool = sq.stmt_step(st)
                 if dberr.failed_bool(r) {
@@ -68,6 +89,10 @@ fn run_line(d: *mut dc.Db, line: str, out: *mut rt.Buf) -> DbError!bool {
                 }
                 if !(r catch false) {
                     break
+                }
+                if show_names && !named {
+                    named = true
+                    put_names(st, out)
                 }
                 rt.buf_push(out, 82 as u8)
                 rt.buf_push(out, 32 as u8)
@@ -89,6 +114,87 @@ fn run_line(d: *mut dc.Db, line: str, out: *mut rt.Buf) -> DbError!bool {
             rest = str { p: ((rest.p as u64) + (next as u64)) as *mut u8, n: rest.length() - next }
         }
         return true
+    }
+}
+
+// one byte from stdin; false at the end
+fn stdin_byte(b: *mut [u8; 1]) -> bool {
+    unsafe {
+        return syscall(0, 0, ((&(*b)[0]) as u64) as i64, 1, 0, 0, 0) > 0
+    }
+}
+
+fn number_from(line: str, at: usize) -> i64 {
+    var v: i64 = 0
+    var i: usize = at
+    while i < line.length() {
+        v = v * 10 + ((line.chars(i) as i64) - 48)
+        i = i + 1
+    }
+    return v
+}
+
+// meta commands: .wait  .sleep N  .busy N  .names  .echo TEXT
+fn meta(d: *mut dc.Db, line: str) {
+    unsafe {
+        if line.length() >= 5 && line.chars(1) == 119 as u8 {
+            var b: [u8; 1] = [0]
+            while stdin_byte(&b) && b[0] != 10 as u8 {
+            }
+            io.print_line("WAITED")
+        } else if line.chars(1) == 115 as u8 {
+            let ms: i64 = number_from(line, 7)
+            var ts: [i64; 2] = [ms / 1000, (ms % 1000) * 1000000]
+            syscall(35, ((&ts[0]) as u64) as i64, 0, 0, 0, 0, 0)
+        } else if line.chars(1) == 98 as u8 {
+            sq.db_set_busy_timeout(d, number_from(line, 6))
+        } else if line.chars(1) == 110 as u8 {
+            show_names = true
+        } else {
+            io.print_bytes((line.p as u64) + 6, line.length() - 6)
+            io.new_line()
+        }
+    }
+}
+
+// a meta command, or SQL: prints rows and then "OK" or "E <message>"
+fn handle(d: *mut dc.Db, line: str) {
+    unsafe {
+        if line.chars(0) == 46 as u8 {
+            meta(d, line)
+            return
+        }
+        var out: rt.Buf = rt.buf_new()
+        let r: DbError!bool = run_line(d, line, &out)
+        if dberr.failed_bool(r) {
+            rt.buf_push_bytes(&out, "E ".p as u64, 2)
+            let m: str = sq.last_error_message()
+            rt.buf_push_bytes(&out, m.p as u64, m.length())
+            rt.buf_push(&out, 10 as u8)
+        } else {
+            rt.buf_push_bytes(&out, "OK\n".p as u64, 3)
+        }
+        io.print_bytes(rt.buf_ptr(&out), rt.buf_len(&out))
+        rt.buf_free(&out)
+    }
+}
+
+// statements from stdin, each run as soon as its line is complete
+fn serve(d: *mut dc.Db) {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        var b: [u8; 1] = [0]
+        while stdin_byte(&b) {
+            if b[0] != 10 as u8 {
+                rt.buf_push(&text, b[0])
+                continue
+            }
+            if rt.buf_len(&text) > 0 {
+                handle(d, str { p: rt.ptr_of(rt.buf_ptr(&text)), n: rt.buf_len(&text) })
+            }
+            rt.buf_clear(&text)
+        }
+        rt.buf_free(&text)
     }
 }
 
@@ -115,6 +221,11 @@ fn main(start: u64) -> i32 {
             }
             sq.db_set_crash_point(d, v)
         }
+        if script == "-" {
+            serve(d)
+            sq.db_close(d)
+            return 0
+        }
         var data: rt.Buf = rt.buf_new()
         fs.read_file(script, &data) catch 0
         var pos: usize = 0
@@ -129,52 +240,7 @@ fn main(start: u64) -> i32 {
             if line.length() == 0 {
                 continue
             }
-            if line.chars(0) == 46 as u8 {
-                // meta commands: .wait  .sleep N  .busy N  .echo TEXT
-                if line.length() >= 5 && line.chars(1) == 119 as u8 {
-                    var b: [u8; 1] = [0]
-                    while true {
-                        let got: i64 = syscall(0, 0, ((&b[0]) as u64) as i64, 1, 0, 0, 0)
-                        if got <= 0 || b[0] == 10 as u8 {
-                            break
-                        }
-                    }
-                    io.print_line("WAITED")
-                } else if line.chars(1) == 115 as u8 {
-                    var ms: i64 = 0
-                    var q: usize = 7
-                    while q < line.length() {
-                        ms = ms * 10 + ((line.chars(q) as i64) - 48)
-                        q = q + 1
-                    }
-                    var ts: [i64; 2] = [ms / 1000, (ms % 1000) * 1000000]
-                    syscall(35, ((&ts[0]) as u64) as i64, 0, 0, 0, 0, 0)
-                } else if line.chars(1) == 98 as u8 {
-                    var ms2: i64 = 0
-                    var q2: usize = 6
-                    while q2 < line.length() {
-                        ms2 = ms2 * 10 + ((line.chars(q2) as i64) - 48)
-                        q2 = q2 + 1
-                    }
-                    sq.db_set_busy_timeout(d, ms2)
-                } else {
-                    io.print_bytes((line.p as u64) + 6, line.length() - 6)
-                    io.new_line()
-                }
-                continue
-            }
-            var out: rt.Buf = rt.buf_new()
-            let r: DbError!bool = run_line(d, line, &out)
-            if dberr.failed_bool(r) {
-                rt.buf_push_bytes(&out, "E ".p as u64, 2)
-                let m: str = sq.last_error_message()
-                rt.buf_push_bytes(&out, m.p as u64, m.length())
-                rt.buf_push(&out, 10 as u8)
-            } else {
-                rt.buf_push_bytes(&out, "OK\n".p as u64, 3)
-            }
-            io.print_bytes(rt.buf_ptr(&out), rt.buf_len(&out))
-            rt.buf_free(&out)
+            handle(d, line)
         }
         sq.db_close(d)
         return 0
