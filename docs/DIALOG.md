@@ -143,8 +143,8 @@ All four: keyboard and mouse, hover / focus / disabled states from the theme tok
 `lib/fui/controls/` still has the PICTURES (`draw_dialog`, `draw_filedialog`, `draw_colorpicker`); the interactive modules paint
 their own parts, so those three remain for callers that only want a picture.
 
-Hooks added to `lib/fui/app.fi` for custom controls (additive): `custom`, `ax`, `set_width`, `set_invalid`, `on_key`, `on_edit`,
-`on_pointer` (colour dialog) and `set_keys`, `set_wheel`, `set_motion` (file dialog). The Linux host (`apphost.fi`) now forwards
+Hooks added to `lib/fui/app.fi` for custom controls (additive): `custom`, `ax`, `set_width`, `set_invalid`, `on_edit`,
+`on_pointer` (colour dialog) and `set_keys`, `set_wheel`, `set_motion` (every dialog that reads keys). The Linux host (`apphost.fi`) now forwards
 PageUp, PageDown and F5; a `textarea` therefore scrolls by pages with them. `lib/fui/painter.fi`: the synthetic italic leaned
 up instead of right (one line fixed). `lib/fui/a11y.fi`: roles dialog and alertdialog. `lib/fui/icons.fi`: `path_draw`.
 

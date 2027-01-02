@@ -78,6 +78,15 @@ if sh tools/fui/check_module_names.sh "$W/nameprobe" > /dev/null; then
     exit 1
 fi
 
+echo "== 0. KEYS HAVE ONE WAY INTO A PROGRAM =="
+sh tools/fui/check_key_api.sh
+mkdir -p "$W/keyprobe"
+echo '    app.on_key(a, hook)' > "$W/keyprobe/old.fi"
+if sh tools/fui/check_key_api.sh "$W/keyprobe" > /dev/null; then
+    echo "  key API check accepts app.on_key -- it has no teeth"
+    exit 1
+fi
+
 echo "== 0. EVERY PAINTED FIELD REACHES THE PAINT KEY =="
 python3 -I tools/fui/check_paint_hash.py --selftest
 

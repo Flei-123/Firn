@@ -198,8 +198,8 @@ appctl.dnd_source | Makes a node draggable. | appctl.dnd_source(a, app.root(a), 
 + appctl.dnd_drops appctl.dnd_keyboard
 
 == Keyboard, input methods, timers
-app.on_key | Sees keys before the controls do. | app.on_key(a, key_pressed)
-+ app.on_edit app.on app.set_keys app.set_wheel app.set_motion app.set_ime_sink app.pointer_mods
+app.set_keys | Sees keys and characters before the controls do. | app.set_keys(a, ud, key_pressed, app.no_keys)
++ app.on_edit app.on app.no_keys app.ud_of app.from_ud app.set_wheel app.set_motion app.set_ime_sink app.pointer_mods
 app.set_pump | Waits on your own file descriptor and runs a step: the way to do background work. | app.set_pump(a, 0 as u64, pump_fd, pump_ms, pump_step)
 + app.set_extra_wake app.set_window_hooks app.set_pre_open app.set_clock_us app.mono_us
 
