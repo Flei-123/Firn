@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/mc/server/proj/proj_persist.fi -- arrows and tridents as records of the entity file (caller: ent/ent_record.fi). A trident
-// keeps its item as NBT in the record, because tag numbers do not survive a restart. Snowballs and eggs live for seconds only
+// and an arrow keep their whole item (item/item_record.fi). Snowballs and eggs live for seconds only
 // and are not saved.
 
 import mc.server.item.equip
@@ -11,8 +11,8 @@ import std.rt
 import std.bytes
 import std.nbt
 import mc.mc_nbt
-import mc.server.ent.vehicle.vehicle_persist
 import mc.server.item.disk
+import mc.server.item.item_record
 import mc.server.ent.ent_codec as codec
 import mc.server.ent.ent_table
 import mc.server.proj.proj_launch
@@ -28,18 +28,48 @@ const TRIDENT_NAME: str = "trident"
 const POS_SCALE: f64 = 4096.0
 const FINE_SCALE: f64 = 1024.0
 const MOTION_SCALE: f64 = 1000000.0
-const STACK_AT: usize = 14
+// An arrow: words 14-18 were its potion in earlier builds, 19 its effect, 20-21 its item. A trident: word 14 is 0 (earlier
+// builds: the NBT length), 15-16 its item.
+const LEGACY_POTION_AT: usize = 14
 const EFFECT_AT: usize = 19
+const ARROW_ITEM_AT: usize = 20
+const LEGACY_LEN_WORD: usize = 14
+const LEGACY_NBT_WORD: usize = 15
+const LEGACY_ROOM: usize = (70 - LEGACY_NBT_WORD) * 8
+const TRIDENT_ITEM_AT: usize = 15
 const FLAG_PICKUP: i32 = 1
 const FLAG_STUCK: i32 = 2
 const FLAG_CRITICAL: i32 = 4
 const FLAG_DEALT: i32 = 8
-// Word 14 holds the length of the trident's item, its NBT follows up to the end of the record.
-const ITEM_LEN_WORD: usize = 14
-const ITEM_WORD: usize = 15
-const ITEM_ROOM: usize = (vehicle_persist.VEHICLE_WORDS - ITEM_WORD) * 8
-// disk.write_item leaves the Slot entry out below this.
-const NO_SLOT: i32 = 0 - 1000
+
+// Records of earlier builds hold the trident as NBT: its length, then the bytes.
+fn read_legacy_item(srv: *mut sv_state.Server, p: u64, at: usize) -> stack.Stack {
+    let n: usize = rt.ld64(p, at + LEGACY_LEN_WORD) as usize
+    if n == 0 || n > LEGACY_ROOM { return stack.none() }
+    var wire: bytes.Bytes = bytes.bytes_new()
+    bytes.put_u8(&wire, nbt.TAG_COMPOUND)
+    bytes.put_u16(&wire, 0 as u16)
+    bytes.put_raw(&wire, p + ((at + LEGACY_NBT_WORD) * 8) as u64, n)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    var it: stack.Stack = stack.none()
+    var slot: i32 = 0
+    let ok: bool = mc_nbt.doc_parse(&d, &wire, false, false) catch false
+    if ok { it = disk.read_item(srv, &d, mc_nbt.doc_root(&d), &slot) }
+    mc_nbt.doc_free(&d)
+    bytes.bytes_free(&wire)
+    return it
+}
+
+fn trident_item(srv: *mut sv_state.Server, p: u64, at: usize) -> stack.Stack {
+    if rt.ld64(p, at + LEGACY_LEN_WORD) != 0 as u64 { return read_legacy_item(srv, p, at) }
+    return item_record.get(srv, p, at + TRIDENT_ITEM_AT)
+}
+
+// A stored item never has a zero first word; records of earlier builds end before it.
+fn arrow_item(srv: *mut sv_state.Server, p: u64, at: usize) -> stack.Stack {
+    if rt.ld64(p, at + ARROW_ITEM_AT) != 0 as u64 { return item_record.get(srv, p, at + ARROW_ITEM_AT) }
+    return potion_record.get_potion(srv, p, at + LEGACY_POTION_AT)
+}
 
 fn shot_saved(e: *mut ent_table.Entity) -> bool {
     unsafe { return (*e).used && !(*e).dead && ((*e).kind == proj_rec.KIND_ARROW || (*e).kind == proj_rec.KIND_TRIDENT) }
@@ -63,41 +93,8 @@ fn flags_of(shot: *mut proj_rec.Shot) -> i32 {
     }
 }
 
-// An item too large for the record loses its tag (enchantments, name) but not itself.
-fn write_item_of(srv: *mut sv_state.Server, out: u64, at: usize, it: stack.Stack) {
-    var b: bytes.Bytes = bytes.bytes_new()
-    disk.write_item(srv, &b, NO_SLOT, it)
-    if bytes.bytes_len(&b) > ITEM_ROOM {
-        var bare: stack.Stack = it
-        bare.tag = 0
-        bytes.bytes_free(&b)
-        b = bytes.bytes_new()
-        disk.write_item(srv, &b, NO_SLOT, bare)
-    }
-    rt.st64(out, at + ITEM_LEN_WORD, bytes.bytes_len(&b) as u64)
-    rt.mem_copy(out + ((at + ITEM_WORD) * 8) as u64, bytes.bytes_ptr(&b), bytes.bytes_len(&b))
-    bytes.bytes_free(&b)
-}
-
-fn read_item_of(srv: *mut sv_state.Server, p: u64, at: usize) -> stack.Stack {
-    let n: usize = rt.ld64(p, at + ITEM_LEN_WORD) as usize
-    if n == 0 || n > ITEM_ROOM { return stack.none() }
-    var wire: bytes.Bytes = bytes.bytes_new()
-    bytes.put_u8(&wire, nbt.TAG_COMPOUND)
-    bytes.put_u16(&wire, 0 as u16)
-    bytes.put_raw(&wire, p + ((at + ITEM_WORD) * 8) as u64, n)
-    var d: mc_nbt.Doc = mc_nbt.doc_new()
-    var it: stack.Stack = stack.none()
-    var slot: i32 = 0
-    let ok: bool = mc_nbt.doc_parse(&d, &wire, false, false) catch false
-    if ok { it = disk.read_item(srv, &d, mc_nbt.doc_root(&d), &slot) }
-    mc_nbt.doc_free(&d)
-    bytes.bytes_free(&wire)
-    return it
-}
-
 // Words 4-6 position (where every record keeps it), 7 yaw and pitch, 8 damage, 9 flags and ticks stuck, 10-12 motion, 13 age,
-// 14 on: an arrow's potion stack (5 words) and its own effect, or a trident's item.
+// 14 on: the item and an arrow's own effect (layout above).
 // The record must be zeroed; the shooter is not kept, entity ids do not survive.
 fn shot_write(srv: *mut sv_state.Server, out: u64, at: usize, e: *mut ent_table.Entity) {
     unsafe {
@@ -105,9 +102,9 @@ fn shot_write(srv: *mut sv_state.Server, out: u64, at: usize, e: *mut ent_table.
         var name: str = ARROW_NAME
         if (*e).kind == proj_rec.KIND_TRIDENT {
             name = TRIDENT_NAME
-            write_item_of(srv, out, at, (*e).stack)
+            item_record.put(srv, out, at + TRIDENT_ITEM_AT, (*e).stack, 0)
         } else {
-            potion_record.put_potion(srv, out, at + STACK_AT, (*e).stack)
+            item_record.put(srv, out, at + ARROW_ITEM_AT, (*e).stack, 0)
             rt.st64(out, at + EFFECT_AT, codec.pack((*shot).effect, (*shot).effect_ticks))
         }
         rt.mem_copy(out + (at * 8) as u64, name.p as u64, name.n)
@@ -139,13 +136,13 @@ fn shot_restore(srv: *mut sv_state.Server, p: u64, at: usize) -> bool {
     var item: stack.Stack = stack.none()
     if named(p, at, TRIDENT_NAME) {
         kind = proj_rec.KIND_TRIDENT
-        item = read_item_of(srv, p, at)
+        item = trident_item(srv, p, at)
         // A record without its item cannot become a trident again; dropping it beats an empty one.
         if stack.is_none(item) { return true }
         shot.dealt = (flags & FLAG_DEALT) != 0
         proj_trident.arm(srv, &shot, item)
     } else {
-        item = potion_record.get_potion(srv, p, at + STACK_AT)
+        item = arrow_item(srv, p, at)
         shot.effect = codec.unpack_high(rt.ld64(p, at + EFFECT_AT))
         shot.effect_ticks = codec.unpack_low(rt.ld64(p, at + EFFECT_AT))
         if !stack.is_none(item) && equip.item_is(srv, item.item, "tipped_arrow") { shot.color = effect_color.color_of(srv, item) }
