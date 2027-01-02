@@ -3,6 +3,10 @@
 // (`fvar`, `avar`), the normalised coordinates and the metric deltas of that
 // point (`HVAR`, `MVAR`, the `GDEF` variation store). Read only after
 // `instance_set`, so raster threads may share it.
+//
+// The delta code of `gvar`, `HVAR` and the GDEF store is reached only through
+// `Instance.deltas`, which font.varfont.deltas fills when an instance is
+// selected. A program that never selects one therefore does not link it.
 
 import font.sfnt.sfntface
 import font.sfnt.sfntread
@@ -11,7 +15,7 @@ import font.varfont.varmath
 
 export {
     Instance, instance_none, instance_open, instance_axis, instance_set, instance_apply_metrics,
-    instance_hvar_delta, instance_gdef_delta, instance_key, MAX_AXES,
+    instance_hvar_delta, instance_gdef_delta, instance_key, Deltas, still_gdef, MAX_AXES,
 }
 
 const MAX_AXES: usize = 16
@@ -22,6 +26,16 @@ const TAG_OPSZ: u32 = 0x6F70737A
 const TAG_HASC: u32 = 0x68617363
 const TAG_HDSC: u32 = 0x68647363
 const TAG_HLGP: u32 = 0x686C6770
+
+// Filled by font.varfont.deltas; valid whenever `active` is set.
+struct Deltas {
+    // gid, point base, contours, points, work area
+    simple: fn(*mut sfntface.SfntFace, *mut Instance, u32, u64, usize, usize, u64),
+    // gid, component index, component count, offset to move
+    component: fn(*mut sfntface.SfntFace, *mut Instance, u32, usize, usize, *mut i32, *mut i32),
+    advance: fn(*mut sfntface.SfntFace, *mut Instance, u32, usize) -> i32,
+    gdef: fn(*mut sfntface.SfntFace, *mut Instance, i32) -> i32,
+}
 
 struct Instance {
     axes: u32, // 0: not a variable font
@@ -37,12 +51,35 @@ struct Instance {
     ascent: i32, // the metrics of the default instance, MVAR moves from these
     descent: i32,
     line_gap: i32,
+    deltas: Deltas,
+}
+
+#[no_gc]
+fn still_simple(face: *mut sfntface.SfntFace, inst: *mut Instance, gid: u32, base: u64, ncont: usize,
+    npts: usize, work: u64) {
+}
+
+#[no_gc]
+fn still_component(face: *mut sfntface.SfntFace, inst: *mut Instance, gid: u32, index: usize, count: usize,
+    dx: *mut i32, dy: *mut i32) {
+}
+
+#[no_gc]
+fn still_advance(face: *mut sfntface.SfntFace, inst: *mut Instance, gid: u32, points: usize) -> i32 {
+    return 0
+}
+
+#[no_gc]
+fn still_gdef(face: *mut sfntface.SfntFace, inst: *mut Instance, packed: i32) -> i32 {
+    return 0
 }
 
 #[no_gc]
 fn instance_none() -> Instance {
     return Instance { axes: 0, active: 0, coords: [0; 16], records: 0, record_size: 0, avar: 0, gvar: 0,
-        hvar: 0, mvar: 0, gdef_store: 0, ascent: 0, descent: 0, line_gap: 0 }
+        hvar: 0, mvar: 0, gdef_store: 0, ascent: 0, descent: 0, line_gap: 0,
+        deltas: Deltas { simple: still_simple, component: still_component, advance: still_advance,
+            gdef: still_gdef } }
 }
 
 #[no_gc]
@@ -98,9 +135,17 @@ fn instance_open(face: *mut sfntface.SfntFace, inst: *mut Instance) {
         (*inst).axes = count as u32
         (*inst).records = fvar + sfntread.rd16(data, len, fvar + 4) as usize
         (*inst).record_size = size
+    }
+}
+
+// The tables an instance other than the default reads; part of choosing one,
+// so that opening a font does not link their readers.
+#[no_gc]
+fn find_delta_tables(face: *mut sfntface.SfntFace, inst: *mut Instance) {
+    unsafe {
         (*inst).avar = table_at(face, 97, 118, 97, 114) // avar
         let gvar: usize = table_at(face, 103, 118, 97, 114) // gvar
-        if gvar != 0 && sfntread.rd16(data, len, gvar + 4) as usize == count {
+        if gvar != 0 && sfntread.rd16((*face).data, (*face).len, gvar + 4) as u32 == (*inst).axes {
             (*inst).gvar = gvar
         }
         (*inst).hvar = table_at(face, 72, 86, 65, 82) // HVAR
@@ -198,6 +243,7 @@ fn instance_set(face: *mut sfntface.SfntFace, inst: *mut Instance, wght: i64, wd
         if (*inst).axes == 0 as u32 {
             return false
         }
+        find_delta_tables(face, inst)
         var active: u32 = 0
         var i: usize = 0
         while i < (*inst).axes as usize {

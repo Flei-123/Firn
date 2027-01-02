@@ -3,6 +3,11 @@
 Font files to coverage: parsing, shaping tables and the glyph rasteriser. Used
 by `fui.painter`, `svg.paint` and everything else that draws text.
 
+Variable fonts cost size only where used: the delta code (`gvar`, `HVAR`, the
+GDEF store, `rvrn`) is linked into a program that calls `font_var_set`, nothing
+to install. Every other program (the web fUi apps among them) opens a variable
+font at its default instance, with the same kerning and ligatures.
+
 | module | what it does |
 |---|---|
 | ttf | the reader's public face: `Font`, opening, metrics, cmap, advances, kerning, variable instances, outlines |

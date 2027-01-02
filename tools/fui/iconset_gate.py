@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Keeps one icon set: no second set comes back, and every icon name in the code exists."""
+"""Keeps one icon set: no second set comes back, every icon name in the code exists and the
+glyph strings stay minimal."""
 import os
 import re
 import sys
+
+import svgpath
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCANNED = ("lib", "examples", "templates", "tools", "tests")
@@ -48,9 +51,23 @@ def check(path, known):
     return problems
 
 
+# The glyph strings are linked into programs; a long form is dead weight there.
+def long_paths():
+    folder = os.path.join(ROOT, "lib", "fui")
+    problems = []
+    for name in sorted(os.listdir(folder)):
+        if name.startswith("ds_icons") and name.endswith(".fi"):
+            with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                count = sum(svgpath.minify(d) != d for d in re.findall(r'return "(M[^"]*)"', fh.read()))
+            if count:
+                problems.append("lib/fui/%s: %d paths not minimal (tools/fui/ds_icons.py --resplit)" % (name, count))
+    return problems
+
+
 def main():
     known = catalogue()
     problems = [p for path in sorted(sources()) for p in check(path, known)]
+    problems += long_paths()
     if os.path.exists(os.path.join(ROOT, "lib", "fui", "lucide.fi")):
         problems.append("lib/fui/lucide.fi is back")
     for problem in problems:

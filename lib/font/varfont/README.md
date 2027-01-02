@@ -12,8 +12,15 @@ global scratch, so raster threads may share a font.
 | tuples | `gvar` tuple headers, packed point numbers and deltas |
 | gvar, infer | deltas applied to a glyph's points; inferred deltas of unnamed points |
 | advance | the advance delta (`HVAR`, else phantom points) |
+| deltas | `select_instance`: sets the coordinates and fills `Instance.deltas` |
 
-Entry point: `font.ttf` (`font_var_set`). Callers needing the point deltas
+Entry point: `font.ttf` (`font_var_set`).
+
+Linking rule: code outside this folder reaches the delta code only through
+`Instance.deltas`. A program that never calls `font_var_set` (every web fUi app)
+then carries none of it after `FIRN_PRUNE_FIR`; a variable font draws its
+default instance there. Nothing to install: calling `font_var_set` is what
+links it. `tools/wasm/sizegate.sh` goes red when a direct call comes back. Callers needing the point deltas
 themselves use `gvar`. Test: `tools/font/run.sh` (`tools/font/varfont.py`
 compares with fontTools instances).
 
