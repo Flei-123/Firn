@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_parse.fi -- one pass over an HTTP/1.1 request head, and the
+// chunked transfer coding.
+import std.rt
+import http.hs_types
+import http.hs_scan
+
+export {
+    Head, PARSE_OK, PARSE_MORE, head_new, parse_head, dechunk,
+}
+
+const PARSE_OK: u32 = 0
+const PARSE_MORE: u32 = 1
+
+const CR: u8 = 13
+const LF: u8 = 10
+const SP: u8 = 32
+const HTAB: u8 = 9
+const COLON: u8 = 58
+
+// The head of one request. `status` is PARSE_OK, PARSE_MORE (incomplete) or
+// the HTTP status to refuse it with, `why` then says why.
+struct Head {
+    status: u32,
+    why: str,
+    len: usize, // octets including the empty line
+    method: str,
+    target: str,
+    v11: bool,
+    lines: str, // the header lines, each ending in CRLF
+    host: str,
+    connection: str,
+    expect: str,
+    content_length: str,
+    has_content_length: bool,
+    transfer_encoding: str,
+    has_transfer_encoding: bool,
+}
+
+fn head_new() -> Head {
+    return Head { status: PARSE_MORE, why: "", len: 0, method: "", target: "", v11: false, lines: "",
+        host: "", connection: "", expect: "", content_length: "", has_content_length: false,
+        transfer_encoding: "", has_transfer_encoding: false }
+}
+
+fn refuse(h: *mut Head, status: u32, why: str) -> bool {
+    unsafe {
+        (*h).status = status
+        (*h).why = why
+        return false
+    }
+}
+
+fn request_line(line: str, h: *mut Head) -> bool {
+    unsafe {
+        let s1: usize = line.find_char(SP)
+        if s1 >= line.n || s1 == 0 { return refuse(h, 400, "bad request line\n") }
+        let rest: str = line.ab(s1 + 1)
+        let s2: usize = rest.find_char(SP)
+        if s2 >= rest.n || s2 == 0 { return refuse(h, 400, "bad request line\n") }
+        let version: str = rest.ab(s2 + 1)
+        if version == "HTTP/1.1" {
+            (*h).v11 = true
+        } else if version != "HTTP/1.0" {
+            return refuse(h, 505, "HTTP/1.1 only\n")
+        }
+        (*h).method = line.to(s1)
+        (*h).target = rest.to(s2)
+        return true
+    }
+}
+
+// The name lengths of Host, Expect, Connection, Content-Length and
+// Transfer-Encoding: other headers need no comparison.
+fn acted_on(n: usize) -> bool { return n == 4 || n == 6 || n == 10 || n == 14 || n == 17 }
+
+// Remembers the headers the server itself acts on; the first one counts. A
+// second Content-Length that differs or a second Transfer-Encoding is a
+// request smuggling attempt.
+fn remember(h: *mut Head, name: str, raw: str) -> bool {
+    unsafe {
+        if !acted_on(name.n) { return true }
+        let value: str = hs_types.trim(raw)
+        if name.n == 4 && hs_types.same_ci(name, "Host") {
+            if (*h).host.n == 0 { (*h).host = value }
+        } else if name.n == 6 && hs_types.same_ci(name, "Expect") {
+            if (*h).expect.n == 0 { (*h).expect = value }
+        } else if name.n == 10 && hs_types.same_ci(name, "Connection") {
+            if (*h).connection.n == 0 { (*h).connection = value }
+        } else if name.n == 14 && hs_types.same_ci(name, "Content-Length") {
+            if (*h).has_content_length && value != (*h).content_length { return false }
+            (*h).content_length = value
+            (*h).has_content_length = true
+        } else if name.n == 17 && hs_types.same_ci(name, "Transfer-Encoding") {
+            if (*h).has_transfer_encoding { return false }
+            (*h).transfer_encoding = value
+            (*h).has_transfer_encoding = true
+        }
+        return true
+    }
+}
+
+// The colon that ends the header name, line.n when there is none.
+fn name_end(line: str) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < line.n && *(line.p + i) != COLON { i = i + 1 }
+        return i
+    }
+}
+
+// Line folding and white space before the colon are refused (RFC 9112 5).
+fn header_line(line: str, h: *mut Head) -> bool {
+    unsafe {
+        let bad: str = "malformed header block\n"
+        if *line.p == SP || *line.p == HTAB { return refuse(h, 400, bad) }
+        let colon: usize = name_end(line)
+        if colon >= line.n || colon == 0 { return refuse(h, 400, bad) }
+        let last: u8 = *(line.p + colon - 1)
+        if last == SP || last == HTAB { return refuse(h, 400, bad) }
+        let name: str = hs_types.as_str(line.p as u64, colon)
+        let value: str = hs_types.as_str(line.p as u64 + (colon + 1) as u64, line.n - colon - 1)
+        if !remember(h, name, value) { return refuse(h, 400, bad) }
+        return true
+    }
+}
+
+// The line of p[0..n) that starts at `at`: false when it is incomplete, too
+// long or not ended by CRLF (`h` then says which). A bare CR or LF is refused:
+// a proxy in front might read it as a line end where we do not.
+fn next_line(p: u64, at: usize, n: usize, end: *mut usize, h: *mut Head) -> bool {
+    unsafe {
+        let e: usize = hs_scan.line_break(p, at, n)
+        *end = e
+        if e + 1 >= n || rt.ld8(p, e) != CR {
+            if e < n && (rt.ld8(p, e) == LF || e + 1 < n) { return refuse(h, 400, "malformed header block\n") }
+            if n > hs_types.MAX_HEAD { return refuse(h, 431, "header block too large\n") }
+            return false
+        }
+        if rt.ld8(p, e + 1) != LF { return refuse(h, 400, "malformed header block\n") }
+        if e + 2 > hs_types.MAX_HEAD { return refuse(h, 431, "header block too large\n") }
+        return true
+    }
+}
+
+// Reads the head that starts at p[0..n).
+fn parse_head(p: u64, n: usize, h: *mut Head) {
+    unsafe {
+        var at: usize = 0
+        var lines_at: usize = 0
+        var end: usize = 0
+        while next_line(p, at, n, &end, h) {
+            let line: str = hs_types.as_str(p + at as u64, end - at)
+            if at == 0 {
+                if !request_line(line, h) { return }
+                lines_at = end + 2
+            } else if line.n == 0 {
+                (*h).lines = hs_types.as_str(p + lines_at as u64, at - lines_at)
+                (*h).len = end + 2
+                (*h).status = PARSE_OK
+                return
+            } else if !header_line(line, h) {
+                return
+            }
+            at = end + 2
+        }
+    }
+}
+
+// A chunked body starting at p[0..n). Returns the octets consumed
+// (0 = incomplete, -1 = malformed, -2 = too large); the data goes to `out`.
+fn dechunk(p: u64, n: usize, out: *mut rt.Buf, max: usize) -> i64 {
+    unsafe {
+        rt.buf_clear(out)
+        var at: usize = 0
+        while true {
+            // chunk-size [; ext] CRLF
+            var e: usize = at
+            while e + 1 < n && !(rt.ld8(p, e) == CR && rt.ld8(p, e + 1) == LF) { e = e + 1 }
+            if e + 1 >= n { return 0 }
+            var size: u64 = 0
+            var k: usize = at
+            var digits: usize = 0
+            while k < e && hs_types.hexv(rt.ld8(p, k)) >= 0 {
+                size = size * 16 + hs_types.hexv(rt.ld8(p, k)) as u64
+                digits = digits + 1
+                if digits > 15 { return -1 }
+                k = k + 1
+            }
+            if digits == 0 { return -1 }
+            if k < e && rt.ld8(p, k) != 59 as u8 && rt.ld8(p, k) != SP && rt.ld8(p, k) != HTAB {
+                return -1
+            }
+            at = e + 2
+            if size == 0 {
+                // trailers until an empty line
+                while true {
+                    var t: usize = at
+                    while t + 1 < n && !(rt.ld8(p, t) == CR && rt.ld8(p, t + 1) == LF) { t = t + 1 }
+                    if t + 1 >= n { return 0 }
+                    if t == at { return (t + 2) as i64 }
+                    at = t + 2
+                }
+            }
+            if (*out).len as u64 + size > max as u64 { return -2 }
+            if (at as u64) + size + 2 > n as u64 { return 0 }
+            rt.buf_push_bytes(out, p + at as u64, size as usize)
+            at = at + size as usize
+            if rt.ld8(p, at) != CR || rt.ld8(p, at + 1) != LF { return -1 }
+            at = at + 2
+        }
+        return -1
+    }
+}

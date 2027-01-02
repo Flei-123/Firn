@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_wire.fi -- the way out: every octet for a peer goes through
+// here. Inside a loop round it is collected in `outb` and sent once.
+import std.rt
+import tls.tls_server
+import http.hs_types
+import http.hs_queue
+
+export {
+    conn_send, conn_send_max, begin, commit, flush, mark_dirty, move_tls_out, pending,
+}
+
+// A peer that does not read gets no more than this queued.
+const MAX_QUEUED: usize = 16777216
+// Pipelined replies are batched up to this size before they are sent.
+const BATCH: usize = 65536
+
+const MSG_DONTWAIT: i64 = 64
+const MSG_NOSIGNAL: i64 = 16384
+
+fn pending(c: *mut hs_types.Conn) -> usize { unsafe { return (*c).outb.len - (*c).outpos } }
+
+// The connection gets flushed, closed or re-armed at the end of the round.
+fn mark_dirty(c: *mut hs_types.Conn) {
+    unsafe {
+        if (*c).dirty { return }
+        (*c).dirty = true
+        let a: *mut hs_types.App = (*c).app
+        hs_types.push_index(&(*a).dirty, (*c).ci)
+        (*a).ndirty = (*a).ndirty + 1
+    }
+}
+
+// Sends what stands in `outb` until the kernel would block.
+fn flush(c: *mut hs_types.Conn) {
+    unsafe {
+        while (*c).outpos < (*c).outb.len && !(*c).dead {
+            let n: i64 = syscall(hs_types.SYS_SEND_TO, (*c).fd as i64,
+                ((*c).outb.ptr + (*c).outpos as u64) as i64,
+                ((*c).outb.len - (*c).outpos) as i64, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0)
+            if n == hs_types.EINTR { continue }
+            if n == hs_types.EAGAIN { return }
+            if n <= 0 {
+                (*c).dead = true
+                return
+            }
+            (*c).outpos = (*c).outpos + n as usize
+        }
+        if (*c).outpos >= (*c).outb.len {
+            rt.buf_clear(&(*c).outb)
+            (*c).outpos = 0
+        }
+    }
+}
+
+fn move_tls_out(c: *mut hs_types.Conn) {
+    unsafe {
+        let n: usize = tls_server.out_len(&(*c).t)
+        if n > 0 {
+            rt.buf_push_bytes(&(*c).outb, tls_server.out_ptr(&(*c).t), n)
+            tls_server.out_consume(&(*c).t, n)
+            mark_dirty(c)
+        }
+    }
+}
+
+// The buffer that plaintext for `c` is appended to; `commit` finishes it.
+fn begin(c: *mut hs_types.Conn) -> *mut rt.Buf {
+    unsafe {
+        if !(*c).secure { return &(*c).outb }
+        let a: *mut hs_types.App = (*c).app
+        rt.buf_clear(&(*a).tx)
+        return &(*a).tx
+    }
+}
+
+// `start` is the length the buffer of `begin` had before the caller wrote.
+fn commit(c: *mut hs_types.Conn, out: *mut rt.Buf, start: usize, limit: usize) {
+    unsafe {
+        if (*c).dead { return }
+        let n: usize = (*out).len - start
+        if (*c).secure {
+            tls_server.send(&(*c).t, (*out).ptr + start as u64, n)
+            move_tls_out(c)
+        }
+        mark_dirty(c)
+        if pending(c) >= BATCH || !(*(*c).app).in_round { flush(c) }
+        if pending(c) > limit + n { (*c).dead = true }
+    }
+}
+
+// Plaintext for the peer: through TLS when the connection has it. Behind a
+// held HTTP/1.1 reply it has to wait, responses may not overtake each other
+// there (HTTP/2 frames carry their stream and may).
+fn conn_send(c: *mut hs_types.Conn, p: u64, n: usize) {
+    conn_send_max(c, p, n, MAX_QUEUED)
+}
+
+fn conn_send_max(c: *mut hs_types.Conn, p: u64, n: usize, limit: usize) {
+    unsafe {
+        if (*c).dead { return }
+        if (*c).held > 0 && (*c).kind != hs_types.K_H2 {
+            hs_queue.queue_raw(c, p, n)
+            return
+        }
+        let out: *mut rt.Buf = begin(c)
+        let start: usize = (*out).len
+        rt.buf_push_bytes(out, p, n)
+        commit(c, out, start, limit)
+    }
+}

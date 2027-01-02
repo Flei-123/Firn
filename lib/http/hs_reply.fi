@@ -11,13 +11,17 @@ import tls.tls_server
 import http.hs_types
 import http.hs_app
 import http.hs_conn
+import http.hs_wire
+import http.hs_queue
 import http.hs_h2out
 
 export {
-    reason, raw_reply, reply_ex, reply, peer_ip, peer_text,
+    reason, raw_reply, reply_ex, reply, hold, send_response, peer_ip, peer_text,
     method, path, query, body, header, pair_value,
     query_param, cookie, token_ok,
 }
+
+const NO_LIMIT: usize = 16777216
 
 // ------------------------------------------------------------ HTTP
 
@@ -57,68 +61,107 @@ fn reason(status: u32) -> str {
 fn raw_reply(c: *mut hs_types.Conn, status: u32, text: str, close: bool) {
     unsafe {
         var b: rt.Buf = rt.buf_new()
-        hs_types.push_str(&b, "HTTP/1.1 ")
-        rt.buf_push_dec_u64(&b, status as u64)
-        rt.buf_push(&b, 32 as u8)
-        hs_types.push_str(&b, reason(status))
-        hs_types.push_str(&b, "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+        push_status_line(&b, status)
+        hs_types.push_str(&b, "Content-Type: text/plain; charset=utf-8\r\nContent-Length: ")
         rt.buf_push_dec_u64(&b, text.n as u64)
         if close { hs_types.push_str(&b, "\r\nConnection: close") }
         hs_types.push_str(&b, "\r\n\r\n")
         hs_types.push_str(&b, text)
-        hs_conn.conn_send(c, b.ptr, b.len)
+        hs_wire.conn_send(c, b.ptr, b.len)
         rt.buf_free(&b)
         if close { (*c).close_after = true }
     }
 }
 
+fn push_status_line(b: *mut rt.Buf, status: u32) {
+    hs_types.push_str(b, "HTTP/1.1 ")
+    rt.buf_push_dec_u64(b, status as u64)
+    rt.buf_push(b, 32 as u8)
+    hs_types.push_str(b, reason(status))
+    hs_types.push_str(b, "\r\n")
+}
+
+fn push_headers(b: *mut rt.Buf, a: *mut hs_types.App, m: hs_types.ReplyMeta, ctype: str, extra: str, length: usize) {
+    if ctype.n > 0 {
+        hs_types.push_str(b, "Content-Type: ")
+        hs_types.push_str(b, ctype)
+        hs_types.push_str(b, "\r\n")
+    }
+    hs_types.push_str(b, "Content-Length: ")
+    rt.buf_push_dec_u64(b, length as u64)
+    hs_types.push_str(b, "\r\nX-Content-Type-Options: nosniff\r\n")
+    if m.set_cookie {
+        hs_types.push_str(b, "Set-Cookie: firn_pair=")
+        hs_types.push_str(b, hs_app.token(a))
+        hs_types.push_str(b, "; Path=/; HttpOnly; SameSite=Strict\r\n")
+    }
+    if !m.keep {
+        hs_types.push_str(b, "Connection: close\r\n")
+    } else if !m.v11 {
+        hs_types.push_str(b, "Connection: keep-alive\r\n")
+    }
+    hs_types.push_str(b, extra)
+    hs_types.push_str(b, "\r\n")
+}
+
+// Puts one response on the wire of connection `ci`, in its protocol.
+fn send_response(a: *mut hs_types.App, ci: usize, m: hs_types.ReplyMeta, status: u32, ctype: str,
+    extra: str, body: str) {
+    unsafe {
+        let c: *mut hs_types.Conn = hs_conn.conn(a, ci)
+        if m.h2sid != 0 as u32 {
+            var cookie: str = ""
+            if m.set_cookie { cookie = hs_app.token(a) }
+            hs_h2out.reply(c, m, status, ctype, extra, body, cookie)
+            return
+        }
+        if (*c).dead { return }
+        let out: *mut rt.Buf = hs_wire.begin(c)
+        let start: usize = (*out).len
+        push_status_line(out, status)
+        push_headers(out, a, m, ctype, extra, body.n)
+        if !m.head_only { hs_types.push_str(out, body) }
+        hs_wire.commit(c, out, start, NO_LIMIT)
+    }
+}
+
+fn meta_of(r: *mut hs_types.Req) -> hs_types.ReplyMeta {
+    unsafe {
+        return hs_types.ReplyMeta { h2sid: (*r).h2sid, keep: (*r).keep, v11: (*r).v11,
+            head_only: (*r).head_only, set_cookie: (*r).set_cookie }
+    }
+}
+
+// A held reply waits for the end of the round, and on HTTP/1.1 so does every
+// reply behind it.
 fn reply_ex(r: *mut hs_types.Req, status: u32, ctype: str, extra: str, body: str) {
     unsafe {
         if (*r).replied { return }
         (*r).replied = true
-        if (*r).h2sid != 0 as u32 {
-            var cookie: str = ""
-            if (*r).set_cookie { cookie = hs_app.token((*r).app) }
-            hs_h2out.reply(r, status, ctype, extra, body, cookie)
-            (*(*r).app).requests = (*(*r).app).requests + 1
+        let a: *mut hs_types.App = (*r).app
+        (*a).requests = (*a).requests + 1
+        let c: *mut hs_types.Conn = hs_conn.conn(a, (*r).ci)
+        if (*r).held || ((*r).h2sid == 0 as u32 && (*c).held > 0) {
+            hs_wire.mark_dirty(c)
+            hs_queue.queue_reply(c, meta_of(r), (*r).held, status, ctype, extra, body)
             return
         }
-        let c: *mut hs_types.Conn = hs_conn.conn((*r).app, (*r).ci)
-        var b: rt.Buf = rt.buf_new()
-        hs_types.push_str(&b, "HTTP/1.1 ")
-        rt.buf_push_dec_u64(&b, status as u64)
-        rt.buf_push(&b, 32 as u8)
-        hs_types.push_str(&b, reason(status))
-        hs_types.push_str(&b, "\r\n")
-        if ctype.n > 0 {
-            hs_types.push_str(&b, "Content-Type: ")
-            hs_types.push_str(&b, ctype)
-            hs_types.push_str(&b, "\r\n")
-        }
-        hs_types.push_str(&b, "Content-Length: ")
-        rt.buf_push_dec_u64(&b, body.n as u64)
-        hs_types.push_str(&b, "\r\nX-Content-Type-Options: nosniff\r\n")
-        if (*r).set_cookie {
-            hs_types.push_str(&b, "Set-Cookie: firn_pair=")
-            hs_types.push_str(&b, hs_app.token((*r).app))
-            hs_types.push_str(&b, "; Path=/; HttpOnly; SameSite=Strict\r\n")
-        }
-        if !(*r).keep {
-            hs_types.push_str(&b, "Connection: close\r\n")
-        } else if !(*r).v11 {
-            hs_types.push_str(&b, "Connection: keep-alive\r\n")
-        }
-        hs_types.push_str(&b, extra)
-        hs_types.push_str(&b, "\r\n")
-        if !(*r).head_only { hs_types.push_str(&b, body) }
-        hs_conn.conn_send(c, b.ptr, b.len)
-        rt.buf_free(&b)
-        (*(*r).app).requests = (*(*r).app).requests + 1
+        send_response(a, (*r).ci, meta_of(r), status, ctype, extra, body)
     }
 }
 
 fn reply(r: *mut hs_types.Req, status: u32, ctype: str, body: str) {
     reply_ex(r, status, ctype, "", body)
+}
+
+// The reply of this request leaves only after the round-end callback ran.
+// False when it has already been sent.
+fn hold(r: *mut hs_types.Req) -> bool {
+    unsafe {
+        if (*r).replied { return false }
+        (*r).held = true
+        return true
+    }
 }
 
 fn peer_ip(r: *mut hs_types.Req) -> u32 { unsafe { return (*hs_conn.conn((*r).app, (*r).ci)).peer } }

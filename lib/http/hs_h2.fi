@@ -7,6 +7,7 @@ import http.hs_conn
 import http.hs_h2state
 import http.hs_h2out
 import http.hs_h2req
+import http.hs_reply
 
 export {
     h2_start, h2_input, preface_state,
@@ -28,30 +29,34 @@ fn preface_state(c: *mut hs_types.Conn) -> i32 {
 
 fn h2_start(c: *mut hs_types.Conn) {
     unsafe {
+        (*c).h2 = hs_h2state.h2c_create()
+        if (*c).h2 as u64 == 0 {
+            (*c).dead = true
+            return
+        }
         (*c).kind = hs_types.K_H2
-        (*c).h2 = hs_h2state.h2c_new()
         hs_h2out.send_settings(c)
     }
 }
 
 fn conn_err(c: *mut hs_types.Conn, code: u32) -> bool {
     unsafe {
-        hs_h2out.send_goaway(c, (*c).h2.last_id, code)
+        hs_h2out.send_goaway(c, (*(*c).h2).last_id, code)
         return false
     }
 }
 
 fn too_chatty(c: *mut hs_types.Conn) -> bool {
     unsafe {
-        (*c).h2.ctrl = (*c).h2.ctrl + 1
-        return (*c).h2.ctrl > hs_h2state.CTRL_LIMIT
+        (*(*c).h2).ctrl = (*(*c).h2).ctrl + 1
+        return (*(*c).h2).ctrl > hs_h2state.CTRL_LIMIT
     }
 }
 
 fn credit(c: *mut hs_types.Conn, s: *mut hs_h2state.H2Stream, n: usize, more: bool) {
     unsafe {
         if n == 0 { return }
-        (*c).h2.recv_win = (*c).h2.recv_win + n as i64
+        (*(*c).h2).recv_win = (*(*c).h2).recv_win + n as i64
         hs_h2out.send_window_update(c, 0, n as i64)
         if s as u64 != 0 && more {
             (*s).recv_win = (*s).recv_win + n as i64
@@ -63,7 +68,7 @@ fn credit(c: *mut hs_types.Conn, s: *mut hs_h2state.H2Stream, n: usize, more: bo
 fn complete_request(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, s: *mut hs_h2state.H2Stream,
     disp: fn(*mut hs_types.App, *mut hs_types.Req)) {
     unsafe {
-        (*c).h2.ctrl = 0
+        (*(*c).h2).ctrl = 0
         if (*s).clen >= 0 && (*s).got != (*s).clen as u64 && !(*s).too_big {
             hs_h2out.send_rst(c, (*s).id, fr.E_PROTOCOL)
             hs_h2state.stream_release(s)
@@ -72,9 +77,8 @@ fn complete_request(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, s: *
         if (*s).too_big {
             var r: hs_types.Req = hs_types.Req { app: a, ci: ci, method: "", path: "", query: "", head: "",
                 body: "", v11: true, keep: true, head_only: false, replied: false, set_cookie: false,
-                h2sid: (*s).id }
-            hs_h2out.reply(&r, 413, "text/plain; charset=utf-8", "", "body too large\n", "")
-            (*a).requests = (*a).requests + 1
+                h2sid: (*s).id, held: false }
+            hs_reply.reply(&r, 413, "text/plain; charset=utf-8", "body too large\n")
             return
         }
         hs_h2req.run_request(a, ci, s, disp)
@@ -88,12 +92,12 @@ fn on_data(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, flags: u8, st
         var off: usize = 0
         var dl: usize = 0
         if !fr.strip_padding(p, n, flags, 0, &off, &dl) { return conn_err(c, fr.E_PROTOCOL) }
-        (*c).h2.recv_win = (*c).h2.recv_win - n as i64
-        if (*c).h2.recv_win < 0 { return conn_err(c, fr.E_FLOW_CONTROL) }
-        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find(&(*c).h2, stream)
+        (*(*c).h2).recv_win = (*(*c).h2).recv_win - n as i64
+        if (*(*c).h2).recv_win < 0 { return conn_err(c, fr.E_FLOW_CONTROL) }
+        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find((*c).h2, stream)
         let last: bool = (flags & fr.F_END_STREAM) != 0
         if s as u64 == 0 {
-            if stream > (*c).h2.last_id { return conn_err(c, fr.E_PROTOCOL) }
+            if stream > (*(*c).h2).last_id { return conn_err(c, fr.E_PROTOCOL) }
             credit(c, s, n, false)
             return true
         }
@@ -130,8 +134,8 @@ fn on_data(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, flags: u8, st
 
 fn append_block(c: *mut hs_types.Conn, p: u64, n: usize) -> bool {
     unsafe {
-        if (*c).h2.hblock.len + n > hs_h2state.MAX_HEADER_BLOCK { return false }
-        rt.buf_push_bytes(&(*c).h2.hblock, p, n)
+        if (*(*c).h2).hblock.len + n > hs_h2state.MAX_HEADER_BLOCK { return false }
+        rt.buf_push_bytes(&(*(*c).h2).hblock, p, n)
         return true
     }
 }
@@ -139,7 +143,7 @@ fn append_block(c: *mut hs_types.Conn, p: u64, n: usize) -> bool {
 fn finish_headers(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn,
     disp: fn(*mut hs_types.App, *mut hs_types.Req)) -> bool {
     unsafe {
-        let hc: *mut hs_h2state.H2Conn = &(*c).h2
+        let hc: *mut hs_h2state.H2Conn = (*c).h2
         let stream: u32 = (*hc).hblock_stream
         let end_stream: bool = (*hc).hblock_end
         (*hc).hblock_stream = 0
@@ -185,7 +189,7 @@ fn finish_headers(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn,
 fn on_headers(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, flags: u8, stream: u32, p: u64, n: usize,
     disp: fn(*mut hs_types.App, *mut hs_types.Req)) -> bool {
     unsafe {
-        let hc: *mut hs_h2state.H2Conn = &(*c).h2
+        let hc: *mut hs_h2state.H2Conn = (*c).h2
         if stream == 0 || (stream & 1) == 0 { return conn_err(c, fr.E_PROTOCOL) }
         var off: usize = 0
         var len: usize = 0
@@ -205,7 +209,7 @@ fn on_headers(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, flags: u8,
 fn on_continuation(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, flags: u8, stream: u32, p: u64, n: usize,
     disp: fn(*mut hs_types.App, *mut hs_types.Req)) -> bool {
     unsafe {
-        if (*c).h2.hblock_stream == 0 || stream != (*c).h2.hblock_stream { return conn_err(c, fr.E_PROTOCOL) }
+        if (*(*c).h2).hblock_stream == 0 || stream != (*(*c).h2).hblock_stream { return conn_err(c, fr.E_PROTOCOL) }
         if !append_block(c, p, n) { return conn_err(c, E_ENHANCE_YOUR_CALM) }
         if (flags & fr.F_END_HEADERS) != 0 { return finish_headers(a, ci, c, disp) }
         return true
@@ -214,7 +218,7 @@ fn on_continuation(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, flags
 
 fn apply_setting(c: *mut hs_types.Conn, id: u32, v: u32) -> bool {
     unsafe {
-        let hc: *mut hs_h2state.H2Conn = &(*c).h2
+        let hc: *mut hs_h2state.H2Conn = (*c).h2
         if id == fr.S_HEADER_TABLE_SIZE {
             hpack.hp_set_limit(&(*hc).enc, v as usize)
         } else if id == fr.S_INITIAL_WINDOW_SIZE {
@@ -261,7 +265,7 @@ fn on_settings(c: *mut hs_types.Conn, flags: u8, stream: u32, p: u64, n: usize) 
 
 fn on_window_update(c: *mut hs_types.Conn, stream: u32, p: u64, n: usize) -> bool {
     unsafe {
-        let hc: *mut hs_h2state.H2Conn = &(*c).h2
+        let hc: *mut hs_h2state.H2Conn = (*c).h2
         if n != 4 { return conn_err(c, fr.E_FRAME_SIZE) }
         let inc: i64 = (fr.be32(p, 0) & 2147483647) as i64
         if stream == 0 {
@@ -297,12 +301,12 @@ fn on_rst(c: *mut hs_types.Conn, stream: u32, n: usize) -> bool {
         if n != 4 { return conn_err(c, fr.E_FRAME_SIZE) }
         if stream == 0 { return conn_err(c, fr.E_PROTOCOL) }
         if too_chatty(c) { return conn_err(c, E_ENHANCE_YOUR_CALM) }
-        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find(&(*c).h2, stream)
+        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find((*c).h2, stream)
         if s as u64 != 0 {
             hs_h2state.stream_release(s)
             return true
         }
-        if stream > (*c).h2.last_id { return conn_err(c, fr.E_PROTOCOL) }
+        if stream > (*(*c).h2).last_id { return conn_err(c, fr.E_PROTOCOL) }
         return true
     }
 }
@@ -310,7 +314,7 @@ fn on_rst(c: *mut hs_types.Conn, stream: u32, n: usize) -> bool {
 fn on_frame(a: *mut hs_types.App, ci: usize, c: *mut hs_types.Conn, ftype: u8, flags: u8, stream: u32,
     p: u64, n: usize, disp: fn(*mut hs_types.App, *mut hs_types.Req)) -> bool {
     unsafe {
-        if (*c).h2.hblock_stream != 0 && (ftype != fr.T_CONTINUATION || stream != (*c).h2.hblock_stream) {
+        if (*(*c).h2).hblock_stream != 0 && (ftype != fr.T_CONTINUATION || stream != (*(*c).h2).hblock_stream) {
             return conn_err(c, fr.E_PROTOCOL)
         }
         if ftype == fr.T_DATA { return on_data(a, ci, c, flags, stream, p, n, disp) }
@@ -347,14 +351,14 @@ fn h2_input(a: *mut hs_types.App, ci: usize, disp: fn(*mut hs_types.App, *mut hs
         while !(*c).dead && !(*c).close_after {
             let p: u64 = (*c).inb.ptr + (*c).inpos as u64
             let avail: usize = (*c).inb.len - (*c).inpos
-            if !(*c).h2.preface {
+            if !(*(*c).h2).preface {
                 let st: i32 = preface_state(c)
                 if st == 0 {
                     conn_err(c, fr.E_PROTOCOL)
                     return
                 }
                 if st == 1 { return }
-                (*c).h2.preface = true
+                (*(*c).h2).preface = true
                 (*c).inpos = (*c).inpos + fr.PREFACE_LEN
                 continue
             }

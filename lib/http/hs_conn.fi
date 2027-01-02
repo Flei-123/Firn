@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_conn.fi -- the life of a connection slot: accept, settle after
+// it was touched, close.
 import std.rt
 import std.vec
 import std.net
 import std.io
-import std.crypto.random
-import std.crypto.hmac
-import std.base64
 import ws.ws
 import tls.tls_server
+import async.loop
 import http.hs_types
 import http.hs_h2state
+import http.hs_wire
 import http.hs_ws
-import http.hs_http
 
 export {
-    conn, conn_init, accept_all, flush, move_tls_out, conn_send,
-    conn_send_max, compact, reap,
+    conn, conn_init, accept_all, settle, settle_dirty, compact, reap, set_interest,
 }
+
+const SOCK_NONBLOCK_CLOEXEC: i64 = 2048 | 524288
+const IPPROTO_TCP: i64 = 6
+const TCP_NODELAY: i64 = 1
+// Buffers above this size go back when a connection closes, smaller ones are
+// kept for the next one.
+const KEEP_BUFFER: usize = 262144
 
 fn conn(a: *mut hs_types.App, ci: usize) -> *mut hs_types.Conn {
     unsafe {
@@ -24,122 +30,96 @@ fn conn(a: *mut hs_types.App, ci: usize) -> *mut hs_types.Conn {
     }
 }
 
+// Every slot is made up front: the loop keeps pointers into the Vec.
+#[allow_escape]
 fn conn_init(a: *mut hs_types.App) {
     unsafe {
         var i: usize = vec_len[hs_types.Conn](&(*a).conns)
+        vec_reserve[hs_types.Conn](&(*a).conns, (*a).max_conn)
         while i < (*a).max_conn {
-            vec_push[hs_types.Conn](&(*a).conns, hs_types.Conn { fd: 0 - 1, kind: hs_types.K_FREE, inb: rt.buf_new(),
+            vec_push[hs_types.Conn](&(*a).conns, hs_types.Conn { app: a, ci: i, gen: 0, fd: 0 - 1,
+                    kind: hs_types.K_FREE, watch: 0, interest: 0 as u32, inb: rt.buf_new(),
                     inpos: 0, outb: rt.buf_new(), outpos: 0, secure: false,
-                    t: tls_server.server_new(&(*a).cfg), last_ms: 0, ping_ms: 0,
-                    close_after: false, dead: false, route: 0, msg: rt.buf_new(), msg_op: 0,
-                    in_msg: false, utf: ws.utf8_new(), close_sent: false, cont_sent: false,
-                    chunked: rt.buf_new(), fr_done: 0, fr_started: false, peer: 0, h2: hs_h2state.h2c_new() })
+                    t: tls_server.server_new(&(*a).cfg), active: false, last_ms: 0, ping_ms: 0,
+                    close_after: false, dead: false, eof: false, dirty: false, held: 0, held_octets: 0,
+                    route: 0, msg: rt.buf_new(), msg_op: 0, in_msg: false, utf: ws.utf8_new(),
+                    close_sent: false, cont_sent: false, chunked: rt.buf_new(), fr_done: 0,
+                    fr_started: false, peer: 0, h2: 0 as *mut hs_h2state.H2Conn })
             i = i + 1
         }
     }
 }
 
-fn accept_all(a: *mut hs_types.App, now: i64) {
+fn free_slot(a: *mut hs_types.App) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*a).max_conn {
+            if (*conn(a, i)).kind == hs_types.K_FREE { return i }
+            i = i + 1
+        }
+        return (*a).max_conn
+    }
+}
+
+fn reset(a: *mut hs_types.App, c: *mut hs_types.Conn) {
+    unsafe {
+        rt.buf_clear(&(*c).inb)
+        (*c).inpos = 0
+        rt.buf_clear(&(*c).outb)
+        (*c).outpos = 0
+        (*c).secure = (*a).tls_on
+        if (*c).secure {
+            (*c).t = tls_server.server_new(&(*a).cfg)
+        }
+        (*c).active = false
+        (*c).last_ms = loop.now_cached(&(*a).lp)
+        (*c).ping_ms = 0
+        (*c).close_after = false
+        (*c).dead = false
+        (*c).eof = false
+        (*c).held = 0
+        (*c).held_octets = 0
+        (*c).in_msg = false
+        (*c).close_sent = false
+        (*c).cont_sent = false
+        rt.buf_clear(&(*c).msg)
+    }
+}
+
+// Takes every waiting connection; `on_event` is what the loop calls for one.
+#[allow_escape]
+fn accept_all(a: *mut hs_types.App, on_event: fn(*mut loop.Loop, u64, u32)) {
     unsafe {
         while true {
             var sa: [u8; 16] = [0; 16]
             var sl: [i32; 1] = [16]
-            let fd: i64 = syscall(hs_types.SYS_ACCEPT4, (*a).fd as i64, (&sa[0]) as i64, (&sl[0]) as i64, 2048 | 524288, 0, 0)
+            let fd: i64 = syscall(hs_types.SYS_ACCEPT4, (*a).fd as i64, (&sa[0]) as i64, (&sl[0]) as i64,
+                SOCK_NONBLOCK_CLOEXEC, 0, 0)
             if fd < 0 { return }
-            var slot: usize = (*a).max_conn
-            var i: usize = 0
-            while i < (*a).max_conn {
-                if (*conn(a, i)).kind == hs_types.K_FREE {
-                    slot = i
-                    break
-                }
-                i = i + 1
-            }
+            let slot: usize = free_slot(a)
             if slot == (*a).max_conn {
                 syscall(hs_types.SYS_CLOSE_FD, fd, 0, 0, 0, 0, 0)
                 continue
             }
             var one: [i32; 1] = [1]
-            syscall(hs_types.SYS_SETSOCKOPT, fd, 6, 1, (&one[0]) as i64, 4, 0) // TCP_NODELAY
+            syscall(hs_types.SYS_SETSOCKOPT, fd, IPPROTO_TCP, TCP_NODELAY, (&one[0]) as i64, 4, 0)
             let c: *mut hs_types.Conn = conn(a, slot)
+            let watch: u64 = loop.watch_add(&(*a).lp, fd as i32, loop.EV_READ, on_event, c as u64)
+            if watch == 0 {
+                syscall(hs_types.SYS_CLOSE_FD, fd, 0, 0, 0, 0, 0)
+                continue
+            }
             (*c).fd = fd as i32
+            (*c).watch = watch
+            (*c).interest = loop.EV_READ
             (*c).kind = hs_types.K_HTTP
             (*c).peer = (sa[4] as u32) << 24 | (sa[5] as u32) << 16 | (sa[6] as u32) << 8 | (sa[7] as u32)
-            rt.buf_clear(&(*c).inb)
-            (*c).inpos = 0
-            rt.buf_clear(&(*c).outb)
-            (*c).outpos = 0
-            (*c).secure = (*a).tls_on
-            if (*c).secure {
-                (*c).t = tls_server.server_new(&(*a).cfg)
-            }
-            (*c).last_ms = now
-            (*c).ping_ms = 0
-            (*c).close_after = false
-            (*c).dead = false
-            (*c).in_msg = false
-            (*c).close_sent = false
-            (*c).cont_sent = false
-            rt.buf_clear(&(*c).msg)
+            reset(a, c)
         }
     }
 }
 
-// Sends what stands in `outb` until the kernel would block.
-fn flush(c: *mut hs_types.Conn) {
-    unsafe {
-        while (*c).outpos < (*c).outb.len && !(*c).dead {
-            let n: i64 = syscall(hs_types.SYS_SEND_TO, (*c).fd as i64,
-                ((*c).outb.ptr + (*c).outpos as u64) as i64,
-                ((*c).outb.len - (*c).outpos) as i64, 16384 | 64, 0, 0) // MSG_NOSIGNAL|MSG_DONTWAIT
-            if n == hs_types.EINTR { continue }
-            if n == hs_types.EAGAIN { return }
-            if n <= 0 {
-                (*c).dead = true
-                return
-            }
-            (*c).outpos = (*c).outpos + n as usize
-        }
-        if (*c).outpos >= (*c).outb.len {
-            rt.buf_clear(&(*c).outb)
-            (*c).outpos = 0
-        }
-    }
-}
-
-fn move_tls_out(c: *mut hs_types.Conn) {
-    unsafe {
-        let n: usize = tls_server.out_len(&(*c).t)
-        if n > 0 {
-            rt.buf_push_bytes(&(*c).outb, tls_server.out_ptr(&(*c).t), n)
-            tls_server.out_consume(&(*c).t, n)
-        }
-    }
-}
-
-// Plaintext for the peer: through TLS when the connection has it. A peer
-// that does not read gets no more than `limit` octets queued.
-fn conn_send(c: *mut hs_types.Conn, p: u64, n: usize) {
-    conn_send_max(c, p, n, 16777216)
-}
-
-fn conn_send_max(c: *mut hs_types.Conn, p: u64, n: usize, limit: usize) {
-    unsafe {
-        if (*c).dead { return }
-        if (*c).secure {
-            tls_server.send(&(*c).t, p, n)
-            move_tls_out(c)
-        } else {
-            rt.buf_push_bytes(&(*c).outb, p, n)
-        }
-        if (*c).outb.len - (*c).outpos > limit + n {
-            (*c).dead = true
-            return
-        }
-        flush(c)
-    }
-}
-
+// Drops the octets of the requests that are done.
 fn compact(c: *mut hs_types.Conn) {
     unsafe {
         if (*c).inpos == 0 { return }
@@ -152,9 +132,58 @@ fn compact(c: *mut hs_types.Conn) {
     }
 }
 
+// Waits for input until the peer has finished sending, and for room to write
+// only while something is pending: a level triggered loop would spin otherwise.
+fn set_interest(a: *mut hs_types.App, c: *mut hs_types.Conn) {
+    unsafe {
+        var ev: u32 = 0 as u32
+        if !(*c).eof { ev = loop.EV_READ }
+        if hs_wire.pending(c) > 0 { ev = ev | loop.EV_WRITE }
+        if ev == (*c).interest { return }
+        (*c).interest = ev
+        if !loop.watch_mod(&(*a).lp, (*c).watch, ev) { (*c).dead = true }
+    }
+}
+
+// Sends what is collected, then closes or re-arms the connection.
+fn settle(a: *mut hs_types.App, c: *mut hs_types.Conn) {
+    unsafe {
+        if (*c).kind == hs_types.K_FREE { return }
+        hs_wire.flush(c)
+        if !(*c).dead { set_interest(a, c) }
+        let done: bool = ((*c).close_after || (*c).eof) && hs_wire.pending(c) == 0 && (*c).held == 0
+        if (*c).dead || done { reap(a, (*c).ci) }
+    }
+}
+
+// Settles every connection that was written to since the last call, also the
+// ones that closing another connection writes to.
+fn settle_dirty(a: *mut hs_types.App) {
+    unsafe {
+        var k: usize = 0
+        while k < (*a).ndirty {
+            let c: *mut hs_types.Conn = conn(a, hs_types.index_at(&(*a).dirty, k))
+            (*c).dirty = false
+            settle(a, c)
+            k = k + 1
+        }
+        rt.buf_clear(&(*a).dirty)
+        (*a).ndirty = 0
+    }
+}
+
+fn free_h2(c: *mut hs_types.Conn) {
+    unsafe {
+        if (*c).h2 as u64 == 0 { return }
+        hs_h2state.h2c_destroy((*c).h2)
+        (*c).h2 = 0 as *mut hs_h2state.H2Conn
+    }
+}
+
 fn reap(a: *mut hs_types.App, ci: usize) {
     unsafe {
         let c: *mut hs_types.Conn = conn(a, ci)
+        if (*c).kind == hs_types.K_FREE { return }
         if (*c).kind == hs_types.K_WS {
             var w: hs_types.Ws = hs_types.Ws { app: a, ci: ci, binary: false }
             let r: *mut hs_types.Route = vec_elem_ptr[hs_types.Route](&(*a).routes, (*c).route)
@@ -162,18 +191,19 @@ fn reap(a: *mut hs_types.App, ci: usize) {
             (*c).kind = hs_types.K_FREE // no sends to a closing connection from the callback
             f(&w)
         }
-        if (*c).kind == hs_types.K_H2 { hs_h2state.h2c_free(&(*c).h2) }
+        free_h2(c)
+        loop.watch_del(&(*a).lp, (*c).watch)
         syscall(hs_types.SYS_CLOSE_FD, (*c).fd as i64, 0, 0, 0, 0, 0)
         (*c).fd = 0 - 1
         (*c).kind = hs_types.K_FREE
+        (*c).gen = (*c).gen + 1
         if (*c).secure {
             tls_server.server_free(&(*c).t)
             (*c).secure = false
         }
-        // big buffers go back, small ones are kept for the next connection
-        if (*c).inb.cap > 262144 { rt.buf_free(&(*c).inb) }
-        if (*c).outb.cap > 262144 { rt.buf_free(&(*c).outb) }
-        if (*c).msg.cap > 262144 { rt.buf_free(&(*c).msg) }
-        if (*c).chunked.cap > 262144 { rt.buf_free(&(*c).chunked) }
+        if (*c).inb.cap > KEEP_BUFFER { rt.buf_free(&(*c).inb) }
+        if (*c).outb.cap > KEEP_BUFFER { rt.buf_free(&(*c).outb) }
+        if (*c).msg.cap > KEEP_BUFFER { rt.buf_free(&(*c).msg) }
+        if (*c).chunked.cap > KEEP_BUFFER { rt.buf_free(&(*c).chunked) }
     }
 }

@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_queue.fi -- output that waits for the end of the round: held
+// replies and whatever has to stay behind them. hs_round.fi sends it.
+import std.rt
+import std.vec
+import http.hs_types
+
+export {
+    queue_raw, queue_reply,
+}
+
+// A connection that piles up more than this behind a held reply is closed.
+const MAX_HELD_OCTETS: usize = 16777216
+
+// False when the connection was closed instead.
+fn admit(c: *mut hs_types.Conn, n: usize) -> bool {
+    unsafe {
+        (*c).held_octets = (*c).held_octets + n
+        if (*c).held_octets > MAX_HELD_OCTETS {
+            (*c).dead = true
+            return false
+        }
+        (*c).held = (*c).held + 1
+        return true
+    }
+}
+
+fn queue_raw(c: *mut hs_types.Conn, p: u64, n: usize) {
+    unsafe {
+        if !admit(c, n) { return }
+        let a: *mut hs_types.App = (*c).app
+        let off: usize = (*a).held_data.len
+        rt.buf_push_bytes(&(*a).held_data, p, n)
+        let meta: hs_types.ReplyMeta = hs_types.ReplyMeta { h2sid: 0 as u32, keep: true, v11: true,
+            head_only: false, set_cookie: false }
+        vec_push[hs_types.Held](&(*a).held, hs_types.Held { ci: (*c).ci, gen: (*c).gen, status: 0 as u32,
+                gated: false, meta: meta, off: off, ctype_len: 0, extra_len: 0, body_len: n })
+    }
+}
+
+// The texts are copied: they may point into buffers that change before the
+// round ends.
+fn queue_reply(c: *mut hs_types.Conn, meta: hs_types.ReplyMeta, gated: bool, status: u32,
+    ctype: str, extra: str, body: str) {
+    unsafe {
+        if !admit(c, ctype.n + extra.n + body.n) { return }
+        let a: *mut hs_types.App = (*c).app
+        let off: usize = (*a).held_data.len
+        hs_types.push_str(&(*a).held_data, ctype)
+        hs_types.push_str(&(*a).held_data, extra)
+        hs_types.push_str(&(*a).held_data, body)
+        vec_push[hs_types.Held](&(*a).held, hs_types.Held { ci: (*c).ci, gen: (*c).gen, status: status,
+                gated: gated, meta: meta, off: off, ctype_len: ctype.n, extra_len: extra.n, body_len: body.n })
+    }
+}

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/http/hold_main.fi -- the server tools/http/hold_check.py talks to:
+// held replies, the round-end callback and several worker threads.
+//
+//   hold_main <port> <gate file> [threads]
+//
+// The callback waits while the gate file exists, so that the client can look
+// at what arrives before it returns.
+//   /plain            "plain <worker>"
+//   /hold?id=<text>   held: "held <text> <worker>"
+//   /fail             the next callback returns false
+//   /stats            "runs=<n> held=<n> stops=<n>"
+//   /ws               WebSocket echo
+//   /stop             ends every worker
+import std.rt
+import std.io
+import std.parse
+import std.sync
+import http.server as http
+
+static RUNS: Atomic[i64] = Atomic[i64].new(0)
+static HELD: Atomic[i64] = Atomic[i64].new(0)
+static FAIL_NEXT: Atomic[i64] = Atomic[i64].new(0)
+
+// Where the gate is; written before the workers start, only read afterwards.
+static mut GATE: u64 = 0
+
+// What one worker knows about itself, reached through `userdata`.
+struct Worker {
+    app: *mut http.App,
+    number: u64,
+}
+
+fn worker(r: *mut http.Req) -> *mut Worker {
+    unsafe { return http.userdata(r) as *mut Worker }
+}
+
+fn setup(a: *mut http.App, number: usize) {
+    unsafe {
+        let w: *mut Worker = rt.heap_alloc(size_of[Worker]()) as *mut Worker
+        (*w).app = a
+        (*w).number = number as u64
+        http.set_userdata(a, w as u64)
+    }
+}
+
+fn answer(r: *mut http.Req, word: str, id: str) {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&b, word.p as u64, word.n)
+        if id.n > 0 {
+            rt.buf_push(&b, 32 as u8)
+            rt.buf_push_bytes(&b, id.p as u64, id.n)
+        }
+        rt.buf_push(&b, 32 as u8)
+        rt.buf_push_dec_u64(&b, (*worker(r)).number)
+        http.reply(r, 200, "text/plain", str { p: b.ptr as *mut u8, n: b.len })
+        rt.buf_free(&b)
+    }
+}
+
+fn plain(r: *mut http.Req) { answer(r, "plain", "") }
+
+fn held(r: *mut http.Req) {
+    HELD.add(1)
+    http.hold(r)
+    answer(r, "held", http.query_param(r, "id"))
+}
+
+fn fail(r: *mut http.Req) {
+    FAIL_NEXT.store(1)
+    http.reply(r, 200, "text/plain", "ok")
+}
+
+fn stats(r: *mut http.Req) {
+    let text: str = io.fmt_string(f"runs={RUNS.load()} held={HELD.load()}")
+    http.reply(r, 200, "text/plain", text)
+}
+
+fn stop(r: *mut http.Req) {
+    http.reply(r, 200, "text/plain", "bye")
+    unsafe { http.stop((*worker(r)).app) }
+}
+
+fn commit(a: *mut http.App) -> bool {
+    unsafe {
+        while io.file_exists(GATE) {
+            thread_sleep(10)
+        }
+    }
+    RUNS.add(1)
+    return FAIL_NEXT.swap(0) == 0
+}
+
+fn echo(w: *mut http.Ws, msg: str) { http.ws_send(w, msg) }
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 3 {
+        io.eprint_line("usage: hold_main <port> <gate file> [threads]")
+        return 2
+    }
+    unsafe {
+        GATE = rt.arg_ptr(start, 2)
+    }
+    var port: i64 = 0
+    var threads: i64 = 1
+    unsafe {
+        let p: u64 = rt.arg_ptr(start, 1)
+        port = parse.to_i64(str { p: p as *mut u8, n: rt.c_length(p) }) catch 0
+        if rt.arg_count(start) > 3 {
+            let t: u64 = rt.arg_ptr(start, 3)
+            threads = parse.to_i64(str { p: t as *mut u8, n: rt.c_length(t) }) catch 1
+        }
+    }
+    var app: http.App = http.app(port as u16)
+    http.set_quiet(&app, true)
+    http.route(&app, "/plain", plain)
+    http.route(&app, "/hold", held)
+    http.route(&app, "/fail", fail)
+    http.route(&app, "/stats", stats)
+    http.route(&app, "/stop", stop)
+    http.route_ws(&app, "/ws", echo)
+    http.on_round_end(&app, commit)
+    return http.serve_threads(&app, threads as usize, setup)
+}

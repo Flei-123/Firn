@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
 # tools/http/run.sh -- the HTTP/1.1 server, WebSocket, SSE and pairing of
-# lib/http/server.fi and the WebSocket client of lib/ws/ws.fi, against
+# lib/http/server.fi and the WebSocket client of lib/ws/ws.fi, held replies
+# and worker threads (hold_check.py), against
 # curl, Python's http.client/ssl, websocket-client, websockets -- and, when
 # docker and the image are there, the Autobahn test suite (fuzzingclient,
 # every case except 12.* and 13.*, which are permessage-deflate).
@@ -16,8 +17,10 @@ mkdir -p "$WORK"
 rc=0
 "$FIRNC" -o "$WORK/srv" tools/http/test_main.fi > "$WORK/b1.log" 2>&1 || { grep -v RWX "$WORK/b1.log" | head; exit 1; }
 "$FIRNC" -o "$WORK/wscli" tools/ws/client_main.fi > "$WORK/b2.log" 2>&1 || { grep -v RWX "$WORK/b2.log" | head; exit 1; }
+"$FIRNC" -o "$WORK/hold" tools/http/hold_main.fi > "$WORK/b3.log" 2>&1 || { grep -v RWX "$WORK/b3.log" | head; exit 1; }
 python3 tools/http/check.py "$WORK/srv" "$WORK/chk" 2>&1 | tail -3 || rc=1
 python3 tools/ws/check.py "$WORK/wscli" "$WORK/srv" "$WORK/wschk" 2>&1 | tail -3 || rc=1
+timeout 120 python3 tools/http/hold_check.py "$WORK/hold" "$WORK/holdchk" 2>&1 | tail -8 || rc=1
 if [ "${AUTOBAHN:-1}" != "0" ] && command -v docker > /dev/null \
     && docker image inspect crossbario/autobahn-testsuite > /dev/null 2>&1; then
     PORT=$((22000 + RANDOM % 900))

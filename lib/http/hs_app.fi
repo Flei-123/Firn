@@ -8,10 +8,11 @@ import std.crypto.hmac
 import std.base64
 import ws.ws
 import tls.tls_server
+import async.loop
 import http.hs_types
 
 export {
-    app, set_h2, add_route, route_text, route, route_fallback, route_ws,
+    app, worker_copy, release, on_round_end, set_h2, add_route, route_text, route, route_fallback, route_ws,
     route_ws_full, route_sse, every, set_quiet, set_limits, set_shared_port, requests_served,
     stop, set_userdata, app_userdata, userdata, pair, token,
     tls_pem, tls_files, tls_enabled, url, bind_port,
@@ -23,13 +24,69 @@ fn app(port: u16) -> hs_types.App {
     var a: hs_types.App = hs_types.App { port: port, addr: net.ADDR_ANY, fd: 0 - 1,
         routes: vec_new[hs_types.Route](), conns: vec_new[hs_types.Conn](), max_conn: 64,
         token: [0; 32], paired: false, tls_on: false, cfg: tls_server.config_new(),
-        tick: hs_types.no_tick, tick_ms: 0, next_tick: 0, max_body: 1048576,
+        tick: hs_types.no_tick, tick_ms: 0, next_tick: 0, next_sweep: 0, max_body: 1048576,
         max_msg: 1048576, idle_ms: 60000, quiet: false, running: false,
-        requests: 0, urlbuf: rt.buf_new(), polls: rt.buf_new(), pmap: rt.buf_new(),
-        scratch: rt.buf_new(), ud: 0, wake_fd: 0 - 1, fallback: hs_types.no_req, has_fallback: false, h2: true, shared_port: false }
+        requests: 0, urlbuf: rt.buf_new(), lp: loop.loop_new(), in_round: false,
+        dirty: rt.buf_new(), ndirty: 0, held: vec_new[hs_types.Held](), held_data: rt.buf_new(),
+        round_end: hs_types.no_round_end, rx: rt.buf_new(), tx: rt.buf_new(), ud: 0,
+        fallback: hs_types.no_req, has_fallback: false, h2: true, shared_port: false,
+        group: 0 as *mut hs_types.Group }
     tls_server.config_offer_h2(&a.cfg, true)
     return a
 }
+
+type TlsSettings = tls_server.TlsConfig
+
+// A second App that serves like `a`: same routes and settings, its own
+// connections and no userdata (see hs_threads.fi).
+fn worker_copy(a: *mut hs_types.App) -> hs_types.App {
+    unsafe {
+        var w: hs_types.App = app((*a).port)
+        w.addr = (*a).addr
+        w.max_conn = (*a).max_conn
+        w.token = (*a).token
+        w.paired = (*a).paired
+        w.tls_on = (*a).tls_on
+        // The certificate is only read in handshakes: a bit copy, `a` owns it.
+        rt.mem_copy((&w.cfg) as u64, (&(*a).cfg) as u64, size_of[TlsSettings]())
+        w.tick = (*a).tick
+        w.tick_ms = (*a).tick_ms
+        w.next_tick = (*a).next_tick
+        w.max_body = (*a).max_body
+        w.max_msg = (*a).max_msg
+        w.idle_ms = (*a).idle_ms
+        w.quiet = (*a).quiet
+        w.round_end = (*a).round_end
+        w.fallback = (*a).fallback
+        w.has_fallback = (*a).has_fallback
+        w.h2 = (*a).h2
+        w.shared_port = true
+        var i: usize = 0
+        while i < vec_len[hs_types.Route](&(*a).routes) {
+            vec_push[hs_types.Route](&w.routes, *vec_elem_ptr[hs_types.Route](&(*a).routes, i))
+            i = i + 1
+        }
+        return w
+    }
+}
+
+// Gives back what an App holds besides its connections (a worker of serve_threads).
+fn release(a: *mut hs_types.App) {
+    unsafe {
+        vec_free[hs_types.Route](&(*a).routes)
+        vec_free[hs_types.Conn](&(*a).conns)
+        vec_free[hs_types.Held](&(*a).held)
+        rt.buf_free(&(*a).urlbuf)
+        rt.buf_free(&(*a).dirty)
+        rt.buf_free(&(*a).held_data)
+        rt.buf_free(&(*a).rx)
+        rt.buf_free(&(*a).tx)
+    }
+}
+
+// `f` runs after every round in which a handler held a reply back, before
+// those replies leave. False turns them into 500 replies.
+fn on_round_end(a: *mut hs_types.App, f: fn(*mut hs_types.App) -> bool) { unsafe { (*a).round_end = f } }
 
 fn set_h2(a: *mut hs_types.App, on: bool) {
     unsafe {
@@ -117,13 +174,26 @@ fn set_limits(a: *mut hs_types.App, max_body: usize, max_msg: usize, max_conn: u
 
 fn requests_served(a: *mut hs_types.App) -> u64 { unsafe { return (*a).requests } }
 
-// Ends `serve`/`run_for`. Callable from another thread; with `serve_background` the poll ends at once.
-fn stop(a: *mut hs_types.App) {
+fn stop_one(a: *mut hs_types.App) {
     unsafe {
         (*a).running = false
-        if (*a).wake_fd >= 0 {
-            var one: [u64; 1] = [1; 1]
-            syscall(hs_types.SYS_WRITE_FD, (*a).wake_fd as i64, (&one[0]) as i64, 8, 0, 0, 0)
+        if (*a).fd >= 0 { loop.wake(&(*a).lp) }
+    }
+}
+
+// Ends `serve`/`run_for`, of every worker under `serve_threads`. Callable from
+// another thread; the wake-up ends a waiting round at once.
+fn stop(a: *mut hs_types.App) {
+    unsafe {
+        let g: *mut hs_types.Group = (*a).group
+        if g as u64 == 0 {
+            stop_one(a)
+            return
+        }
+        var i: usize = 0
+        while i < vec_len[u64](&(*g).apps) {
+            stop_one(vec_at[u64](&(*g).apps, i) as *mut hs_types.App)
+            i = i + 1
         }
     }
 }

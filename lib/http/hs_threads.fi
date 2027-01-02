@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_threads.fi -- one server on several threads: every worker has its
+// own App, loop and listening socket (SO_REUSEPORT), the kernel spreads the
+// connections.
+//
+// WHAT HANDLERS MAY SHARE: nothing through the App. Routes, limits, pairing
+// token and TLS certificate are copied and only read. `userdata` is NOT copied,
+// `setup` gives every worker its own. Whatever workers do share has to be a
+// `Mutex` or `Atomic` of std.sync (`--race` reports a plain `static mut`).
+import std.rt
+import std.vec
+import std.io
+import std.cpus
+import std.thread
+import http.hs_types
+import http.hs_app
+import http.hs_loop
+
+export {
+    serve_threads,
+}
+
+type Server = hs_types.App
+
+struct Job {
+    app: u64,
+    index: usize,
+    setup: fn(*mut hs_types.App, usize),
+}
+
+// A worker App on the heap, listening on the port of `a`. 0 when it cannot.
+#[allow_escape]
+fn worker_new(a: *mut hs_types.App) -> *mut hs_types.App {
+    unsafe {
+        let p: u64 = rt.heap_alloc(size_of[Server]())
+        if p == 0 { return 0 as *mut hs_types.App }
+        rt.mem_set(p, 0 as u8, size_of[Server]())
+        let w: *mut hs_types.App = p as *mut hs_types.App
+        *w = hs_app.worker_copy(a)
+        if !hs_loop.listen(w) {
+            worker_free(w)
+            return 0 as *mut hs_types.App
+        }
+        return w
+    }
+}
+
+#[allow_escape]
+fn worker_free(w: *mut hs_types.App) {
+    unsafe {
+        hs_loop.close_server(w)
+        hs_app.release(w)
+        rt.heap_free(w as u64, size_of[Server]())
+    }
+}
+
+#[allow_escape]
+fn run_worker(job: u64) {
+    unsafe {
+        let j: *mut Job = job as *mut Job
+        let w: *mut hs_types.App = (*j).app as *mut hs_types.App
+        let setup: fn(*mut hs_types.App, usize) = (*j).setup
+        setup(w, (*j).index)
+        while (*w).running {
+            hs_loop.step(w, 1000)
+        }
+    }
+}
+
+// Runs the jobs, the first one on the calling thread; returns when all stopped.
+fn run_all(jobs: *mut Vec[Job]) {
+    unsafe {
+        let first: u64 = vec_elem_ptr[Job](jobs, 0) as u64
+        let n: usize = vec_len[Job](jobs)
+        thread.scope(|s| {
+            var i: usize = 1
+            while i < n {
+                let job: u64 = vec_elem_ptr[Job](jobs, i) as u64
+                s.spawn(|| run_worker(job))
+                i = i + 1
+            }
+            run_worker(first)
+        })
+    }
+}
+
+// Serves `a` on `n` threads (0 = one per core) until `stop`. `setup` runs once
+// on each worker's thread before it serves, with that worker's App and its
+// number; `a` itself is worker 0. Returns 1 when the port is not free.
+#[allow_escape]
+fn serve_threads(a: *mut hs_types.App, n: usize, setup: fn(*mut hs_types.App, usize)) -> i32 {
+    unsafe {
+        var count: usize = n
+        if count == 0 { count = cpus.cpu_count() as usize }
+        (*a).shared_port = true
+        if !hs_loop.listen(a) {
+            io.eprint_line("http: cannot listen on that port (in use?)")
+            return 1
+        }
+        var group: hs_types.Group = hs_types.Group { apps: vec_new[u64]() }
+        var jobs: Vec[Job] = vec_new[Job]()
+        vec_push[u64](&group.apps, a as u64)
+        vec_push[Job](&jobs, Job { app: a as u64, index: 0, setup: setup })
+        var i: usize = 1
+        var complete: bool = true
+        while i < count && complete {
+            let w: *mut hs_types.App = worker_new(a)
+            if w as u64 == 0 {
+                complete = false
+            } else {
+                vec_push[u64](&group.apps, w as u64)
+                vec_push[Job](&jobs, Job { app: w as u64, index: i, setup: setup })
+                i = i + 1
+            }
+        }
+        if complete {
+            i = 0
+            while i < vec_len[u64](&group.apps) {
+                (*(vec_at[u64](&group.apps, i) as *mut hs_types.App)).group = &group
+                i = i + 1
+            }
+            run_all(&jobs)
+        } else {
+            io.eprint_line("http: cannot share the port with another worker (listened without set_shared_port?)")
+        }
+        (*a).group = 0 as *mut hs_types.Group
+        i = 1
+        while i < vec_len[u64](&group.apps) {
+            worker_free(vec_at[u64](&group.apps, i) as *mut hs_types.App)
+            i = i + 1
+        }
+        vec_free[u64](&group.apps)
+        vec_free[Job](&jobs)
+        if !complete { return 1 }
+        return 0
+    }
+}

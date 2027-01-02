@@ -4,6 +4,7 @@ import net.hpack
 import net.h2frame as fr
 import http.hs_types
 import http.hs_conn
+import http.hs_wire
 import http.hs_h2state
 
 export {
@@ -13,7 +14,7 @@ export {
 
 fn flush_frames(c: *mut hs_types.Conn, out: *mut rt.Buf) {
     unsafe {
-        if (*out).len > 0 { hs_conn.conn_send(c, (*out).ptr, (*out).len) }
+        if (*out).len > 0 { hs_wire.conn_send(c, (*out).ptr, (*out).len) }
         rt.buf_free(out)
     }
 }
@@ -143,12 +144,13 @@ fn no_body(status: u32, head_only: bool) -> bool {
     return head_only || status == 204 || status == 304 || (status >= 100 && status < 200)
 }
 
-fn reply(r: *mut hs_types.Req, status: u32, ctype: str, extra: str, body: str, cookie: str) {
+// Does nothing when the peer has reset the stream meanwhile.
+fn reply(c: *mut hs_types.Conn, m: hs_types.ReplyMeta, status: u32, ctype: str, extra: str, body: str, cookie: str) {
     unsafe {
-        let c: *mut hs_types.Conn = hs_conn.conn((*r).app, (*r).ci)
-        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find(&(*c).h2, (*r).h2sid)
+        if (*c).h2 as u64 == 0 { return }
+        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find((*c).h2, m.h2sid)
         if s as u64 == 0 { return }
-        let h: *mut hpack.Hpack = &(*c).h2.enc
+        let h: *mut hpack.Hpack = &(*(*c).h2).enc
         var blk: rt.Buf = rt.buf_new()
         hpack.hp_encode_begin(h, &blk)
         var st: rt.Buf = rt.buf_new()
@@ -170,9 +172,9 @@ fn reply(r: *mut hs_types.Req, status: u32, ctype: str, extra: str, body: str, c
             rt.buf_free(&sc)
         }
         encode_extra(h, &blk, extra)
-        let has_body: bool = !no_body(status, (*r).head_only) && body.n > 0
+        let has_body: bool = !no_body(status, m.head_only) && body.n > 0
         var out: rt.Buf = rt.buf_new()
-        put_block(&out, &blk, (*s).id, !has_body, (*c).h2.peer_frame)
+        put_block(&out, &blk, (*s).id, !has_body, (*(*c).h2).peer_frame)
         rt.buf_free(&blk)
         (*s).replied = true
         if has_body { hs_types.push_str(&(*s).out, body) }
@@ -194,7 +196,7 @@ fn finish_if_done(c: *mut hs_types.Conn, s: *mut hs_h2state.H2Stream) {
 fn pump(c: *mut hs_types.Conn) {
     unsafe {
         var out: rt.Buf = rt.buf_new()
-        let hc: *mut hs_h2state.H2Conn = &(*c).h2
+        let hc: *mut hs_h2state.H2Conn = (*c).h2
         var i: usize = 0
         while i < hs_h2state.MAX_STREAMS {
             let s: *mut hs_h2state.H2Stream = &(*hc).streams[i]
@@ -227,10 +229,11 @@ const SSE_QUEUE_LIMIT: usize = 1048576
 
 fn sse_open(r: *mut hs_types.Req, route: usize, cookie: str) {
     unsafe {
-        let c: *mut hs_types.Conn = hs_conn.conn((*r).app, (*r).ci)
-        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find(&(*c).h2, (*r).h2sid)
+        let a: *mut hs_types.App = (*r).app
+        let c: *mut hs_types.Conn = hs_conn.conn(a, (*r).ci)
+        let s: *mut hs_h2state.H2Stream = hs_h2state.stream_find((*c).h2, (*r).h2sid)
         if s as u64 == 0 { return }
-        let h: *mut hpack.Hpack = &(*c).h2.enc
+        let h: *mut hpack.Hpack = &(*(*c).h2).enc
         var blk: rt.Buf = rt.buf_new()
         hpack.hp_encode_begin(h, &blk)
         put_header(h, &blk, ":status", "200")
@@ -246,7 +249,7 @@ fn sse_open(r: *mut hs_types.Req, route: usize, cookie: str) {
             rt.buf_free(&sc)
         }
         var out: rt.Buf = rt.buf_new()
-        put_block(&out, &blk, (*s).id, false, (*c).h2.peer_frame)
+        put_block(&out, &blk, (*s).id, false, (*(*c).h2).peer_frame)
         rt.buf_free(&blk)
         (*s).replied = true
         (*s).sse = route + 1
@@ -272,7 +275,7 @@ fn sse_keepalive(c: *mut hs_types.Conn) {
     unsafe {
         var i: usize = 0
         while i < hs_h2state.MAX_STREAMS {
-            let s: *mut hs_h2state.H2Stream = &(*c).h2.streams[i]
+            let s: *mut hs_h2state.H2Stream = &(*(*c).h2).streams[i]
             if (*s).live && (*s).sse > 0 { sse_push(c, s, ": keep-alive\n\n".p as u64, 14) }
             i = i + 1
         }

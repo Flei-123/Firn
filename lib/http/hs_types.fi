@@ -8,16 +8,16 @@ import std.crypto.hmac
 import std.base64
 import ws.ws
 import tls.tls_server
+import async.loop
 import http.hs_h2state
 
 export {
     K_FREE, K_HTTP, K_WS, K_SSE, K_H2, R_TEXT, R_FN,
-    R_WS, R_SSE, SYS_READ_FROM, SYS_SEND_TO, SYS_CLOSE_FD, SYS_WRITE_FD,
-    SYS_READ_FD, SYS_EVENTFD2, WAKE_CI, SYS_POLL_FDS, SYS_SOCKET_NEW, SYS_BIND_ADDR,
-    SYS_BACKLOG, SYS_ACCEPT4, SYS_SETSOCKOPT, SYS_CLOCK, SYS_GETSOCKNAME, POLLIN,
-    POLLOUT, POLLERR, POLLHUP, EAGAIN, EINTR, MAX_HEAD,
-    Route, Conn, App, Req, Ws, no_req,
-    no_msg, no_ws, no_tick, now_ms, push_str, as_str,
+    R_WS, R_SSE, SYS_READ_FROM, SYS_SEND_TO, SYS_CLOSE_FD,
+    SYS_SOCKET_NEW, SYS_BIND_ADDR, SYS_BACKLOG, SYS_ACCEPT4, SYS_SETSOCKOPT, SYS_GETSOCKNAME,
+    EAGAIN, EINTR, MAX_HEAD,
+    Route, Conn, App, Req, Ws, ReplyMeta, Held, Group, no_req,
+    no_msg, no_ws, no_tick, no_round_end, now_ms, push_str, as_str, push_index, index_at,
     lower, same_ci, has_token, SERVE_KIND, trim, parse_dec,
     hexv,
 }
@@ -36,11 +36,6 @@ const R_SSE: u32 = 4
 const SYS_READ_FROM: i64 = 45 // recvfrom
 const SYS_SEND_TO: i64 = 44 // sendto
 const SYS_CLOSE_FD: i64 = 3
-const SYS_WRITE_FD: i64 = 1
-const SYS_READ_FD: i64 = 0
-const SYS_EVENTFD2: i64 = 290
-const WAKE_CI: usize = 18446744073709551615
-const SYS_POLL_FDS: i64 = 7
 const SYS_SOCKET_NEW: i64 = 41
 const SYS_BIND_ADDR: i64 = 49
 const SYS_BACKLOG: i64 = 50
@@ -48,11 +43,6 @@ const SYS_ACCEPT4: i64 = 288
 const SYS_SETSOCKOPT: i64 = 54
 const SYS_CLOCK: i64 = 228
 const SYS_GETSOCKNAME: i64 = 51
-
-const POLLIN: u32 = 1
-const POLLOUT: u32 = 4
-const POLLERR: u32 = 8
-const POLLHUP: u32 = 16
 
 const EAGAIN: i64 = -11
 const EINTR: i64 = -4
@@ -73,18 +63,28 @@ struct Route {
 }
 
 struct Conn {
+    app: *mut App, // the App this slot belongs to: the loop callback only gets the slot
+    ci: usize,
+    gen: u64, // bumped on close, so that a held reply cannot reach the next peer in this slot
     fd: i32,
     kind: u32,
+    watch: u64, // handle in the loop
+    interest: u32, // the events the watch currently asks for
     inb: rt.Buf,
     inpos: usize,
     outb: rt.Buf,
     outpos: usize,
     secure: bool,
     t: tls_server.TlsServer,
+    active: bool, // something arrived since the last sweep
     last_ms: i64,
     ping_ms: i64,
     close_after: bool,
     dead: bool,
+    eof: bool, // the peer sent its last octet
+    dirty: bool, // in the App's list of connections to settle
+    held: usize, // queued entries that wait for the end of the round
+    held_octets: usize,
     route: usize,
     msg: rt.Buf,
     msg_op: u32,
@@ -96,7 +96,35 @@ struct Conn {
     fr_done: usize, // payload octets of the current, incomplete frame already checked
     fr_started: bool,
     peer: u32,
-    h2: hs_h2state.H2Conn,
+    h2: *mut hs_h2state.H2Conn, // allocated only for connections that speak HTTP/2 (17 KB)
+}
+
+// What decides the framing of a reply, kept when the reply has to wait.
+struct ReplyMeta {
+    h2sid: u32,
+    keep: bool,
+    v11: bool,
+    head_only: bool,
+    set_cookie: bool,
+}
+
+// One queued piece of output: a reply (`status` > 0), or octets written behind
+// a held reply (`status` == 0). The texts live in `App.held_data`.
+struct Held {
+    ci: usize,
+    gen: u64,
+    status: u32,
+    gated: bool, // the handler called `hold`: a failed round-end callback turns it into an error
+    meta: ReplyMeta,
+    off: usize,
+    ctype_len: usize,
+    extra_len: usize,
+    body_len: usize,
+}
+
+// The workers of `serve_threads`, so that `stop` reaches all of them.
+struct Group {
+    apps: Vec[u64],
 }
 
 struct App {
@@ -113,6 +141,7 @@ struct App {
     tick: fn(*mut App),
     tick_ms: i64,
     next_tick: i64,
+    next_sweep: i64,
     max_body: usize,
     max_msg: usize,
     idle_ms: i64,
@@ -120,15 +149,21 @@ struct App {
     running: bool,
     requests: u64,
     urlbuf: rt.Buf,
-    polls: rt.Buf,
-    pmap: rt.Buf,
-    scratch: rt.Buf,
+    lp: loop.Loop,
+    in_round: bool, // inside `step`: output is collected and sent once
+    dirty: rt.Buf, // indexes of the connections to settle
+    ndirty: usize,
+    held: Vec[Held],
+    held_data: rt.Buf,
+    round_end: fn(*mut App) -> bool,
+    rx: rt.Buf, // scratch for ciphertext from the kernel
+    tx: rt.Buf, // scratch for plaintext that TLS still has to encrypt
     ud: u64, // the program's own pointer/number, see `set_userdata`
-    wake_fd: i32, // eventfd that makes `stop` end a poll at once (-1 = none)
     fallback: fn(*mut Req),
     has_fallback: bool,
     h2: bool,
-    shared_port: bool, // several processes listen on the port, the kernel spreads the connections
+    shared_port: bool, // several processes or threads listen on the port, the kernel spreads the connections
+    group: *mut Group, // 0 outside `serve_threads`
 }
 
 // What a handler sees of one request.
@@ -146,6 +181,7 @@ struct Req {
     replied: bool,
     set_cookie: bool,
     h2sid: u32,
+    held: bool, // see `hold`
 }
 
 // What a WebSocket callback sees of its connection.
@@ -159,6 +195,19 @@ fn no_req(r: *mut Req) {}
 fn no_msg(w: *mut Ws, m: str) {}
 fn no_ws(w: *mut Ws) {}
 fn no_tick(a: *mut App) {}
+fn no_round_end(a: *mut App) -> bool { return true }
+
+// A list of connection indexes in a plain buffer, reused round after round.
+fn push_index(b: *mut rt.Buf, ci: usize) {
+    unsafe {
+        var one: [u64; 1] = [ci as u64]
+        rt.buf_push_bytes(b, (&one[0]) as u64, 8)
+    }
+}
+
+fn index_at(b: *mut rt.Buf, k: usize) -> usize {
+    unsafe { return rt.ld64((*b).ptr, k) as usize }
+}
 
 fn now_ms() -> i64 {
     unsafe {

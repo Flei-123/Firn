@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_round.fi -- the end of a loop round: the round-end callback,
+// then the replies that waited for it.
+//
+// THE RULE: no held reply reaches its peer before the callback returned. One
+// callback serves every request of the round, which is what a group commit
+// needs. It runs only in rounds in which something was held.
+import std.rt
+import std.vec
+import http.hs_types
+import http.hs_conn
+import http.hs_wire
+import http.hs_reply
+
+export {
+    finish_round,
+}
+
+const FAILED_TEXT: str = "the round-end hook failed\n"
+
+// The held octets of entry `e`, from `skip`, `n` of them.
+fn held_text(a: *mut hs_types.App, e: *mut hs_types.Held, skip: usize, n: usize) -> str {
+    unsafe { return hs_types.as_str((*a).held_data.ptr + ((*e).off + skip) as u64, n) }
+}
+
+// The connection entry `e` was queued for, 0 when it is gone.
+fn target(a: *mut hs_types.App, e: *mut hs_types.Held) -> *mut hs_types.Conn {
+    unsafe {
+        let c: *mut hs_types.Conn = hs_conn.conn(a, (*e).ci)
+        if (*c).kind == hs_types.K_FREE || (*c).gen != (*e).gen { return 0 as *mut hs_types.Conn }
+        return c
+    }
+}
+
+fn send_entry(a: *mut hs_types.App, e: *mut hs_types.Held, ok: bool) {
+    unsafe {
+        let c: *mut hs_types.Conn = target(a, e)
+        if c as u64 == 0 { return }
+        if (*e).status == 0 {
+            hs_wire.conn_send(c, held_text(a, e, 0, (*e).body_len).p as u64, (*e).body_len)
+            return
+        }
+        hs_wire.mark_dirty(c)
+        if !ok && (*e).gated {
+            hs_reply.send_response(a, (*e).ci, (*e).meta, 500, "text/plain", "", FAILED_TEXT)
+            return
+        }
+        let ctype: str = held_text(a, e, 0, (*e).ctype_len)
+        let extra: str = held_text(a, e, (*e).ctype_len, (*e).extra_len)
+        let body: str = held_text(a, e, (*e).ctype_len + (*e).extra_len, (*e).body_len)
+        hs_reply.send_response(a, (*e).ci, (*e).meta, (*e).status, ctype, extra, body)
+    }
+}
+
+// Lets the connections write again; their queued entries follow right away.
+fn open_gates(a: *mut hs_types.App) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[hs_types.Held](&(*a).held) {
+            let c: *mut hs_types.Conn = target(a, vec_elem_ptr[hs_types.Held](&(*a).held, i))
+            if c as u64 != 0 {
+                (*c).held = 0
+                (*c).held_octets = 0
+                hs_wire.mark_dirty(c)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn finish_round(a: *mut hs_types.App) {
+    unsafe {
+        if vec_len[hs_types.Held](&(*a).held) == 0 { return }
+        // Whatever the callback sends still queues behind the held replies.
+        let hook: fn(*mut hs_types.App) -> bool = (*a).round_end
+        let ok: bool = hook(a)
+        open_gates(a)
+        var i: usize = 0
+        while i < vec_len[hs_types.Held](&(*a).held) {
+            send_entry(a, vec_elem_ptr[hs_types.Held](&(*a).held, i), ok)
+            i = i + 1
+        }
+        vec_clear[hs_types.Held](&(*a).held)
+        rt.buf_clear(&(*a).held_data)
+    }
+}

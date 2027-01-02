@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/http/hs_read.fi -- one read for a connection that has input, then the
+// protocol it speaks.
 import std.rt
-import std.vec
-import std.net
 import tls.tls_server
 import http.hs_types
 import http.hs_conn
+import http.hs_wire
 import http.hs_http
 import http.hs_ws
 import http.hs_h2
 
 export {
-    read_all,
+    on_readable,
 }
+
+const FIRST_BUFFER: usize = 4096
+const MIN_ROOM: usize = 1024
+const MAX_ROOM: usize = 65536
+const TLS_CHUNK: usize = 16384
 
 fn route_http(a: *mut hs_types.App, ci: usize) {
     unsafe {
@@ -28,51 +34,87 @@ fn route_http(a: *mut hs_types.App, ci: usize) {
     }
 }
 
-fn read_all(a: *mut hs_types.App, ci: usize, now: i64) {
+fn receive(c: *mut hs_types.Conn, p: u64, room: usize) -> i64 {
     unsafe {
-        let c: *mut hs_types.Conn = hs_conn.conn(a, ci)
-        var buf: [u8; 16384] = [0; 16384]
+        while true {
+            let n: i64 = syscall(hs_types.SYS_READ_FROM, (*c).fd as i64, p as i64, room as i64, 0, 0, 0)
+            if n != hs_types.EINTR { return n }
+        }
+        return 0
+    }
+}
+
+// The peer is gone (or reset) or has finished sending.
+fn no_more_input(c: *mut hs_types.Conn) {
+    unsafe {
+        (*c).eof = true
+        (*c).close_after = true
+    }
+}
+
+// Reads straight into the input buffer. One call is enough: the loop reports
+// the socket again while more is waiting. A read that fills the room makes the
+// next one larger.
+fn fill_plain(c: *mut hs_types.Conn) -> bool {
+    unsafe {
+        if (*c).inb.cap < FIRST_BUFFER { rt.buf_reserve(&(*c).inb, FIRST_BUFFER) }
+        if (*c).inb.cap - (*c).inb.len < MIN_ROOM { rt.buf_reserve(&(*c).inb, (*c).inb.len + FIRST_BUFFER) }
+        let room: usize = (*c).inb.cap - (*c).inb.len
+        if room == 0 {
+            (*c).dead = true
+            return false
+        }
+        let n: i64 = receive(c, (*c).inb.ptr + (*c).inb.len as u64, room)
+        if n == hs_types.EAGAIN { return false }
+        if n <= 0 {
+            no_more_input(c)
+            return false
+        }
+        rt.buf_set_len(&(*c).inb, (*c).inb.len + n as usize)
+        if n as usize == room && (*c).inb.cap < MAX_ROOM { rt.buf_reserve(&(*c).inb, (*c).inb.cap * 2) }
+        return true
+    }
+}
+
+fn fill_tls(a: *mut hs_types.App, c: *mut hs_types.Conn) -> bool {
+    unsafe {
+        rt.buf_reserve(&(*a).rx, TLS_CHUNK)
+        let n: i64 = receive(c, (*a).rx.ptr, TLS_CHUNK)
+        if n == hs_types.EAGAIN { return false }
+        if n <= 0 {
+            no_more_input(c)
+            return false
+        }
+        let alive: bool = tls_server.feed(&(*c).t, (*a).rx.ptr, n as usize)
+        let plain: usize = tls_server.app_len(&(*c).t)
+        if plain > 0 {
+            rt.buf_push_bytes(&(*c).inb, tls_server.app_ptr(&(*c).t), plain)
+            tls_server.app_consume(&(*c).t, plain)
+        }
+        hs_wire.move_tls_out(c)
+        if (*c).kind == hs_types.K_HTTP && tls_server.established(&(*c).t) && tls_server.alpn_is_h2(&(*c).t) {
+            hs_h2.h2_start(c)
+        }
+        if !alive { (*c).close_after = true }
+        return true
+    }
+}
+
+fn on_readable(a: *mut hs_types.App, c: *mut hs_types.Conn) {
+    unsafe {
         var got: bool = false
-        while !(*c).dead {
-            let n: i64 = syscall(hs_types.SYS_READ_FROM, (*c).fd as i64, (&buf[0]) as i64, 16384, 0, 0, 0)
-            if n == hs_types.EINTR { continue }
-            if n == hs_types.EAGAIN { break }
-            if n <= 0 {
-                // the peer is gone (or reset); what is queued cannot arrive
-                (*c).close_after = true
-                if (*c).outb.len == (*c).outpos { (*c).dead = true }
-                break
-            }
-            got = true
-            (*c).last_ms = now
-            if (*c).secure {
-                let alive: bool = tls_server.feed(&(*c).t, (&buf[0]) as u64, n as usize)
-                let an: usize = tls_server.app_len(&(*c).t)
-                if an > 0 {
-                    rt.buf_push_bytes(&(*c).inb, tls_server.app_ptr(&(*c).t), an)
-                    tls_server.app_consume(&(*c).t, an)
-                }
-                hs_conn.move_tls_out(c)
-                if (*c).kind == hs_types.K_HTTP && tls_server.established(&(*c).t) && tls_server.alpn_is_h2(&(*c).t) {
-                    hs_h2.h2_start(c)
-                }
-                if !alive {
-                    (*c).close_after = true
-                }
-            } else {
-                rt.buf_push_bytes(&(*c).inb, (&buf[0]) as u64, n as usize)
-            }
-            if (*c).inb.len - (*c).inpos > hs_types.MAX_HEAD + (*a).max_body + (*a).max_msg + 65536 {
-                break // enough to work on; poll comes back for the rest
-            }
+        if (*c).secure {
+            got = fill_tls(a, c)
+        } else {
+            got = fill_plain(c)
         }
-        if got && !(*c).dead {
-            if (*c).kind == hs_types.K_HTTP { route_http(a, ci) }
-            if (*c).kind == hs_types.K_H2 { hs_h2.h2_input(a, ci, hs_http.dispatch) }
-            if (*c).kind == hs_types.K_WS { hs_ws.ws_input(a, ci) }
-            if (*c).kind == hs_types.K_SSE { (*c).inpos = (*c).inb.len }
-            hs_conn.compact(c)
-        }
-        hs_conn.flush(c)
+        if !got || (*c).dead { return }
+        (*c).active = true
+        let ci: usize = (*c).ci
+        if (*c).kind == hs_types.K_HTTP { route_http(a, ci) }
+        if (*c).kind == hs_types.K_H2 { hs_h2.h2_input(a, ci, hs_http.dispatch) }
+        if (*c).kind == hs_types.K_WS { hs_ws.ws_input(a, ci) }
+        if (*c).kind == hs_types.K_SSE || (*c).close_after { (*c).inpos = (*c).inb.len }
+        hs_conn.compact(c)
     }
 }
