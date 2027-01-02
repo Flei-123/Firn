@@ -9,5 +9,5 @@ Raids and patrols (vanilla 1.20.1 Raid, Raids, PatrolSpawner).
   `raider_persist.fi` the raid a raider's record belongs to; it joins again when it is brought back.
 - Gates (against vanilla 1.20.1): `tools/mc/server/mob_group_run.sh bot_mobraid.cjs`,
   `tools/mc/server/mob_persist_run.sh bot_mobraid_persist.cjs`.
-- Not simulated: raiders open and break no doors, villagers ring no bell, a bell does not make a village, raiders do not
-  celebrate. Mob gear is saved without item tags, so a restart strips the wave enchantments.
+- Doors: a raiding vindicator opens and breaks them (`../mob/ai/goal/doors.fi`). The bell: `../village/`.
+- Not simulated: raiders do not celebrate, summoned raiders do not join a running raid. Mob gear is saved without item tags, so a restart strips the wave enchantments.

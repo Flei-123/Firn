@@ -11,17 +11,20 @@ import mc.server.mob.mob_rec
 import mc.server.mob.mob_species
 import mc.server.mob.mob_world
 import mc.server.mob.villager.state
+import mc.server.mob.villager.doors
 import mc.server.mob.villager.jobs
 import mc.server.mob.villager.trading
 import mc.server.mob.villager.deal
 import mc.server.mob.villager.gossip
 
-export { tick, work_goal, sleep_goal }
+export { tick, work_goal, sleep_goal, meet_goal, walk_to }
 
 const DAY_TICKS: i64 = 24000
 const WORK_FROM: i64 = 2000
 const WORK_UNTIL: i64 = 9000
 const SLEEP_FROM: i64 = 12000
+const MEET_FROM: i64 = 9000
+const MEET_UNTIL: i64 = 11000
 const ARRIVED_SQ: f64 = 4.0
 const REPATH: i32 = 40
 // How often the slow checks run; villagers are spread over the period by entity id.
@@ -131,6 +134,45 @@ fn level_step(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state
     }
 }
 
+fn check_bell(srv: *mut sv_state.Server, e: *mut ent_table.Entity, v: *mut state.Villager) {
+    unsafe {
+        if (*v).has_bell && jobs.is_bell(srv, (*v).bell_x, (*v).bell_y, (*v).bell_z) { return }
+        (*v).has_bell = false
+        let spot: jobs.Spot = jobs.find_bell(srv, e)
+        if !spot.found { return }
+        (*v).has_bell = true
+        (*v).bell_x = spot.x
+        (*v).bell_y = spot.y
+        (*v).bell_z = spot.z
+    }
+}
+
+// Villagers without work to do gather at their bell around noon (vanilla schedule MEET).
+fn can_meet(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    let now: i64 = day_time(srv) % DAY_TICKS
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe { return adult(e) && (*v).has_bell && now >= MEET_FROM && now < MEET_UNTIL }
+}
+
+fn meet(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    let v: *mut state.Villager = state.villager_of(e)
+    unsafe {
+        if dist_sq(e, (*v).bell_x, (*v).bell_y, (*v).bell_z) <= ARRIVED_SQ {
+            nav.nav_stop(st.ai_of(e))
+            return
+        }
+        walk_to(srv, e, g, (*v).bell_x, (*v).bell_y, (*v).bell_z)
+    }
+}
+
+fn meet_goal(speed: f64) -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_meet)
+    g.tick = meet
+    g.stop = halt
+    g.speed = speed
+    return g
+}
+
 fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     let v: *mut state.Villager = state.villager_of(e)
     level_step(srv, e, v)
@@ -141,7 +183,11 @@ fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
         share_gossip(srv, e, v)
         fade_gossip(srv, v)
     }
-    if age % BED_PERIOD == 0 { check_bed(srv, e, v) }
+    if age % BED_PERIOD == 0 {
+        check_bed(srv, e, v)
+        check_bell(srv, e, v)
+    }
+    doors.tend_doors(srv, e, v)
 }
 
 fn walk_to(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, x: i32, y: i32, z: i32) {
@@ -226,6 +272,7 @@ fn rest(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
         }
         nav.nav_stop(st.ai_of(e))
         (*v).sleeping = true
+        doors.shut_doors(srv, e, v)
         (*e).x = (*v).bed_x as f64 + 0.5
         (*e).y = (*v).bed_y as f64 + BED_SURFACE
         (*e).z = (*v).bed_z as f64 + 0.5

@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/ai/goal/doors.fi -- a raiding vindicator at a wooden door: opens it or, on normal and hard, hacks it down
+// (vanilla 1.20.1 DoorInteractGoal, OpenDoorGoal, BreakDoorGoal).
+
+import std.math
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.doors
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_rec
+import mc.server.raid.raids
+import mc.server.rs.rs_core
+import mc.server.sv_effects
+import mc.server.sv_state
+import mc.server.vitals.gamerules
+
+export { raid_open_goal, raid_break_goal }
+
+// Squared distance from a path node's door to the mob at which it counts as "in front of it".
+const REACH_SQ: f64 = 2.25
+const BREAK_TICKS: i32 = 240
+const BREAK_CHANCE: i32 = 5
+const NOISE_CHANCE: i32 = 20
+const NORMAL_DIFFICULTY: i32 = 2
+const EVENT_ATTACK_DOOR: i32 = 1019
+const EVENT_BREAK_DOOR: i32 = 1021
+const EVENT_BLOCK_BROKEN: i32 = 2001
+const STAGES: i32 = 10
+const FLAGS_ALL: i32 = 3
+
+// The goal keeps the door cell in x, y, z.
+fn door_x(g: *mut st.Goal) -> i32 { unsafe { return (*g).x as i32 } }
+fn door_y(g: *mut st.Goal) -> i32 { unsafe { return (*g).y as i32 } }
+fn door_z(g: *mut st.Goal) -> i32 { unsafe { return (*g).z as i32 } }
+
+fn take(srv: *mut sv_state.Server, g: *mut st.Goal, x: i32, y: i32, z: i32) -> bool {
+    if !doors.is_wooden(srv, x, y, z) { return false }
+    unsafe {
+        (*g).x = x as f64
+        (*g).y = y as f64
+        (*g).z = z as f64
+    }
+    return true
+}
+
+// A door on the next steps of the path, or the one the mob stands in; only once it ran into something.
+fn find_door(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    unsafe {
+        let a: *mut st.Ai = st.ai_of(e)
+        if !(*mob_rec.mob_of(e)).horizontal_collision || !(*a).can_open_doors || (*a).path_at >= (*a).path.n { return false }
+        var i: usize = 0
+        while i < (*a).path_at + 2 && i < (*a).path.n {
+            let dx: f64 = (*a).path.x[i] as f64 - (*e).x
+            let dz: f64 = (*a).path.z[i] as f64 - (*e).z
+            let dy: f64 = (*a).path.y[i] as f64 + 1.0 - (*e).y
+            if dx * dx + dz * dz <= REACH_SQ && dy < 2.0 && take(srv, g, (*a).path.x[i], (*a).path.y[i] + 1, (*a).path.z[i]) { return true }
+            i = i + 1
+        }
+        return take(srv, g, math.floor((*e).x) as i32, math.floor((*e).y) as i32 + 1, math.floor((*e).z) as i32)
+    }
+}
+
+fn can_open(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    return raids.in_active_raid(srv, e) && find_door(srv, e, g)
+}
+
+// Vanilla RaiderOpenDoorGoal does not hold the door: the goal ends at once and shuts it again.
+fn open_ends(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool { return false }
+
+fn open_door(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { doors.set_open(srv, door_x(g), door_y(g), door_z(g), true) }
+
+fn shut_door(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { doors.set_open(srv, door_x(g), door_y(g), door_z(g), false) }
+
+fn raid_open_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(0 as u32, can_open)
+    g.can_continue = open_ends
+    g.start = open_door
+    g.stop = shut_door
+    return g
+}
+
+fn may_break(srv: *mut sv_state.Server) -> bool {
+    unsafe {
+        return (*srv).cfg.difficulty >= NORMAL_DIFFICULTY && gamerules.on(&(*sv_state.srv_root(srv)).rules, gamerules.MOB_GRIEFING)
+    }
+}
+
+fn can_break(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    if !raids.in_active_raid(srv, e) || !sense.chance(srv, BREAK_CHANCE) { return false }
+    return may_break(srv) && find_door(srv, e, g) && !doors.is_open(srv, door_x(g), door_y(g), door_z(g))
+}
+
+fn still_breaking(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) -> bool {
+    let x: i32 = door_x(g)
+    let y: i32 = door_y(g)
+    let z: i32 = door_z(g)
+    if !raids.in_active_raid(srv, e) || !may_break(srv) || !doors.is_wooden(srv, x, y, z) || doors.is_open(srv, x, y, z) { return false }
+    unsafe {
+        let dx: f64 = x as f64 + 0.5 - (*e).x
+        let dy: f64 = y as f64 + 0.5 - (*e).y
+        let dz: f64 = z as f64 + 0.5 - (*e).z
+        return (*g).timer <= BREAK_TICKS && dx * dx + dy * dy + dz * dz < 4.0
+    }
+}
+
+fn begin_break(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    unsafe {
+        (*g).timer = 0
+        (*g).eid = 0 - 1
+    }
+}
+
+fn show_stage(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal, stage: i32) {
+    unsafe { sv_effects.block_crack(srv, (*e).eid, door_x(g), door_y(g), door_z(g), stage) }
+}
+
+// Removing one half takes the other with it; the lower one drops the door item.
+fn fell(srv: *mut sv_state.Server, g: *mut st.Goal) {
+    let x: i32 = door_x(g)
+    let y: i32 = door_y(g)
+    let z: i32 = door_z(g)
+    unsafe { if (*srv).rs.enabled { rs_core.rs_set(&(*srv).rs, x, y, z, 0, FLAGS_ALL) } }
+    sv_effects.effect_event(srv, EVENT_BREAK_DOOR, x, y, z, 0)
+    sv_effects.effect_event(srv, EVENT_BLOCK_BROKEN, x, y, z, 0)
+}
+
+fn break_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) {
+    if sense.chance(srv, NOISE_CHANCE) { sv_effects.effect_event(srv, EVENT_ATTACK_DOOR, door_x(g), door_y(g), door_z(g), 0) }
+    var ticks: i32 = 0
+    var shown: i32 = 0
+    unsafe {
+        (*g).timer = (*g).timer + 1
+        ticks = (*g).timer
+        shown = (*g).eid
+    }
+    let stage: i32 = ticks * STAGES / BREAK_TICKS
+    if stage != shown {
+        show_stage(srv, e, g, stage)
+        unsafe { (*g).eid = stage }
+    }
+    if ticks == BREAK_TICKS { fell(srv, g) }
+}
+
+fn end_break(srv: *mut sv_state.Server, e: *mut ent_table.Entity, g: *mut st.Goal) { show_stage(srv, e, g, 0 - 1) }
+
+fn raid_break_goal() -> st.Goal {
+    var g: st.Goal = st.goal_new(st.FLAG_MOVE, can_break)
+    g.can_continue = still_breaking
+    g.start = begin_break
+    g.tick = break_tick
+    g.stop = end_break
+    g.every_tick = true
+    return g
+}
