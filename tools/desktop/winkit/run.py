@@ -72,6 +72,10 @@ if os.name != "nt":
     out("This kit is for Windows (the programs are .exe files). On Linux use tools/desktop/run.sh.")
     sys.exit(2)
 
+# Tray and clipboard need the shell of a logged-in user: at the logon screen Windows refuses both.
+HAS_SHELL = ctypes.windll.user32.GetShellWindow() != 0
+NO_SHELL = "nobody is logged in on this PC (no shell window)"
+
 out("desktop kit: Windows %s, Python %s, interactive=%s" % (sys.getwindowsversion().major, sys.version.split()[0], INTERACTIVE))
 ref = {}
 for line in open(os.path.join(HERE, "reference.txt")):
@@ -101,7 +105,7 @@ try:
         for name, sp, args in CASES:
             prog = os.path.join(spaced, "argv_dump.exe") if sp else dump
             af = os.path.join(td, name + ".args")
-            open(af, "w", encoding="utf-8").write("\n".join(args))
+            open(af, "w", encoding="utf-8", newline="\n").write("\n".join(args))
             r = run(main_exe, "set", KEY, "firn.kit." + name, "T", prog, "@" + af)
             check("%s: set" % name, r.returncode == 0, text(r.stdout + r.stderr))
             q = run(main_exe, "command", KEY, "firn.kit." + name)
@@ -148,7 +152,9 @@ try:
     # ---------------------------------------------------------------- 4
     section(4, "clipboard: one program offers text, a file list and a private type; another one reads them")
     clip = exe("clip_main.exe")
-    if clip:
+    if not HAS_SHELL:
+        skip("clipboard", NO_SHELL)
+    elif clip:
         t1 = os.path.join(td, "t.txt")
         TEXT = "h\u00e9llo w\u00f6rld \u65e5\u672c\u8a9e\nline two\n\nlast line"
         open(t1, "w", encoding="utf-8", newline="").write(TEXT)
@@ -208,7 +214,9 @@ try:
     # ---------------------------------------------------------------- 6
     section(6, "tray icon, balloon and the shell's messages")
     tray, poke, notify = exe("tray_main.exe"), exe("wintray_poke.exe"), exe("notify_main.exe")
-    if tray and poke:
+    if not HAS_SHELL:
+        skip("tray and notifications", NO_SHELL)
+    elif tray and poke:
         o = os.path.join(td, "tray.out")
         p = subprocess.Popen([tray, "balloon"], stdout=open(o, "wb"), stderr=subprocess.DEVNULL)
         end = time.time() + 30
@@ -241,7 +249,7 @@ try:
             check("(you) a real click and a real menu choice reached the program", len(ev2) >= 1, ev2)
     else:
         skip("tray", "programs missing from the kit")
-    if notify and poke:
+    if HAS_SHELL and notify and poke:
         o = os.path.join(td, "notify.out")
         p = subprocess.Popen([notify], stdout=open(o, "wb"), stderr=subprocess.DEVNULL)
         end = time.time() + 30

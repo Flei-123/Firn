@@ -248,5 +248,6 @@ with tempfile.TemporaryDirectory() as d:
                 if x != y:
                     print("   first difference: mine", x[:200], " sqlite", y[:200])
                     break
+    ref.close()  # Windows cannot remove the directory while the file is open
     print(f"{len(Q)} queries, {fails} differences")
     sys.exit(1 if fails else 0)
