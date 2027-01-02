@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/species/guardian.fi -- the guardian and the elder guardian (vanilla 1.20.1 Guardian, ElderGuardian): a charged
+// beam, thorns while at rest, and the elder's curse of mining fatigue.
+
+import std.math
+import mc.server.ent.ent_hurt
+import mc.server.ent.ent_meta
+import mc.server.ent.ent_table
+import mc.server.mob.ai.ai_state as st
+import mc.server.mob.ai.goal.beam
+import mc.server.mob.ai.goal.hunt
+import mc.server.mob.ai.goal.idle
+import mc.server.mob.ai.goal.swim
+import mc.server.mob.ai.selector
+import mc.server.mob.ai.sense
+import mc.server.mob.mob_meta
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.mob.species.water_animal
+import mc.server.sv_level_sync
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.vitals.damage_kind
+import mc.server.vitals.effects.effect_fx
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effects
+
+export { guardian, elder_guardian }
+
+const PUSH: f64 = 0.012
+const ELDER_PUSH: f64 = 0.007
+const BEAM_TICKS: i32 = 80
+const ELDER_BEAM_TICKS: i32 = 60
+const SIGHT: f64 = 16.0
+const STILL_SQ: f64 = 0.000025
+const THORNS_DAMAGE: f32 = 2.0f
+const CURSE_EVERY: i32 = 1200
+const CURSE_TICKS: i32 = 6000
+const CURSE_AMPLIFIER: i32 = 2
+const CURSE_RANGE_SQ: f64 = 2500.0
+const EVENT_ELDER_EFFECT: i64 = 10
+
+fn prey(srv: *mut sv_state.Server, o: *mut ent_table.Entity) -> bool {
+    if sense.is_player(srv, o) { return sense.is_prey(srv, o) }
+    if !mob_rec.is_mob(o) { return false }
+    unsafe {
+        let name: str = (*mob_world.species_of(o)).name
+        return name == "squid" || name == "axolotl"
+    }
+}
+
+fn goals_with(srv: *mut sv_state.Server, e: *mut ent_table.Entity, push: f64, charge: i32, elder: bool) {
+    let a: *mut st.Ai = st.ai_of(e)
+    selector.add_goal(a, 4, beam.beam_goal(charge, elder))
+    selector.add_goal(a, 7, swim.swim_goal(push))
+    selector.add_goal(a, 8, idle.watch_player_goal())
+    selector.add_goal(a, 9, idle.look_around_goal())
+    selector.add_target(a, 1, hunt.foe_goal(prey, SIGHT))
+}
+
+fn goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { goals_with(srv, e, PUSH, BEAM_TICKS, false) }
+
+fn elder_goals(srv: *mut sv_state.Server, e: *mut ent_table.Entity) { goals_with(srv, e, ELDER_PUSH, ELDER_BEAM_TICKS, true) }
+
+// `state` is 1 while it swims; the client folds the spikes then.
+fn tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    water_animal.flop(srv, e)
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        var moving: i32 = 0
+        if (*m).variant == 0 && (*e).vx * (*e).vx + (*e).vz * (*e).vz > STILL_SQ { moving = 1 }
+        if (*m).state == moving { return }
+        (*m).state = moving
+        (*e).meta_dirty = true
+    }
+}
+
+fn curse(srv: *mut sv_state.Server, e: *mut ent_table.Entity, s: *mut sv_state.Session) {
+    unsafe {
+        if !sv_state.session_in(srv, s) || ((*s).gamemode != sv_ver.GM_SURVIVAL && (*s).gamemode != sv_ver.GM_ADVENTURE) { return }
+        let dx: f64 = (*s).x - (*e).x
+        let dy: f64 = (*s).y - (*e).y
+        let dz: f64 = (*s).z - (*e).z
+        if dx * dx + dy * dy + dz * dz > CURSE_RANGE_SQ { return }
+        if effects.apply(srv, s, effect_state.MINING_FATIGUE, CURSE_TICKS, CURSE_AMPLIFIER, effect_fx.FLAGS_SHOWN) {
+            sv_level_sync.send_game_state(srv, s, EVENT_ELDER_EFFECT, 1.0f)
+        }
+    }
+}
+
+fn elder_tick(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    tick(srv, e)
+    unsafe {
+        if ((*e).age + (*e).eid) % CURSE_EVERY != 0 { return }
+        for i in 0..sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if s as u64 != 0 as u64 { curse(srv, e, s) }
+        }
+    }
+}
+
+fn thorns(srv: *mut sv_state.Server, e: *mut ent_table.Entity, kind: i32, attacker: *mut ent_table.Entity) {
+    if attacker as u64 == 0 as u64 || kind == damage_kind.THORNS { return }
+    unsafe {
+        if (*mob_rec.mob_of(e)).state != 0 { return }
+        ent_hurt.hurt_entity(srv, attacker, damage_kind.THORNS, THORNS_DAMAGE, e)
+    }
+}
+
+fn meta(e: *mut ent_table.Entity, list: *mut ent_meta.MetaList) {
+    unsafe {
+        mob_meta.put_bool(e, list, "DATA_ID_MOVING", (*mob_rec.mob_of(e)).state != 0, false)
+        mob_meta.put_int(e, list, "DATA_ID_ATTACK_TARGET", (*mob_rec.mob_of(e)).variant, 0)
+    }
+}
+
+fn guardian() -> mob_species.Species {
+    var sp: mob_species.Species = water_animal.water_species("guardian")
+    sp.flags = mob_species.SP_AQUATIC | mob_species.SP_WATER_BREATHING | mob_species.SP_HOSTILE
+    sp.goals = goals
+    sp.tick = tick
+    sp.meta = meta
+    sp.hurt_by = thorns
+    sp.xp_base = 10
+    sp.xp_spread = 1
+    return sp
+}
+
+fn elder_guardian() -> mob_species.Species {
+    var sp: mob_species.Species = guardian()
+    sp.name = "elder_guardian"
+    sp.goals = elder_goals
+    sp.tick = elder_tick
+    return sp
+}
