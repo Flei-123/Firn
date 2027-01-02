@@ -67,7 +67,7 @@ fui targets
 - `fui` is the entry for app authors. `firn new NAME --app` and `firn build --target ...` only call it; `firn run` is for plain native programs and cannot start a web build.
 - `fui verify` compares native and web pictures (default). `--targets android` installs the built APK on an emulator and checks that it starts (`tools/android/screensmoke.sh`, needs SDK, emulator and the AVD template; exit 4 without them). `fui build --targets android --verify` does both steps.
 - `fui new` templates: `counter` (default: label, button, data file), `blank` (one label), `settings` and `files` (copies of `examples/fui_apps/tpl_settings` / `tpl_files` with their slim icon set). A template is a folder in `tools/fui/cli/template/` (`size` = window size, optional `source` = repo folder whose `*.fi` files are copied); `common/` is added to every one.
-- Targets: `native` (alias `linux`), `web`, `android`, `windows` (`x86_64-windows`, needs the mingw `ld`; output `windows/<package>.exe` + `data/`). `firn build --target web|android|windows|linux|all` calls this CLI (`docs/ONE-APP-ALL-PLATFORMS.md`).
+- Targets: `native` (alias `linux`), `web`, `android`, `windows` (`x86_64-windows`, no GNU tools; output `windows/<package>.exe` + `data/`). `firn build --target web|android|windows|linux|all` calls this CLI (`docs/ONE-APP-ALL-PLATFORMS.md`).
 - `--verify` checks for chromium and python3 BEFORE building (exit 4).
 - `--out` defaults to `<DIR>/dist`; layout `native/`, `web/`, `android/`, `verify/`.
 - `android` needs the NDK and SDK build-tools (`NDK`, `SDK`, see tools/android/build.sh); output `android/<package>-<abi>.apk`, default ABI x86_64, `--abi arm64` for a phone.

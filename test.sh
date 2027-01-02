@@ -1598,11 +1598,12 @@ echo "== 69. WINDOWS: the same programs on two operating systems (x86_64-windows
 # input/win.sh      lib/input over SendInput, the pointer read back.
 # phone_remote/win.sh  examples/phone_remote as a .exe: pairing, refusals,
 #             and the X server sees the pointer move.
+#             coff.sh: `-c` objects without `as`, linked, against the direct image.
 # All of them SKIP (exit 0) without mingw binutils / Wine / Xvfb.
 WINRC=0
 # Many programs at once: one after the other (6 at a time) this section took 90 minutes.
 export WIN_JOBS=${WIN_JOBS:-16}
-for t in tools/windows/machine.sh tools/windows/net.sh tools/windows/run.sh tools/windows/wincred.sh tools/windows/updproc.sh tools/input/win.sh tools/phone_remote/win.sh; do
+for t in tools/windows/machine.sh tools/windows/coff.sh tools/windows/net.sh tools/windows/run.sh tools/windows/wincred.sh tools/windows/updproc.sh tools/input/win.sh tools/phone_remote/win.sh; do
     lg="$WORK/win_$(basename "$(dirname "$t")")_$(basename "$t" .sh).log"
     bash "$t" > "$lg" 2>&1 || WINRC=1
     grep -E '^  (passed|SKIP|RESULT)|^(SKIP|INPUT-WIN)' "$lg" | sed 's/^/   /' || true

@@ -130,14 +130,16 @@ expect_fail "replayed old manifest below floor refused" "$F" install; has "floor
 
 if [ -n "${WIN_FIRNC:-}" ]; then
     expect "publish 0.1.7 with a windows archive" bash tools/release/publish.sh --out "$PUB" --channel stable --gate-stamp "$D/stamp" --firnc "$FIRNC" --lib-dirs "$LIBS" --version 0.1.7 --firnc-for windows-x86_64="$WIN_FIRNC" --extras-cache "$D/extras"
-    expect "windows archive carries the tool, compiler, binutils and installer" python3 -I - "$PUB/stable/firn-0.1.7-windows-x86_64.zip" <<'PY'
+    expect "windows archive carries the tool, compiler and installer, no GNU tools" python3 -I - "$PUB/stable/firn-0.1.7-windows-x86_64.zip" <<'PY'
 import sys, zipfile
 names = zipfile.ZipFile(sys.argv[1]).namelist()
 top = "firn-0.1.7-windows-x86_64/"
-for need in ("bin/firn.exe", "bin/firnc.exe", "bin/firnfmt.exe", "bin/as.exe", "bin/ld.exe", "templates/console/firn.package", "install.ps1", "INSTALL.cmd", "VERSION", "PLATFORM"):
+for need in ("bin/firn.exe", "bin/firnc.exe", "bin/firnfmt.exe", "templates/console/firn.package", "install.ps1", "INSTALL.cmd", "VERSION", "PLATFORM"):
     assert top + need in names, need
 assert any(n.startswith(top + "lib/std/") for n in names)
 assert any(n.endswith(".vsix") for n in names)
+# firnc writes executables, DLLs and objects itself.
+assert not any(n.endswith(("as.exe", "ld.exe")) for n in names)
 # The project commands are firn.exe: a script next to it would shadow it in PowerShell.
 assert not any(n.endswith((".ps1", ".cmd")) and n.startswith(top + "bin/") for n in names)
 PY

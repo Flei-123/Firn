@@ -72,6 +72,7 @@ mod codegen_wasm;
 mod codegen_x86;
 mod x86enc;
 mod asm_intern;
+mod coff_obj;
 mod asm_uleb;
 mod asm_x86;
 mod a64checked;
@@ -1629,7 +1630,7 @@ fn fncache_open(opts: &Options, cli_args: &[String], manifest_paths: &[String]) 
 /// a hit needs; the assembler text (tens of megabytes) is only kept for builds
 /// that read it back: `--emit=asm` and the system `as`, whose version may change.
 fn cached_text<'a>(opts: &Options, asm: &'a str) -> &'a str {
-    let object_is_enough = opts.emit == Emit::Exe && !opts.keep_asm && asm_intern::get() && !target::macos();
+    let object_is_enough = opts.emit == Emit::Exe && !opts.keep_asm && asm_intern::get() && !asm_intern::pe_direct() && !target::macos();
     if object_is_enough { "" } else { asm }
 }
 
@@ -2040,9 +2041,7 @@ fn write_pe(text: &str, kind: &pe_image::ImageKind, asm_path: &Path, out: &Path,
 fn assemble_intern(text: &str, obj: &Path) -> Result<(), i32> {
     let t = target::active();
     let res = if target::windows() {
-        Err(String::from(
-            "the integrated assembler writes ELF objects; x86_64-windows needs PE/COFF and uses `as`",
-        ))
+        asm_x86::assemble(text).and_then(|a| coff_obj::write(&a))
     } else {
         match t.arch() {
             target::Arch::X86_64 => asm_x86::assemble_to_object(text),
