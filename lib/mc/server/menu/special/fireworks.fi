@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/special/fireworks.fi -- firework rockets, stars and the fade of a star (vanilla FireworkRocketRecipe,
+// FireworkStarRecipe, FireworkStarFadeRecipe).
+
+import std.bytes
+import std.nbt
+import mc.mc_nbt
+import mc.server.item.dye
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.menu.special.grid
+import mc.server.sv_state
+
+export { rocket, star, fade }
+
+const MAX_POWDER: i32 = 3
+const ROCKETS_MADE: i32 = 3
+const BLAST: str = "Explosion"
+const ROOT: str = "Fireworks"
+// FireworkRocketItem.Shape ids.
+const LARGE_BALL: i32 = 1
+const STAR_SHAPE: i32 = 2
+const CREEPER: i32 = 3
+const BURST: i32 = 4
+
+struct Parts {
+    paper: i32,
+    powder: i32,
+    stars: i32,
+    other: i32,
+}
+
+fn sort_rocket(srv: *mut sv_state.Server, g: &grid.Grid) -> Parts {
+    var p: Parts = Parts { paper: 0, powder: 0, stars: 0, other: 0 }
+    for k in 0..grid.CELLS {
+        let st: stack.Stack = g.at[k as usize]
+        if grid.is_item(srv, st, "paper") { p.paper = p.paper + 1 }
+        else if grid.is_item(srv, st, "gunpowder") { p.powder = p.powder + 1 }
+        else if grid.is_item(srv, st, "firework_star") { p.stars = p.stars + 1 }
+        else if !stack.is_none(st) { p.other = p.other + 1 }
+    }
+    return p
+}
+
+// The blast compounds of all stars that have one, as entries of the "Explosions" list.
+fn put_blasts(srv: *mut sv_state.Server, g: &grid.Grid, out: *mut bytes.Bytes) {
+    var list: bytes.Bytes = bytes.bytes_new()
+    var count: i32 = 0
+    for k in 0..grid.CELLS {
+        let st: stack.Stack = g.at[k as usize]
+        if !grid.is_item(srv, st, "firework_star") { continue }
+        var d: mc_nbt.Doc = mc_nbt.doc_new()
+        if tag_edit.open_tag(srv, st, &d) {
+            let blast: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), BLAST.p as u64, BLAST.n)
+            if blast != 0 as u32 {
+                tag_edit.copy_children(&d, blast, "", &list)
+                nbt.nbt_end(&list)
+                count = count + 1
+            }
+        }
+        mc_nbt.doc_free(&d)
+    }
+    if count > 0 {
+        nbt.nbt_list_open(out, "Explosions".p as u64, 10, nbt.TAG_COMPOUND, count)
+        bytes.put_raw(out, bytes.bytes_ptr(&list), bytes.bytes_len(&list))
+    }
+    bytes.bytes_free(&list)
+}
+
+fn rocket(srv: *mut sv_state.Server, g: &grid.Grid) -> grid.Made {
+    let p: Parts = sort_rocket(srv, g)
+    if p.paper != 1 || p.powder < 1 || p.powder > MAX_POWDER || p.other > 0 { return grid.nothing() }
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_compound_begin(&extra, ROOT.p as u64, ROOT.n)
+    nbt.nbt_byte(&extra, "Flight".p as u64, 6, p.powder as i8)
+    put_blasts(srv, g, &extra)
+    nbt.nbt_end(&extra)
+    let base: stack.Stack = stack.of(equip.item_named(srv, "firework_rocket"), ROCKETS_MADE)
+    let out: stack.Stack = tag_edit.rewrite(srv, base, ROOT, &extra)
+    bytes.bytes_free(&extra)
+    return grid.made(out)
+}
+
+// The shape an ingredient gives a star, -1 for items that give none.
+fn shape_of(srv: *mut sv_state.Server, st: stack.Stack) -> i32 {
+    if grid.is_item(srv, st, "fire_charge") { return LARGE_BALL }
+    if grid.is_item(srv, st, "feather") { return BURST }
+    if grid.is_item(srv, st, "gold_nugget") { return STAR_SHAPE }
+    if grid.ends(srv, st, "_head") || grid.ends(srv, st, "_skull") { return CREEPER }
+    return 0 - 1
+}
+
+struct StarParts {
+    powder: i32,
+    shapes: i32,
+    shape: i32,
+    trail: i32,
+    flicker: i32,
+    colors: [i32; 9],
+    dyes: i32,
+    other: i32,
+}
+
+fn sort_star(srv: *mut sv_state.Server, g: &grid.Grid) -> StarParts {
+    var p: StarParts = StarParts { powder: 0, shapes: 0, shape: 0, trail: 0, flicker: 0, colors: [0; 9], dyes: 0, other: 0 }
+    for k in 0..grid.CELLS {
+        let st: stack.Stack = g.at[k as usize]
+        if stack.is_none(st) { continue }
+        let color: i32 = grid.dye_in(srv, st)
+        let shape: i32 = shape_of(srv, st)
+        if shape >= 0 {
+            p.shapes = p.shapes + 1
+            p.shape = shape
+        } else if grid.is_item(srv, st, "glowstone_dust") {
+            p.flicker = p.flicker + 1
+        } else if grid.is_item(srv, st, "diamond") {
+            p.trail = p.trail + 1
+        } else if grid.is_item(srv, st, "gunpowder") {
+            p.powder = p.powder + 1
+        } else if color >= 0 {
+            p.colors[p.dyes as usize] = dye.firework_rgb(color)
+            p.dyes = p.dyes + 1
+        } else {
+            p.other = p.other + 1
+        }
+    }
+    return p
+}
+
+fn star(srv: *mut sv_state.Server, g: &grid.Grid) -> grid.Made {
+    let p: StarParts = sort_star(srv, g)
+    if p.powder != 1 || p.dyes < 1 || p.shapes > 1 || p.trail > 1 || p.flicker > 1 || p.other > 0 { return grid.nothing() }
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_compound_begin(&extra, BLAST.p as u64, BLAST.n)
+    if p.flicker > 0 { nbt.nbt_byte(&extra, "Flicker".p as u64, 7, 1 as i8) }
+    if p.trail > 0 { nbt.nbt_byte(&extra, "Trail".p as u64, 5, 1 as i8) }
+    nbt.nbt_int_array(&extra, "Colors".p as u64, 6, (&p.colors[0]) as u64, p.dyes as usize)
+    nbt.nbt_byte(&extra, "Type".p as u64, 4, p.shape as i8)
+    nbt.nbt_end(&extra)
+    let out: stack.Stack = tag_edit.rewrite(srv, stack.of(equip.item_named(srv, "firework_star"), 1), BLAST, &extra)
+    bytes.bytes_free(&extra)
+    return grid.made(out)
+}
+
+// The star with the fade colors added to its blast.
+fn faded(srv: *mut sv_state.Server, st: stack.Stack, colors: &[i32; 9], count: i32) -> stack.Stack {
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_compound_begin(&extra, BLAST.p as u64, BLAST.n)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if tag_edit.open_tag(srv, st, &d) {
+        let blast: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), BLAST.p as u64, BLAST.n)
+        if blast != 0 as u32 { tag_edit.copy_children(&d, blast, "FadeColors", &extra) }
+    }
+    mc_nbt.doc_free(&d)
+    let fade_colors: [i32; 9] = *colors
+    nbt.nbt_int_array(&extra, "FadeColors".p as u64, 10, (&fade_colors[0]) as u64, count as usize)
+    nbt.nbt_end(&extra)
+    let out: stack.Stack = tag_edit.rewrite(srv, stack.with_count(st, 1), BLAST, &extra)
+    bytes.bytes_free(&extra)
+    return out
+}
+
+fn fade(srv: *mut sv_state.Server, g: &grid.Grid) -> grid.Made {
+    var colors: [i32; 9] = [0; 9]
+    var dyes: i32 = 0
+    var stars: i32 = 0
+    var old: stack.Stack = stack.none()
+    for k in 0..grid.CELLS {
+        let st: stack.Stack = g.at[k as usize]
+        if stack.is_none(st) { continue }
+        let color: i32 = grid.dye_in(srv, st)
+        if color >= 0 {
+            colors[dyes as usize] = dye.firework_rgb(color)
+            dyes = dyes + 1
+        } else if grid.is_item(srv, st, "firework_star") {
+            old = st
+            stars = stars + 1
+        } else {
+            return grid.nothing()
+        }
+    }
+    if stars != 1 || dyes < 1 { return grid.nothing() }
+    return grid.made(faded(srv, old, &colors, dyes))
+}

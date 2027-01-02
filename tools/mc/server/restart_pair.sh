@@ -1,5 +1,5 @@
 # tools/mc/server/restart_pair.sh -- sourced by restart gates: vanilla 1.20.1 and firnmc-server live twice each (write, stop,
-# read) with the same bot (PHASES names other lives, e.g. a single "run"). The caller sets BOT (script in this folder) and BOT_NAME, then calls restart_pair.
+# read) with the same bot (PHASES names other lives, e.g. a single "run"; EXTRA_PROPS adds a server property). The caller sets BOT (script in this folder) and BOT_NAME, then calls restart_pair.
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 REPO=$(pwd)
 . tools/testkit/firnc.sh
@@ -20,6 +20,7 @@ life() { # server phase
     port=$(free_port)
     printf 'server-ip=127.0.0.1\nserver-port=%s\nonline-mode=false\nwhite-list=false\ngamemode=creative\ndifficulty=easy\nview-distance=4\nsimulation-distance=4\nspawn-protection=0\nenforce-secure-profile=false\nlevel-seed=5\nlevel-type=minecraft\\:normal\ngenerate-structures=false\nworldgen-data=%s\n' \
         "$port" "$DATA" > "$W/$server/server.properties"
+    [ -z "${EXTRA_PROPS:-}" ] || echo "$EXTRA_PROPS" >> "$W/$server/server.properties"
     if [ "$server" = vanilla ]; then
         echo "eula=true" > "$W/vanilla/eula.txt"
         ( cd "$W/vanilla" && exec java -Xmx1G -jar "$JARS/server-1.20.1.jar" --nogui < "$W/in" > "$log" 2>&1 ) &

@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/special/dyeing.fi -- dyeing leather armor and shulker boxes (vanilla ArmorDyeRecipe, ShulkerBoxColoring).
+
+import std.bytes
+import std.math
+import std.nbt
+import mc.mc_nbt
+import mc.server.item.dye
+import mc.server.item.equip
+import mc.server.item.stack
+import mc.server.item.tag_edit
+import mc.server.menu.special.grid
+import mc.server.sv_state
+
+export { armor, shulker }
+
+const DISPLAY: str = "display"
+const COLOR: str = "color"
+const SHULKER: str = "shulker_box"
+
+// Red, green, blue sums and the sum of the brightest channels, as DyeableLeatherItem.dyeArmor collects them.
+struct Mix {
+    rgb: [i32; 3],
+    bright: i32,
+    n: i32,
+}
+
+fn add(m: *mut Mix, color: i32) {
+    var top: i32 = 0
+    for k in 0..3 {
+        // Through f32 and back like vanilla, which keeps channels as fractions of 255.
+        let share: f32 = ((color >> (16 - 8 * k as i32)) & 255) as f32 / 255.0f
+        let part: i32 = (share * 255.0f) as i32
+        unsafe { (*m).rgb[k as usize] = (*m).rgb[k as usize] + part }
+        if part > top { top = part }
+    }
+    unsafe {
+        (*m).bright = (*m).bright + top
+        (*m).n = (*m).n + 1
+    }
+}
+
+// Averages the channels and raises them to the average brightness.
+fn blend(m: &Mix) -> i32 {
+    let r: i32 = m.rgb[0] / m.n
+    let g: i32 = m.rgb[1] / m.n
+    let b: i32 = m.rgb[2] / m.n
+    let bright: f32 = m.bright as f32 / m.n as f32
+    var top: i32 = r
+    if g > top { top = g }
+    if b > top { top = b }
+    var out: i32 = 0
+    for c in [r, g, b] { out = (out << 8) + (c as f32 * bright / top as f32) as i32 }
+    return out
+}
+
+fn is_leather(srv: *mut sv_state.Server, st: stack.Stack) -> bool {
+    return grid.is_item(srv, st, "leather_helmet") || grid.is_item(srv, st, "leather_chestplate") || grid.is_item(srv, st, "leather_leggings")
+        || grid.is_item(srv, st, "leather_boots") || grid.is_item(srv, st, "leather_horse_armor")
+}
+
+// The piece with `color` in its display compound; the color it had before goes into the mix first.
+fn colored(srv: *mut sv_state.Server, piece: stack.Stack, mix: *mut Mix) -> stack.Stack {
+    var extra: bytes.Bytes = bytes.bytes_new()
+    nbt.nbt_compound_begin(&extra, DISPLAY.p as u64, DISPLAY.n)
+    var d: mc_nbt.Doc = mc_nbt.doc_new()
+    if tag_edit.open_tag(srv, piece, &d) {
+        let display: u32 = mc_nbt.nbt_get(&d, mc_nbt.doc_root(&d), DISPLAY.p as u64, DISPLAY.n)
+        if display != 0 as u32 {
+            let old: u32 = mc_nbt.nbt_get(&d, display, COLOR.p as u64, COLOR.n)
+            if old != 0 as u32 { add(mix, mc_nbt.nbt_i64(&d, old) as i32) }
+            tag_edit.copy_children(&d, display, COLOR, &extra)
+        }
+    }
+    mc_nbt.doc_free(&d)
+    unsafe { nbt.nbt_int(&extra, COLOR.p as u64, COLOR.n, blend(&*mix)) }
+    nbt.nbt_end(&extra)
+    let out: stack.Stack = tag_edit.rewrite(srv, stack.with_count(piece, 1), DISPLAY, &extra)
+    bytes.bytes_free(&extra)
+    return out
+}
+
+fn armor(srv: *mut sv_state.Server, g: &grid.Grid) -> grid.Made {
+    var mix: Mix = Mix { rgb: [0; 3], bright: 0, n: 0 }
+    var piece: stack.Stack = stack.none()
+    var pieces: i32 = 0
+    for k in 0..grid.CELLS {
+        let st: stack.Stack = g.at[k as usize]
+        if stack.is_none(st) { continue }
+        let color: i32 = grid.dye_in(srv, st)
+        if is_leather(srv, st) {
+            piece = st
+            pieces = pieces + 1
+        } else if color >= 0 {
+            add(&mix, dye.diffuse_rgb(color))
+        } else {
+            return grid.nothing()
+        }
+    }
+    if pieces != 1 || mix.n < 1 { return grid.nothing() }
+    return grid.made(colored(srv, piece, &mix))
+}
+
+fn box_of(srv: *mut sv_state.Server, color: i32) -> i32 {
+    var name: [u8; 32] = [0 as u8; 32]
+    let word: str = dye.color_name(color)
+    let tail: str = "_shulker_box"
+    for k in 0..word.n { name[k] = *((word.p as u64 + k as u64) as *mut u8) }
+    for k in 0..tail.n { name[word.n + k] = *((tail.p as u64 + k as u64) as *mut u8) }
+    return equip.item_named_at(srv, (&name[0]) as u64, word.n + tail.n)
+}
+
+fn shulker(srv: *mut sv_state.Server, g: &grid.Grid) -> grid.Made {
+    var shell: stack.Stack = stack.none()
+    var color: i32 = 0 - 1
+    for k in 0..grid.CELLS {
+        let st: stack.Stack = g.at[k as usize]
+        if stack.is_none(st) { continue }
+        if grid.ends(srv, st, SHULKER) && stack.is_none(shell) { shell = st }
+        else if grid.dye_in(srv, st) >= 0 && color < 0 { color = grid.dye_in(srv, st) }
+        else { return grid.nothing() }
+    }
+    if stack.is_none(shell) || color < 0 { return grid.nothing() }
+    var out: stack.Stack = stack.of(box_of(srv, color), 1)
+    out.tag = shell.tag
+    return grid.made(out)
+}
