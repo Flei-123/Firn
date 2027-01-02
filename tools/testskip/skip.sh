@@ -1,6 +1,8 @@
 # Sourced. "Skip or run" is decided by the skipper shared by every project of this machine
 # (JARVIS, tools/testskip/README.md); this file only points to it. Without it everything runs.
 TESTSKIP_SHARED=${TESTSKIP_HOME:-/root/jarvis/tools/testskip}
+# The dump programs of the *_compare.sh checks are caches built from sources those checks read.
+TESTSKIP_IGNORE_EXTRA='/\.(astdump|semadump|layoutdump|firdump)$'
 if [ -r "$TESTSKIP_SHARED/skip.sh" ]; then
     . "$TESTSKIP_SHARED/skip.sh"
 else
