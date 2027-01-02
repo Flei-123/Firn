@@ -688,6 +688,10 @@ echo "== 18j1. A FRAME PAINTS ONLY WHAT CHANGED: AREA PER CASE, SAME PICTURE AS 
 gpu_rc=0
 FUI_TEST_GPU=1 "$W/repaintarea_gate" || gpu_rc=$?
 [ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
+"$FIRNC" --opt-level=dev -o "$W/gpuwindows" tools/fui/gpuwindows_main.fi
+gpu_rc=0
+"$W/gpuwindows" || gpu_rc=$?
+[ "$gpu_rc" = 0 ] || [ "$gpu_rc" = 77 ] || exit 1
 gate_or_skip tools/fui/repaintarea_live.sh
 
 echo
@@ -1375,6 +1379,7 @@ if [ -x /usr/lib/wine/wine64 ]; then
     tail -n 2 "$W/uiatextcom.log"
     if [ "$rc" != 0 ]; then echo "uiatextcom FAILED ($rc)"; exit 1; fi
     gate_or_skip tools/fui/appwin_wine.sh
+    gate_or_skip tools/fui/appwin_gl_wine.sh
 else
     echo "  uiacom: wine missing, skipped"
 fi

@@ -71,7 +71,7 @@ import paint.gl
 import plat.blog
 
 export {
-    Gpu, gpu_new, gpu_open, gpu_ok, gpu_attach, gpu_detach, gpu_of,
+    Gpu, gpu_new, gpu_open, gpu_ok, gpu_attach, gpu_detach, gpu_release, gpu_of,
     gpu_frame_begin, gpu_present, gpu_present_at, gpu_flush, gpu_read, gpu_finish, gpu_target_bind,
     gpu_clear, gpu_fill_raster,
     gpu_rect, gpu_mask_at, gpu_rrect_fast, gpu_rrect_shadow, gpu_ramp,
@@ -130,6 +130,8 @@ fn gpu_set_debug(n: i32) { DBG = n }
 // window surface (EGL swap behaviour "buffer preserved" keeps the previous picture, so dirty-rect painting still works).
 // Not supported in this mode: effects that SAMPLE main (blur/glass backdrop) and the software fallback upload.
 static mut DIRECT: bool = false
+// generations are unique across painters: a Target is only ever valid on the painter (and context) that made it
+static mut GENERATIONS: u32 = 0
 static mut DCLEAR: bool = false
 static mut DOX: i32 = 0
 static mut DOY: i32 = 0
@@ -458,7 +460,8 @@ fn gpu_open(g: *mut Gpu, api: *mut gl.GlApi) -> bool {
         }
         // a new generation: whatever was made before (a lost context) is
         // forgotten, not deleted -- its numbers mean nothing any more
-        (*g).gen = (*g).gen + 1 as u32
+        GENERATIONS = GENERATIONS + 1 as u32
+        (*g).gen = GENERATIONS
         (*g).n = 0
         (*g).tgt = 0 as u64 as *mut Target
         (*g).src = 0 as u32
@@ -730,6 +733,37 @@ fn gpu_detach(g: *mut Gpu, cv: *mut canvas.Canvas) {
         if (*g).cv == cv as u64 {
             (*g).cv = 0
         }
+    }
+}
+
+// A window that closes gives its objects back: on a provider with one table for the process (Vulkan) they would
+// otherwise fill its fixed slots until a later window gets none. The painter has to be opened again afterwards.
+fn gpu_release(g: *mut Gpu) {
+    unsafe {
+        if !(*g).ok { return }
+        gpu_flush(g)
+        gpu_target_free(g, &(*g).main)
+        let api: *mut gl.GlApi = a(g)
+        x_delete_obj(api, gl.GLK_VERTEX_ARRAY, (*g).vao)
+        x_delete_obj(api, gl.GLK_BUFFER, (*g).quad)
+        x_delete_obj(api, gl.GLK_BUFFER, (*g).ibuf)
+        x_delete_obj(api, gl.GLK_TEXTURE, (*g).atlas)
+        x_delete_obj(api, gl.GLK_TEXTURE, (*g).stream)
+        x_delete_obj(api, gl.GLK_TEXTURE, (*g).up)
+        // `img` is one of the photo slots when a slot was used
+        var held: bool = false
+        var k: usize = 0
+        while k < 4 {
+            if (*g).sl_tex[k] == (*g).img { held = true }
+            x_delete_obj(api, gl.GLK_TEXTURE, (*g).sl_tex[k])
+            k = k + 1
+        }
+        if !held { x_delete_obj(api, gl.GLK_TEXTURE, (*g).img) }
+        rt.heap_free((*g).inst, INST_MAX * INST_B)
+        rt.heap_free((*g).amem, ATLAS_W * ATLAS_H)
+        rt.heap_free((*g).smem, STREAM_W * STREAM_H)
+        rt.heap_free((*g).table, TABLE_N * ENT_B)
+        (*g).ok = false
     }
 }
 
