@@ -364,6 +364,71 @@ fn __win_u8_to_u16(src: u64, dst: u64, cap: i64) -> i64 {
     return o
 }
 
+// Win32 refuses paths from MAX_PATH (260; 248 for a new folder) on unless they start with "\\?\",
+// which also switches all normalising off: only "X:\..." and "\\server\..." without ".", ".." or
+// empty parts may get it.
+fn __win_path_plain(p: u64, from: i64, n: i64) -> bool {
+    var start: i64 = from
+    var i: i64 = from
+    while i <= n {
+        if i == n || __win_ld16(p, i) == 92 {
+            let len: i64 = i - start
+            if len == 0 && i != n {
+                return false
+            }
+            if len == 1 && __win_ld16(p, start) == 46 {
+                return false
+            }
+            if len == 2 && __win_ld16(p, start) == 46 && __win_ld16(p, start + 1) == 46 {
+                return false
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Replaces the first `cut` units of the `n` unit path at `dst` by "\\?\" (and "UNC\" for a share).
+fn __win_prefix_path(dst: u64, n: i64, cut: i64, share: bool) -> i64 {
+    var add: i64 = 4
+    if share {
+        add = 8
+    }
+    var i: i64 = n
+    while i >= cut {
+        __win_st16(dst, i + add - cut, __win_ld16(dst, i))
+        i = i - 1
+    }
+    __win_st16(dst, 0, 92)
+    __win_st16(dst, 1, 92)
+    __win_st16(dst, 2, 63)
+    __win_st16(dst, 3, 92)
+    if share {
+        __win_st16(dst, 4, 85)
+        __win_st16(dst, 5, 78)
+        __win_st16(dst, 6, 67)
+        __win_st16(dst, 7, 92)
+    }
+    return n + add - cut
+}
+
+// A UTF-8 path of a file call -> the UTF-16 path Win32 takes, however long.
+fn __win_path_u16(src: u64, dst: u64, cap: i64) -> i64 {
+    let n: i64 = __win_u8_to_u16(src, dst, cap)
+    // 247: FindFirstFileW appends "\*" to a folder; 9 is the room the longest prefix needs.
+    if n < 247 || n + 9 > cap {
+        return n
+    }
+    if __win_ld16(dst, 1) == 58 && __win_ld16(dst, 2) == 92 && __win_path_plain(dst, 3, n) {
+        return __win_prefix_path(dst, n, 0, false)
+    }
+    if __win_ld16(dst, 0) == 92 && __win_ld16(dst, 1) == 92 && __win_ld16(dst, 2) != 63 && __win_path_plain(dst, 2, n) {
+        return __win_prefix_path(dst, n, 2, true)
+    }
+    return n
+}
+
 // UTF-16 -> UTF-8, NUL terminated. `n` = number of u16 units (-1 = up to
 // the NUL). Returns the number of octets written without the NUL.
 fn __win_u16_to_u8(src: u64, n: i64, dst: u64, cap: i64) -> i64 {
@@ -790,7 +855,7 @@ fn __win_open(path: u64, flags: i64, mode: i64) -> i64 {
         return fd
     }
     let w: u64 = __win_path
-    if __win_u8_to_u16(path, w, 16384) < 0 {
+    if __win_path_u16(path, w, 16384) < 0 {
         return 0 - 36
     }
     // A directory opened for reading is not a Win32 file handle: it
@@ -1281,7 +1346,7 @@ fn __win_statx(path: u64, flags: i64, buf: u64) -> i64 {
     if __win_ld8(path, 0) == 0 {
         return 0 - 2
     }
-    if __win_u8_to_u16(path, __win_path, 16384) < 0 {
+    if __win_path_u16(path, __win_path, 16384) < 0 {
         return 0 - 36
     }
     let d: u64 = __win_tmp + 3072
@@ -1389,7 +1454,7 @@ fn __win_unix_to_ft(secs: i64, nsec: i64, dst: u64) {
 }
 
 fn __win_utimens(path: u64, ts: u64, flags: i64) -> i64 {
-    if __win_u8_to_u16(path, __win_path, 16384) < 0 {
+    if __win_path_u16(path, __win_path, 16384) < 0 {
         return 0 - 36
     }
     var fl: i64 = 33554432
@@ -1534,7 +1599,7 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
     }
     if nr == 263 {
         // unlinkat(AT_FDCWD, path, flags): AT_REMOVEDIR = 0x200.
-        if __win_u8_to_u16(a2 as u64, __win_path, 16384) < 0 {
+        if __win_path_u16(a2 as u64, __win_path, 16384) < 0 {
             return 0 - 36
         }
         if (a3 & 512) != 0 {
@@ -1555,7 +1620,7 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
         return 0
     }
     if nr == 90 {
-        if __win_u8_to_u16(a1 as u64, __win_path, 16384) < 0 {
+        if __win_path_u16(a1 as u64, __win_path, 16384) < 0 {
             return 0 - 36
         }
         return __win_chmod(a2)
@@ -1570,7 +1635,7 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
         if __win_u8_to_u16(a1 as u64, t, 4000) < 0 {
             return 0 - 36
         }
-        if __win_u8_to_u16(a3 as u64, __win_path, 16384) < 0 {
+        if __win_path_u16(a3 as u64, __win_path, 16384) < 0 {
             return 0 - 36
         }
         var fl: i64 = 2
@@ -1675,7 +1740,7 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
     }
     if nr == 21 {
         // access(path, mode)
-        if __win_u8_to_u16(a1 as u64, __win_path, 16384) < 0 {
+        if __win_path_u16(a1 as u64, __win_path, 16384) < 0 {
             return 0 - 36
         }
         if GetFileAttributesW(__win_path) == 0 - 1 {
@@ -1685,7 +1750,7 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
     }
     if nr == 87 {
         // unlink(path)
-        if __win_u8_to_u16(a1 as u64, __win_path, 16384) < 0 {
+        if __win_path_u16(a1 as u64, __win_path, 16384) < 0 {
             return 0 - 36
         }
         if DeleteFileW(__win_path) == 0 {
@@ -1832,7 +1897,7 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
     }
     if nr == 83 {
         // mkdir(path, mode) -- the mode has no Windows equivalent.
-        if __win_u8_to_u16(a1 as u64, __win_path, 16384) < 0 {
+        if __win_path_u16(a1 as u64, __win_path, 16384) < 0 {
             return 0 - 36
         }
         if CreateDirectoryW(__win_path, 0) == 0 {
@@ -1843,10 +1908,10 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
     if nr == 82 {
         // rename(old, new). MOVEFILE_REPLACE_EXISTING = 1, which is what
         // rename(2) does and what CreateDirectoryW's neighbour does not.
-        if __win_u8_to_u16(a1 as u64, __win_path, 8192) < 0 {
+        if __win_path_u16(a1 as u64, __win_path, 8192) < 0 {
             return 0 - 36
         }
-        if __win_u8_to_u16(a2 as u64, __win_path + 16384, 8192) < 0 {
+        if __win_path_u16(a2 as u64, __win_path + 16384, 8192) < 0 {
             return 0 - 36
         }
         if MoveFileExW(__win_path, __win_path + 16384, 1) == 0 {

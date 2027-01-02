@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/fontdlg_faces.fi -- the faces the font dialog draws with (list rows and sample): loaded on
+// first use, only for what is on screen, the least recently used thrown out. Caller: fui.fontdlg.
+// Test: tools/fui/fontrows_main.fi.
+import std.rt
+import font.metrics
+import font.ttf
+import plat.fontfile
+import fui.painter
+import fui.fcache
+import fui.fontscan
+
+export {
+    Faces, SLOTS, COPY_BUDGET, READY, SYSTEM_FACE, MISSING,
+    faces_new, faces_trim, faces_get, faces_covers, faces_loads, faces_held, faces_free,
+}
+
+const SLOTS: usize = 32
+// System fonts are mapped and cost almost nothing; fonts elsewhere are whole copies.
+const COPY_BUDGET: usize = 33554432
+
+const READY: u32 = 0
+const SYSTEM_FACE: u32 = 1
+const MISSING: u32 = 2
+
+struct Slot {
+    face: usize,
+    used: u64,
+    fs: u64, // *mut metrics.FontSet, 0 = empty
+    held: fontfile.Held,
+}
+
+struct Faces {
+    slot: [Slot; 32],
+    tick: u64,
+    loads: usize,
+}
+
+fn slot_blank() -> Slot {
+    return Slot { face: 0, used: 0, fs: 0, held: fontfile.held_new() }
+}
+
+fn faces_new() -> Faces {
+    return Faces { slot: [slot_blank(); 32], tick: 0, loads: 0 }
+}
+
+fn faces_loads(c: *mut Faces) -> usize {
+    unsafe { return (*c).loads }
+}
+
+// How many faces are in memory.
+fn faces_held(c: *mut Faces) -> usize {
+    unsafe {
+        var n: usize = 0
+        var i: usize = 0
+        while i < SLOTS {
+            if (*c).slot[i].fs != 0 { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+fn copied_bytes(c: *mut Faces) -> usize {
+    unsafe {
+        var n: usize = 0
+        var i: usize = 0
+        while i < SLOTS {
+            if (*c).slot[i].fs != 0 { n = n + fontfile.held_copied(&(*c).slot[i].held) }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+fn drop_slot(s: *mut Slot) {
+    unsafe {
+        fontfile.release(&(*s).held)
+        rt.heap_free((*s).fs, fontset_bytes())
+        (*s).fs = 0
+    }
+}
+
+fn size_for[T]() -> usize {
+    return size_of[T]()
+}
+
+fn fontset_bytes() -> usize {
+    return size_for[metrics.FontSet]()
+}
+
+fn oldest(c: *mut Faces) -> usize {
+    unsafe {
+        var k: usize = SLOTS
+        var i: usize = 0
+        while i < SLOTS {
+            if (*c).slot[i].fs != 0 && (k == SLOTS || (*c).slot[i].used < (*c).slot[k].used) { k = i }
+            i = i + 1
+        }
+        return k
+    }
+}
+
+// Call before drawing `need` rows: makes room for them. Thrown out in one go, down to half: every
+// eviction empties the glyph cache (it is keyed by the font set's address, which the next face may get).
+fn faces_trim(c: *mut Faces, z: *mut painter.Painter, need: usize) {
+    if faces_held(c) + need <= SLOTS && copied_bytes(c) <= COPY_BUDGET { return }
+    while faces_held(c) > SLOTS / 2 || copied_bytes(c) > COPY_BUDGET / 2 {
+        unsafe { drop_slot(&(*c).slot[oldest(c)]) }
+    }
+    fcache.fc_clear()
+    painter.painter_forget_shapers(z)
+}
+
+fn load_into(c: *mut Faces, k: usize, f: usize) -> u32 {
+    unsafe {
+        var path: rt.Buf = rt.buf_new()
+        let ps: str = fontscan.face_path(f)
+        rt.buf_push_bytes(&path, ps.p as u64, ps.n)
+        rt.buf_push(&path, 0 as u8)
+        let fs: u64 = rt.heap_alloc(fontset_bytes())
+        var ok: bool = false
+        if fs != 0 {
+            ok = fontfile.load_held(rt.buf_ptr(&path), fs as *mut metrics.FontSet, &(*c).slot[k].held)
+            if !ok { rt.heap_free(fs, fontset_bytes()) }
+        }
+        rt.buf_free(&path)
+        if !ok { return MISSING }
+        (*c).slot[k].fs = fs
+        (*c).slot[k].face = f
+        (*c).loads = (*c).loads + 1
+        return READY
+    }
+}
+
+// The font set (*mut metrics.FontSet) of face `f`; 0 = draw with the system face, `state` says why.
+// Never evicts (that is faces_trim): a full cache answers 0.
+fn faces_get(c: *mut Faces, f: usize, state: *mut u32) -> u64 {
+    unsafe {
+        *state = READY
+        (*c).tick = (*c).tick + 1
+        var free: usize = SLOTS
+        var i: usize = 0
+        while i < SLOTS {
+            if (*c).slot[i].fs == 0 {
+                free = i
+            } else if (*c).slot[i].face == f {
+                (*c).slot[i].used = (*c).tick
+                return (*c).slot[i].fs
+            }
+            i = i + 1
+        }
+        if !fontscan.face_drawable(f) {
+            *state = SYSTEM_FACE
+            return 0
+        }
+        if free == SLOTS {
+            *state = SYSTEM_FACE
+            return 0
+        }
+        *state = load_into(c, free, f)
+        if *state != READY { return 0 }
+        (*c).slot[free].used = (*c).tick
+        return (*c).slot[free].fs
+    }
+}
+
+// Can the font set write every character of `s`? A symbol font cannot write its own name.
+fn faces_covers(fs: u64, s: str) -> bool {
+    unsafe {
+        let m: *mut metrics.FontSet = fs as *mut metrics.FontSet
+        var i: usize = 0
+        while i < s.n {
+            let b: u32 = rt.ld8(s.p as u64, i) as u32
+            var cp: u32 = b
+            var len: usize = 1
+            if b >= 240 as u32 { cp = b & 7 as u32
+                len = 4
+            } else if b >= 224 as u32 { cp = b & 15 as u32
+                len = 3
+            } else if b >= 192 as u32 { cp = b & 31 as u32
+                len = 2
+            }
+            var k: usize = 1
+            while k < len && i + k < s.n {
+                cp = (cp << 6 as u32) | (rt.ld8(s.p as u64, i + k) as u32 & 63 as u32)
+                k = k + 1
+            }
+            if cp != 32 as u32 && ttf.font_glyph_for(&(*m).f, cp) == 0 as u32 { return false }
+            i = i + len
+        }
+        return true
+    }
+}
+
+fn faces_free(c: *mut Faces, z: *mut painter.Painter) {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            if (*c).slot[i].fs != 0 { drop_slot(&(*c).slot[i]) }
+            i = i + 1
+        }
+        fcache.fc_clear()
+        if z as u64 != 0 { painter.painter_forget_shapers(z) }
+    }
+}

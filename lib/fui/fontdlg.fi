@@ -56,7 +56,7 @@
 // `metrics.fontset_load` takes any TrueType file in memory and
 // `painter.painter_set_font` swaps it in for the length of one draw (the
 // glyph cache keys on the font set). So the sample is the real face. The
-// last three faces stay in memory (least recently used goes first; a font
+// faces on screen stay in memory (least recently used goes first; a font
 // that is not in memory is read from disk: a frame that does it costs about
 // 2 ms more, see the FRAME_MS lines of tools/fui/fontdlg_main.fi). Limits
 // (lib/font/ttf.fi): outlines of the CFF kind (.otf from Adobe/URW) and
@@ -65,16 +65,17 @@
 // height of its box (a 72 pt line does not fit 120 pixels) and clipped at
 // its right edge.
 //
-// The names in the lists are written in the system face, not each in its own
-// (that would load every file of the list).
+// Every family and style row is written in its own face (fui.fontdlg_faces).
+// A face that cannot write its own name (symbol fonts) is listed in the system
+// face.
 //
 // ====================================================== FOR EMBEDDING
 //
 // `run` is `dlg_new` + `build` + `app.run`. A program with its own window
 // calls `dlg_new` and `build(a, d, family, size)` into the current container
 // of its `app.App` and reads `dlg_done`, `dlg_result` after the window
-// closed (or when `dlg_done` is true). `dlg_key` / `dlg_char` are the key
-// hooks `build` installs; tests call them directly.
+// closed (or when `dlg_done` is true). `build` installs the dialog's key
+// hooks with app.set_keys.
 import std.rt
 import std.time
 import font.metrics
@@ -89,9 +90,9 @@ import fui.sheet
 import fui.theme
 import fui.a11y
 import fui.editor
-import fui.fcache
 import fui.flex
 import fui.fontscan
+import fui.fontdlg_faces
 import plat.fuiwirt
 import fui.svcpath
 import plat.envvar
@@ -100,8 +101,9 @@ import fui.dlgscale
 
 export {
     FontPick, pick_new, FontDlg, dlg_new, build, run, dlg_done, dlg_result,
-    dlg_key, dlg_char, dlg_family, dlg_face, dlg_size, dlg_bold, dlg_italic,
+    dlg_family, dlg_face, dlg_size, dlg_bold, dlg_italic,
     dlg_underline, dlg_strike, dlg_visible_count, dlg_status,
+    FACE_SLOTS,
     dlg_set_family, dlg_set_size, dlg_node, dlg_preview_rect, set_first_slice, set_scan_gap_ns, dlg_free,
     dlg_list_top, dlg_list_geometry, dlg_font_loads, dlg_synth,
     DLG_FAMILY, DLG_STYLE, DLG_SIZE, tr_specimen,
@@ -221,18 +223,6 @@ fn lv_blank() -> ListView {
         reveal: false, center: false, drag: false, drag_dy: 0.0, bar_hot: false }
 }
 
-// One font of the sample, kept in memory.
-struct Slot {
-    face: usize,
-    used: u64,
-    fs: u64, // *mut metrics.FontSet, 0 = empty
-    data: rt.Buf,
-}
-
-fn slot_blank() -> Slot {
-    return Slot { face: NONE, used: 0, fs: 0, data: rt.buf_new() }
-}
-
 struct FontDlg {
     a: *mut app.App,
     lv: [ListView; 3],
@@ -256,12 +246,10 @@ struct FontDlg {
     ta: [u8; 40],
     ta_n: usize,
     ta_ns: u64,
-    slots: [Slot; 3],
-    tick: u64,
-    loads: usize, // files read for the sample
+    faces: fontdlg_faces.Faces, // row and sample fonts
     px: f64, // the pointer, last seen
     py: f64,
-    prev_state: u32, // 0 real face, 1 system face (cannot draw it), 2 face missing
+    prev_state: u32, // fontdlg_faces.READY / SYSTEM_FACE / MISSING
     synth_b: bool,
     synth_i: bool,
     scan_ns: u64, // when the last walk slice ended
@@ -269,12 +257,11 @@ struct FontDlg {
     ready: bool,
 }
 
+// The most faces the list rows and the sample keep in memory.
+const FACE_SLOTS: usize = fontdlg_faces.SLOTS
+
 fn fdlg_alloc_of[T]() -> u64 {
     return rt.heap_alloc(size_of[T]())
-}
-
-fn fdlg_size_of[T]() -> usize {
-    return size_of[T]()
 }
 
 fn dlg_blank() -> FontDlg {
@@ -288,7 +275,7 @@ fn dlg_blank() -> FontDlg {
             out_fam: rt.buf_new(), last_filter: rt.buf_new(), last_size: rt.buf_new(),
             last_status: rt.buf_new(), init_fam: rt.buf_new(), init_pending: true,
             ta: [0 as u8; 40], ta_n: 0, ta_ns: 0,
-            slots: [slot_blank(); 3], tick: 0, loads: 0, px: 0.0, py: 0.0,
+            faces: fontdlg_faces.faces_new(), px: 0.0, py: 0.0,
             prev_state: 0 as u32, synth_b: false, synth_i: false, scan_ns: 0 as u64, ax_last: [rt.buf_new(); 3],
             ready: false }
     }
@@ -326,7 +313,7 @@ fn dlg_italic(d: *mut FontDlg) -> bool { unsafe { return (*d).italic } }
 fn dlg_underline(d: *mut FontDlg) -> bool { unsafe { return (*d).under } }
 fn dlg_strike(d: *mut FontDlg) -> bool { unsafe { return (*d).strike } }
 fn dlg_visible_count(d: *mut FontDlg) -> usize { unsafe { return (*d).n_vis } }
-fn dlg_font_loads(d: *mut FontDlg) -> usize { unsafe { return (*d).loads } }
+fn dlg_font_loads(d: *mut FontDlg) -> usize { unsafe { return fontdlg_faces.faces_loads(&(*d).faces) } }
 
 // Is the sample emulating Bold (0) or Italic (1) because the face lacks it?
 fn dlg_synth(d: *mut FontDlg, which: usize) -> bool {
@@ -826,7 +813,7 @@ fn status_line(d: *mut FontDlg, out: *mut rt.Buf) {
             return
         }
         let fid: usize = face_id(d)
-        if (*d).prev_state == 1 as u32 || (fid != NONE && !fontscan.face_drawable(fid)) {
+        if (*d).prev_state == fontdlg_faces.SYSTEM_FACE || (fid != NONE && !fontscan.face_drawable(fid)) {
             rt.buf_push_bytes(out, tr_no_preview().p as u64, tr_no_preview().n)
             return
         }
@@ -960,77 +947,36 @@ fn sync(d: *mut FontDlg) {
 
 // ------------------------------------------------------------ the sample font
 
-// The font set for face `f`, loaded on first use; 0 = the system face (the
-// face cannot be drawn, or its file cannot be read).
+// The font set for face `f`; 0 = the system face (prev_state says why).
 fn preview_font(d: *mut FontDlg, z: *mut painter.Painter, f: usize) -> u64 {
     unsafe {
-        (*d).prev_state = 0 as u32
         if f == NONE {
-            (*d).prev_state = 2 as u32
+            (*d).prev_state = fontdlg_faces.MISSING
             return 0
         }
-        (*d).tick = (*d).tick + 1
-        var i: usize = 0
-        while i < 3 {
-            if (*d).slots[i].fs != 0 && (*d).slots[i].face == f {
-                (*d).slots[i].used = (*d).tick
-                return (*d).slots[i].fs
-            }
-            i = i + 1
+        fontdlg_faces.faces_trim(&(*d).faces, z, 1)
+        return fontdlg_faces.faces_get(&(*d).faces, f, &(*d).prev_state)
+    }
+}
+
+// The face a list row is written in: a family in its regular face, a style in itself; 0 = the system face.
+fn row_font(d: *mut FontDlg, which: usize, i: usize, label: str) -> u64 {
+    unsafe {
+        var f: usize = NONE
+        if which == DLG_FAMILY {
+            let fam: usize = vis_at(d, i)
+            f = fontscan.family_face(fam, fontscan.pick_face(fam, false, false))
+        } else if which == DLG_STYLE {
+            f = fontscan.family_face((*d).fam, i)
         }
-        if !fontscan.face_drawable(f) {
-            (*d).prev_state = 1 as u32
+        if f == NONE {
             return 0
         }
-        // the oldest slot goes
-        var k: usize = 0
-        i = 1
-        while i < 3 {
-            if (*d).slots[i].used < (*d).slots[k].used {
-                k = i
-            }
-            i = i + 1
-        }
-        if (*d).slots[k].fs != 0 {
-            rt.buf_free(&(*d).slots[k].data)
-            let fsz: usize = fdlg_size_of[metrics.FontSet]()
-            rt.heap_free((*d).slots[k].fs, fsz)
-            (*d).slots[k].fs = 0
-            (*d).slots[k].face = NONE
-            // the glyph cache and the shaping tables are keyed by the font set's
-            // address, and the next one may get the same address
-            fcache.fc_clear()
-            painter.painter_forget_shapers(z)
-        }
-        var path: rt.Buf = rt.buf_new()
-        let ps: str = fontscan.face_path(f)
-        rt.buf_push_bytes(&path, ps.p as u64, ps.n)
-        var data: rt.Buf = rt.buf_new()
-        let got: bool = svcpath.read_path(rt.buf_str(&path), &data)
-        rt.buf_free(&path)
-        if !got || rt.buf_len(&data) < 1024 {
-            rt.buf_free(&data)
-            (*d).prev_state = 2 as u32
+        var state: u32 = 0
+        let fs: u64 = fontdlg_faces.faces_get(&(*d).faces, f, &state)
+        if fs == 0 || !fontdlg_faces.faces_covers(fs, label) {
             return 0
         }
-        let fs: u64 = fdlg_alloc_of[metrics.FontSet]()
-        if fs == 0 {
-            rt.buf_free(&data)
-            return 0
-        }
-        *(fs as *mut metrics.FontSet) = metrics.fontset_new()
-        if !metrics.fontset_load(fs as *mut metrics.FontSet, rt.buf_ptr(&data) as *mut u8, rt.buf_len(&data)) {
-            rt.buf_free(&data)
-            let fsz2: usize = fdlg_size_of[metrics.FontSet]()
-            rt.heap_free(fs, fsz2)
-            (*d).prev_state = 1 as u32
-            return 0
-        }
-        (*d).loads = (*d).loads + 1
-        (*d).slots[k].data = data
-        (*d).slots[k].fs = fs
-        (*d).slots[k].face = f
-        (*d).slots[k].used = (*d).tick
         return fs
     }
 }
@@ -1131,6 +1077,7 @@ fn draw_list(ud: u64, c: *mut render.Ctx, e: *mut widget.Widget) {
         if max_top > 0.0 {
             tw = tw - bar_w
         }
+        fontdlg_faces.faces_trim(&(*d).faces, z, ((ih / row_h) as i64) as usize + 2)
         if canvas.clip_push_rect(cv, ix, iy, ix + iw, iy + ih) {
             var first: usize = (((*lv).top / row_h) as i64) as usize
             var yy: f64 = iy + (first as f64) * row_h - (*lv).top
@@ -1147,9 +1094,15 @@ fn draw_list(ud: u64, c: *mut render.Ctx, e: *mut widget.Widget) {
                 }
                 let label: str = item_text(d, which, first, &tmp)
                 var run: painter.TextRun = painter.run_new(px)
+                let old: u64 = painter.painter_font(z)
+                let own: u64 = row_font(d, which, first, label)
+                if own != 0 {
+                    painter.painter_set_font(z, own)
+                }
                 let by: f64 = painter.text_baseline_mid(z, yy, row_h, px)
                 let e1: f64 = painter.run_draw_ellipsis(z, &run, ix + pad, by, tw, fg, label.p as u64, label.n,
                     painter.TEXT_L)
+                painter.painter_set_font(z, old)
                 first = first + 1
                 yy = yy + row_h
             }
@@ -1163,9 +1116,10 @@ fn draw_list(ud: u64, c: *mut render.Ctx, e: *mut widget.Widget) {
                 th = tmin
             }
             let ty: f64 = iy + ((*lv).top / max_top) * (ih - th)
-            var tc: u32 = painter.mix_argb(theme.opaque(col(c, style.TOK_FIELD)), theme.opaque(col(c, style.TOK_TEXT_MUTED)), 0.45)
+            // the theme's own text colours: a lighter mix of them falls below 3:1 (WCAG 1.4.11)
+            var tc: u32 = col(c, style.TOK_TEXT_MUTED)
             if (*lv).bar_hot || (*lv).drag {
-                tc = painter.mix_argb(theme.opaque(col(c, style.TOK_FIELD)), theme.opaque(col(c, style.TOK_TEXT_MUTED)), 0.8)
+                tc = col(c, style.TOK_TEXT)
             }
             let tw2: f64 = round_i(pt_px(c, 6.0))
             painter.round_rect(z, ix + iw - tw2 - 2.0, ty, tw2, th, tw2 / 2.0, theme.opaque(tc))
@@ -1966,18 +1920,10 @@ fn dlg_free(d: *mut FontDlg) {
     unsafe {
         var i: usize = 0
         while i < 3 {
-            if (*d).slots[i].fs != 0 {
-                rt.buf_free(&(*d).slots[i].data)
-                let fsz: usize = fdlg_size_of[metrics.FontSet]()
-                rt.heap_free((*d).slots[i].fs, fsz)
-                (*d).slots[i].fs = 0
-                (*d).slots[i].face = NONE
-            }
             rt.buf_free(&(*d).ax_last[i])
             i = i + 1
         }
-        // the glyph cache is keyed by the font set's address
-        fcache.fc_clear()
+        fontdlg_faces.faces_free(&(*d).faces, 0 as u64 as *mut painter.Painter)
         rt.buf_free(&(*d).out_fam)
         rt.buf_free(&(*d).last_filter)
         rt.buf_free(&(*d).last_size)

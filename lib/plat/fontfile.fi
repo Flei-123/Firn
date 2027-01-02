@@ -10,7 +10,7 @@
 import std.rt
 import font.metrics
 
-export { load }
+export { Held, held_new, held_copied, load, load_held, release }
 
 const SYS_OPEN: i64 = 2
 const SYS_CLOSE: i64 = 3
@@ -23,7 +23,32 @@ const MAP_PRIVATE: i64 = 2
 const MIN_FONT_BYTES: i64 = 1024
 const MAX_FONT_BYTES: i64 = 40000000
 
-// The font keeps pointing into the mapping, so a successful load is never unmapped.
+// What a loaded font points into: a mapping (`addr`) or a copy (`data`). `release` gives it back.
+struct Held {
+    addr: i64,
+    len: i64,
+    data: rt.Buf,
+}
+
+fn held_new() -> Held {
+    return Held { addr: 0, len: 0, data: rt.buf_new() }
+}
+
+// The bytes of memory a copy takes; a mapping is shared file pages.
+fn held_copied(h: *mut Held) -> usize {
+    unsafe { return rt.buf_len(&(*h).data) }
+}
+
+// Only once nothing uses the font set any more (glyph cache and shapers forgotten).
+fn release(h: *mut Held) {
+    unsafe {
+        if (*h).addr != 0 { syscall(SYS_MUNMAP, (*h).addr, (*h).len, 0, 0, 0, 0) }
+        rt.buf_free(&(*h).data)
+        *h = held_new()
+    }
+}
+
+// The font keeps pointing into the mapping.
 fn parse(addr: i64, len: i64, fs: *mut metrics.FontSet) -> bool {
     unsafe {
         *fs = metrics.fontset_new()
@@ -53,13 +78,16 @@ fn safe_to_map(path: u64) -> bool {
 }
 
 // Hosts without file mappings answer with an error; the file is then read as a whole.
-fn read_copy(path: u64, fs: *mut metrics.FontSet) -> bool {
+fn read_copy(path: u64, fs: *mut metrics.FontSet, held: *mut Held) -> bool {
     var data: rt.Buf = rt.buf_new()
     let n: usize = if_read(path, &data)
     if n > 0 {
         unsafe {
             *fs = metrics.fontset_new()
-            if metrics.fontset_load(fs, rt.buf_ptr(&data) as *mut u8, n) { return true }
+            if metrics.fontset_load(fs, rt.buf_ptr(&data) as *mut u8, n) {
+                (*held).data = data
+                return true
+            }
             *fs = metrics.fontset_new()
         }
     }
@@ -75,8 +103,9 @@ fn if_read(path: u64, data: *mut rt.Buf) -> usize {
 }
 
 // Loads the TrueType file at the NUL-terminated `path` into `fs`. False = unreadable, too small/big, or not a font.
-fn load(path: u64, fs: *mut metrics.FontSet) -> bool {
-    if !safe_to_map(path) { return read_copy(path, fs) }
+// `held` must be empty; it is filled for `release`.
+fn load_held(path: u64, fs: *mut metrics.FontSet, held: *mut Held) -> bool {
+    if !safe_to_map(path) { return read_copy(path, fs, held) }
     let fd: i64 = syscall(SYS_OPEN, path as i64, 0, 0, 0, 0, 0)
     if fd < 0 { return false }
     let len: i64 = syscall(SYS_LSEEK, fd, 0, SEEK_END, 0, 0, 0)
@@ -87,6 +116,17 @@ fn load(path: u64, fs: *mut metrics.FontSet) -> bool {
     syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
     if len < MIN_FONT_BYTES || len > MAX_FONT_BYTES { return false }
     // mmap reports errors as -4095..-1
-    if addr < 0 && addr > 0 - 4096 { return read_copy(path, fs) }
-    return parse(addr, len, fs)
+    if addr < 0 && addr > 0 - 4096 { return read_copy(path, fs, held) }
+    if !parse(addr, len, fs) { return false }
+    unsafe {
+        (*held).addr = addr
+        (*held).len = len
+    }
+    return true
+}
+
+// For fonts that live as long as the program.
+fn load(path: u64, fs: *mut metrics.FontSet) -> bool {
+    var held: Held = held_new()
+    return load_held(path, fs, &held)
 }

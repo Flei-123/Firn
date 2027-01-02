@@ -90,6 +90,7 @@ pub const PAGE: u64 = 4096;
 const KNOWN: &[(&str, &str, u32)] = &[
     // --- kernel32: process, memory, files, time -----------------------
     ("ExitProcess", "KERNEL32.dll", 1),
+    ("GetLogicalDrives", "KERNEL32.dll", 0),
     ("AddVectoredExceptionHandler", "KERNEL32.dll", 2),
     ("SetThreadStackGuarantee", "KERNEL32.dll", 1),
     // --- kernel32: THREADS (round WIN-THREADS) -------------------------
