@@ -101,8 +101,9 @@ Section: 4084 vertices = 32672 B VBO + 24504 B IBO (test chunk). Not implemented
 * Gate: `bash tools/gpu/list_gate.sh` (standing / turning camera: lists compiled, bytes and calls per frame; GL against
   the CPU rasterizer; negative control).
 
-## Occlusion culling (GL, opt-in: MCPLAY_OCCLUSION=1)
+## Occlusion culling (GL, on by default; MCPLAY_OCCLUSION=0 switches it off)
 * `lib/gpu/gl_mc_occ.fi`: per frame, draw what was visible last frame, build a max-depth pyramid, test every section box,
   draw what became visible. Needs GL 4.3; off with multisampling. Vulkan has no such path.
 * Gate: `bash tools/gpu/occ_gate.sh` (pictures byte identical with and without, something is left out).
-* Open: no frame time gain is proven on real hardware, so it stays off by default.
+* Measured on an RTX 3060 (view 16, 1600x900, village / mountain / coast): about 860 / 640 / 718 frames per second
+  without, 945 / 1016 / 758 with. A run the CPU left empty is not submitted, else the second pass costs more than it saves.

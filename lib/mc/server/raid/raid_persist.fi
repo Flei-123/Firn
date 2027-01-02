@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/raid/raid_persist.fi -- the raids of a world in "<entity file>.raids" (vanilla raids.dat). Raiders are not listed:
+// each one's record names its raid (raider_persist.fi). Caller: ent/ent_persist.fi.
+
+import std.rt
+import mc.server.mob.mob_registry
+import mc.server.raid.raid_bar
+import mc.server.raid.raid_state
+import mc.server.raid.raids
+import mc.server.sv_state
+
+export { raids_save, raids_load }
+
+const SUFFIX: str = ".raids"
+const MAGIC: u64 = 0x5244494152
+const HEADER_WORDS: usize = 4
+const FIELD_WORDS: usize = 13
+const RAID_WORDS: usize = FIELD_WORDS + raid_state.HERO_CAP * 2
+
+fn path_of(entities: *mut rt.Buf) -> rt.Buf {
+    var out: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < rt.buf_len(entities) {
+        let c: u8 = rt.ld8(rt.buf_ptr(entities), i)
+        if c != 0 as u8 { rt.buf_push(&out, c) }
+        i = i + 1
+    }
+    rt.buf_push_bytes(&out, SUFFIX.p as u64, SUFFIX.n)
+    rt.buf_push(&out, 0 as u8)
+    return out
+}
+
+fn fields(r: *mut raid_state.Raid) -> [i32; 13] {
+    unsafe {
+        return [(*r).id, (*r).x, (*r).y, (*r).z, (*r).status, (*r).omen, (*r).waves, (*r).spawned, (*r).cooldown, (*r).ticks,
+            (*r).after, (*r).celebrating, (*r).nheroes]
+    }
+}
+
+// The total health goes with the id word: both halves of one word.
+fn put_raid(w: u64, at: usize, r: *mut raid_state.Raid) {
+    let values: [i32; 13] = fields(r)
+    for i in 0..FIELD_WORDS { rt.st64(w, at + i, values[i] as i64 as u64) }
+    unsafe {
+        rt.st64(w, at, ((*r).id as u64 & 0xFFFFFFFF) | ((*r).total_health as u64 << 32 as u64))
+        for i in 0..raid_state.HERO_CAP * 2 { rt.st64(w, at + FIELD_WORDS + i, (*r).heroes[i]) }
+    }
+}
+
+fn word(p: u64, at: usize) -> i32 { return (rt.ld64(p, at) as i64) as i32 }
+
+fn get_raid(p: u64, at: usize, r: *mut raid_state.Raid) {
+    unsafe {
+        (*r).id = (rt.ld64(p, at) & 0xFFFFFFFF) as i32
+        (*r).total_health = (rt.ld64(p, at) >> 32 as u64) as f32
+        (*r).x = word(p, at + 1)
+        (*r).y = word(p, at + 2)
+        (*r).z = word(p, at + 3)
+        (*r).status = word(p, at + 4)
+        (*r).omen = word(p, at + 5)
+        (*r).waves = word(p, at + 6)
+        (*r).spawned = word(p, at + 7)
+        (*r).cooldown = word(p, at + 8)
+        (*r).ticks = word(p, at + 9)
+        (*r).after = word(p, at + 10)
+        (*r).celebrating = word(p, at + 11)
+        (*r).nheroes = word(p, at + 12)
+        if (*r).nheroes < 0 || (*r).nheroes > raid_state.HERO_CAP as i32 { (*r).nheroes = 0 }
+        for i in 0..raid_state.HERO_CAP * 2 { (*r).heroes[i] = rt.ld64(p, at + FIELD_WORDS + i) }
+        (*r).bar = raid_bar.bar_new((*r).id)
+        (*r).settle = raid_state.SETTLE_TICKS
+    }
+}
+
+fn raids_save(srv: *mut sv_state.Server, entities: *mut rt.Buf) {
+    let all: *mut raid_state.Raids = raids.all_of(srv)
+    if all as u64 == 0 as u64 { return }
+    var out: [u64; 1644] = [0; 1644]
+    let w: u64 = (&out[0]) as u64
+    var n: usize = 0
+    for i in 0..raid_state.RAID_CAP {
+        unsafe {
+            let r: *mut raid_state.Raid = (*all).at[i] as *mut raid_state.Raid
+            if r as u64 != 0 as u64 {
+                put_raid(w, HEADER_WORDS + n * RAID_WORDS, r)
+                n = n + 1
+            }
+        }
+    }
+    rt.st64(w, 0, MAGIC)
+    rt.st64(w, 1, n as u64)
+    unsafe { rt.st64(w, 2, (*all).next_id as i64 as u64) }
+    var path: rt.Buf = path_of(entities)
+    rt.write_file(rt.buf_ptr(&path), w, (HEADER_WORDS + n * RAID_WORDS) * 8)
+    rt.buf_free(&path)
+}
+
+fn read_all(all: *mut raid_state.Raids, p: u64, words: usize) {
+    if words < HEADER_WORDS || rt.ld64(p, 0) != MAGIC { return }
+    var n: usize = rt.ld64(p, 1) as usize
+    if n > raid_state.RAID_CAP || words < HEADER_WORDS + n * RAID_WORDS { return }
+    unsafe { (*all).next_id = word(p, 2) }
+    for i in 0..n {
+        let r: *mut raid_state.Raid = raid_state.raid_alloc()
+        get_raid(p, HEADER_WORDS + i * RAID_WORDS, r)
+        unsafe { (*all).at[i] = r as u64 }
+    }
+}
+
+// Runs before the first record comes back, so that every raider finds its raid.
+fn raids_load(srv: *mut sv_state.Server, entities: *mut rt.Buf) {
+    var path: rt.Buf = path_of(entities)
+    var raw: rt.Buf = rt.buf_new()
+    if rt.read_file(rt.buf_ptr(&path), &raw) {
+        mob_registry.mobs_ensure(srv)
+        let all: *mut raid_state.Raids = raids.all_of(srv)
+        if all as u64 != 0 as u64 { read_all(all, rt.buf_ptr(&raw), rt.buf_len(&raw) / 8) }
+    }
+    rt.buf_free(&raw)
+    rt.buf_free(&path)
+}

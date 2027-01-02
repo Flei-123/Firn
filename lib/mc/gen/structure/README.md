@@ -14,6 +14,9 @@ Vanilla 1.20.1 structures: which chunks start one, how its pieces are assembled,
 4. Blocks: `st_apply` runs per decoration step, `st_stamp` writes a piece, `st_cell`, `st_process`, `st_capped` and
    `st_proc` are the template processors, `st_contents` is what a chunk gets besides blocks, `st_state` and `st_text` hold block states and their rotations.
 
+`st_overrides` holds the `spawn_overrides` of the definitions and `st_areas` the boxes of a chunk where they apply
+(server: `mob/spawn/spawn_structure.fi`).
+
 `st_chunks` is what `mc.gen.wgdf_gen` calls. A server opens it with `gen_open_structures` and reads the chests and
 residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.sv_gen`, `ent/ent_worldgen.fi`).
 
@@ -24,10 +27,11 @@ residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.
   ocean monument (`code/monument/`), woodland mansion (`tmpl/mansion/`), nether fossil, end city with its ship (`tmpl/`), bastion remnant (jigsaw). The other structure types do not start and end
   the weighted draw.
 - All structure types of vanilla 1.20.1 are ported. The ancient city places sculk through the `sculk_patch`
-  feature (`../wgft_sculk*.fi`); gate `tools/mc/wgen/ancient_city_gate.sh`. The `sculk_vein` biome feature
-  (`multiface_growth`) is not ported.
-- Vanilla rechecks fence connections once a chunk is complete (`markPosForPostprocessing`); we keep the states as
-  placed, which is what the block gates compare.
+  feature (`../wgft_sculk*.fi`); gate `tools/mc/wgen/ancient_city_gate.sh`. The `sculk_vein` and `glow_lichen` biome
+  features are `../wgft_multiface.fi`; gate `tools/mc/wgen/multiface_gate.sh`.
+- Vanilla rechecks marked blocks once a chunk is complete (`markPosForPostprocessing`). The generator keeps the states
+  as placed, which is what the block gates compare; it reports the marks (`st_marks.fi`) and the server applies them
+  (`mc/server/world/postprocess.fi`).
 - Archaeology loot is recorded, but the server has no brushing yet.
 - Stair, fence and wall connection rules exist twice: here (`tmpl/tp_connect`, `tp_wall`) and in the server (`block/bk_stairs`,
   `block/bk_connect`), which works on its own state table.

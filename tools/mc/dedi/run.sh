@@ -100,7 +100,7 @@ cmd "$R2" "whitelist add Bot2"
 J3=$($PROBE join 127.0.0.1 $P2 Bot2)
 check "whitelisted joins" "echo '$J3' | grep >/dev/null -c '\"joined\":true'"
 cmd "$R2" "whitelist list"
-check "whitelist list" "grep -q 'whitelisted players: Bot2' $R2/out.log"
+check "whitelist list" "grep -q 'whitelisted player(s): Bot2' $R2/out.log"
 check "whitelist.json format" "grep -q '\"uuid\":' $R2/whitelist.json && grep -q '\"name\": \"Bot2\"' $R2/whitelist.json"
 cmd "$R2" "whitelist remove Bot2"
 J4=$($PROBE join 127.0.0.1 $P2 Bot2)

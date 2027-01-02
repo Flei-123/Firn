@@ -42,6 +42,20 @@ def mark_suggestions(node, name):
         mark_suggestions(child, key)
 
 
+# Commands of which the server only knows some branches: literal -> the literals kept below it (None = all).
+BRANCHES = {
+    "execute": {"as": None, "at": None, "in": None, "run": None, "positioned": {"pos": None, "as": None},
+                "if": {"entity": None, "block": None}, "unless": {"entity": None, "block": None}},
+}
+
+
+def prune(node, kept):
+    node["children"] = {k: v for k, v in node["children"].items() if k in kept}
+    for k, below in kept.items():
+        if below:
+            prune(node["children"][k], below)
+
+
 def subset(report_dir, names):
     commands = json.load(open(os.path.join(report_dir, "commands.json")))
     registries = json.load(open(os.path.join(report_dir, "registries.json")))
@@ -49,7 +63,12 @@ def subset(report_dir, names):
     root = {"type": "root", "children": {}}
     for n in names:
         root["children"][n] = commands["children"][n]
+        if n in BRANCHES:
+            prune(root["children"][n], BRANCHES[n])
         mark_suggestions(root["children"][n], n)
+    if "execute" in root["children"]:
+        # The report leaves out that "run" leads back to the root.
+        root["children"]["execute"]["children"]["run"]["redirect_root"] = True
     table = sorted(("%s=%d" % (k, v["protocol_id"])) for k, v in parsers.items())
     return root, table
 

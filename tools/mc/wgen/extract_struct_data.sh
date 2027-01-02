@@ -28,7 +28,11 @@ cp -r "$SRC/tags/worldgen/biome" "$OUT/tags/worldgen/biome"
 cp -rn "$SRC/tags/blocks/." "$OUT/tags/blocks/"
 mkdir -p "$OUT/configured_feature" "$OUT/placed_feature"
 cp -rn "$SRC/worldgen/configured_feature/." "$OUT/configured_feature/"
-# Only the features template pools run: a placed_feature file of a biome feature would switch that feature on.
+# A placed_feature file switches its biome feature on, so only the ones the generator ports are added: the multiface
+# growths and the features template pools run.
+for name in glow_lichen sculk_vein; do
+    cp -n "$SRC/worldgen/placed_feature/$name.json" "$OUT/placed_feature/"
+done
 grep -rhoE '"feature": "minecraft:[a-z0-9_]+"' "$OUT/template_pool" | sed -E 's/.*minecraft:([a-z0-9_]+)"/\1/' | sort -u |
     while read -r name; do
         cp -n "$SRC/worldgen/placed_feature/$name.json" "$OUT/placed_feature/"

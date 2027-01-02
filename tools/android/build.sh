@@ -70,6 +70,8 @@
 #   --out <file.apk>      (default: build/android/<name>/<name>.apk)
 #   --release             never create a signing key (same as FIRN_RELEASE=1)
 #
+#   --component <dir>     no APK: write only jniLibs/<abi>/lib<lib>.so, assets/ (incl. env.txt) into <dir>, for an app
+#                         that hosts the program in its own APK (FleiLauncher). Manifest options are ignored.
 # Environment: FIRNC, FIRNLIB (default: this tree), NDK, SDK, API (29),
 # KEYSTORE (default ~/.firn/android.keystore, created once and KEPT: a new
 # key per build would make every APK a different app to Android).
@@ -97,7 +99,7 @@ SRCDIR=$(dirname "$ENTRY_ABS")
 NAME=$(basename "$SRCDIR"); PKG=""; LIB=firnapp; ABI=both
 VCODE=1; VNAME=0.1; OPT=release-safe; ASSETS=""; PERMS=(); EXTRA=""; DEX=""
 OWNDEX=0; PUSH=0; PICK=0; INSTALL=0; CAMERA=0; SPEECH=0; TTS=0; ARGSFILE=""; RELEASE=${FIRN_RELEASE:-0}
-OUT=""; ICONRES=""; ENVFILE=""; ORIENT=""; THEME=@android:style/Theme.DeviceDefault.NoActionBar
+COMPONENT=""; OUT=""; ICONRES=""; ENVFILE=""; ORIENT=""; THEME=@android:style/Theme.DeviceDefault.NoActionBar
 while [ $# -gt 0 ]; do
     case "$1" in
         --name) NAME=$2; shift 2 ;;
@@ -124,6 +126,7 @@ while [ $# -gt 0 ]; do
         --orientation) ORIENT="android:screenOrientation=\"$2\""; shift 2 ;;
         --fullscreen) THEME=@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen; shift ;;
         --out) OUT=$2; shift 2 ;;
+        --component) COMPONENT=$2; shift 2 ;;
         --release) RELEASE=1; shift ;;
         *) echo "unknown option $1" >&2; usage ;;
     esac
@@ -214,6 +217,25 @@ build_abi() { # $1 abi dir, $2 firn target, $3 linker, $4 NDK triple
 }
 case "$ABI" in arm64|both) build_abi arm64-v8a aarch64-android aarch64-linux-gnu-ld aarch64-linux-android ;; esac
 case "$ABI" in x86_64|both) build_abi x86_64 x86_64-android ld x86_64-linux-android ;; esac
+
+pack_assets() { # $1 destination assets directory
+    mkdir -p "$1"
+    if [ -n "$ASSETS" ]; then cp -r "$ASSETS"/. "$1/"; fi
+    if [ -n "$ARGSFILE" ]; then cp "$ARGSFILE" "$1/args.txt"; fi
+    if [ -n "$ENVFILE" ]; then cp "$ENVFILE" "$1/env.txt"; fi
+}
+
+if [ -n "$COMPONENT" ]; then
+    rm -rf "$COMPONENT/jniLibs" "$COMPONENT/assets"
+    for so in "$BUILD"/jni/*/lib"$LIB".so; do
+        abi=$(basename "$(dirname "$so")")
+        mkdir -p "$COMPONENT/jniLibs/$abi"
+        cp "$so" "$COMPONENT/jniLibs/$abi/"
+    done
+    pack_assets "$COMPONENT/assets"
+    echo "done: component in $COMPONENT (lib$LIB.so + assets)"
+    exit 0
+fi
 
 # ---- 3b. the push service: a class written by Firn ------------------------
 if [ $PUSH -eq 1 ] || [ $PICK -eq 1 ] || [ $INSTALL -eq 1 ]; then
@@ -327,16 +349,8 @@ for abi in arm64-v8a x86_64; do
         cp "$BUILD/jni/$abi/lib$LIB.so" "$PACK/lib/$abi/"
     fi
 done
-if [ -n "$ASSETS" ]; then
-    mkdir -p "$PACK/assets"; cp -r "$ASSETS"/. "$PACK/assets/"
-fi
+pack_assets "$PACK/assets"
 [ -n "$DEX" ] && cp "$DEX" "$PACK/classes.dex"
-if [ -n "$ARGSFILE" ]; then
-    mkdir -p "$PACK/assets"; cp "$ARGSFILE" "$PACK/assets/args.txt"
-fi
-if [ -n "$ENVFILE" ]; then
-    mkdir -p "$PACK/assets"; cp "$ENVFILE" "$PACK/assets/env.txt"
-fi
 # `zip` is not always on the build host, Python is. Assets stay STORED:
 # AAssetManager hands out only uncompressed assets in one piece.
 python3 - "$BUILD/raw.apk" "$PACK" <<'PY'

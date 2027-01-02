@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mount/mount_persist.fi -- a mount's inventory as the tail of its record (caller: ent/ent_record.fi).
+// Word 0: 0 = no inventory saved, else 1 | chest << 1 | llama strength << 8. Then every slot as an item record (item/item_record.fi).
+
+import std.rt
+import mc.server.ent.ent_table
+import mc.server.item.item_record
+import mc.server.item.stack
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_species
+import mc.server.mob.mount.mount_inv
+import mc.server.sv_state
+
+export { mount_write, mount_restore, MOUNT_WORDS }
+
+const SLOTS: usize = mount_inv.MAX_SLOTS as usize
+const MOUNT_WORDS: usize = 1 + SLOTS * item_record.RECORD_WORDS
+const SAVED_BIT: u64 = 1
+const CHEST_BIT: u64 = 2
+const STRENGTH_SHIFT: u64 = 8
+const STRENGTH_MASK: u64 = 255
+
+fn has_inventory(e: *mut ent_table.Entity) -> bool {
+    return mob_rec.is_mob(e) && (mount_inv.traits(e) & mob_species.PACK_WINDOW) != 0
+}
+
+fn slot_at(at: usize, k: usize) -> usize { return at + 1 + k * item_record.RECORD_WORDS }
+
+// The words from `at` on must be zeroed.
+fn mount_write(srv: *mut sv_state.Server, out: u64, at: usize, e: *mut ent_table.Entity) {
+    if !has_inventory(e) { return }
+    let inv: *mut mount_inv.MountInv = mount_inv.peek(e)
+    if inv as u64 == 0 as u64 { return }
+    unsafe {
+        var head: u64 = SAVED_BIT | ((*inv).strength as u64 << STRENGTH_SHIFT)
+        if (*inv).chest { head = head | CHEST_BIT }
+        rt.st64(out, at, head)
+        for k in 0..SLOTS {
+            if !stack.is_none((*inv).slots[k]) { item_record.put(srv, out, slot_at(at, k), (*inv).slots[k], 0) }
+        }
+    }
+}
+
+// Records from before mounts had an inventory know only the saddle bit.
+fn adopt_old(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    if (mount_inv.traits(e) & mob_species.PACK_CARPET) != 0 { mount_inv.roll_strength(srv, e) }
+    unsafe { if ((*mob_rec.mob_of(e)).state & mount_inv.FLAG_SADDLED) == 0 { return } }
+    let inv: *mut mount_inv.MountInv = mount_inv.of(e)
+    unsafe { (*inv).slots[mount_inv.SLOT_SADDLE as usize] = mount_inv.saddle_item(srv) }
+}
+
+fn mount_restore(srv: *mut sv_state.Server, p: u64, at: usize, e: *mut ent_table.Entity) {
+    if !has_inventory(e) { return }
+    let head: u64 = rt.ld64(p, at)
+    if head == 0 as u64 {
+        adopt_old(srv, e)
+    } else {
+        let inv: *mut mount_inv.MountInv = mount_inv.of(e)
+        unsafe {
+            (*inv).chest = (head & CHEST_BIT) != 0 as u64
+            (*inv).strength = ((head >> STRENGTH_SHIFT) & STRENGTH_MASK) as i32
+            for k in 0..SLOTS { (*inv).slots[k] = item_record.get(srv, p, slot_at(at, k)) }
+        }
+    }
+    mount_inv.sync(srv, e)
+}

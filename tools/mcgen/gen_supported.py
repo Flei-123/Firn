@@ -79,6 +79,9 @@ def render(supported):
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--joinable":
+        print(joinable_json(load()))
+        return
     text = render(load())
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
         if open(OUT).read() != text:

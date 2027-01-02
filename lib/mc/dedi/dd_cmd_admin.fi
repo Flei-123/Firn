@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/dedi/dd_cmd_admin.fi -- /stop, /list, /save-all, /op, /deop and /kick with vanilla's messages.
+
+import std.rt
+import brigadier.bmem as m
+import brigadier.text as tx
+import brigadier.exc as ex
+import brigadier.argtype as at
+import mc.server.sv_state
+import mc.server.sv_send
+import mc.server.sv_persist
+import mc.server.sv_select
+import mc.server.sv_cmd_state
+import mc.server.sv_cmd_util as cu
+import mc.dedi.dd_cmd_kit as kit
+import mc.dedi.dd_state
+import mc.dedi.dd_lists
+import mc.dedi.dd_cfg
+import mc.dedi.dd_queue
+
+export { admin_register }
+
+const KICK_DEFAULT: str = "Kicked by an operator"
+
+fn h_stop(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        kit.say(user as *mut sv_cmd_state.Cmds, "Stopping the server")
+        dd_queue.stop_request((*dd_state.dedi_get()).queue)
+        return 1
+    }
+}
+
+fn h_list(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        let srv: *mut sv_state.Server = (*c).srv
+        var b: rt.Buf = rt.buf_new()
+        sv_send.push_str(&b, "There are ")
+        rt.buf_push_dec_i64(&b, (*srv).online as i64)
+        sv_send.push_str(&b, " of a max of ")
+        rt.buf_push_dec_i64(&b, (*srv).cfg.max_players as i64)
+        sv_send.push_str(&b, " players online: ")
+        var shown: i32 = 0
+        var i: usize = 0
+        while i < sv_state.session_slots(srv) {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            i = i + 1
+            if !(*s).used || !(*s).joined || (*s).closing { continue }
+            if shown > 0 { sv_send.push_str(&b, ", ") }
+            cu.push_name(&b, s)
+            shown = shown + 1
+        }
+        cu.answer_buf(c, &b)
+        rt.buf_free(&b)
+        return shown
+    }
+}
+
+fn h_save_all(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        cu.answer_text(c, "Saving the game (this may take a moment!)".p as u64, 41)
+        sv_persist.persist_save_all((*c).srv)
+        kit.say(c, "Saved the game")
+        return 1
+    }
+}
+
+// Operators see other commands, so their client gets the new command tree.
+fn resend_commands(c: *mut sv_cmd_state.Cmds, name: str) {
+    unsafe {
+        dd_lists.lists_save_ops()
+        dd_cfg.sync_lists((*c).srv)
+        let s: *mut sv_state.Session = kit.session_by_name((*c).srv, name)
+        if s as u64 != 0 as u64 { (*(*c).srv).on_join((*c).srv, s) }
+    }
+}
+
+fn h_op(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        var names: m.Arr[str] = m.arr_new[str]()
+        if !kit.player_names(c, ctx, &names, err) { return 0 }
+        var done: i32 = 0
+        var i: usize = 0
+        while i < m.arr_len[str](&names) {
+            let name: str = *m.arr_at[str](&names, i)
+            i = i + 1
+            if dd_lists.ops_contains(name) { continue }
+            dd_lists.ops_set(name, (*dd_state.dedi_get()).op_level as i64)
+            resend_commands(c, name)
+            kit.say3(c, "Made ", name, " a server operator")
+            done = done + 1
+        }
+        if done == 0 { return cu.fail(c, err, "Nothing changed. The player already is an operator") }
+        return done
+    }
+}
+
+fn h_deop(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        var names: m.Arr[str] = m.arr_new[str]()
+        if !kit.player_names(c, ctx, &names, err) { return 0 }
+        var done: i32 = 0
+        var i: usize = 0
+        while i < m.arr_len[str](&names) {
+            let name: str = *m.arr_at[str](&names, i)
+            i = i + 1
+            if !dd_lists.ops_remove(name) { continue }
+            resend_commands(c, name)
+            kit.say3(c, "Made ", name, " no longer a server operator")
+            done = done + 1
+        }
+        if done == 0 { return cu.fail(c, err, "Nothing changed. The player is not an operator") }
+        return done
+    }
+}
+
+fn h_kick(user: u64, ctx: u64, err: *mut ex.Exc) -> i32 {
+    unsafe {
+        let c: *mut sv_cmd_state.Cmds = user as *mut sv_cmd_state.Cmds
+        var list: m.Arr[u64] = m.arr_new[u64]()
+        if !cu.resolve_targets(c, ctx, "targets", sv_select.MSG_NO_PLAYER, &list, err) { return 0 }
+        var reason: str = KICK_DEFAULT
+        let given: *mut at.Value = cu.arg_of(c, ctx, "reason")
+        if given as u64 != 0 as u64 { reason = tx.u16_to_str(&(*c).work, (*given).s) }
+        var i: usize = 0
+        while i < m.arr_len[u64](&list) {
+            let s: *mut sv_state.Session = cu.session_of(&list, i)
+            i = i + 1
+            var head: rt.Buf = rt.buf_new()
+            sv_send.push_str(&head, "Kicked ")
+            cu.push_name(&head, s)
+            sv_send.push_str(&head, ": ")
+            kit.say3(c, rt.buf_str(&head), reason, "")
+            rt.buf_free(&head)
+            sv_send.send_kick((*c).srv, s, reason)
+        }
+        return m.arr_len[u64](&list) as i32
+    }
+}
+
+fn admin_register(c: *mut sv_cmd_state.Cmds) {
+    cu.add(c, "stop", h_stop)
+    cu.add(c, "list", h_list)
+    cu.add(c, "list uuids", h_list)
+    cu.add(c, "save-all", h_save_all)
+    cu.add(c, "save-all flush", h_save_all)
+    cu.add(c, "op targets", h_op)
+    cu.add(c, "deop targets", h_deop)
+    cu.add(c, "kick targets", h_kick)
+    cu.add(c, "kick targets reason", h_kick)
+}
