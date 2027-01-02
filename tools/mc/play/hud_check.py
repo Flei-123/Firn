@@ -273,7 +273,7 @@ def check_inv_player(left, right, up, jar, errors):
 
 
 # Row of the full bar in gui/bars.png per boss bar colour ("boss" is the red /bossbar of run_hud.sh).
-BOSS_BAR_ROWS = {"boss": 25, "boss_pink": 5, "boss_purple": 65}
+BOSS_BAR_ROWS = {"boss": 25, "boss_pink": 5, "boss_purple": 55}
 
 
 def main():
