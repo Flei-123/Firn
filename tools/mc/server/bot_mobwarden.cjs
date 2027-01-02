@@ -108,7 +108,9 @@ function emerge(canSummon, warnings) {
     await bot.cmd('effect give MobBot minecraft:resistance 600 4', 150)
     await bot.cmd(`setblock 0 ${g} 0 minecraft:sculk_shrieker[can_summon=${canSummon}]`, 400)
     await bot.cmd('gamemode survival MobBot', 300)
-    const wardens = () => bot.of('warden').filter((w) => !w.gone)
+    // Only wardens this shrieker brings, not the tail of an earlier case.
+    const known = new Set(bot.of('warden').map((w) => w.id))
+    const wardens = () => bot.of('warden').filter((w) => !w.gone && !known.has(w.id))
     await shriek(bot, warnings, () => wardens().length > 0)
     const e = await bot.until(() => wardens()[0], 100)
     if (!e) return { warden: false }
