@@ -18,7 +18,7 @@
     ret
 .Lstk_a64_walk:
     stp x29, x30, [sp, #-16]!
-    sub sp, sp, #1152
+    sub sp, sp, #1184
     str x0, [sp]
     str x1, [sp, #8]
     str x2, [sp, #16]
@@ -40,22 +40,32 @@
     ldr x9, [sp, #96]
 .Lstk_a64_chain:
     cbz x9, .Lstk_a64_physical
-    sub x9, x9, #1
-    mov x10, #16
-    mul x9, x9, x10
-    adrp x10, .Lstk_ctx
-    add x10, x10, :lo12:.Lstk_ctx
-    add x9, x10, x9
     str x9, [sp, #120]
-    ldr w0, [x9, #4]
+    adrp x19, .Lstk_ctx
+    add x19, x19, :lo12:.Lstk_ctx
+    add x19, x19, x9
+    sub x19, x19, #1
+    // all four fields first: the emit below still needs this frame's line and file
+    bl .Lstk_a64_uleb
+    str x9, [sp, #136]
+    bl .Lstk_a64_uleb
+    str x9, [sp, #144]
+    bl .Lstk_a64_uleb
+    str x9, [sp, #152]
+    bl .Lstk_a64_uleb
+    cbz x9, .Lstk_a64_parent
+    ldr x10, [sp, #120]
+    sub x9, x10, x9
+.Lstk_a64_parent:
+    str x9, [sp, #120]
+    ldr x0, [sp, #144]
     bl .Lstk_a64_string
     bl .Lstk_a64_emit
+    ldr x9, [sp, #136]
+    str x9, [sp, #104]
+    ldr x9, [sp, #152]
+    str x9, [sp, #112]
     ldr x9, [sp, #120]
-    ldr w10, [x9]
-    str x10, [sp, #104]
-    ldr w10, [x9, #8]
-    str x10, [sp, #112]
-    ldr w9, [x9, #12]
     b .Lstk_a64_chain
 .Lstk_a64_physical:
     ldr x0, [sp, #64]
@@ -82,7 +92,7 @@
     str x9, [sp, #24]
     b .Lstk_a64_pass
 .Lstk_a64_done:
-    add sp, sp, #1152
+    add sp, sp, #1184
     ldp x29, x30, [sp], #16
     ret
 .Lstk_a64_find:
@@ -95,6 +105,7 @@
     adrp x13, .Lstk_anchor
     add x13, x13, :lo12:.Lstk_anchor
     mov x15, #0
+    mov x16, #0
 .Lstk_a64_record:
     bl .Lstk_a64_uleb
     cbz x9, .Lstk_a64_miss
@@ -112,16 +123,22 @@
     add x19, x19, x9
     mov x15, #0
 .Lstk_a64_no_header:
-    tbz x8, #2, .Lstk_a64_same_file
+    tbz x8, #3, .Lstk_a64_same_file
     bl .Lstk_a64_uleb
     str x9, [sp, #80]
 .Lstk_a64_same_file:
-    str xzr, [sp, #96]
-    tbz x8, #1, .Lstk_a64_no_context
+    // x16: the context the last inlined record named
+    tbz x8, #2, .Lstk_a64_no_reference
     bl .Lstk_a64_uleb
+    and x10, x9, #1
+    neg x10, x10
+    eor x9, x10, x9, lsr #1
+    add x16, x16, x9
+.Lstk_a64_no_reference:
+    tst x8, #6
+    csel x9, x16, xzr, ne
     str x9, [sp, #96]
-.Lstk_a64_no_context:
-    lsr x8, x8, #3
+    lsr x8, x8, #4
     and x9, x8, #1
     neg x9, x9
     lsr x10, x8, #1
@@ -177,7 +194,7 @@
     b.ge .Lstk_a64_line
     cmp x9, #24
     b.ne .Lstk_a64_emit_done
-    add x25, sp, #144
+    add x25, sp, #176
     mov w0, #6
     bl .Lpanic_a64_text
     ldr x0, [sp, #40]
@@ -190,7 +207,7 @@
 .Lstk_a64_line:
     mov x3, x0
     mov x4, x1
-    add x25, sp, #144
+    add x25, sp, #176
     mov w0, #4
     bl .Lpanic_a64_text
     cmp x4, #300
@@ -232,7 +249,7 @@
     strb w9, [x25, #1]
     add x25, x25, #2
 .Lstk_a64_write:
-    add x1, sp, #144
+    add x1, sp, #176
     sub x2, x25, x1
     mov x0, #2
     mov x8, #64
