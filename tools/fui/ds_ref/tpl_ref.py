@@ -228,10 +228,14 @@ def slider_narrow(c, x, y, frac, val):
     return o
 
 
-def button(c, x, y, w, label, primary):
+def action_height(w):
+    return 44 if w < 641 else 32
+
+
+def button(c, x, y, w, label, primary, h=32):
     if primary:
-        return box(x, y, w, 32, c["accent"], 4) + text(x, y, 32, 14, 400, c["on_accent"], label, w, "center")
-    return box(x, y, w, 32, c["button"], 4, c["border"]) + text(x, y, 32, 14, 400, c["text"], label, w, "center")
+        return box(x, y, w, h, c["accent"], 4) + text(x, y, h, 14, 400, c["on_accent"], label, w, "center")
+    return box(x, y, w, h, c["button"], 4, c["border"]) + text(x, y, h, 14, 400, c["text"], label, w, "center")
 
 
 def dots(c, cx, y, n, cur):
@@ -249,7 +253,9 @@ def dots(c, cx, y, n, cur):
 
 
 def wizard_welcome(c, w, h):
-    y = 148
+    bh = action_height(w)
+    block = 96 + 32 + 52 + 8 + 48 + 40 + bh
+    y = (h - 96 - block) / 2
     o = box((w - 96) / 2, y, 96, 96, c["accent"], 24) + icon("sparkles", (w - 96) / 2 + 24, y + 24, 48, c["on_accent"])
     y += 96 + 32
     o += text(0, y, 52, 40, 600, c["text"], "Welcome", w, "center")
@@ -257,7 +263,7 @@ def wizard_welcome(c, w, h):
     o += text(0, y, 24, 18, 400, c["muted"], "Let's set up your device.", w, "center")
     o += text(0, y + 24, 24, 18, 400, c["muted"], "It only takes a minute.", w, "center")
     y += 48 + 40
-    o += button(c, (w - 138) / 2, y, 138, "Get started", True)
+    o += button(c, (w - 138) / 2, y, 138, "Get started", True, bh)
     o += dots(c, w / 2, h - 40, 4, 0)
     return page(o, w, h, c)
 
@@ -281,9 +287,10 @@ def wizard_region(c, w, h):
         if ctl[0] == "combo":
             o += combo(c, cx - 200, y + (rh - 32) / 2, ctl[1])
         y += rh + 3
-    by = h - 32 - 32
-    o += button(c, x, by, 96, "Back", False) + button(c, x + colw - 96, by, 96, "Next", True)
-    o += dots(c, w / 2, h - 52, 4, 1)
+    bh = action_height(w)
+    by = h - 32 - bh
+    o += button(c, x, by, 96, "Back", False, bh) + button(c, x + colw - 96, by, 96, "Next", True, bh)
+    o += dots(c, w / 2, by + bh / 2 - 4, 4, 1)
     return page(o, w, h, c)
 
 
@@ -294,6 +301,8 @@ TARGETS = {
     "wizard_welcome": wizard_welcome,
     "wizard_region": wizard_region,
     "wizard_region_m": wizard_region,
+    "wizard_welcome_phone": wizard_welcome,
+    "wizard_region_phone": wizard_region,
 }
 
 

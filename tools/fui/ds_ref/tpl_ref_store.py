@@ -8,7 +8,6 @@ if HERE not in sys.path:
 from tpl_ref import icon, box, page
 from tpl_ref import text
 raw_text = text
-import gen_shots
 
 NAMES = "Notes|Calculator|Browser|Mail|Calendar|Photos|Music|Videos|Terminal|Editor|Maps|Weather|Files|Camera|Clock|Contacts|Paint|Chess|Podcasts|Books|Drive|Chat|Recorder|Sketch".split("|")
 SUBS = "Productivity|Utilities|Internet|Communication|Productivity|Media|Media|Media|Developer tools|Developer tools|Utilities|Utilities|System|Media|Utilities|Communication|Creative|Games|Media|Reading|Cloud|Communication|Media|Creative".split("|")
@@ -25,29 +24,23 @@ def dtext(x, y, h, size, weight, color, s, w=None, align="left"):
     return raw_text(x, y + 1, h, size, weight, color, s, w, align)
 
 
-def blend(fg, bg, a):
-    f = [int(fg[i:i + 2], 16) for i in (1, 3, 5)]
-    b = [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#%02X%02X%02X" % tuple(round(b[k] + (f[k] - b[k]) * a) for k in range(3))
+DATA = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "examples", "fui_apps", "data"))
 
 
-def scene(c, x, y, index):
-    rects = gen_shots.load()[index % len(gen_shots.load())]
-    keys = {"s": c["surface"], "r": c["raised"], "p": c["sep"], "b": c["border"], "a": c["accent"]}
-    done = []
-    o = ""
-    for rx, ry, rw, rh, rr, k in rects:
-        if k == "t":
-            under = c["raised"]
-            for ux, uy, uw, uh, ur, uk in done:
-                if ux <= rx and uy <= ry and rx + rw <= ux + uw and ry + rh <= uy + uh and uk != "t":
-                    under = keys[uk]
-            col = blend(c["accent"], under, 0.188)
-        else:
-            col = keys[k]
-        done.append((rx, ry, rw, rh, rr, k))
-        o += box(x + rx, y + ry, rw, rh, col, rr)
-    return o
+def picture(c, x, y, name, nw, nh):
+    # contain fit into the 296 x 148 picture area of a card, as ds_tpl_shots does
+    k = min(296 / nw, 148 / nh)
+    w, h = nw * k, nh * k
+    return ("<img src='file://%s/%s' style='position:absolute;left:%spx;top:%spx;width:%spx;height:%spx;border-radius:6px'>"
+            % (DATA, name, x + (296 - w) / 2, y + (148 - h) / 2, w, h)
+            + box(x + (296 - w) / 2, y + (148 - h) / 2, w, h, None, 6, c["sep"]))
+
+
+def placeholder(c, x, y):
+    o = box(x, y, 320, 200, c["raised"], 8, c["sep"]) + box(x + 12, y + 12, 296, 176, c["surface"], 6)
+    top = y + 12 + (176 - 60) / 2
+    o += icon("image", x + 144, top, 32, c["muted"])
+    return o + dtext(x + 12, top + 40, 20, 13, 400, c["muted"], "No screenshots yet", 296, "center")
 
 
 def nav(c, h, cur, back, cats=None, foot=True):
@@ -105,22 +98,35 @@ def store_catalog(c, w, h):
     return page(o, w, h, c)
 
 
-def store_detail(c, w, h):
+def detail_head(c, w, h, i):
     o = nav(c, h, 0, True)
     o += icon("back", 272, 32, 16, c["text"])
-    o += app_tile(264, 68, 96, 12, 1)
-    o += dtext(376, 74, 40, 28, 700, c["text"], "Calculator") + dtext(376, 117, 20, 14, 400, c["muted"], "Utilities")
+    o += app_tile(264, 68, 96, 12, i)
+    o += dtext(376, 74, 40, 28, 700, c["text"], NAMES[i]) + dtext(376, 117, 20, 14, 400, c["muted"], SUBS[i])
     o += dtext(376, 139, 20, 14, 400, c["muted"], "4.8 stars")
-    o += box(264, 184, 160, 40, c["accent"], 4) + dtext(264, 184, 40, 14, 400, c["on_accent"], "Open", 160, "center")
-    o += dtext(264, 254, 20, 16, 700, c["text"], "Screenshots")
-    for k in range(3):
-        x = 264 + k * 332
-        o += box(x, 284, 320, 200, c["raised"], 8, c["sep"]) + scene(c, x + 12, 296, k)
-        o += dtext(x + 12, 450, 20, 12, 400, c["muted"], "Screenshot %d" % (k + 1))
-    o += dtext(264, 514, 20, 16, 700, c["text"], "Description")
+    o += box(264, 184, 160, 40, c["accent"], 4) + dtext(264, 184, 40, 14, 400, c["on_accent"], "Open" if i == 1 else "Install", 160, "center")
+    return o + dtext(264, 254, 20, 16, 700, c["text"], "Screenshots")
+
+
+def description(c):
+    o = dtext(264, 514, 20, 16, 700, c["text"], "Description")
     for k, ln in enumerate(DESC):
         o += dtext(264, 544 + k * 22, 22, 14, 400, c["text"], ln)
-    return page(o, w, h, c)
+    return o
+
+
+def store_detail(c, w, h):
+    return page(detail_head(c, w, h, 1) + placeholder(c, 264, 284) + description(c), w, h, c)
+
+
+def store_detail_shots(c, w, h):
+    o = detail_head(c, w, h, 12)
+    shots = (("store-files.png", 500, 250), ("store-files-grid.png", 500, 250), ("store-settings-phone.png", 195, 390))
+    for k, (name, nw, nh) in enumerate(shots):
+        x = 264 + k * 332
+        o += box(x, 284, 320, 200, c["raised"], 8, c["sep"]) + picture(c, x + 12, 296, name, nw, nh)
+        o += dtext(x + 12, 450, 20, 12, 400, c["muted"], "Screenshot %d" % (k + 1))
+    return page(o + description(c), w, h, c)
 
 
 def store_phone(c, w, h):
@@ -132,4 +138,5 @@ def store_phone(c, w, h):
     return page(o, w, h, c)
 
 
-TARGETS = {"store_phone": store_phone, "store": store_catalog, "store_detail": store_detail}
+TARGETS = {"store_phone": store_phone, "store": store_catalog, "store_detail": store_detail,
+           "store_detail_shots": store_detail_shots}
